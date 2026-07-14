@@ -58,6 +58,12 @@ if not ECR_URI:
 AGENT_NAME = local.get("AGENT_NAME", "kiro")
 S3FILES_MOUNT_PATH = "/mnt/s3files"
 
+# Session lifecycle (seconds). Override via env vars or infra.config.
+# idleRuntimeSessionTimeout: how long a session can sit idle before terminating (default: 15 min)
+# maxLifetime: absolute max lifetime per microVM instance (default: 8 hours)
+IDLE_TIMEOUT = int(os.environ.get("IDLE_TIMEOUT", infra.get("IDLE_TIMEOUT", "900")))
+MAX_LIFETIME = int(os.environ.get("MAX_LIFETIME", infra.get("MAX_LIFETIME", "28800")))
+
 # Load GATEWAY_URL from gateway_mcp deployed state
 GATEWAY_MCP_STATE = os.path.join(SCRIPT_DIR, "..", "..", "gateway_mcp", ".deployed-state.json")
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "")
@@ -78,6 +84,8 @@ print(f"  Region:      {REGION}")
 print(f"  Image:       {ECR_URI}")
 print(f"  S3 Files:    {S3FILES_AP_ARN}")
 print(f"  Gateway URL: {GATEWAY_URL}")
+print(f"  Idle timeout: {IDLE_TIMEOUT}s ({IDLE_TIMEOUT // 60} min)")
+print(f"  Max lifetime: {MAX_LIFETIME}s ({MAX_LIFETIME // 3600}h {(MAX_LIFETIME % 3600) // 60}m)")
 print("=" * 60)
 
 
@@ -302,6 +310,10 @@ def deploy_runtime(role_arn: str) -> dict:
         "GATEWAY_URL": GATEWAY_URL,
         "AWS_REGION": REGION,
     }
+    lifecycle = {
+        "idleRuntimeSessionTimeout": IDLE_TIMEOUT,
+        "maxLifetime": MAX_LIFETIME,
+    }
 
     # Check if runtime already exists
     existing_id = None
@@ -321,6 +333,7 @@ def deploy_runtime(role_arn: str) -> dict:
                 networkConfiguration=network,
                 filesystemConfigurations=filesystem,
                 environmentVariables=env_vars,
+                lifecycleConfiguration=lifecycle,
                 description="Kiro coding agent with shared S3 Files skills",
             )
             runtime_id = existing_id
@@ -338,6 +351,7 @@ def deploy_runtime(role_arn: str) -> dict:
             protocolConfiguration={"serverProtocol": "HTTP"},
             filesystemConfigurations=filesystem,
             environmentVariables=env_vars,
+            lifecycleConfiguration=lifecycle,
             description="Kiro coding agent with shared S3 Files skills",
         )
         runtime_id = response["agentRuntimeId"]
