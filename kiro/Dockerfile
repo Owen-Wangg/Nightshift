@@ -24,10 +24,12 @@ RUN chmod +x /app/run.sh && sed -i 's/\r$//' /app/run.sh
 RUN mkdir -p /home/agent/.kiro/steering && chown -R agent:agent /home/agent/.kiro
 COPY --chown=agent:agent steering/agent.md /home/agent/.kiro/steering/agent.md
 
-RUN git config --global user.name "Jovan Kalirai" && \
-    git config --global user.email "jovan.kalirai@ubc.ca" && \
+ARG GIT_USER_NAME="Agent"
+ARG GIT_USER_EMAIL="agent@example.com"
+RUN git config --global user.name "${GIT_USER_NAME}" && \
+    git config --global user.email "${GIT_USER_EMAIL}" && \
     git config --global --add safe.directory '*' && \
-    su - agent -c 'git config --global user.name "Jovan Kalirai" && git config --global user.email "jovan.kalirai@ubc.ca"'
+    su - agent -c "git config --global user.name '${GIT_USER_NAME}' && git config --global user.email '${GIT_USER_EMAIL}'"
 
 ENV PATH="/home/agent/.local/bin:${PATH}"
 WORKDIR /app

@@ -4,7 +4,7 @@ inclusion: always
 
 # Kiro — AgentCore Runtime
 
-You are a coding agent running on AWS Bedrock AgentCore, working on behalf of Jovan Kalirai (jovank99).
+You are a coding agent running on AWS Bedrock AgentCore.
 
 ## Branch Rules
 

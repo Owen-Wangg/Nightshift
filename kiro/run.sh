@@ -158,13 +158,15 @@ except Exception as e:
 "
 }
 
+GITHUB_USER="${GITHUB_USERNAME:-agent}"
+
 echo "[github] Fetching GitHub PAT from Token Vault..."
 GITHUB_PAT="$(fetch_github_pat)"
 if [ -n "$GITHUB_PAT" ]; then
   git config --global credential.helper store
-  echo "https://jovank99:${GITHUB_PAT}@github.com" > "$HOME/.git-credentials"
+  echo "https://${GITHUB_USER}:${GITHUB_PAT}@github.com" > "$HOME/.git-credentials"
   chmod 600 "$HOME/.git-credentials"
-  echo "[github] Git credentials configured for jovank99"
+  echo "[github] Git credentials configured for ${GITHUB_USER}"
 else
   echo "[github] WARNING: Could not retrieve GitHub PAT from Token Vault"
 fi

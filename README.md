@@ -5,7 +5,7 @@ Deploy Kiro as a headless coding agent on Amazon Bedrock AgentCore. Run long cod
 ## Architecture
 
 ```
-Your machine                          AWS Cloud (ca-central-1)
+Your machine                          AWS Cloud (<YOUR_REGION>)
 ─────────────                         ────────────────────────
 connect.py ──WebSocket PTY──►  AgentCore Runtime (microVM)
                                     │
@@ -29,17 +29,17 @@ connect.py ──WebSocket PTY──►  AgentCore Runtime (microVM)
 ### One-shot command (PowerShell)
 
 ```powershell
-$env:AWS_PROFILE = "jovan-dev"
-$env:AWS_REGION = "ca-central-1"
-python connect_win.py --prompt "Clone https://github.com/jovank99/my-repo and fix issue #3, push to branch agent/fix-issue-3"
+$env:AWS_PROFILE = "<YOUR_PROFILE>"
+$env:AWS_REGION = "<YOUR_REGION>"
+python connect_win.py --prompt "Clone https://github.com/<YOUR_GITHUB_USER>/my-repo and fix issue #3, push to branch agent/fix-issue-3"
 ```
 
 ### Interactive session (WSL)
 
 ```bash
 wsl
-export AWS_PROFILE=jovan-dev
-export AWS_REGION=ca-central-1
+export AWS_PROFILE=<YOUR_PROFILE>
+export AWS_REGION=<YOUR_REGION>
 export PATH=$HOME/.local/bin:$PATH
 python3 connect.py
 ```
