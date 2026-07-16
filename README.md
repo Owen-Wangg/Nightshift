@@ -52,6 +52,21 @@ python3 connect.py --session <session-id>
 
 ## First-Time Setup
 
+> **Copy the steering docs first.** Before you build the image, make sure `kiro/steering/` contains the project's steering docs (not just the default `agent.md`). Use the [CIC Kiro project steering docs](https://github.com/UBC-CIC/CIC-Kiro-project-structure/tree/main/.kiro/steering) as a reference example:
+>
+> ```bash
+> # Clone the example repo somewhere temporary
+> git clone https://github.com/UBC-CIC/CIC-Kiro-project-structure.git /tmp/cic-kiro-example
+>
+> # Copy its steering docs into this project
+> cp -r /tmp/cic-kiro-example/.kiro/steering/. kiro/steering/
+>
+> # Clean up the temp clone
+> rm -rf /tmp/cic-kiro-example
+> ```
+>
+> Then open each file under `kiro/steering/` and edit the placeholders (repo URL, project context, coding standards) to match your project — don't leave the example's content as-is. See [Customize the steering file](#3-customize-the-steering-file-for-your-project) below for details.
+
 ### 1. Install Python dependency
 
 ```bash
@@ -243,6 +258,8 @@ Since S3 Files persists across sessions, the repo (and `node_modules`, build cac
 ### 3. Customize the steering file for your project
 
 The steering file at `kiro/steering/agent.md` is the agent's permanent instruction set. Edit it to include project-specific context the agent should always know.
+
+> **Before you start writing your own steering files:** copy over the example steering docs first, then edit them — don't write `agent.md` from scratch. See [CIC Kiro project steering docs](https://github.com/UBC-CIC/CIC-Kiro-project-structure/tree/main/.kiro/steering) for a working example, or use the copy commands in [First-Time Setup](#first-time-setup) above. After copying and editing, remember to rebuild and push the image (step 4 in [Updating the Image](#updating-the-image)) so the changes take effect.
 
 **Add repo defaults:**
 
