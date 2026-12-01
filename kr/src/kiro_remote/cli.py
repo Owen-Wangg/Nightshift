@@ -1,0 +1,194 @@
+"""kr command-line interface."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from . import __version__
+from .aws import login_hint
+from .config import KrError
+
+EXAMPLES = """\
+everyday:
+  kr exec "npm test"                 run a command on your current changes (no AI, no Kiro credits)
+  kr exec "npm ci && npm run build" --fetch dist
+  kr run "Fix the flaky login test"  give Kiro a task; it pushes an agent/* branch to your fork
+  kr resume "Also add a test"        follow up on the last task
+  kr status                          list your jobs
+  kr logs [JOB]                      follow a job's output
+  kr attach                          live Kiro session (Ctrl+B then D to detach)
+  kr stop                            end the session so it stops billing
+
+setup:
+  kr onboard                         set up your own runtime (once per developer)
+  kr doctor                          check everything and say what to fix
+  kr keys | kr upgrade | kr offboard
+  kr admin deploy-base | kr admin build-image   (once per account, by a lead)
+"""
+
+
+def _parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--profile", help="AWS profile (default: the one saved by kr onboard, or $AWS_PROFILE)")
+    common.add_argument("--region", help="AWS Region (default: the one saved by kr onboard)")
+
+    parser = argparse.ArgumentParser(prog="kr", description="Run Kiro tasks and ordinary commands on Amazon "
+                                     "Bedrock AgentCore instead of your laptop.", epilog=EXAMPLES,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=f"kr {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="<command>")
+
+    p = sub.add_parser("run", parents=[common], help="Give Kiro a task in a fresh copy of the repository")
+    p.add_argument("prompt")
+    p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
+    p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
+    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
+    p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
+
+    p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
+    p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
+    p.add_argument("--model")
+    p.add_argument("--bg", action="store_true")
+
+    p = sub.add_parser("exec", parents=[common], help="Run a shell command on your current local changes")
+    p.add_argument("shell_command", metavar="COMMAND")
+    p.add_argument("--fetch", action="append", default=[], metavar="PATH",
+                   help="Download this file or folder from the workspace afterwards (repeatable)")
+    p.add_argument("--full", action="store_true", help="Send the whole git history up front instead of just your changes (kr falls back to this, and then to files only, automatically)")
+    p.add_argument("--bg", action="store_true")
+    p.add_argument("--new-session", action="store_true")
+
+    p = sub.add_parser("logs", parents=[common], help="Follow a job's output (default: the latest job)")
+    p.add_argument("job", nargs="?")
+    p.add_argument("--no-follow", action="store_true", help="Print what's there and return")
+
+    sub.add_parser("status", parents=[common], help="List your recent jobs")
+
+    p = sub.add_parser("fetch", parents=[common], help="Download files from a job's workspace")
+    p.add_argument("paths", nargs="+", metavar="PATH",
+                   help="Relative to the workspace, or an absolute path under /mnt/s3files")
+    p.add_argument("--job", help="Job ID or its last 4 characters (default: the latest job)")
+    p.add_argument("--to", default=".", help="Local folder to extract into (default: current folder)")
+
+    p = sub.add_parser("attach", parents=[common], help="Live Kiro session in tmux")
+    p.add_argument("--job", help="Open Kiro in that job's workspace")
+    p.add_argument("--new-session", action="store_true")
+
+    p = sub.add_parser("stop", parents=[common], help="End the current session now")
+    p.add_argument("--session", help="A specific session ID")
+
+    p = sub.add_parser("sh", parents=[common], help="Run a raw shell command on the microVM (debugging)")
+    p.add_argument("shell_command", metavar="COMMAND")
+
+    p = sub.add_parser("doctor", parents=[common], help="Check the setup and say what to fix")
+    p.add_argument("--quick", action="store_true", help="Skip the check that starts a session")
+
+    p = sub.add_parser("onboard", parents=[common], help="Set up your own runtime (once per developer)")
+    p.add_argument("--prefix", default="kr", help="Shared base prefix (default: kr)")
+    p.add_argument("--name", help="Your short name (default: from your AWS identity)")
+    p.add_argument("--memory", type=int, default=8192, choices=[1024, 2048, 4096, 8192],
+                   help="Baseline MiB; sessions burst to 4x (default 8192: up to 8 vCPU / 32 GB)")
+    p.add_argument("--idle-timeout", type=int, default=3600, help="Seconds before an idle session ends")
+    p.add_argument("--aws-access", choices=["none", "view"], default="none",
+                   help="AWS permissions inside the session: none (default) or view (read-only list and describe)")
+    p.add_argument("--no-smoke-test", action="store_true")
+    p.add_argument("--takeover", action="store_true",
+                   help="Use a name even though another login created it (for example after your login name changed)")
+
+    sub.add_parser("keys", parents=[common], help="Replace your Kiro key and GitHub token")
+    p = sub.add_parser("upgrade", parents=[common], help="Move your runtime to the latest agent image")
+    p.add_argument("--aws-access", choices=["none", "view"], default=None,
+                   help="Change the AWS permissions inside the session (default: keep the current setting)")
+
+    p = sub.add_parser("offboard", parents=[common], help="Delete your runtime and keys")
+    p.add_argument("--delete-files", action="store_true", help="Also delete your files on the shared storage")
+    p.add_argument("--yes", action="store_true")
+
+    admin = sub.add_parser("admin", help="Account setup, done once by a lead")
+    admin_sub = admin.add_subparsers(dest="admin_command", required=True, metavar="<command>")
+    p = admin_sub.add_parser("deploy-base", parents=[common], help="Create or update the shared base stack")
+    p.add_argument("--prefix", default="kr")
+    p = admin_sub.add_parser("build-image", parents=[common], help="Build and publish the agent image on CodeBuild")
+    p.add_argument("--prefix", default="kr")
+    p.add_argument("--source", help="Image source folder (default: kiro/ in this repository)")
+    return parser
+
+
+def _dispatch(args: argparse.Namespace) -> int:
+    from . import commands as c
+    from . import provisioning as p
+
+    if args.command == "onboard":
+        return p.cmd_onboard(args.profile, args.region, args.prefix, args.name, args.memory, args.idle_timeout,
+                             not args.no_smoke_test, args.takeover, args.aws_access)
+    if args.command == "keys":
+        return p.cmd_keys(args.profile, args.region)
+    if args.command == "upgrade":
+        return p.cmd_upgrade(args.profile, args.region, args.aws_access)
+    if args.command == "offboard":
+        return p.cmd_offboard(args.profile, args.region, args.delete_files, args.yes)
+    if args.command == "admin":
+        if args.admin_command == "deploy-base":
+            return p.admin_deploy_base(args.profile, args.region, args.prefix)
+        return p.admin_build_image(args.profile, args.region, args.prefix, args.source)
+    if args.command == "doctor":
+        from .doctor import run_doctor
+
+        return run_doctor(args.quick)
+
+    ctx = c.Context(args.profile, args.region)
+    if args.command == "run":
+        return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session)
+    if args.command == "resume":
+        if not 1 <= len(args.args) <= 2:
+            raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')
+        job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
+        return c.cmd_resume(ctx, job, prompt, args.model, args.bg)
+    if args.command == "exec":
+        return c.cmd_exec(ctx, args.shell_command, args.bg, args.full, args.fetch, args.new_session)
+    if args.command == "logs":
+        return c.cmd_logs(ctx, args.job, not args.no_follow)
+    if args.command == "status":
+        return c.cmd_status(ctx)
+    if args.command == "fetch":
+        return c.cmd_fetch(ctx, args.paths, args.job, args.to)
+    if args.command == "attach":
+        return c.cmd_attach(ctx, args.job, args.new_session)
+    if args.command == "stop":
+        return c.cmd_stop(ctx, args.session)
+    return c.cmd_sh(ctx, args.shell_command)
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Windows consoles default to a legacy code page; job output (progress bars, emoji) would crash print().
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    parser = _parser()
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        # `kr resume JOB --bg "prompt"`: argparse stops collecting positionals at the first option.
+        if args.command == "resume" and not any(item.startswith("-") for item in extra):
+            args.args += extra
+        else:
+            parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    try:
+        return _dispatch(args)
+    except KrError as error:
+        print(f"kr: {error}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except Exception as error:
+        hint = login_hint(error, getattr(args, "profile", None))
+        if hint is None:
+            raise
+        print(f"kr: {hint}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

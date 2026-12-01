@@ -1,0 +1,593 @@
+"""Setting up AWS: the shared base (admin), each developer's runtime, and their keys.
+
+Everything goes through CloudFormation and boto3, so nobody needs Node.js, CDK or
+Docker on their laptop.
+"""
+
+from __future__ import annotations
+
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+
+import boto3
+
+from .aws import make_session
+from .config import Config, KrError, config_dir
+
+_TERMINAL_OK = {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
+# Stack states from which kr can only tell you what to do; it never guesses.
+_STUCK = {"ROLLBACK_FAILED", "DELETE_FAILED", "UPDATE_ROLLBACK_FAILED"}
+# Tag that records who created a developer's stack, so two people whose names reduce to the
+# same short name (Jane.Doe and jane-doe) can't overwrite each other's runtime and keys.
+IDENTITY_TAG = "KrIdentity"
+LOG_RETENTION_DAYS = 30
+# project.md holds one developer's defaults and project.example.md is a template;
+# neither belongs in the shared image, where every steering file is loaded.
+_IMAGE_EXCLUDE = {"project.md", "project.example.md", "__pycache__",
+                  ".DS_Store"}
+
+
+def say(message: str = "") -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ names
+
+
+@dataclass
+class Names:
+    prefix: str
+    developer: str
+
+    @property
+    def stack(self) -> str:
+        return f"{self.prefix}-dev-{self.developer}"
+
+    @property
+    def runtime(self) -> str:
+        return f"{self.prefix}_{self.developer}".replace("-", "_")
+
+    @property
+    def workload(self) -> str:
+        return f"{self.prefix}-{self.developer}"
+
+    @property
+    def kiro_provider(self) -> str:
+        return f"{self.prefix}-{self.developer}-kiro"
+
+    @property
+    def github_provider(self) -> str:
+        return f"{self.prefix}-{self.developer}-github"
+
+
+def base_stack(prefix: str) -> str:
+    return f"{prefix}-base"
+
+
+def image_parameter(prefix: str) -> str:
+    return f"/{prefix}/agent-image-uri"
+
+
+def sanitize_name(raw: str) -> str:
+    if not re.search(r"[a-z0-9]", raw.lower()):
+        raise KrError(f"Can't make a short name from {raw!r}: it needs at least one letter or digit "
+                      "(a-z, 0-9). Pass --name.")
+    name = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+    if not name or not name[0].isalpha():
+        name = "dev-" + name
+    return name[:30].rstrip("-")
+
+
+def identity_name(session: boto3.Session) -> str:
+    """Who is running kr: the SSO/assumed-role session name, or the IAM user name."""
+    return session.client("sts").get_caller_identity()["Arn"].rsplit("/", 1)[-1]
+
+
+def default_developer_name(session: boto3.Session) -> str:
+    """From the AWS identity (e.g. jane.doe -> jane-doe)."""
+    return sanitize_name(identity_name(session).split("@")[0])
+
+
+def _template(name: str) -> str:
+    return resources.files("kiro_remote").joinpath("templates", name).read_text()
+
+
+# ------------------------------------------------------------------ CloudFormation
+
+
+def stack_outputs(session: boto3.Session, stack: str) -> dict[str, str]:
+    cf = session.client("cloudformation")
+    try:
+        found = cf.describe_stacks(StackName=stack)["Stacks"][0]
+    except cf.exceptions.ClientError as error:
+        if "does not exist" in str(error):
+            raise KrError(f"Stack {stack} doesn't exist in {session.region_name}.") from None
+        raise
+    if found["StackStatus"] not in _TERMINAL_OK and not found["StackStatus"].endswith("UPDATE_ROLLBACK_COMPLETE"):
+        raise KrError(f"Stack {stack} is {found['StackStatus']}.")
+    return {o["OutputKey"]: o["OutputValue"] for o in found.get("Outputs", [])}
+
+
+def _stack_status(cf, stack: str) -> str | None:
+    try:
+        return cf.describe_stacks(StackName=stack)["Stacks"][0]["StackStatus"]
+    except cf.exceptions.ClientError as error:
+        if "does not exist" in str(error):
+            return None
+        raise
+
+
+def _check_stack_usable(stack: str, status: str | None) -> None:
+    if status and status.endswith("_IN_PROGRESS"):
+        raise KrError(f"Stack {stack} is {status}: another change is still running. Wait for it, then run this again.")
+    if status in _STUCK:
+        raise KrError(f"Stack {stack} is {status}, which needs a person. In the CloudFormation console, "
+                      "continue the rollback or delete the stack, then run this again.")
+
+
+def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: dict[str, str | None],
+                 tags: dict[str, str], after_delete: Callable[[], None] | None = None) -> dict[str, str]:
+    """Create or update a stack, print progress, and return its outputs.
+
+    A parameter value of None keeps the stack's current value. If the stack has no such
+    parameter yet (a newer template added it), the template's default applies.
+    after_delete runs after a failed first deploy has been cleaned up, before it is retried.
+    """
+    cf = session.client("cloudformation")
+    status = _stack_status(cf, stack)
+    _check_stack_usable(stack, status)
+    if status in ("ROLLBACK_COMPLETE", "CREATE_FAILED"):
+        say(f"Removing {stack}, left over from a failed first deploy...")
+        cf.delete_stack(StackName=stack)
+        cf.get_waiter("stack_delete_complete").wait(StackName=stack)
+        if after_delete:
+            after_delete()
+        status = None
+    known = {p["ParameterKey"] for p in cf.describe_stacks(StackName=stack)["Stacks"][0].get("Parameters", [])} \
+        if status else set()
+    params = []
+    for key, value in parameters.items():
+        if value is not None:
+            params.append({"ParameterKey": key, "ParameterValue": value})
+        elif key in known:
+            params.append({"ParameterKey": key, "UsePreviousValue": True})
+    args = {"StackName": stack, "TemplateBody": template, "Parameters": params,
+            "Capabilities": ["CAPABILITY_IAM"], "Tags": [{"Key": k, "Value": v} for k, v in tags.items()]}
+    started = time.time()
+    if status is None:
+        say(f"Creating stack {stack}...")
+        cf.create_stack(**args, OnFailure="ROLLBACK")
+    else:
+        say(f"Updating stack {stack}...")
+        try:
+            cf.update_stack(**args)
+        except cf.exceptions.ClientError as error:
+            if "No updates are to be performed" in str(error):
+                say("  Already up to date.")
+                return stack_outputs(session, stack)
+            raise
+    _wait(cf, stack, started)
+    return stack_outputs(session, stack)
+
+
+def _remove_empty_bucket(session: boto3.Session, bucket: str) -> None:
+    """After a failed first deploy-base the retained bucket would block the retry. Remove it,
+    but only if it holds nothing (no objects, versions or delete markers)."""
+    s3 = session.client("s3")
+    try:
+        found = s3.list_object_versions(Bucket=bucket, MaxKeys=1)
+    except s3.exceptions.ClientError:
+        return  # doesn't exist, or isn't ours to look at
+    if found.get("Versions") or found.get("DeleteMarkers"):
+        raise KrError(f"Bucket {bucket} is left over from a failed deploy but contains data, so kr won't "
+                      "delete it. Empty or rename it yourself, then run this again.")
+    s3.delete_bucket(Bucket=bucket)
+    say(f"  Removed the empty leftover bucket {bucket}.")
+
+
+def runtime_log_group(runtime_arn: str) -> str:
+    return f"/aws/bedrock-agentcore/runtimes/{runtime_arn.rsplit('/', 1)[-1]}-DEFAULT"
+
+
+def ensure_log_retention(session: boto3.Session, runtime_arn: str, days: int = LOG_RETENTION_DAYS) -> bool:
+    """AgentCore creates the runtime's log group itself, with no expiry, so CloudFormation can't own
+    it. Set the retention here. Returns False if the group doesn't exist yet (no session has run)."""
+    logs = session.client("logs")
+    group = runtime_log_group(runtime_arn)
+    try:
+        found = logs.describe_log_groups(logGroupNamePrefix=group)["logGroups"]
+        if not any(g["logGroupName"] == group for g in found):
+            return False
+        if next(g for g in found if g["logGroupName"] == group).get("retentionInDays") != days:
+            logs.put_retention_policy(logGroupName=group, retentionInDays=days)
+        return True
+    except logs.exceptions.ClientError as error:
+        say(f"  Couldn't set log retention on {group}: {error}")
+        return False
+
+
+def _wait(cf, stack: str, since: float) -> None:
+    seen: set[str] = set()
+    while True:
+        time.sleep(10)
+        events = cf.describe_stack_events(StackName=stack)["StackEvents"]
+        for event in reversed(events):
+            if event["Timestamp"].timestamp() < since - 5 or event["EventId"] in seen:
+                continue
+            seen.add(event["EventId"])
+            status = event["ResourceStatus"]
+            if status.endswith(("FAILED", "COMPLETE")) or event["LogicalResourceId"] == stack:
+                reason = f": {event['ResourceStatusReason']}" if status.endswith("FAILED") and \
+                    event.get("ResourceStatusReason") else ""
+                say(f"  {event['LogicalResourceId']} {status}{reason}")
+        status = _stack_status(cf, stack)
+        if status and not status.endswith("IN_PROGRESS"):
+            if status not in _TERMINAL_OK:
+                raise KrError(f"Stack {stack} ended in {status}. The failed resources are listed above.")
+            say(f"  Done in {int(time.time() - since) // 60} min {int(time.time() - since) % 60} s.")
+            return
+
+
+# ------------------------------------------------------------------ admin
+
+
+def admin_deploy_base(profile: str | None, region: str | None, prefix: str) -> int:
+    session = make_session(profile, region)
+    say(f"Deploying the shared base ({base_stack(prefix)}) in {session.region_name}. This creates a VPC with a NAT "
+        "gateway (about US$35/month), an S3 bucket, shared storage, an image registry and a CodeBuild project.")
+    account = session.client("sts").get_caller_identity()["Account"]
+    outputs = deploy_stack(session, base_stack(prefix), _template("base.yaml"),
+                           {"Prefix": prefix, "VpcCidr": None, "LogRetentionDays": None}, {"Project": prefix},
+                           after_delete=lambda: _remove_empty_bucket(
+                               session, f"{prefix}-agents-{account}-{session.region_name}"))
+    say(f"\nBase ready. Bucket: {outputs['BucketName']}")
+    say("Next: build the agent image with `kr admin build-image` (from a clone of the Kiro-AgentCore repo).")
+    return 0
+
+
+def _find_image_source(source: str | None) -> Path:
+    if source:
+        path = Path(source)
+        if not (path / "Dockerfile").exists():
+            raise KrError(f"No Dockerfile in {path}.")
+        return path
+    here = Path.cwd().resolve()
+    for folder in (here, *here.parents):
+        if (folder / "kiro" / "Dockerfile").exists():
+            return folder / "kiro"
+    raise KrError("Couldn't find the image source (kiro/Dockerfile). Run this from a clone of the Kiro-AgentCore "
+                  "repo, or pass --source.")
+
+
+def _zip_image_source(source: Path, target: Path) -> int:
+    count = 0
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(source.rglob("*")):
+            rel = path.relative_to(source)
+            if path.is_dir() or any(part in _IMAGE_EXCLUDE for part in rel.parts) or path.suffix == ".pyc":
+                continue
+            archive.write(path, rel.as_posix())
+            count += 1
+    return count
+
+
+def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None) -> int:
+    session = make_session(profile, region)
+    outputs = stack_outputs(session, base_stack(prefix))
+    src = _find_image_source(source)
+    steering = sorted(p.name for p in (src / "steering").glob("*.md") if p.name not in _IMAGE_EXCLUDE)
+    say(f"Packaging {src} ({len(steering)} steering files: {', '.join(steering)})")
+    tmp = Path(config_dir()) / "agent-image.zip"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    files = _zip_image_source(src, tmp)
+    session.client("s3").upload_file(str(tmp), outputs["BucketName"], "build/agent-image.zip")
+    tmp.unlink()
+    say(f"Uploaded {files} files. Building on CodeBuild (arm64), usually 2 to 3 minutes...")
+
+    codebuild = session.client("codebuild")
+    build_id = codebuild.start_build(projectName=outputs["ImageBuildProject"])["build"]["id"]
+    phase = ""
+    while True:
+        time.sleep(10)
+        build = codebuild.batch_get_builds(ids=[build_id])["builds"][0]
+        if build["currentPhase"] != phase:
+            phase = build["currentPhase"]
+            say(f"  {phase}")
+        if build["buildStatus"] != "IN_PROGRESS":
+            break
+    if build["buildStatus"] != "SUCCEEDED":
+        logs = build.get("logs", {})
+        events = session.client("logs").get_log_events(logGroupName=logs["groupName"], logStreamName=logs["streamName"],
+                                                       limit=30)["events"] if logs.get("streamName") else []
+        for event in events:
+            say("  | " + event["message"].rstrip())
+        raise KrError(f"Image build {build['buildStatus']}. The last log lines are above.")
+
+    uri = f"{outputs['ImageRepositoryUri']}:build-{build['buildNumber']}"
+    session.client("ssm").put_parameter(Name=image_parameter(prefix), Value=uri, Type="String", Overwrite=True,
+                                        Description="Latest kr agent image (kr admin build-image)")
+    say(f"\nPublished {uri}.")
+    say("Developers pick it up with `kr upgrade` (new developers get it automatically with `kr onboard`).")
+    return 0
+
+
+# ------------------------------------------------------------------ keys
+
+
+def check_github_token(token: str) -> tuple[str, str | None]:
+    """(login, expiry) for a GitHub token, or KrError if GitHub rejects it."""
+    request = urllib.request.Request("https://api.github.com/user", headers={
+        "Authorization": f"Bearer {token}", "User-Agent": "kr", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:  # nosec B310 - fixed https URL
+            return json.load(response)["login"], response.headers.get("github-authentication-token-expiration")
+    except urllib.error.HTTPError as error:
+        raise KrError(f"GitHub rejected that token (HTTP {error.code}). Check it and try again.") from None
+
+
+def _ask_secret(prompt: str) -> str:
+    value = getpass.getpass(f"{prompt}: ").strip()
+    if not value:
+        raise KrError("Nothing entered.")
+    return value
+
+
+def store_keys(session: boto3.Session, names: Names, kiro_key: str | None, github_token: str | None) -> None:
+    control = session.client("bedrock-agentcore-control")
+    try:
+        control.create_workload_identity(name=names.workload, tags={"Project": names.prefix, "Owner": names.developer})
+    except control.exceptions.ConflictException:
+        pass  # already exists
+    except control.exceptions.ValidationException as error:
+        if "already exists" not in str(error).lower():
+            raise
+    for provider, value in ((names.kiro_provider, kiro_key), (names.github_provider, github_token)):
+        if value is None:
+            continue
+        try:
+            control.get_api_key_credential_provider(name=provider)
+            control.update_api_key_credential_provider(name=provider, apiKey=value)
+            say(f"  Updated {provider}")
+        except control.exceptions.ResourceNotFoundException:
+            control.create_api_key_credential_provider(name=provider, apiKey=value,
+                                                       tags={"Project": names.prefix, "Owner": names.developer})
+            say(f"  Stored {provider}")
+
+
+def _prompt_keys(github_user_hint: str | None) -> tuple[str, str, str, str | None]:
+    """Ask for both keys (hidden input). KR_KIRO_API_KEY / KR_GITHUB_TOKEN skip the prompts (automation)."""
+    say("Your keys go straight to AgentCore Token Vault; kr never writes them to disk.")
+    kiro_key = os.environ.get("KR_KIRO_API_KEY") or _ask_secret("Kiro API key (from app.kiro.dev)")
+    if not os.environ.get("KR_GITHUB_TOKEN"):
+        say("GitHub fine-grained token: your own account, only the repos (forks) the agent should push to,")
+        say("Contents and Pull requests read and write, everything else no access.")
+    github_token = os.environ.get("KR_GITHUB_TOKEN") or _ask_secret("GitHub token")
+    login, expires = check_github_token(github_token)
+    say(f"  GitHub token belongs to {login}" + (f", expires {expires}" if expires else ""))
+    if github_user_hint and login.lower() != github_user_hint.lower():
+        say(f"  Note: you're configured as GitHub user {github_user_hint}; using {login}.")
+    return kiro_key, github_token, login, expires
+
+
+def cmd_keys(profile: str | None, region: str | None) -> int:
+    cfg = Config.load()
+    session = make_session(profile or cfg.profile, region or cfg.region)
+    kiro_key, github_token, login, _ = _prompt_keys(cfg.github_user)
+    store_keys(session, Names(cfg.prefix, cfg.developer), kiro_key, github_token)
+    if login.lower() != cfg.github_user.lower():
+        say(f"Your GitHub user changed to {login}; updating the runtime...")
+        _deploy_developer(session, Names(cfg.prefix, cfg.developer), {"GitHubUsername": login})
+        cfg.github_user = login
+        cfg.save()
+    say("Keys updated. New jobs use them right away; no redeploy needed.")
+    return 0
+
+
+# ------------------------------------------------------------------ onboard / upgrade / offboard
+
+
+def _git_config(key: str) -> str | None:
+    try:
+        value = subprocess.run(["git", "config", "--global", key], capture_output=True, text=True, check=False).stdout.strip()
+    except FileNotFoundError:
+        return None
+    return value or None
+
+
+def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, str]) -> dict[str, str]:
+    keep = ["Prefix", "DeveloperName", "RuntimeName", "GitHubUsername", "GitUserName", "GitUserEmail", "ImageUri",
+            "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess"]
+    params: dict[str, str | None] = {k: None for k in keep}
+    params.update(changes)
+    # Stack updates replace all tags, so carry the existing ones (including who owns the stack).
+    existing = _stack_tags(session, names.stack)
+    tags = {"Project": names.prefix, "Owner": names.developer,
+            IDENTITY_TAG: existing.get(IDENTITY_TAG) or identity_name(session)}
+    outputs = deploy_stack(session, names.stack, _template("developer.yaml"), params, tags)
+    ensure_log_retention(session, outputs["RuntimeArn"])
+    return outputs
+
+
+def _stack_tags(session: boto3.Session, stack: str) -> dict[str, str]:
+    cf = session.client("cloudformation")
+    if not _stack_status(cf, stack):
+        return {}
+    return {t["Key"]: t["Value"] for t in cf.describe_stacks(StackName=stack)["Stacks"][0].get("Tags", [])}
+
+
+def check_name_is_yours(session: boto3.Session, names: Names, takeover: bool) -> None:
+    """Refuse to onboard over somebody else's stack: two identities can reduce to the same short
+    name (Jane.Doe and jane-doe), and onboarding would overwrite their runtime and keys."""
+    if takeover or not _stack_status(session.client("cloudformation"), names.stack):
+        return
+    tags = _stack_tags(session, names.stack)
+    me, owner = identity_name(session), tags.get(IDENTITY_TAG)
+    if owner and owner != me:
+        raise KrError(f"The name '{names.developer}' already belongs to another person ({owner}). "
+                      "Pick a different one with --name. If that was you under an old login name, "
+                      "run again with --takeover.")
+    if not owner:
+        try:
+            mine = Config.load()
+        except KrError:
+            mine = None
+        if not (mine and mine.developer == names.developer and mine.prefix == names.prefix):
+            raise KrError(f"A stack for '{names.developer}' exists, but this machine isn't set up for it and "
+                          "it has no owner record. Pick a different name with --name, or run again with "
+                          "--takeover if it is yours.")
+
+
+def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str | None, memory: int,
+                idle_timeout: int, smoke_test: bool, takeover: bool = False, aws_access: str = "none") -> int:
+    session = make_session(profile, region)
+    if not session.region_name:
+        raise KrError("No AWS Region set. Pass --region (for example ca-central-1).")
+    identity = session.client("sts").get_caller_identity()
+    developer = sanitize_name(name) if name else default_developer_name(session)
+    names = Names(prefix, developer)
+    say(f"Setting up kr for '{developer}' in account {identity['Account']}, {session.region_name}.")
+
+    base = stack_outputs(session, base_stack(prefix))
+    check_name_is_yours(session, names, takeover)  # before anything is stored or overwritten
+    ssm = session.client("ssm")
+    try:
+        image = ssm.get_parameter(Name=image_parameter(prefix))["Parameter"]["Value"]
+    except ssm.exceptions.ParameterNotFound:
+        raise KrError("No agent image has been published yet. Ask your lead to run `kr admin build-image`.") from None
+
+    kiro_key, github_token, login, _ = _prompt_keys(None)
+    say("Storing keys...")
+    store_keys(session, names, kiro_key, github_token)
+    del kiro_key, github_token
+
+    git_name = _git_config("user.name") or login
+    git_email = _git_config("user.email") or f"{login}@users.noreply.github.com"
+    say(f"Commits will be made as {git_name} <{git_email}>.")
+    say("Deploying your runtime (about 3 to 5 minutes)...")
+    outputs = deploy_stack(session, names.stack, _template("developer.yaml"), {
+        "Prefix": prefix, "DeveloperName": developer, "RuntimeName": names.runtime, "GitHubUsername": login,
+        "GitUserName": git_name, "GitUserEmail": git_email, "ImageUri": image, "MemoryMiB": str(memory),
+        "IdleTimeoutSeconds": str(idle_timeout), "MaxLifetimeSeconds": "28800", "AwsAccess": aws_access,
+    }, {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
+    ensure_log_retention(session, outputs["RuntimeArn"])
+
+    cfg = Config(profile=profile, region=session.region_name, prefix=prefix, developer=developer, github_user=login,
+                 bucket=base["BucketName"], runtime_arn=outputs["RuntimeArn"], stack=names.stack,
+                 idle_timeout=idle_timeout)
+    path = cfg.save()
+    say(f"Saved settings to {path}.")
+    if smoke_test:
+        from .doctor import run_doctor
+
+        say("\nChecking everything works...")
+        run_doctor(quick=False)
+        ensure_log_retention(session, outputs["RuntimeArn"])  # the group exists once a session has run
+    say("\nYou're set up. Try, from a git repository:")
+    say('  kr exec "npm test"        run a command on your current changes')
+    say('  kr run "Fix the bug..."   give Kiro a task; it pushes a branch to your fork')
+    return 0
+
+
+def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None = None) -> int:
+    cfg = Config.load()
+    session = make_session(profile or cfg.profile, region or cfg.region)
+    image = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
+    say(f"Moving your runtime to {image}...")
+    changes = {"ImageUri": image}
+    if aws_access:
+        changes["AwsAccess"] = aws_access
+    _deploy_developer(session, Names(cfg.prefix, cfg.developer), changes)
+    say("Done. New sessions use the new image; stop the current one with `kr stop` to switch now.")
+    return 0
+
+
+def _delete_prefix(s3, bucket: str, prefix: str) -> tuple[int, list[str]]:
+    """Delete every version under a prefix. Returns (deleted count, error messages)."""
+    deleted, errors = 0, []
+    for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=prefix):
+        batch = [{"Key": v["Key"], "VersionId": v["VersionId"]}
+                 for v in page.get("Versions", []) + page.get("DeleteMarkers", [])]
+        for i in range(0, len(batch), 1000):
+            response = s3.delete_objects(Bucket=bucket, Delete={"Objects": batch[i:i + 1000], "Quiet": True})
+            failed = response.get("Errors") or []
+            errors += [f"{e.get('Key')}: {e.get('Code')} {e.get('Message', '')}".strip() for e in failed]
+            deleted += len(batch[i:i + 1000]) - len(failed)
+    return deleted, errors
+
+
+def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, yes: bool) -> int:
+    cfg = Config.load()
+    session = make_session(profile or cfg.profile, region or cfg.region)
+    names = Names(cfg.prefix, cfg.developer)
+    say(f"This deletes {cfg.developer}'s runtime, IAM role and Token Vault keys"
+        + (", and all their files on the shared storage." if delete_files else ". Files on the shared storage are kept."))
+    if not yes and input(f"Type '{cfg.developer}' to confirm: ").strip() != cfg.developer:
+        raise KrError("Not confirmed; nothing was deleted.")
+
+    # Each step runs even if an earlier one failed, and what failed is reported at the end. Nothing
+    # local is removed unless everything worked, so the same command can be run again.
+    problems: list[str] = []
+
+    def attempt(what: str, action: Callable[[], None]) -> None:
+        try:
+            action()
+        except Exception as error:  # noqa: BLE001 - report and carry on with the other steps
+            problems.append(f"{what}: {error}")
+            say(f"  FAILED {what}: {error}")
+
+    cf = session.client("cloudformation")
+    control = session.client("bedrock-agentcore-control")
+
+    def delete_stack() -> None:
+        if _stack_status(cf, names.stack):
+            say(f"Deleting stack {names.stack}...")
+            cf.delete_stack(StackName=names.stack)
+            cf.get_waiter("stack_delete_complete").wait(StackName=names.stack,
+                                                        WaiterConfig={"Delay": 10, "MaxAttempts": 90})
+
+    def delete_identity(name: str, kind: str) -> None:
+        try:
+            if kind == "provider":
+                control.delete_api_key_credential_provider(name=name)
+            else:
+                control.delete_workload_identity(name=name)
+            say(f"  Deleted {name}")
+        except control.exceptions.ResourceNotFoundException:
+            pass
+
+    attempt(f"stack {names.stack}", delete_stack)
+    for provider in (names.kiro_provider, names.github_provider):
+        attempt(provider, lambda provider=provider: delete_identity(provider, "provider"))
+    attempt(names.workload, lambda: delete_identity(names.workload, "identity"))
+    # AgentCore also creates a workload identity for the runtime itself, named after its ID.
+    attempt("runtime workload identity",
+            lambda: delete_identity(cfg.runtime_arn.rsplit("/", 1)[-1], "identity"))
+    if delete_files:
+        s3 = session.client("s3")
+        for prefix in (f"agents/users/{cfg.developer}/", f"exchange/{cfg.developer}/"):
+            def purge(prefix: str = prefix) -> None:
+                count, errors = _delete_prefix(s3, cfg.bucket, prefix)
+                say(f"  Deleted {count} stored object versions under {prefix}")
+                if errors:
+                    raise KrError(f"{len(errors)} objects could not be deleted (first: {errors[0]})")
+            attempt(f"files under {prefix}", purge)
+    if problems:
+        say(f"\nOffboarding is incomplete ({len(problems)} problem(s)). Fix the cause and run `kr offboard` again; "
+            "your local settings were kept for that.")
+        return 1
+    for file in ("config.json", "state.json"):
+        (config_dir() / file).unlink(missing_ok=True)
+    say("Offboarded.")
+    return 0

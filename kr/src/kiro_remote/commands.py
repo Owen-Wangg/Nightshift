@@ -1,0 +1,579 @@
+"""Everyday commands: run, resume, exec, logs, status, fetch, attach, stop, sh."""
+
+from __future__ import annotations
+
+import base64
+import calendar
+import codecs
+import contextlib
+import json
+import re
+import secrets
+import shlex
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+import zlib
+from pathlib import Path
+
+from .aws import make_session
+from .config import Config, JobRecord, KrError, State
+from .gitlocal import (
+    RepoSpec,
+    detect_repo,
+    github_remote_urls,
+    parse_github,
+    repo_root,
+    repo_spec,
+    snapshot_bundle,
+)
+from .remote import Remote, new_session_id
+
+EXIT_MARKER = "__KR_EXIT__"  # runtimes before framed logs
+BLOCK_MARKER = "__KR_BLK__"
+END_MARKER = "__KR_END__"
+KR_REMOTE = "/app/kr-remote"
+_MAX_RECONNECTS = 20
+
+
+def new_job_id() -> str:
+    return "j" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)
+
+
+def say(message: str = "") -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+class Context:
+    """Configuration, AWS session and local state for one kr invocation."""
+
+    def __init__(self, profile: str | None = None, region: str | None = None):
+        self.cfg = Config.load()
+        self.boto = make_session(profile or self.cfg.profile, region or self.cfg.region)
+        self.state = State.load()
+
+    def remote(self, session_id: str) -> Remote:
+        return Remote(self.boto, self.cfg.runtime_arn, session_id)
+
+    def work_session(self, new: bool = False) -> Remote:
+        """The current session for new jobs (one microVM shared by your jobs)."""
+        session = new_session_id(self.cfg.developer) if new or not self.state.session else self.state.session
+        self.state.touch_session(session)
+        self.state.save()
+        return self.remote(session)
+
+    @contextlib.contextmanager
+    def tool_session(self, preferred: str | None = None):
+        """A session for quick lookups. Reuses a live session; otherwise starts a
+        short-lived one and stops it afterwards, so a lookup doesn't bill an idle hour."""
+        fresh = self.state.session_is_fresh(self.cfg.idle_timeout)
+        if preferred is None and fresh:
+            preferred = self.state.session
+        if preferred and fresh and preferred == self.state.session:
+            yield self.remote(preferred)
+            return
+        temporary = self.remote(new_session_id(self.cfg.developer))
+        try:
+            yield temporary
+        finally:
+            with contextlib.suppress(Exception):
+                temporary.stop()
+
+    def record(self, job_id: str, session: str, mode: str, repo: str | None, summary: str) -> None:
+        self.state.add_job(JobRecord(id=job_id, session=session, mode=mode, repo=repo,
+                                     summary=summary[:120], started=time.time()))
+        self.state.save()
+
+    @contextlib.contextmanager
+    def job_session(self, session_id: str):
+        """The session a job ran in, for things on its local disk (workspace, conversation).
+
+        If that session isn't the live current one, touching it starts a new microVM
+        with an empty disk; stop it again when the lookup fails so it doesn't idle.
+        """
+        live = session_id == self.state.session and self.state.session_is_fresh(self.cfg.idle_timeout)
+        remote = self.remote(session_id)
+        try:
+            yield remote
+        except KrError:
+            if not live:
+                with contextlib.suppress(Exception):
+                    remote.stop()
+            raise
+
+    def s3(self):
+        return self.boto.client("s3")
+
+
+# ------------------------------------------------------------------ following output
+
+
+class ExitFilter:
+    """Prints job output and extracts the final `__KR_EXIT__ <code>` line.
+
+    A job can print that text itself, so a marker line only counts when it is the last
+    thing in the stream; if more output follows, it was ordinary output and is shown.
+    """
+
+    def __init__(self):
+        self.tail = ""            # the current, unfinished line
+        self.exit: str | None = None
+        self.bytes_seen = 0       # bytes of job output printed so far (the reconnect offset)
+        self._held: str | None = None
+        self._mid_line = False    # part of the current line was already printed
+
+    def feed(self, text: str) -> None:
+        self.tail += text
+        while (newline := self.tail.find("\n")) >= 0:
+            line, self.tail = self.tail[:newline + 1], self.tail[newline + 1:]
+            self._line(line)
+        if self.tail and (self._mid_line or not EXIT_MARKER.startswith(self.tail[:len(EXIT_MARKER)])):
+            self._write(self.tail)
+            self.tail = ""
+            self._mid_line = True
+
+    def finish(self) -> None:
+        """The stream ended: a marker still held back is the real exit status."""
+        if self.tail and not self._mid_line and self.tail.startswith(EXIT_MARKER):
+            self._flush_held()
+            self._held, self.tail = self.tail, ""
+        elif self.tail:
+            self._write(self.tail)
+            self.tail = ""
+        if self._held is not None:
+            self.exit = self._held[len(EXIT_MARKER):].strip()
+            self._held = None
+
+    def reset_for_reconnect(self) -> None:
+        """Forget what hasn't been printed; the server resends it from bytes_seen."""
+        self.tail = ""
+        self._held = None
+
+    def _line(self, line: str) -> None:
+        mid, self._mid_line = self._mid_line, False
+        if not mid and line.startswith(EXIT_MARKER):
+            self._flush_held()
+            self._held = line
+            return
+        self._write(line)
+
+    def _flush_held(self) -> None:
+        if self._held is not None:
+            held, self._held = self._held, None
+            self._emit(held)
+
+    def _write(self, text: str) -> None:
+        self._flush_held()
+        self._emit(text)
+
+    def _emit(self, text: str) -> None:
+        self.bytes_seen += len(text.encode("utf-8"))
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+
+class Desync(KrError):
+    """Output was lost or damaged on the way; ask for it again."""
+
+
+class FramedReader:
+    """Reads `kr-remote logs --framed`: numbered, checksummed blocks, then an end line.
+
+    A block is printed only after its offset and checksum check out, so a dropped
+    connection can cost a re-request but never a gap, a repeat or a garbled line.
+    """
+
+    def __init__(self):
+        self.position = 0          # bytes of job output printed so far (the reconnect offset)
+        self.exit: str | None = None
+        self.noise = ""            # anything else the command printed (errors), for diagnosis
+        self._buffer = ""
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def restart(self) -> None:
+        """Start a new connection: drop the unfinished line, keep what was verified."""
+        self._buffer = ""
+
+    def feed(self, text: str) -> None:
+        self._buffer += text
+        while (newline := self._buffer.find("\n")) >= 0:
+            line, self._buffer = self._buffer[:newline], self._buffer[newline + 1:]
+            self._line(line.rstrip("\r"))
+
+    def _line(self, line: str) -> None:
+        if line.startswith(BLOCK_MARKER + " "):
+            parts = line.split(" ", 3)
+            try:
+                offset, crc = int(parts[1]), int(parts[2], 16)
+                data = base64.b64decode(parts[3], validate=True)
+            except (IndexError, ValueError):
+                raise Desync("damaged output block") from None
+            if offset != self.position or zlib.crc32(data) != crc:
+                raise Desync("missing or damaged output block")
+            sys.stdout.write(self._decoder.decode(data))
+            sys.stdout.flush()
+            self.position += len(data)
+        elif line.startswith(END_MARKER + " "):
+            parts = line.split()
+            if len(parts) != 3 or parts[1] != str(self.position):
+                raise Desync("output ended before all of it arrived")
+            self.exit = parts[2]
+        elif len(self.noise) < 2000:
+            self.noise += line + "\n"
+
+
+def follow(remote: Remote, job_id: str, keep_following: bool = True) -> str:
+    """Stream a job's output until it ends. Returns its final state ("0", "1", "running", "stopped")."""
+    reader = FramedReader()
+    failures = 0
+    while True:
+        # After a dropped connection or lost output, continue from the last verified byte.
+        before = reader.position
+        command = f"{KR_REMOTE} logs {job_id} --framed --from {before}"
+        command += " --follow" if keep_following else ""
+        problem: KrError | None = None
+        try:
+            remote.run(command, on_text=reader.feed)
+        except KrError as error:
+            problem = error
+        if reader.exit is not None:
+            return reader.exit
+        if "unrecognized arguments" in reader.noise:  # a runtime image from before framed logs
+            return follow_legacy(remote, job_id, keep_following, reader.position)
+        failures = 0 if reader.position > before else failures + 1
+        if failures > _MAX_RECONNECTS:
+            raise problem or KrError(f"Lost the output of job {job_id}. Check it with `kr logs {job_id}`.")
+        reader.restart()
+
+def follow_legacy(remote: Remote, job_id: str, keep_following: bool, start: int) -> str:
+    """Stream output from a runtime that predates framed logs (no loss detection)."""
+    flt = ExitFilter()
+    flt.bytes_seen = start
+    reconnects = 0
+    while True:
+        # After a dropped connection, continue from the bytes already printed.
+        command = f"{KR_REMOTE} logs {job_id} --from {flt.bytes_seen}"
+        command += " --follow" if keep_following else ""
+        try:
+            remote.run(command, on_text=flt.feed)
+        except KrError:
+            if not keep_following or reconnects >= _MAX_RECONNECTS:
+                raise
+            reconnects += 1
+            flt.reset_for_reconnect()
+            continue
+        flt.finish()
+        if flt.exit is None:
+            raise KrError(f"Lost the output of job {job_id}. Check it with `kr logs {job_id}`.")
+        return flt.exit
+
+
+def exit_status(state: str) -> int:
+    """Local exit code for a job state: its own code, 128+n for a negative (signal) code, else 1."""
+    try:
+        code = int(state)
+    except ValueError:
+        return 1
+    return code if code >= 0 else 128 + min(-code, 127)
+
+
+def watch_hint(job_id: str) -> str:
+    return f"kr logs {job_id[-4:]}"
+
+
+# ------------------------------------------------------------------ run / resume
+
+
+def resolve_repo(ctx: Context, repo_arg: str | None) -> RepoSpec:
+    if repo_arg:
+        parsed = parse_github(repo_arg)
+        if not parsed:
+            raise KrError(f"--repo must be owner/name or a GitHub URL, not {repo_arg!r}.")
+        return repo_spec(*parsed, ctx.cfg.github_user)
+    return detect_repo(ctx.cfg.github_user)
+
+
+def require_prompt(prompt: str) -> None:
+    if not prompt.strip():
+        raise KrError("The prompt is empty. Say what you want Kiro to do.")
+
+
+def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
+            background: bool, new_session: bool) -> int:
+    require_prompt(prompt)
+    repo = resolve_repo(ctx, repo_arg)
+    remote = ctx.work_session(new_session)
+    job_id = new_job_id()
+    spec = {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base, "model": model}
+    say(f"Starting job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
+    remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
+    ctx.record(job_id, remote.session_id, "run", repo.slug, prompt)
+    return _after_start(ctx, remote, job_id, background, follow_up=True)
+
+
+def job_workdir(remote: Remote, job_id: str) -> str:
+    """The job's workspace path on that session's disk, or KrError if it's gone."""
+    rc, out = remote.run(f"{KR_REMOTE} workdir {job_id}")
+    text = out.strip()
+    if rc != 0:
+        try:
+            message = json.loads(text[text.find("{"):]).get("error")
+        except ValueError:
+            message = None
+        raise KrError(message or f"Couldn't find job {job_id}'s workspace; its session has probably ended.")
+    return text.splitlines()[-1]
+
+
+def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None, background: bool) -> int:
+    require_prompt(prompt)
+    previous = ctx.state.find_job(job_ref, modes=("run", "resume"))
+    job_id = new_job_id()
+    spec = {"mode": "resume", "prompt": prompt, "resume_job": previous.id, "model": model,
+            "repo": {"slug": previous.repo}}
+    say(f"Continuing job {previous.id} as {job_id}")
+    with ctx.job_session(previous.session) as remote:
+        job_workdir(remote, previous.id)
+        remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
+    ctx.record(job_id, remote.session_id, "resume", previous.repo, prompt)
+    return _after_start(ctx, remote, job_id, background, follow_up=True)
+
+
+def _after_start(ctx: Context, remote: Remote, job_id: str, background: bool, follow_up: bool) -> int:
+    short = job_id[-4:]
+    if background:
+        say(f"Running in the background. Watch it with: kr logs {short}")
+        say("When you're done with the session: kr stop")
+        return 0
+    say("Ctrl+C stops watching; the job keeps running.\n")
+    try:
+        state = follow(remote, job_id)
+    except KeyboardInterrupt:
+        say(f"\nStopped watching. The job is still running: kr logs {short}")
+        return 130
+    ctx.state.touch_session(remote.session_id)
+    ctx.state.save()
+    say("")
+    if follow_up and exit_status(state) == 0:
+        say(f'Follow up in the same conversation: kr resume {short} "<message>"')
+    say("Done with the session? kr stop")
+    return exit_status(state)
+
+
+# ------------------------------------------------------------------ exec
+
+
+def _exec_repo(ctx: Context, root: Path) -> dict:
+    try:
+        repo = detect_repo(ctx.cfg.github_user, root)
+        slug, upstream = repo.slug, repo.upstream
+    except KrError:
+        slug, upstream = "local/" + re.sub(r"[^A-Za-z0-9_.-]", "-", root.name), None
+    return {"slug": slug, "upstream": upstream, "remotes": github_remote_urls(root)}
+
+
+def _upload_snapshot(ctx: Context, root: Path, key: str, kind: str):
+    snap = snapshot_bundle(root, kind=kind)
+    try:
+        ctx.s3().upload_file(str(snap.path), ctx.cfg.bucket, key)
+    finally:
+        snap.path.unlink(missing_ok=True)
+    described = {"changes": "changes since your remote branches", "history": "full history",
+                 "files": "files only, no git history"}[snap.kind]
+    say(f"Uploaded {snap.size / 1024:.0f} KB ({described})")
+    return snap
+
+
+def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo: dict, history: bool) -> None:
+    """Get the working tree onto the runtime, falling back to bigger, self-contained bundles.
+
+    1. Just your changes; the runtime fetches the rest from GitHub (fails for repos it can't read).
+    2. Full history (fails for shallow clones).
+    3. The files alone, as one commit without history (always works).
+    """
+    key = f"exchange/{ctx.cfg.developer}/{job_id}/changes.bundle"
+    order = ["history", "files"] if history else ["changes", "history", "files"]
+    tried: set[str] = set()
+    result: dict = {}
+    for kind in order:
+        if kind in tried:  # snapshot_bundle may already have upgraded to a later kind
+            continue
+        snap = _upload_snapshot(ctx, root, key, kind)
+        tried.add(snap.kind)
+        spec = json.dumps({"repo": repo, "bundle": {"key": key, "ref": snap.ref}}).encode()
+        result = remote.run_json(f"{KR_REMOTE} import-bundle {job_id}", stdin=spec)
+        if result.get("ok"):
+            return
+        if snap.kind == "files":
+            break
+        reason = ("couldn't fetch the commits your changes build on"
+                  if result.get("reason") == "missing-prerequisites" else "couldn't use that bundle")
+        say(f"The runtime {reason}; trying a self-contained one.")
+    raise KrError(f"The runtime couldn't import your changes: {result.get('detail') or result.get('reason')}")
+
+
+def _subdir(root: Path) -> str | None:
+    """Where you are inside the repository, so the command runs there like it would locally."""
+    try:
+        relative = Path.cwd().resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    return relative.as_posix() if relative.parts else None
+
+
+def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_paths: list[str],
+             new_session: bool) -> int:
+    if not command.strip():
+        raise KrError("The command is empty.")
+    root = repo_root()
+    repo = _exec_repo(ctx, root)
+    remote = ctx.work_session(new_session)
+    job_id = new_job_id()
+    _import_changes(ctx, remote, root, job_id, repo, history)
+    spec = {"mode": "exec", "command": command, "repo": repo, "subdir": _subdir(root)}
+    remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
+    ctx.record(job_id, remote.session_id, "exec", repo["slug"], command)
+    say(f"Job {job_id}: {command}")
+    if background:
+        say(f"Running in the background. Watch it with: kr logs {job_id[-4:]}")
+        if fetch_paths:
+            say(f"Download files when it's done: kr fetch {' '.join(fetch_paths)} --job {job_id[-4:]}")
+        return 0
+    try:
+        state = follow(remote, job_id)
+    except KeyboardInterrupt:
+        say(f"\nStopped watching. The command is still running: kr logs {job_id[-4:]}")
+        return 130
+    ctx.state.touch_session(remote.session_id)
+    ctx.state.save()
+    code = exit_status(state)
+    if fetch_paths:
+        try:
+            _fetch(ctx, remote, job_id, fetch_paths, Path.cwd())
+        except KrError as error:
+            say(f"Couldn't download {' '.join(fetch_paths)}: {error}")
+            code = code or 3
+    return code
+
+
+# ------------------------------------------------------------------ logs / status / fetch
+
+
+def cmd_logs(ctx: Context, job_ref: str | None, keep_following: bool) -> int:
+    job = ctx.state.find_job(job_ref)
+    with ctx.tool_session(job.session) as remote:
+        try:
+            state = follow(remote, job.id, keep_following=keep_following)
+        except KeyboardInterrupt:
+            say("\nStopped watching.")
+            return 130
+    if state == "running":
+        say(f"\nStill running. Follow it with: kr logs {job.id[-4:]}")
+    elif state == "stopped":
+        say("\nThis job stopped before it finished: its session ended (maximum lifetime or `kr stop`).")
+    return exit_status(state) if state not in ("running",) else 0
+
+
+def _age(timestamp: str) -> str:
+    try:
+        started = calendar.timegm(time.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ"))  # the timestamp is UTC
+    except ValueError:
+        return "?"
+    minutes = int((time.time() - started) // 60)
+    return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h" if minutes < 2880 else f"{minutes // 1440}d"
+
+
+def cmd_status(ctx: Context) -> int:
+    with ctx.tool_session() as remote:
+        jobs = remote.run_json(f"{KR_REMOTE} status")
+    if not jobs:
+        say("No jobs yet. Start one with `kr run` or `kr exec`.")
+    else:
+        print(f"{'JOB':<6} {'STATE':<12} {'MODE':<7} {'AGE':>4}  {'REPO':<24} SUMMARY", flush=True)
+        for job in jobs[:20]:
+            state = job["state"].replace("finished:", "exit ")
+            summary = " ".join(job["summary"].split())[:60]
+            print(f"{job['id'][-4:]:<6} {state:<12} {job['mode'] or '':<7} {_age(job['started_at']):>4}  "
+                  f"{(job['repo'] or '')[:24]:<24} {summary}", flush=True)
+    if ctx.state.session_is_fresh(ctx.cfg.idle_timeout):
+        say(f"\nCurrent session ...{ctx.state.session[-6:]} is probably still running. End it with: kr stop")
+    return 0
+
+
+def _fetch(ctx: Context, remote: Remote, job_id: str, paths: list[str], dest: Path) -> None:
+    normalized = [p if p.startswith("/") else p.replace("\\", "/") for p in paths]
+    key = f"exchange/{ctx.cfg.developer}/{job_id}/fetch-{uuid.uuid4().hex[:8]}.tar.gz"
+    quoted = " ".join(shlex.quote(p) for p in normalized)
+    result = remote.run_json(f"{KR_REMOTE} fetch {job_id} {key} {quoted}")
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp) / "fetch.tar.gz"
+        s3 = ctx.s3()
+        s3.download_file(ctx.cfg.bucket, key, str(archive))
+        with contextlib.suppress(Exception):
+            s3.delete_object(Bucket=ctx.cfg.bucket, Key=key)
+        dest.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive) as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(dest, filter="data")
+            else:  # Python < 3.12: refuse anything that would land outside dest
+                root = dest.resolve()
+                for member in tar.getmembers():
+                    target = (root / member.name).resolve()
+                    if (target != root and root not in target.parents) or member.issym() or member.islnk():
+                        raise KrError(f"Refusing unsafe path in archive: {member.name}")
+                tar.extractall(dest)
+    say(f"Downloaded {result.get('bytes', 0) / 1024:.0f} KB into {dest}")
+    for missing in result.get("missing") or []:
+        say(f"  not found: {missing}")
+
+
+def cmd_fetch(ctx: Context, paths: list[str], job_ref: str | None, dest: str) -> int:
+    job = ctx.state.find_job(job_ref)
+    if any(not p.startswith("/") for p in paths):
+        # Workspace files live on that session's local disk.
+        with ctx.job_session(job.session) as remote:
+            _fetch(ctx, remote, job.id, paths, Path(dest))
+    else:
+        with ctx.tool_session(job.session) as remote:
+            _fetch(ctx, remote, job.id, paths, Path(dest))
+    return 0
+
+
+# ------------------------------------------------------------------ attach / stop / sh
+
+
+def cmd_attach(ctx: Context, job_ref: str | None, new_session: bool) -> int:
+    if job_ref:
+        job = ctx.state.find_job(job_ref)
+        with ctx.job_session(job.session) as remote:
+            workdir = job_workdir(remote, job.id)
+        tmux = f"tmux new-session -A -s attach-{job.id[-4:]} -e KIRO_WORKDIR={shlex.quote(workdir)} /app/run.sh"
+    else:
+        remote = ctx.work_session(new_session)
+        tmux = "tmux new-session -A -s kiro /app/run.sh"
+    say("Attaching. Detach with Ctrl+B then D; Kiro keeps running.")
+    remote.interactive(tmux)
+    ctx.state.touch_session(remote.session_id)
+    ctx.state.save()
+    say("Detached. Reattach with: kr attach" + (f" --job {job_ref}" if job_ref else ""))
+    return 0
+
+
+def cmd_stop(ctx: Context, session_id: str | None) -> int:
+    target = session_id or ctx.state.session
+    if not target:
+        say("No current session.")
+        return 0
+    stopped = ctx.remote(target).stop()
+    say(f"Stopped session ...{target[-6:]}." if stopped else f"Session ...{target[-6:]} had already ended.")
+    say("Job logs and pushed branches are kept; workspaces on that session's disk are gone.")
+    ctx.state.forget_session(target)
+    ctx.state.save()
+    return 0
+
+
+def cmd_sh(ctx: Context, command: str) -> int:
+    remote = ctx.work_session()
+    rc, _ = remote.run(command, on_text=lambda text: (sys.stdout.write(text), sys.stdout.flush()))
+    return rc

@@ -1,38 +1,99 @@
-"""Minimal HTTP server for AgentCore Runtime /ping health check."""
+"""Minimal HTTP server for the AgentCore Runtime /ping health check.
 
-from http.server import HTTPServer, BaseHTTPRequestHandler
+Reports "HealthyBusy" while a detached job (see kr-remote) is running, so the
+session stays alive past the idle timeout, and "Healthy" otherwise so idle
+sessions are cleaned up.
+
+time_of_last_update changes only when the status changes. Setting it to the
+current time on every ping would stop the idle timeout from ever firing.
+https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-long-run.html
+"""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+import threading
 import time
+
+MARKER_DIR = "/tmp/agent-jobs"  # nosec B108 - microVM-local job markers
+PROC_DIR = "/proc"
+REAP_INTERVAL_SECONDS = 5
+
+_lock = threading.Lock()
+_state = {"status": "Healthy", "changed_at": int(time.time())}
+
+
+def _running_job_ids() -> set:
+    """Job IDs whose `kr-remote _run <id>` process is alive.
+
+    Reads /proc instead of asking tmux: no child process to wait for (the reaper below
+    would race with it), and no way for a hung tmux server to hang /ping.
+    """
+    running = set()
+    try:
+        entries = os.listdir(PROC_DIR)
+    except OSError:
+        return running
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(os.path.join(PROC_DIR, entry, "cmdline"), "rb") as handle:
+                args = handle.read().rstrip(b"\0").split(b"\0")  # cmdline ends with a NUL
+        except OSError:
+            continue  # the process exited while we looked
+        if len(args) >= 3 and args[-3].endswith(b"kr-remote") and args[-2] == b"_run":
+            running.add(args[-1].decode("utf-8", "replace"))
+    return running
+
+
+def _job_running() -> bool:
+    """True if any job marker belongs to a live job (stale markers are ignored)."""
+    try:
+        job_ids = set(os.listdir(MARKER_DIR))
+    except FileNotFoundError:
+        return False
+    return bool(job_ids and job_ids & _running_job_ids())
+
+
+def _reap_zombies() -> None:
+    """This process is PID 1 in the container, so processes whose parent exited (for example
+    a tmux server) are handed to it and stay as zombies until someone waits for them."""
+    while True:
+        time.sleep(REAP_INTERVAL_SECONDS)
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0] != 0:
+                pass
+        except ChildProcessError:
+            pass  # no children right now
+
+
+def current_status() -> dict:
+    status = "HealthyBusy" if _job_running() else "Healthy"
+    with _lock:
+        if status != _state["status"]:
+            _state["status"] = status
+            _state["changed_at"] = int(time.time())
+        return {"status": _state["status"], "time_of_last_update": _state["changed_at"]}
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _send_json(self, body: dict):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
     def do_GET(self):
         if self.path == "/ping":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps(
-                    {
-                        "status": "Healthy",
-                        "agent": "kiro",
-                        "storage": "s3files",
-                        "time_of_last_update": int(time.time()),
-                    }
-                ).encode()
-            )
+            self._send_json(current_status())
         else:
             self.send_response(404)
             self.end_headers()
 
     def do_POST(self):
         if self.path == "/invocations":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps({"message": "Use WebSocket PTY or InvokeAgentRuntimeCommand to interact with Kiro"}).encode()
-            )
+            self._send_json({"message": "Use WebSocket PTY or InvokeAgentRuntimeCommand to interact with Kiro"})
         else:
             self.send_response(404)
             self.end_headers()
@@ -42,5 +103,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print("Health check server on :8080 — interact via WebSocket PTY or InvokeAgentRuntimeCommand")
-    HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    print("Health check server on :8080 - interact via WebSocket PTY or InvokeAgentRuntimeCommand")
+    if os.getpid() == 1:
+        threading.Thread(target=_reap_zombies, daemon=True).start()
+    # AgentCore sends health checks to 0.0.0.0:8080. KR_HEALTH_PORT exists only so tests can pick a free port.
+    port = int(os.environ.get("KR_HEALTH_PORT", "8080"))
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()  # nosec B104 - must listen on all interfaces
