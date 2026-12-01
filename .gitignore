@@ -13,3 +13,7 @@ node_modules/
 # Python
 __pycache__/
 *.pyc
+
+# Personal steering: project settings and copied org standards (still baked into the image)
+kiro/steering/project.md
+kiro/steering/ubc-cic-*.md

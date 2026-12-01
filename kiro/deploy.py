@@ -71,10 +71,15 @@ if not GATEWAY_URL and os.path.exists(GATEWAY_MCP_STATE):
     with open(GATEWAY_MCP_STATE) as f:
         GATEWAY_URL = json.load(f).get("gateway_url", "")
 
+# No MCP gateway is deployed; run.sh skips MCP setup when GATEWAY_URL is "none".
 if not GATEWAY_URL:
-    print("Error: GATEWAY_URL not found.")
-    print("  Either export GATEWAY_URL or deploy the gateway first (gateway_mcp/).")
-    sys.exit(1)
+    GATEWAY_URL = "none"
+
+# Platform V2 resource configuration: 8192 MiB = 2 vCPU / 8 GB baseline, bursting to
+# 8 vCPU / 32 GB with 32 GB disk. Set RUNTIME_MEMORY_MIB=0 for consumption pricing.
+# https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-how-it-works.html#runtime-v2-resource-configurations
+RUNTIME_MEMORY_MIB = int(os.environ.get("RUNTIME_MEMORY_MIB", infra.get("RUNTIME_MEMORY_MIB", "8192")))
+RESOURCE_CONFIGURATIONS = [{"minimumMemoryInMiB": RUNTIME_MEMORY_MIB}] if RUNTIME_MEMORY_MIB else []
 
 session = boto3.Session(region_name=REGION)
 
@@ -84,6 +89,7 @@ print(f"  Region:      {REGION}")
 print(f"  Image:       {ECR_URI}")
 print(f"  S3 Files:    {S3FILES_AP_ARN}")
 print(f"  Gateway URL: {GATEWAY_URL}")
+print(f"  Resources:   {RESOURCE_CONFIGURATIONS or 'default (consumption, 2 vCPU / 8 GB)'}")
 print(f"  Idle timeout: {IDLE_TIMEOUT}s ({IDLE_TIMEOUT // 60} min)")
 print(f"  Max lifetime: {MAX_LIFETIME}s ({MAX_LIFETIME // 3600}h {(MAX_LIFETIME % 3600) // 60}m)")
 print("=" * 60)
@@ -213,32 +219,6 @@ def create_execution_role() -> str:
                 ],
             },
             {
-                "Sid": "AgentCoreGateway",
-                "Effect": "Allow",
-                "Action": [
-                    "bedrock-agentcore:InvokeGateway",
-                ],
-                "Resource": [
-                    f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT_ID}:gateway/*",
-                ],
-            },
-            {
-                "Sid": "EventBridge",
-                "Effect": "Allow",
-                "Action": [
-                    "events:DeleteRule",
-                    "events:DisableRule",
-                    "events:EnableRule",
-                    "events:PutRule",
-                    "events:PutTargets",
-                    "events:RemoveTargets",
-                    "events:DescribeRule",
-                    "events:ListRules",
-                    "events:ListTargetsByRule",
-                ],
-                "Resource": ["arn:aws:events:*:*:rule/*"],
-            },
-            {
                 "Sid": "AgentCoreIdentity",
                 "Effect": "Allow",
                 "Action": [
@@ -254,7 +234,8 @@ def create_execution_role() -> str:
                     "secretsmanager:GetSecretValue",
                 ],
                 "Resource": [
-                    f"arn:aws:secretsmanager:{REGION}:{ACCOUNT_ID}:secret:*",
+                    # Only the API-key secrets that AgentCore Identity (Token Vault) manages.
+                    f"arn:aws:secretsmanager:{REGION}:{ACCOUNT_ID}:secret:bedrock-agentcore-identity!default/apikey/*",
                 ],
             },
         ],
@@ -309,6 +290,7 @@ def deploy_runtime(role_arn: str) -> dict:
     env_vars = {
         "GATEWAY_URL": GATEWAY_URL,
         "AWS_REGION": REGION,
+        "GITHUB_USERNAME": os.environ.get("GITHUB_USERNAME", infra.get("GITHUB_USERNAME", "agent")),
     }
     lifecycle = {
         "idleRuntimeSessionTimeout": IDLE_TIMEOUT,
@@ -334,6 +316,7 @@ def deploy_runtime(role_arn: str) -> dict:
                 filesystemConfigurations=filesystem,
                 environmentVariables=env_vars,
                 lifecycleConfiguration=lifecycle,
+                resourceConfigurations=RESOURCE_CONFIGURATIONS,
                 description="Kiro coding agent with shared S3 Files skills",
             )
             runtime_id = existing_id
@@ -352,6 +335,10 @@ def deploy_runtime(role_arn: str) -> dict:
             filesystemConfigurations=filesystem,
             environmentVariables=env_vars,
             lifecycleConfiguration=lifecycle,
+            platformVersion="V2",
+            cpuConfigurations=[{"architecture": "ARM64"}],
+            resourceConfigurations=RESOURCE_CONFIGURATIONS,
+            tags={"Project": "coding-agents"},
             description="Kiro coding agent with shared S3 Files skills",
         )
         runtime_id = response["agentRuntimeId"]

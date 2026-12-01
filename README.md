@@ -26,13 +26,27 @@ connect.py ──WebSocket PTY──►  AgentCore Runtime (microVM)
 
 ## Quick Start (Already Deployed)
 
-### One-shot command (PowerShell)
+### Run a task (PowerShell)
 
 ```powershell
 $env:AWS_PROFILE = "<YOUR_PROFILE>"
 $env:AWS_REGION = "<YOUR_REGION>"
 python connect_win.py --prompt "Clone https://github.com/<YOUR_GITHUB_USER>/my-repo and fix issue #3, push to branch agent/fix-issue-3"
 ```
+
+Every prompt runs as a **job** inside tmux on the microVM. The client follows its output, but closing the window, pressing Ctrl+C or losing the network does not stop the task. While a job runs, the health check reports `HealthyBusy`, so the session outlives the idle timeout, up to `maxLifetime` (8 hours by default). Job files (prompt, output log, exit code) are kept in `/mnt/s3files/jobs/<session-id>/`.
+
+| Command | What it does |
+|---------|--------------|
+| `--prompt "..."` | Start a job and follow its output |
+| `--prompt "..." --bg` | Start a job and return immediately |
+| `--session <id> --logs` | Follow a running job's output, or print it if the job has finished |
+| `--status` | List recent jobs with their state (running, finished, stopped) |
+| `--session <id> --resume --prompt "..."` | Follow-up in the same conversation |
+| `--interactive [--session <id>]` | Live `kiro-cli` in tmux. Detach with Ctrl+B then D, and reattach with the same `--session`. Needs Windows Terminal or a PowerShell console window. |
+| `--cmd "..."` | Run a raw shell command |
+
+`--resume` works while that session's microVM is still running. After the session ends, start a new prompt that names the branch to continue on. Run one job at a time per repository checkout, because jobs share `/mnt/s3files`.
 
 ### Interactive session (WSL)
 
@@ -44,11 +58,15 @@ export PATH=$HOME/.local/bin:$PATH
 python3 connect.py
 ```
 
-### Resume a session
+### Resume a session (WSL)
 
 ```bash
 python3 connect.py --session <session-id>
 ```
+
+### Browser testing
+
+The image includes [Playwright CLI](https://github.com/microsoft/playwright-cli) and Chromium, so the agent can open a running app, click through flows and take screenshots. Google Chrome has no Linux arm64 build, so pass `--browser=chromium` to `playwright-cli open`. The steering file already tells the agent to.
 
 ## First-Time Setup
 
@@ -98,6 +116,14 @@ aws bedrock-agentcore-control create-api-key-credential-provider --name "kiro-ap
 aws bedrock-agentcore-control create-api-key-credential-provider --name "github-pat" --api-key <YOUR_GITHUB_PAT> --region <REGION> --profile <PROFILE>
 ```
 
+Or, from the repo root, run `kiro/setup-secrets.ps1`. It prompts for both keys with hidden input, so they don't end up in your shell history, and updates them if they already exist:
+
+```powershell
+$env:AWS_PROFILE = "<PROFILE>"; .\kiro\setup-secrets.ps1 -Region <REGION>
+```
+
+Scope the GitHub PAT to the repositories the agent works on. If you can't create tokens for the upstream organization, use a fine-grained PAT on your own fork (Contents and Pull requests: read and write) and fill in `kiro/steering/project.md` as described in [Agent Behavior](#agent-behavior).
+
 ### 4. Build and push Docker image
 
 ```powershell
@@ -118,9 +144,16 @@ docker buildx build --platform linux/arm64 -t "<ACCOUNT_ID>.dkr.ecr.<REGION>.ama
 
 ```powershell
 $env:AWS_PROFILE = "<PROFILE>"
-$env:GATEWAY_URL = "https://placeholder-no-gateway"
 python deploy.py
 ```
+
+Optional settings (environment variables, or lines in `infra.config`):
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `GATEWAY_URL` | none | AgentCore Gateway URL for MCP tools. Leave unset if you don't use a gateway. |
+| `GITHUB_USERNAME` | `agent` | GitHub user that git credentials are configured for |
+| `RUNTIME_MEMORY_MIB` | `8192` | Platform V2 resource configuration: `1024`, `2048`, `4096` or `8192` (2 vCPU / 8 GB baseline, bursting to 8 vCPU / 32 GB). `0` uses default consumption pricing (2 vCPU / 8 GB). See [Resource configurations](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-how-it-works.html#runtime-v2-resource-configurations). |
 
 ### 6. Connect
 
@@ -134,7 +167,7 @@ python connect_win.py --prompt "Your task here"
 
 ## Updating the Image
 
-After modifying `Dockerfile`, `run.sh`, or `steering/agent.md`:
+After modifying `Dockerfile`, `run.sh`, or anything in `steering/` (including the git-ignored `project.md`):
 
 ```powershell
 # Re-register QEMU (if Docker Desktop was restarted)
@@ -221,7 +254,16 @@ The agent's behavior is controlled by `kiro/steering/agent.md`. Key rules:
 - Never pushes to `main`, `master`, or `develop`
 - Always creates feature branches (`agent/<description>`)
 - Commits attributed to the configured git user
-- Opens PRs for human review, never merges
+- Works fork-based: fetches from the upstream repo, pushes branches to your fork, and prints a compare link so you can open the PR yourself. It never merges.
+
+`agent.md` uses the placeholders `<FORK_OWNER>` and `<UPSTREAM_OWNER>`. Fill them in, plus your default repository and its build and test commands, in `kiro/steering/project.md`:
+
+```bash
+cp kiro/steering/project.example.md kiro/steering/project.md
+# edit project.md, then rebuild the image and run deploy.py
+```
+
+`project.md` is git-ignored so your personal settings stay out of the repo, but every file in `kiro/steering/` is copied into the image. The same applies to organization standards you copy in (for example `ubc-cic-*.md`).
 
 ## Giving the Agent Context (Repos, Instructions, README)
 

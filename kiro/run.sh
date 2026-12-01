@@ -32,13 +32,20 @@ if [ -z "${AWS_REGION:-}" ] && [ -r /proc/1/environ ]; then
   AWS_REGION=$(cat /proc/1/environ | tr '\0' '\n' | grep ^AWS_REGION= | cut -d= -f2- || true)
   export AWS_REGION
 fi
+if [ -z "${GITHUB_USERNAME:-}" ] && [ -r /proc/1/environ ]; then
+  GITHUB_USERNAME=$(cat /proc/1/environ | tr '\0' '\n' | grep ^GITHUB_USERNAME= | cut -d= -f2- || true)
+  export GITHUB_USERNAME
+fi
 
 export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-${AWS_REGION:-us-west-2}}"
 export AWS_REGION="${AWS_REGION:-$AWS_DEFAULT_REGION}"
 export HOME="/home/agent"
+# kiro-cli's bundled OpenSSL looks for certificates in a build-time path; use the system store.
+export SSL_CERT_DIR="${SSL_CERT_DIR:-/etc/pki/tls/certs}"
+export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/pki/tls/certs/ca-bundle.crt}"
 
 # ── Configure MCP Gateway (needs GATEWAY_URL from runtime env) ──
-if [ -n "${GATEWAY_URL:-}" ]; then
+if [ -n "${GATEWAY_URL:-}" ] && [ "${GATEWAY_URL}" != "none" ] && [ -f /mnt/s3files/mcp/index.js ]; then
   mkdir -p "$HOME/.kiro/settings"
   cat > "$HOME/.kiro/settings/mcp.json" <<MCPEOF
 {
@@ -178,6 +185,10 @@ case "$ACTION" in
     ;;
   chat)
     exec kiro-cli chat --no-interactive --trust-all-tools "$PROMPT"
+    ;;
+  resume)
+    # Continue the most recent conversation in $HOME on this microVM.
+    exec kiro-cli chat --resume --no-interactive --trust-all-tools "$PROMPT"
     ;;
   *)
     exec kiro-cli "$ACTION" "$PROMPT"
