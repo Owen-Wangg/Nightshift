@@ -1,29 +1,95 @@
 FROM public.ecr.aws/amazonlinux/amazonlinux:2023
+LABEL org.opencontainers.image.title="kr agent" \
+      org.opencontainers.image.description="Kiro CLI, Node, uv, AWS CLI, AWS CDK and Playwright for AgentCore Runtime (kr)" \
+      org.opencontainers.image.source="https://github.com/UBC-CIC/Kiro-AgentCore"
 
-RUN dnf install -y --allowerasing git curl nodejs npm python3 python3-pip jq tar gzip unzip which findutils && dnf clean all
+# Base tooling plus the shared libraries headless Chromium needs (Playwright).
+RUN dnf install -y --allowerasing git curl python3 python3-pip jq tar gzip xz unzip which findutils libatomic tmux zip gcc gcc-c++ make awscli-2 \
+      nss atk at-spi2-atk cups-libs libdrm libxkbcommon libXcomposite libXdamage libXrandr libXfixes \
+      mesa-libgbm pango alsa-lib libxshmfence \
+    && dnf clean all
 
-RUN npm install -g typescript ts-node
+# Node.js 24 LTS (the version the UBC CIC standards use), pinned from nodejs.org and verified by SHA256.
+# https://nodejs.org/dist/
+ARG NODE_VERSION=24.23.0
+RUN set -eux; \
+    cd /tmp; \
+    tarball="node-v${NODE_VERSION}-linux-arm64.tar.xz"; \
+    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}"; \
+    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"; \
+    grep " ${tarball}\$" SHASUMS256.txt | sha256sum -c -; \
+    tar -xJf "${tarball}" -C /usr/local --strip-components=1 --no-same-owner; \
+    rm -f "${tarball}" SHASUMS256.txt; \
+    node --version; npm --version
+
+# Versions are pinned to what the current image ships, so a rebuild can't change them silently.
+# Update them on purpose: npm view typescript version, npm view ts-node version.
+ARG TYPESCRIPT_VERSION=7.0.2
+ARG TS_NODE_VERSION=10.9.2
+# AWS CDK CLI for CDK v2 projects (cdk synth, cdk diff). Check the latest with: npm view aws-cdk version
+ARG AWS_CDK_VERSION=2.1149.0
+RUN npm install -g "typescript@${TYPESCRIPT_VERSION}" "ts-node@${TS_NODE_VERSION}" "aws-cdk@${AWS_CDK_VERSION}"
+
+# uv: per-project Python versions and virtual environments, without root and without
+# touching the system Python 3.9 that kr's own scripts use. https://docs.astral.sh/uv/
+ARG UV_VERSION=0.13.12
+RUN set -eux; \
+    cd /tmp; \
+    tarball="uv-aarch64-unknown-linux-gnu.tar.gz"; \
+    curl -fsSLO "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${tarball}"; \
+    curl -fsSLO "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${tarball}.sha256"; \
+    sha256sum -c "${tarball}.sha256"; \
+    tar -xzf "${tarball}" -C /usr/local/bin --strip-components=1 --no-same-owner; \
+    rm -f "${tarball}" "${tarball}.sha256"; \
+    uv --version
+
+# Playwright CLI for agent-driven browser checks (token-efficient alternative to Playwright MCP).
+# https://github.com/microsoft/playwright-cli
+ARG PLAYWRIGHT_CLI_VERSION=0.1.25
+RUN npm install -g "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}"
 
 # Non-root user
 RUN useradd -m -d /home/agent -u 1000 agent
 
-# Kiro CLI (installed as agent user so it lands in ~/.local/bin)
+# Kiro CLI (installed as agent user so it lands in ~/.local/bin). Fail the build if it doesn't install.
 USER agent
 ENV HOME=/home/agent
-RUN curl -fsSL https://cli.kiro.dev/install | bash || true
+# The installer checks the package's SHA-256 itself; --version stops it from taking whatever is newest.
+ARG KIRO_CLI_VERSION=3.8.1
+RUN curl -fsSL https://cli.kiro.dev/install | bash -s -- --version "${KIRO_CLI_VERSION}" \
+    && test -x /home/agent/.local/bin/kiro-cli
+# Chromium for playwright-cli (Google Chrome has no Linux arm64 build), cached in ~/.cache/ms-playwright.
+RUN playwright-cli install-browser chromium
+# Python 3.12 (the version the UBC CIC standards use), in uv's default per-user folder, so the
+# first `uv run` doesn't download it. Other versions still download on demand.
+RUN uv python install 3.12
 USER root
 
 # boto3 + awscurl for AgentCore Identity Token Vault and MCP tool calls
-RUN pip3 install --quiet boto3 awscurl
+ARG SYSTEM_BOTO3_VERSION=1.42.97
+ARG AWSCURL_VERSION=0.45
+RUN pip3 install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}" "awscurl==${AWSCURL_VERSION}"
+
+# kr's own tools (kr-remote, health check, key lookups) run from a dedicated virtual
+# environment. Unlike the system site-packages, it ignores ~/.local, so packages a project
+# installs with `pip install --user` can never replace the boto3 kr depends on.
+# boto3 is pinned to a release known to work on the system Python 3.9.
+RUN python3 -m venv /opt/kr && /opt/kr/bin/pip install --quiet --no-cache-dir "boto3==1.42.97"
 
 COPY --chown=agent:agent healthcheck.py /app/healthcheck.py
 COPY run.sh /app/run.sh
-RUN chmod +x /app/run.sh && sed -i 's/\r$//' /app/run.sh
+COPY kr-remote /app/kr-remote
+COPY git-credential-tokenvault /app/git-credential-tokenvault
+RUN chmod +x /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
+    && sed -i 's/\r$//' /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
+    && git config --system credential.helper /app/git-credential-tokenvault
 
-# Steering files (project-level instructions for kiro-cli)
+# Steering files (global instructions for kiro-cli): agent.md plus the UBC-CIC standards.
 RUN mkdir -p /home/agent/.kiro/steering && chown -R agent:agent /home/agent/.kiro
-COPY --chown=agent:agent steering/agent.md /home/agent/.kiro/steering/agent.md
+COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/
 
+# Fallback git identity. With kr, each developer's runtime sets GIT_USER_NAME and
+# GIT_USER_EMAIL, and run.sh / kr-remote commit as that developer instead.
 ARG GIT_USER_NAME="Agent"
 ARG GIT_USER_EMAIL="agent@example.com"
 RUN git config --global user.name "${GIT_USER_NAME}" && \
@@ -36,4 +102,5 @@ WORKDIR /app
 EXPOSE 8080
 USER agent
 
-CMD ["python3", "/app/healthcheck.py"]
+# -s -E: ignore ~/.local packages and PYTHON* variables, so nothing a project installs can break the health check.
+CMD ["/opt/kr/bin/python", "-s", "-E", "/app/healthcheck.py"]
