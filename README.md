@@ -10,8 +10,8 @@ Your machine                          AWS Cloud (<YOUR_REGION>)
 connect.py ──WebSocket PTY──►  AgentCore Runtime (microVM)
                                     │
                                     ├─ Fetches KIRO_API_KEY from Token Vault
-                                    ├─ Fetches GITHUB_PAT from Token Vault
-                                    ├─ Configures git credentials
+                                    ├─ git fetches GITHUB_PAT from Token Vault on demand
+                                    │  (credential helper, never written to disk)
                                     └─ Runs kiro-cli headless
 ```
 
@@ -43,6 +43,7 @@ Every prompt runs as a **job** inside tmux on the microVM. The client follows it
 | `--session <id> --logs` | Follow a running job's output, or print it if the job has finished |
 | `--status` | List recent jobs with their state (running, finished, stopped) |
 | `--session <id> --resume --prompt "..."` | Follow-up in the same conversation |
+| `--session <id> --stop` | End the session's microVM now instead of waiting for the idle timeout. Job logs and pushed branches are kept. |
 | `--interactive [--session <id>]` | Live `kiro-cli` in tmux. Detach with Ctrl+B then D, and reattach with the same `--session`. Needs Windows Terminal or a PowerShell console window. |
 | `--cmd "..."` | Run a raw shell command |
 
@@ -126,6 +127,16 @@ Scope the GitHub PAT to the repositories the agent works on. If you can't create
 
 ### 4. Build and push Docker image
 
+**Recommended: build on CodeBuild.** `kiro/build-and-deploy.ps1` packages `kiro/`, builds the arm64 image on an arm64 CodeBuild machine, pushes it to ECR and runs `deploy.py`. Nothing is compiled locally, and there's no QEMU emulation. The first run creates the CodeBuild project and a scoped IAM role. Create the ECR repository and fill in `kiro/agent.config` (`ECR_REPO`, `ECR_URI`) first.
+
+```powershell
+aws ecr create-repository --repository-name coding-agents-kiro --image-scanning-configuration scanOnPush=true --region <REGION> --profile <PROFILE>
+$env:AWS_PROFILE = "<PROFILE>"
+.\kiro\build-and-deploy.ps1 -SkipDeploy   # first time: deploy in step 5 after the secrets exist
+```
+
+**Alternative: build locally with Docker Desktop:**
+
 ```powershell
 # Create ECR repo
 aws ecr create-repository --repository-name coding-agents-kiro --region <REGION> --profile <PROFILE>
@@ -152,7 +163,7 @@ Optional settings (environment variables, or lines in `infra.config`):
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `GATEWAY_URL` | none | AgentCore Gateway URL for MCP tools. Leave unset if you don't use a gateway. |
-| `GITHUB_USERNAME` | `agent` | GitHub user that git credentials are configured for |
+| `GITHUB_USERNAME` | `agent` | GitHub user that the git credential helper sends with the token |
 | `RUNTIME_MEMORY_MIB` | `8192` | Platform V2 resource configuration: `1024`, `2048`, `4096` or `8192` (2 vCPU / 8 GB baseline, bursting to 8 vCPU / 32 GB). `0` uses default consumption pricing (2 vCPU / 8 GB). See [Resource configurations](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-how-it-works.html#runtime-v2-resource-configurations). |
 
 ### 6. Connect
@@ -168,6 +179,15 @@ python connect_win.py --prompt "Your task here"
 ## Updating the Image
 
 After modifying `Dockerfile`, `run.sh`, or anything in `steering/` (including the git-ignored `project.md`):
+
+```powershell
+$env:AWS_PROFILE = "<PROFILE>"
+.\kiro\build-and-deploy.ps1
+```
+
+Changes apply to new sessions only. Running sessions keep the image they started with.
+
+With a local Docker build instead:
 
 ```powershell
 # Re-register QEMU (if Docker Desktop was restarted)
@@ -190,7 +210,9 @@ aws bedrock-agentcore-control update-api-key-credential-provider --name "kiro-ap
 aws bedrock-agentcore-control update-api-key-credential-provider --name "github-pat" --api-key <NEW_PAT> --region <REGION> --profile <PROFILE>
 ```
 
-No redeploy needed — keys are fetched fresh each session.
+No redeploy needed: keys are fetched fresh each session. Or run `.\kiro\setup-secrets.ps1`, which prompts with hidden input.
+
+Fine-grained GitHub tokens expire. Every task log shows the expiry date (`[github] GitHub token expires ...`) and warns when fewer than 14 days are left.
 
 ## Session Lifecycle (Idle Timeout & Max Duration)
 
@@ -402,16 +424,20 @@ Run tests. Commit and push to branch agent/fastify-migration.
 
 ```
 kiro/
-├── Dockerfile          # Container image (Amazon Linux + kiro-cli)
-├── run.sh              # Entrypoint: fetches secrets, launches kiro-cli
-├── deploy.py           # Creates/updates AgentCore runtime
-├── connect.py          # Interactive PTY connection (Linux/WSL)
-├── connect_win.py      # Windows-compatible connection (--cmd/--prompt only)
-├── cleanup.py          # Teardown runtime + IAM role
-├── healthcheck.py      # Health endpoint for AgentCore
-├── steering/agent.md   # Agent instructions and restrictions
-├── agent.config        # ECR image URI
-└── runtime_config.json # Runtime ID and ARN (created by deploy.py)
+├── Dockerfile                # Container image (Amazon Linux, Node, kiro-cli, Playwright CLI, tmux)
+├── run.sh                    # Launcher: fetches the Kiro key, starts kiro-cli
+├── job.sh                    # Detached jobs in tmux (start, logs, status)
+├── git-credential-tokenvault # git credential helper: GitHub PAT from Token Vault on demand
+├── deploy.py                 # Creates/updates AgentCore runtime and its IAM role
+├── connect.py                # Interactive PTY connection (Linux/WSL)
+├── connect_win.py            # Windows client (jobs, logs, status, resume, interactive)
+├── cleanup.py                # Teardown: runtime, IAM role, Token Vault keys
+├── healthcheck.py            # /ping endpoint (HealthyBusy while a job runs)
+├── setup-secrets.ps1         # Store or rotate the Kiro and GitHub keys
+├── build-and-deploy.ps1      # Build the image on CodeBuild, push to ECR, run deploy.py
+├── steering/                 # agent.md, project.example.md (+ git-ignored project.md)
+├── agent.config              # ECR image URI
+└── runtime_config.json       # Runtime ID and ARN (created by deploy.py)
 ```
 
 ## Troubleshooting
@@ -419,9 +445,11 @@ kiro/
 | Issue | Fix |
 |-------|-----|
 | `exec format error` during build | `docker run --rm --privileged multiarch/qemu-user-static --reset -p yes` |
-| `Token has expired` | `aws sso login --profile <PROFILE>` |
+| `Your AWS login has expired` / `Token has expired` | `aws sso login --profile <PROFILE>`. `connect_win.py` prints the command with your profile filled in. |
 | Commits show "AgentCore Bot" | Start a new session (not `--session` to old one) |
 | `termios` error on Windows | Use `connect_win.py` or WSL |
+| `--interactive` says it needs a real console | Run it in Windows Terminal or a PowerShell window, not from an IDE output pane or a redirected shell |
+| Job shows "stopped" | The session ended (`maxLifetime`, or the microVM was replaced) before the job finished. Read its log with `--session <id> --logs`, then start a new prompt that continues on the same branch. |
 | VPC limit reached | Delete unused VPCs or request limit increase |
 
 ## Teardown
@@ -429,5 +457,8 @@ kiro/
 ```powershell
 python cleanup.py
 aws cloudformation delete-stack --stack-name coding-agents-infra --region <REGION> --profile <PROFILE>
+aws ecr delete-repository --repository-name coding-agents-kiro --force --region <REGION> --profile <PROFILE>
 aws s3 rb s3://coding-agents-<ACCOUNT_ID>-<REGION> --force --profile <PROFILE>
 ```
+
+`cleanup.py` deletes the runtime, its IAM role, the workload identity and both Token Vault keys. Use `--keep-identity` to keep the keys. If versioning is enabled on the bucket, `s3 rb --force` can't remove old object versions. Empty the bucket in the S3 console first, then run it.

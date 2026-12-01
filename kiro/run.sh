@@ -140,43 +140,31 @@ if [ "$ACTION" = "login" ] || [ -z "$KIRO_API_KEY" ]; then
   exec kiro-cli login --use-device-flow
 fi
 
-# ── Fetch GitHub PAT from Token Vault and configure git credentials ──
-GITHUB_CREDENTIAL_PROVIDER="${AGENTCORE_GITHUB_CREDENTIAL:-github-pat}"
-
-fetch_github_pat() {
-  python3 -W ignore -c "
-import boto3, sys, warnings
-warnings.filterwarnings('ignore')
-
-from botocore.config import Config
-
-config = Config(connect_timeout=5, read_timeout=10, retries={'max_attempts': 2})
-client = boto3.client('bedrock-agentcore', region_name='${AWS_DEFAULT_REGION}', config=config)
-
-try:
-    token = client.get_workload_access_token(workloadName='${WORKLOAD_NAME}')['workloadAccessToken']
-    key = client.get_resource_api_key(
-        workloadIdentityToken=token,
-        resourceCredentialProviderName='${GITHUB_CREDENTIAL_PROVIDER}'
-    )['apiKey']
-    print(key, end='')
-except Exception as e:
-    print(f'[github] Failed to fetch PAT: {e}', file=sys.stderr)
-"
-}
-
-GITHUB_USER="${GITHUB_USERNAME:-agent}"
-
-echo "[github] Fetching GitHub PAT from Token Vault..."
-GITHUB_PAT="$(fetch_github_pat)"
-if [ -n "$GITHUB_PAT" ]; then
-  git config --global credential.helper store
-  echo "https://${GITHUB_USER}:${GITHUB_PAT}@github.com" > "$HOME/.git-credentials"
-  chmod 600 "$HOME/.git-credentials"
-  echo "[github] Git credentials configured for ${GITHUB_USER}"
+# ── GitHub credentials ───────────────────────────────────────
+# git fetches the PAT from Token Vault on demand through
+# /app/git-credential-tokenvault (set system-wide in the Dockerfile), so the
+# token is never written to disk. Remove a file left by older images.
+rm -f "$HOME/.git-credentials"
+GH_TOKEN_CHECK="$(printf 'host=github.com\nprotocol=https\n' | /app/git-credential-tokenvault get | sed -n 's/^password=//p')"
+if [ -n "$GH_TOKEN_CHECK" ]; then
+  echo "[github] Token Vault credential helper ready for ${GITHUB_USERNAME:-x-access-token}"
+  # Fine-grained PATs report their expiry in a response header. The token goes to
+  # curl on stdin (-K -), so it never appears in the process list.
+  GH_EXPIRES="$(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN_CHECK" \
+    | curl -s -m 10 -o /dev/null -D - -K - https://api.github.com/user \
+    | sed -n 's/^github-authentication-token-expiration: *//Ip' | tr -d '\r')"
+  if [ -n "$GH_EXPIRES" ] && GH_EXPIRES_TS="$(date -d "$GH_EXPIRES" +%s 2>/dev/null)"; then
+    GH_DAYS_LEFT=$(( (GH_EXPIRES_TS - $(date +%s)) / 86400 ))
+    if [ "$GH_DAYS_LEFT" -lt 14 ]; then
+      echo "[github] WARNING: GitHub token expires in ${GH_DAYS_LEFT} days (${GH_EXPIRES}). Rotate it with setup-secrets.ps1."
+    else
+      echo "[github] GitHub token expires ${GH_EXPIRES} (${GH_DAYS_LEFT} days)"
+    fi
+  fi
 else
   echo "[github] WARNING: Could not retrieve GitHub PAT from Token Vault"
 fi
+unset GH_TOKEN_CHECK
 
 # ── Launch kiro-cli ──────────────────────────────────────────
 case "$ACTION" in

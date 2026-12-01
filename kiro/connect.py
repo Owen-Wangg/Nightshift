@@ -18,7 +18,7 @@ Usage:
     python connect.py --cmd "ls /mnt/s3files/"
 
 Environment:
-    AWS_REGION                                  (default: us-west-2)
+    AWS_REGION    (default: the region in runtime_config.json)
 """
 
 import argparse
@@ -35,7 +35,17 @@ from bedrock_agentcore.runtime.shell import ShellChannel, ShellSession
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-REGION = os.environ.get("AWS_REGION", "us-west-2")
+def _default_region() -> str:
+    """AWS_REGION if set, else the region deploy.py saved in runtime_config.json."""
+    try:
+        with open(os.path.join(SCRIPT_DIR, "runtime_config.json")) as f:
+            saved = json.load(f).get("region")
+    except (OSError, ValueError):
+        saved = None
+    return os.environ.get("AWS_REGION") or saved or "us-west-2"
+
+
+REGION = _default_region()
 
 
 def load_config() -> dict:

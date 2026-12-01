@@ -43,7 +43,10 @@ RUN pip3 install --quiet boto3 awscurl
 COPY --chown=agent:agent healthcheck.py /app/healthcheck.py
 COPY run.sh /app/run.sh
 COPY job.sh /app/job.sh
-RUN chmod +x /app/run.sh /app/job.sh && sed -i 's/\r$//' /app/run.sh /app/job.sh
+COPY git-credential-tokenvault /app/git-credential-tokenvault
+RUN chmod +x /app/run.sh /app/job.sh /app/git-credential-tokenvault \
+    && sed -i 's/\r$//' /app/run.sh /app/job.sh /app/git-credential-tokenvault \
+    && git config --system credential.helper /app/git-credential-tokenvault
 
 # Steering files (global instructions for kiro-cli): agent.md plus the UBC-CIC standards.
 RUN mkdir -p /home/agent/.kiro/steering && chown -R agent:agent /home/agent/.kiro

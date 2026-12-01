@@ -1,13 +1,13 @@
 """
 Deploy Kiro runtime to AgentCore.
 
-Prerequisites:
-  - ./setup-infra.sh already ran (infra.config exists)
-  - ./setup-kiro.sh already ran (kiro/agent.config exists)
-  - gateway_mcp deployed (.deployed-state.json exists)
+Prerequisites (README "First-Time Setup"):
+  - infra.config filled in from the coding-agents-infra CloudFormation outputs (step 2)
+  - Workload identity and Token Vault keys created (step 3)
+  - Image pushed to ECR and kiro/agent.config filled in (step 4)
 
 Usage:
-    python deploy-kiro.py
+    python deploy.py
 """
 
 import json
@@ -39,7 +39,7 @@ infra = load_dotconfig(INFRA_CONFIG)
 local = load_dotconfig(LOCAL_CONFIG)
 
 if not infra:
-    print("Error: infra.config not found. Run ../infra/setup.sh first.")
+    print("Error: infra.config not found or empty. Fill it in from the coding-agents-infra stack outputs (README step 2).")
     sys.exit(1)
 
 REGION = infra["INFRA_REGION"]
@@ -52,10 +52,12 @@ S3FILES_BUCKET = infra["INFRA_BUCKET"]
 ECR_URI = local.get("ECR_URI") or os.environ.get("ECR_URI")
 
 if not ECR_URI:
-    print("Error: ECR_URI not found. Run ./setup.sh first.")
+    print("Error: ECR_URI not found. Set it in kiro/agent.config or the environment (README step 4).")
     sys.exit(1)
 
 AGENT_NAME = local.get("AGENT_NAME", "kiro")
+# Workload identity that run.sh and git-credential-tokenvault use for Token Vault.
+WORKLOAD_NAME = os.environ.get("AGENTCORE_WORKLOAD_NAME", "kiro-coding-agent")
 S3FILES_MOUNT_PATH = "/mnt/s3files"
 
 # Session lifecycle (seconds). Override via env vars or infra.config.
@@ -146,19 +148,6 @@ def create_execution_role() -> str:
                 "Resource": ["*"],
             },
             {
-                "Sid": "BedrockInvoke",
-                "Effect": "Allow",
-                "Action": [
-                    "bedrock:InvokeModel",
-                    "bedrock:InvokeModelWithResponseStream",
-                    "bedrock:ListInferenceProfiles",
-                ],
-                "Resource": [
-                    "arn:aws:bedrock:*::foundation-model/*",
-                    f"arn:aws:bedrock:{REGION}:{ACCOUNT_ID}:*",
-                ],
-            },
-            {
                 "Sid": "ECRAuth",
                 "Effect": "Allow",
                 "Action": ["ecr:GetAuthorizationToken"],
@@ -225,7 +214,13 @@ def create_execution_role() -> str:
                     "bedrock-agentcore:GetWorkloadAccessToken",
                     "bedrock-agentcore:GetResourceApiKey",
                 ],
-                "Resource": ["*"],
+                # Only this agent's workload identity and the Token Vault API-key providers.
+                "Resource": [
+                    f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT_ID}:workload-identity-directory/default",
+                    f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT_ID}:workload-identity-directory/default/workload-identity/{WORKLOAD_NAME}",
+                    f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT_ID}:token-vault/default",
+                    f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT_ID}:token-vault/default/apikeycredentialprovider/*",
+                ],
             },
             {
                 "Sid": "SecretsManagerForTokenVault",
@@ -383,9 +378,7 @@ def main():
     print(f"  Runtime ARN: {runtime['runtime_arn']}")
     print(f"  S3 Files:    {S3FILES_MOUNT_PATH}")
     print("  Config:      kiro/runtime_config.json")
-    print(
-        '\n  Test: python kiro/invoke.py "Read issue #1 and fix it from repo my-task-manager with user <your-git-user>"'
-    )
+    print('\n  Test: python kiro/connect_win.py --prompt "Reply with OK"')
     print("=" * 60)
 
 

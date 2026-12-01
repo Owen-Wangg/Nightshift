@@ -1,6 +1,7 @@
 """
 Delete the Kiro AgentCore runtime, its IAM role, and Identity resources.
-Does NOT delete shared infra (VPC, S3 Files) — use ./cleanup-infra.sh for that.
+Does NOT delete shared infra (VPC, S3 Files, S3 bucket, ECR repository); see
+"Teardown" in the README for that.
 
 Usage:
     python cleanup.py
@@ -18,9 +19,9 @@ import boto3
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Must match what setup.sh and entrypoint.py use
+# Must match the names used in run.sh, git-credential-tokenvault and setup-secrets.ps1
 WORKLOAD_NAME = "kiro-coding-agent"
-CREDENTIAL_NAME = "kiro-api-key"
+CREDENTIAL_NAMES = ["kiro-api-key", "github-pat"]
 
 
 def load_config() -> dict:
@@ -32,31 +33,34 @@ def load_config() -> dict:
         return {}
 
 
+def _is_not_found(error: Exception) -> bool:
+    return "ResourceNotFoundException" in type(error).__name__ or "not found" in str(error).lower()
+
+
 def destroy_identity(region: str):
     """
-    Remove AgentCore Identity resources (workload identity + credential provider).
-    The credential provider holds the encrypted API key in Secrets Manager —
+    Remove AgentCore Identity resources (workload identity + credential providers).
+    Each credential provider holds an encrypted key in Secrets Manager;
     deleting it permanently removes the key.
     """
     session = boto3.Session(region_name=region)
     control = session.client("bedrock-agentcore-control", region_name=region)
 
-    # Delete credential provider (encrypted API key in Secrets Manager)
-    try:
-        control.delete_api_key_credential_provider(name=CREDENTIAL_NAME)
-        print(f"  Deleted credential provider: {CREDENTIAL_NAME}")
-    except Exception as e:
-        if "ResourceNotFoundException" in str(type(e).__name__) or "not found" in str(e).lower():
-            print(f"  Credential provider not found: {CREDENTIAL_NAME}")
-        else:
-            print(f"  Warning deleting credential provider: {e}")
+    for name in CREDENTIAL_NAMES:
+        try:
+            control.delete_api_key_credential_provider(name=name)
+            print(f"  Deleted credential provider: {name}")
+        except Exception as e:
+            if _is_not_found(e):
+                print(f"  Credential provider not found: {name}")
+            else:
+                print(f"  Warning deleting credential provider {name}: {e}")
 
-    # Delete workload identity
     try:
         control.delete_workload_identity(name=WORKLOAD_NAME)
         print(f"  Deleted workload identity: {WORKLOAD_NAME}")
     except Exception as e:
-        if "ResourceNotFoundException" in str(type(e).__name__) or "not found" in str(e).lower():
+        if _is_not_found(e):
             print(f"  Workload identity not found: {WORKLOAD_NAME}")
         else:
             print(f"  Warning deleting workload identity: {e}")
@@ -67,7 +71,7 @@ def main():
     parser.add_argument(
         "--keep-identity",
         action="store_true",
-        help="Keep Identity resources (workload + credential provider) for reuse",
+        help="Keep Identity resources (workload + credential providers) for reuse",
     )
     args = parser.parse_args()
 
@@ -115,15 +119,15 @@ def main():
         print("  Destroying Identity resources...")
         destroy_identity(region)
 
-    # Remove local config
-    for f in ["runtime_config.json", "agent.config"]:
-        path = os.path.join(SCRIPT_DIR, f)
-        if os.path.exists(path):
-            os.remove(path)
+    # Remove the generated runtime config. agent.config is a tracked template, so keep it.
+    path = os.path.join(SCRIPT_DIR, "runtime_config.json")
+    if os.path.exists(path):
+        os.remove(path)
 
-    print("\nDone. Shared infra (VPC, S3 Files) was kept.")
+    print("\nDone. Shared infra (VPC, S3 Files, S3 bucket, ECR repository) was kept.")
     if not args.keep_identity:
-        print("Identity resources destroyed. Re-run ./setup.sh to recreate them.")
+        print("Identity resources destroyed. Recreate them with the workload-identity command in")
+        print("README step 3, then run setup-secrets.ps1.")
 
 
 if __name__ == "__main__":

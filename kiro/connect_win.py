@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import uuid
 
 from bedrock_agentcore.runtime import AgentCoreRuntimeClient
@@ -29,7 +30,17 @@ from bedrock_agentcore.runtime.shell import ShellChannel, ShellSession
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-REGION = os.environ.get("AWS_REGION", "ca-central-1")
+def _default_region() -> str:
+    """AWS_REGION if set, else the region deploy.py saved in runtime_config.json."""
+    try:
+        with open(os.path.join(SCRIPT_DIR, "runtime_config.json")) as f:
+            saved = json.load(f).get("region")
+    except (OSError, ValueError):
+        saved = None
+    return os.environ.get("AWS_REGION") or saved or "us-west-2"
+
+
+REGION = _default_region()
 
 # Printed by the remote shell right before the real output. It is split in the
 # command we send ("__KIRO_BEG""IN__"), so the shell's echo of that command does
@@ -152,11 +163,25 @@ async def interactive_tmux(shell: ShellSession) -> None:
         await shell.resize(size.columns, size.lines)
         await shell.send("exec tmux new-session -A -s kiro /app/run.sh\n")
 
+        # ReadConsoleW blocks until the next key. Read in a daemon thread, not the
+        # default executor: asyncio.run() waits for executor threads on exit, so a
+        # blocked read would keep the client open after tmux detaches.
+        keys: asyncio.Queue = asyncio.Queue()
+
+        def read_keys():
+            while True:
+                data = console.read()
+                if data:
+                    try:
+                        loop.call_soon_threadsafe(keys.put_nowait, data)
+                    except RuntimeError:  # event loop already closed
+                        return
+
+        threading.Thread(target=read_keys, daemon=True).start()
+
         async def pump_input():
             while True:
-                data = await loop.run_in_executor(None, console.read)
-                if data:
-                    await shell.send_bytes(data)
+                await shell.send_bytes(await keys.get())
 
         async def watch_resize():
             nonlocal size
@@ -188,6 +213,11 @@ async def interactive_tmux(shell: ShellSession) -> None:
 async def run(args) -> None:
     config = load_config()
     runtime_arn = config["runtime_arn"]
+
+    if args.stop:
+        stop_session(runtime_arn, args.session)
+        return
+
     # --status reads shared storage only, so any session works; reuse one to avoid extra microVMs.
     session_id = args.session or ("status-" + "0" * 33 if args.status else str(uuid.uuid4()))
 
@@ -215,6 +245,7 @@ async def run(args) -> None:
             if args.bg:
                 await stream_output(shell, start)
                 print(f"\nRunning in the background. Follow it with:\n  {follow_hint}")
+                print(f"When it's done, stop the session to save cost:\n  python connect_win.py --session {session_id} --stop")
                 return
             print("Ctrl+C stops watching; the task keeps running.\n", file=sys.stderr)
             await stream_output(shell, f"{start} && /app/job.sh logs {shell_quote(session_id)} --follow")
@@ -224,6 +255,34 @@ async def run(args) -> None:
 
     print("\nTo send a follow-up in this conversation:")
     print(f'  python connect_win.py --session {session_id} --resume --prompt "<your follow-up>"')
+    print("Done with it? Stop the session now instead of waiting for the idle timeout:")
+    print(f"  python connect_win.py --session {session_id} --stop")
+
+
+def stop_session(runtime_arn: str, session_id: str) -> None:
+    """End a session's microVM now. Files on /mnt/s3files and pushed branches are kept."""
+    import boto3
+
+    client = boto3.client("bedrock-agentcore", region_name=REGION)
+    try:
+        client.stop_runtime_session(agentRuntimeArn=runtime_arn, runtimeSessionId=session_id)
+        print(f"Stopped session {session_id}. Its job logs stay in /mnt/s3files/jobs/{session_id}/.")
+    except client.exceptions.ResourceNotFoundException:
+        print(f"Session {session_id} has already ended.")
+
+
+def aws_login_hint(error: Exception) -> str | None:
+    """A one-line fix for expired or missing AWS credentials, or None for other errors."""
+    import botocore.exceptions as be
+
+    login_errors = (be.TokenRetrievalError, be.SSOTokenLoadError, be.UnauthorizedSSOTokenError,
+                    be.SSOError, be.NoCredentialsError)
+    profile = os.environ.get("AWS_PROFILE", "default")
+    if isinstance(error, be.ProfileNotFound):
+        return f"AWS profile '{profile}' not found. Set $env:AWS_PROFILE to a profile in ~/.aws/config."
+    if isinstance(error, login_errors) or "token has expired" in str(error).lower():
+        return f"Your AWS login has expired or is missing. Run: aws sso login --profile {profile}"
+    return None
 
 
 def main():
@@ -239,17 +298,18 @@ def main():
     parser.add_argument("--logs", action="store_true", help="With --session: show or follow the job's output")
     parser.add_argument("--status", action="store_true", help="List recent jobs")
     parser.add_argument("--interactive", action="store_true", help="Live kiro-cli in tmux (Ctrl+B then D to detach)")
+    parser.add_argument("--stop", action="store_true", help="With --session: end the session's microVM now")
     parser.add_argument("--cmd", help="Run a raw shell command on the microVM")
     parser.add_argument("--model", help="Model ID (e.g. auto, claude-sonnet-4-5)")
     args = parser.parse_args()
 
-    modes = [bool(args.prompt), bool(args.cmd), args.logs, args.status, args.interactive]
+    modes = [bool(args.prompt), bool(args.cmd), args.logs, args.status, args.interactive, args.stop]
     if sum(modes) != 1:
-        parser.error("choose exactly one of --prompt, --cmd, --logs, --status or --interactive")
+        parser.error("choose exactly one of --prompt, --cmd, --logs, --status, --interactive or --stop")
     if args.resume and not (args.session and args.prompt):
         parser.error("--resume needs --session <id> and --prompt")
-    if args.logs and not args.session:
-        parser.error("--logs needs --session <id>")
+    if (args.logs or args.stop) and not args.session:
+        parser.error("--logs and --stop need --session <id>")
     if args.bg and not args.prompt:
         parser.error("--bg needs --prompt")
 
@@ -262,6 +322,11 @@ def main():
             print("\nStopped watching. The task is still running; use --logs to check on it.")
         else:
             print("\nDisconnecting...")
+    except Exception as error:
+        hint = aws_login_hint(error)
+        if hint is None:
+            raise
+        sys.exit(f"Error: {hint}")
 
 
 if __name__ == "__main__":
