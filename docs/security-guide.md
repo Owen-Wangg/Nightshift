@@ -59,14 +59,10 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
   `kr doctor` warns 14 days before expiry.
 - **Bucket encryption** uses SSE-S3. Use a customer-managed KMS key if your data classification needs one.
 
-## Known gaps (not verified, so not changed)
+## Known gaps
 
-These need a test deployment to change safely, because a wrong edit stops the mount from working.
+These are not fixed yet:
 
-- `developer.yaml` grants `elasticfilesystem:ClientMount` and `ClientWrite` on every file system and access
-  point in the account (`EfsMount` statement). The S3 Files mount may depend on it. Try replacing it
-  with the single file system and removing it in a test account.
-- The runtime role also trusts `elasticfilesystem.amazonaws.com`. It is probably unnecessary.
 - `kr-remote` and `kr` do not restrict which GitHub repositories a job can reach beyond what the token allows.
 
 ## Accepted scanner findings

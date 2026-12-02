@@ -75,12 +75,6 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
-          - Effect: Allow
-            Principal: { Service: elasticfilesystem.amazonaws.com }
-            Action: sts:AssumeRole
-            Condition:
-              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
-              ArnLike: { "aws:SourceArn": !Sub "arn:aws:s3files:${AWS::Region}:${AWS::AccountId}:file-system/*" }
       Policies:
         - PolicyName: kr-runtime
           PolicyDocument:
@@ -130,16 +124,6 @@ Resources:
                 Condition:
                   StringEquals:
                     s3files:AccessPointArn: !GetAtt AccessPoint.AccessPointArn
-              - Sid: EfsMount
-                Effect: Allow
-                Action:
-                  - elasticfilesystem:ClientMount
-                  - elasticfilesystem:ClientWrite
-                  - elasticfilesystem:DescribeAccessPoints
-                  - elasticfilesystem:DescribeMountTargets
-                Resource:
-                  - !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/*"
-                  - !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
               # Only this developer's storage folder and exchange area (kr exec bundles, kr fetch).
               - Sid: OwnObjects
                 Effect: Allow

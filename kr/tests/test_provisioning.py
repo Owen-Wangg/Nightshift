@@ -286,3 +286,8 @@ def test_secret_patterns_match_real_token_vault_names_and_nothing_longer():
     assert allowed("bob", "kr-bob-kiro-a1b2c3d4-AbCdEf")
     assert not allowed("bob", "kr-bob-kiro-kiro-a1b2c3d4-AbCdEf")
     assert not allowed("bob", "kr-bob-kiro-github-a1b2c3d4-AbCdEf")
+
+def test_developer_template_has_no_efs_grants_or_trust():
+    # Tested in a throwaway stack: the S3 Files mount works without them.
+    text = (TEMPLATES / "developer.yaml").read_text()
+    assert "elasticfilesystem" not in text
