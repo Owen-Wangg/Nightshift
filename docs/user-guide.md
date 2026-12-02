@@ -51,3 +51,60 @@ Every command also takes `--bg` where it makes sense (start and return immediate
 ## Browser testing
 
 The image includes [Playwright CLI](https://github.com/microsoft/playwright-cli) and Chromium, so the agent can open a running app, click through flows and take screenshots. Google Chrome has no Linux arm64 build, so pass `--browser=chromium` to `playwright-cli open`. The steering file already tells the agent to.
+
+## AWS access in the session
+
+By default the runtime role has only what kr needs, so `aws` and `cdk` calls that reach AWS fail inside a session. `cdk synth` works offline; `cdk diff` does not. The credentials are the runtime role's, not your SSO login.
+
+To let the agent look at your account, set the option when you onboard or upgrade:
+
+```bash
+kr onboard --aws-access view --profile <PROFILE> --region <REGION>
+kr upgrade --aws-access view      # or --aws-access none to switch it off again
+```
+
+`kr upgrade` keeps the current setting when you leave the option out. The sessions that are already running pick up the change after `kr stop`.
+
+- **`none` (default).** Use it when the work needs no AWS calls: builds, tests, `cdk synth`, code changes.
+- **`view`.** Attaches the AWS managed policy `ViewOnlyAccess` (list and describe calls) and denies listing other developers' folders in the shared bucket. Use it when the agent must inspect existing resources, for example to find a VPC or a stack. It never allows creating, changing or deleting resources. It does not allow reading object contents, secrets, parameters or log events. Do not use it if the account holds resource names or configuration you do not want the agent, or anything it reads from the web, to see. See the [Security Guide](security-guide.md#aws-access-in-the-session).
+
+## Project MCP servers, agents and hooks
+
+`kr run` and `kr exec` start from your repository, so commit the Kiro configuration there:
+
+- `.kiro/settings/mcp.json` for MCP servers.
+- `.kiro/agents/<name>.json` for custom agents and their hooks.
+- `.kiro/steering/` for steering (already covered by the [Modification Guide](modification-guide.md)).
+
+Uncommitted files are included by `kr exec`, but `kr run` sees only what is pushed to GitHub.
+
+## What works on AgentCore
+
+Checked inside sessions with kiro-cli 3.8.1, through `kr exec` running `/app/run.sh chat` and through a tmux session like `kr attach`:
+
+- **MCP servers** from the project's `.kiro/settings/mcp.json`. A stdio server started with `npx` (`@modelcontextprotocol/server-everything`, its echo tool) and one started with `uvx` (`awslabs.aws-documentation-mcp-server`, `search_documentation`) both worked. MCP servers need outbound internet. Neither of these needed AWS credentials.
+- **Hooks** in a custom agent: `agentSpawn`, `userPromptSubmit`, `preToolUse`, `postToolUse` and `stop` all fired. On first use kiro-cli upgrades the agent file to its V3 format and keeps a `.bak` copy.
+- **Subagents.**
+- **Reading image files** from disk, for example a PNG in the workspace.
+- **Slash commands** in the interactive session: `/help`, `/tools`, `/model` (lists models), `/context` and `/spec` (reports "No specs found under .kiro/specs/" when there are none).
+- **Build tools**: `cdk init app --language typescript` and `cdk synth` succeed offline, `uv init --python 3.12 && uv run` uses the preinstalled Python 3.12, and a native npm module (bcrypt) builds. The full tool list is in the [Architecture Deep Dive](architecture-deep-dive.md).
+
+Not verified: pasting images from your laptop clipboard into `kr attach` (`/paste` reads the microVM's clipboard, not your laptop's), mouse support, Kiro Powers, and `kiro-cli --cloud`.
+
+Not in the image, on purpose: Docker and Podman (they cannot run in the microVM; build container images in CodeBuild), Java, Go and Rust (the UBC CIC stack is TypeScript, Node and Python), `gh` (the agent opens no PRs; it prints a compare link) and `sudo`.
+
+## Limitations
+
+| Limit | What it means |
+| --- | --- |
+| No Docker | Container images cannot be built or run in a session. Build them in CodeBuild. |
+| arm64 only | The machine is aarch64 (Amazon Linux 2023). Tools without an arm64 build do not run. |
+| No root | The agent runs as user `agent` (uid 1000) with no `sudo`. |
+| Local disk is temporary | Nothing on the session's local disk survives the session. Only `/mnt/s3files` does. This includes Kiro's conversation history, so `kr resume` works only while the session that ran the task is alive. |
+| No inbound ports | Nothing can connect in. Use Playwright screenshots and `kr fetch` to see results. |
+| No private networks | The runtime cannot reach a VPN, a private network or services running on your laptop. |
+| Open outbound internet | Traffic leaves through the shared NAT gateway to any destination. |
+| Kiro API key | Kiro signs in with a Kiro API key, which needs a plan that allows API keys. |
+| GitHub vs local files | `kr run` works on GitHub and sees only pushed code. `kr exec` sends your local changes. |
+| Time limits | A job stops after 8 hours. A session lasts at most 8 hours and ends after 1 hour idle by default (`kr onboard --idle-timeout`). |
+| AWS access | `none` by default; `view` is read-only. See [AWS access in the session](#aws-access-in-the-session). |

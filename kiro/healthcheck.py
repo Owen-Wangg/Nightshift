@@ -106,4 +106,6 @@ if __name__ == "__main__":
     print("Health check server on :8080 - interact via WebSocket PTY or InvokeAgentRuntimeCommand")
     if os.getpid() == 1:
         threading.Thread(target=_reap_zombies, daemon=True).start()
-    ThreadingHTTPServer(("0.0.0.0", 8080), Handler)  # nosec B104 - AgentCore requires 0.0.0.0:8080.serve_forever()
+    # AgentCore sends health checks to 0.0.0.0:8080. KR_HEALTH_PORT exists only so tests can pick a free port.
+    port = int(os.environ.get("KR_HEALTH_PORT", "8080"))
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()  # nosec B104 - must listen on all interfaces

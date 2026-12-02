@@ -291,3 +291,30 @@ def test_developer_template_has_no_efs_grants_or_trust():
     # Tested in a throwaway stack: the S3 Files mount works without them.
     text = (TEMPLATES / "developer.yaml").read_text()
     assert "elasticfilesystem" not in text
+
+def test_aws_access_is_off_by_default_and_only_adds_view_only_access():
+    text = (TEMPLATES / "developer.yaml").read_text()
+    assert "AwsAccess:" in text and "Default: none" in text
+    assert "AllowedValues: [none, view]" in text
+    # The managed policy is attached only under the AwsView condition, never unconditionally.
+    assert text.count("policy/job-function/ViewOnlyAccess") == 1
+    assert "AwsView" in text.split("ManagedPolicyArns:")[1].split("Policies:")[0]
+    # With view access, the role must not be able to list other developers' folders.
+    guard = text.split("AwsViewGuard:")[1].split("Runtime:")[0]
+    assert "Effect: Deny" in guard and "s3:ListBucket" in guard and "StringNotLike" in guard
+
+
+def test_onboard_and_upgrade_accept_aws_access():
+    from kiro_remote.cli import _parser
+
+    parser = _parser()
+    assert parser.parse_args(["onboard"]).aws_access == "none"
+    assert parser.parse_args(["onboard", "--aws-access", "view"]).aws_access == "view"
+    assert parser.parse_args(["upgrade"]).aws_access is None  # keep the stack's current setting
+    assert parser.parse_args(["upgrade", "--aws-access", "none"]).aws_access == "none"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["upgrade", "--aws-access", "admin"])
+
+
+def test_runtime_env_no_longer_lists_the_removed_gateway():
+    assert "GATEWAY_URL" not in (TEMPLATES / "developer.yaml").read_text()

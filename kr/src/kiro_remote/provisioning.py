@@ -408,7 +408,7 @@ def _git_config(key: str) -> str | None:
 
 def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, str]) -> dict[str, str]:
     keep = ["Prefix", "DeveloperName", "RuntimeName", "GitHubUsername", "GitUserName", "GitUserEmail", "ImageUri",
-            "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds"]
+            "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess"]
     params: dict[str, str | None] = {k: None for k in keep}
     params.update(changes)
     # Stack updates replace all tags, so carry the existing ones (including who owns the stack).
@@ -450,7 +450,7 @@ def check_name_is_yours(session: boto3.Session, names: Names, takeover: bool) ->
 
 
 def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str | None, memory: int,
-                idle_timeout: int, smoke_test: bool, takeover: bool = False) -> int:
+                idle_timeout: int, smoke_test: bool, takeover: bool = False, aws_access: str = "none") -> int:
     session = make_session(profile, region)
     if not session.region_name:
         raise KrError("No AWS Region set. Pass --region (for example ca-central-1).")
@@ -479,7 +479,7 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
     outputs = deploy_stack(session, names.stack, _template("developer.yaml"), {
         "Prefix": prefix, "DeveloperName": developer, "RuntimeName": names.runtime, "GitHubUsername": login,
         "GitUserName": git_name, "GitUserEmail": git_email, "ImageUri": image, "MemoryMiB": str(memory),
-        "IdleTimeoutSeconds": str(idle_timeout), "MaxLifetimeSeconds": "28800",
+        "IdleTimeoutSeconds": str(idle_timeout), "MaxLifetimeSeconds": "28800", "AwsAccess": aws_access,
     }, {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
     ensure_log_retention(session, outputs["RuntimeArn"])
 
@@ -500,12 +500,15 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
     return 0
 
 
-def cmd_upgrade(profile: str | None, region: str | None) -> int:
+def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None = None) -> int:
     cfg = Config.load()
     session = make_session(profile or cfg.profile, region or cfg.region)
     image = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
     say(f"Moving your runtime to {image}...")
-    _deploy_developer(session, Names(cfg.prefix, cfg.developer), {"ImageUri": image})
+    changes = {"ImageUri": image}
+    if aws_access:
+        changes["AwsAccess"] = aws_access
+    _deploy_developer(session, Names(cfg.prefix, cfg.developer), changes)
     say("Done. New sessions use the new image; stop the current one with `kr stop` to switch now.")
     return 0
 

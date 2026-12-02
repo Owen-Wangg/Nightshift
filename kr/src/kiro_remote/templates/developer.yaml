@@ -43,6 +43,18 @@ Parameters:
     Default: 28800
     MinValue: 60
     MaxValue: 28800
+  AwsAccess:
+    Type: String
+    Default: none
+    AllowedValues: [none, view]
+    Description: >-
+      AWS permissions for the AWS CLI and CDK inside the session. "none" (default): the role can only
+      do what kr needs. "view": adds the AWS managed ViewOnlyAccess policy (list and describe calls
+      only, no reading of objects, secrets or log contents) so Kiro can inspect resources and run
+      cdk diff. It never allows creating, changing or deleting anything.
+
+Conditions:
+  AwsView: !Equals [!Ref AwsAccess, view]
 
 Resources:
   # Private folder on the shared storage, mounted at /mnt/s3files in the runtime.
@@ -75,6 +87,10 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+      ManagedPolicyArns: !If
+        - AwsView
+        - [arn:aws:iam::aws:policy/job-function/ViewOnlyAccess]
+        - !Ref AWS::NoValue
       Policies:
         - PolicyName: kr-runtime
           PolicyDocument:
@@ -173,6 +189,26 @@ Resources:
         - { Key: Project, Value: !Ref Prefix }
         - { Key: Owner, Value: !Ref DeveloperName }
 
+  # ViewOnlyAccess lets a role list every bucket. Keep the shared bucket's other folders private.
+  AwsViewGuard:
+    Type: AWS::IAM::RolePolicy
+    Condition: AwsView
+    Properties:
+      RoleName: !Ref RuntimeRole
+      PolicyName: kr-aws-view-guard
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NoOtherDeveloperFolders
+            Effect: Deny
+            Action: s3:ListBucket
+            Resource: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+            Condition:
+              StringNotLike:
+                s3:prefix:
+                  - !Sub "agents/users/${DeveloperName}/*"
+                  - !Sub "exchange/${DeveloperName}/*"
+
   Runtime:
     Type: AWS::BedrockAgentCore::Runtime
     Properties:
@@ -203,7 +239,6 @@ Resources:
             MountPath: /mnt/s3files
       EnvironmentVariables:
         AWS_REGION: !Ref "AWS::Region"
-        GATEWAY_URL: none
         GITHUB_USERNAME: !Ref GitHubUsername
         GIT_USER_NAME: !Ref GitUserName
         GIT_USER_EMAIL: !Ref GitUserEmail

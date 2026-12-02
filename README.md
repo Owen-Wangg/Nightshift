@@ -31,7 +31,7 @@ See [docs/deployment-guide.md](docs/deployment-guide.md). A lead runs `kr admin 
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. The guide also lists what works on AgentCore and its limits.
 
 ## Directories
 
@@ -41,7 +41,7 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 ├── docs/                         # Guides
 │   └── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
 ├── kiro/                         # The agent image (Python, shell)
-│   ├── Dockerfile                # Amazon Linux image: Node, uv, kiro-cli, Playwright CLI, tmux
+│   ├── Dockerfile                # Amazon Linux image: Node, AWS CLI, CDK, uv, kiro-cli, Playwright CLI, tmux
 │   ├── kr-remote                 # Job runner inside the microVM, driven by kr (Python 3.9)
 │   ├── run.sh                    # Starts kiro-cli with the Kiro key from Token Vault
 │   ├── healthcheck.py            # /ping endpoint (HealthyBusy while a job runs)

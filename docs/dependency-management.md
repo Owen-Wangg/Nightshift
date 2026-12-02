@@ -4,10 +4,26 @@
 | --- | --- | --- | --- |
 | `kr` client (Python 3.10+) | `kr/pyproject.toml` (`boto3`, `botocore[crt]`, `bedrock-agentcore`; `pytest` as a dev group) | `kr/uv.lock` | Install and test with `uv run --with pytest pytest -q` from `kr/`. |
 | `kr-remote` on the runtime (Python 3.9) | `kiro/Dockerfile` | `boto3==1.42.97` in a dedicated virtual environment at `/opt/kr` | Python 3.9 is the system Python of Amazon Linux 2023. |
-| Image tools | `kiro/Dockerfile` `ARG`s: `NODE_VERSION`, `UV_VERSION`, `PLAYWRIGHT_CLI_VERSION`, `TYPESCRIPT_VERSION`, `TS_NODE_VERSION`, `KIRO_CLI_VERSION`, `SYSTEM_BOTO3_VERSION`, `AWSCURL_VERSION` | the same `ARG`s | Node and uv downloads are verified by SHA-256; the Kiro CLI installer verifies its own package. |
+| Image tools | `kiro/Dockerfile` `ARG`s: `NODE_VERSION`, `AWS_CDK_VERSION`, `UV_VERSION`, `PLAYWRIGHT_CLI_VERSION`, `TYPESCRIPT_VERSION`, `TS_NODE_VERSION`, `KIRO_CLI_VERSION`, `SYSTEM_BOTO3_VERSION`, `AWSCURL_VERSION` | the same `ARG`s | Node and uv downloads are verified by SHA-256; the Kiro CLI installer verifies its own package. |
+
+Pinned image versions (build 13):
+
+| Tool | Version | Source |
+| --- | --- | --- |
+| Node.js | 24.23.0 LTS | `NODE_VERSION`, SHA-256 verified |
+| TypeScript | 7.0.2 | `TYPESCRIPT_VERSION` |
+| ts-node | 10.9.2 | `TS_NODE_VERSION` |
+| AWS CDK CLI | 2.1149.0 | `AWS_CDK_VERSION` |
+| AWS CLI v2 | Amazon Linux 2023 `awscli-2` package | `dnf`, so it moves with the base image |
+| uv | 0.13.12 | `UV_VERSION`, SHA-256 verified |
+| Python | 3.12, preinstalled with uv | other versions download on demand |
 
 ## Updating
 
 - **Client:** change the range in `kr/pyproject.toml`, run `uv lock --upgrade-package <name>`, run the tests, and commit `uv.lock`.
 - **Image tools:** change the `ARG`, then run `kr admin build-image` and `kr upgrade`. Find current versions with `npm view typescript version`, `npm view ts-node version`, `pip index versions awscurl`, and the [Kiro CLI releases](https://kiro.dev).
+- **Node.js:** stay on an LTS line. Change `NODE_VERSION` and its checksum, then rebuild.
+- **AWS CDK:** `npm view aws-cdk version`, then change `AWS_CDK_VERSION` in `kiro/Dockerfile`.
+- **AWS CLI:** it comes from the AL2023 package, so a rebuild picks up the latest package. Check with `dnf info awscli-2` on Amazon Linux 2023.
+- **Python 3.12:** change the `uv python install 3.12` line in `kiro/Dockerfile`.
 - Rebuild the image after any change under `kiro/`; running sessions keep the image they started with.

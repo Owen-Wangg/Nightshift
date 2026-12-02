@@ -19,6 +19,15 @@ cp kiro/steering/project.example.md kiro/steering/project.md
 
 `project.md` is git-ignored so your personal settings stay out of the repo, but every file in `kiro/steering/` is copied into the image. The same applies to organization standards you copy in (for example `ubc-cic-*.md`).
 
+## Adding a tool to the image
+
+1. Edit `kiro/Dockerfile` and install the tool. Pin its version with an `ARG` (and verify the download checksum where the vendor publishes one), as the other tools do. The machine is arm64.
+2. Run `kr admin build-image` to build the image on CodeBuild.
+3. Run `kr upgrade` to move your runtime to the new image, then `kr stop` so the next session starts from it. Other developers run `kr upgrade` too.
+4. Note the version in the [Dependency Management](dependency-management.md) guide.
+
+`ENV` lines in the Dockerfile do not reach the shells that `kr` opens. Put the tool on the default `PATH` (`/usr/local/bin`, `/usr/bin` or `/home/agent/.local/bin`), and do not rely on an `ENV PATH=...` entry or other variables set there. Docker cannot run inside a session, so do not add tools that need it.
+
 ## Giving the Agent Context (Repos, Instructions, README)
 
 When you send a prompt to the agent, it starts with nothing but a blank workspace and the steering file baked into the image. To make it productive, you need to tell it what to work on. There are three layers to this.

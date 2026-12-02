@@ -237,3 +237,34 @@ def test_cache_setup_is_serialized_so_parallel_jobs_dont_collide(kr_remote, tmp_
     assert locks == [fake_fcntl.LOCK_EX]            # taken before git init and the config edits
     assert calls[0][:2] == ("init", "--bare") and (tmp_path / "repos" / "a__b.git.lock").exists()
     assert cache == tmp_path / "repos" / "a__b.git"
+
+def test_healthcheck_process_keeps_serving_ping():
+    """Run the real script: AgentCore marks the runtime unhealthy if the server exits."""
+    import socket
+    import subprocess
+    import time
+    import urllib.request
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env = {**__import__("os").environ, "KR_HEALTH_PORT": str(port)}
+    proc = subprocess.Popen([sys.executable, str(SCRIPT.parent / "healthcheck.py")], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        body = None
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/ping", timeout=2) as response:  # nosec B310
+                    body = json.load(response)
+                break
+            except OSError:
+                time.sleep(0.2)
+        assert proc.poll() is None, f"health check exited: {proc.stderr.read().decode(errors='replace')}"
+        assert body and body.get("status") in ("Healthy", "HealthyBusy")
+        time.sleep(1)
+        assert proc.poll() is None, "health check stopped serving"
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)

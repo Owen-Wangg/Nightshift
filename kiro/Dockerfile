@@ -1,17 +1,17 @@
 FROM public.ecr.aws/amazonlinux/amazonlinux:2023
 LABEL org.opencontainers.image.title="kr agent" \
-      org.opencontainers.image.description="Kiro CLI, Node, uv and Playwright for AgentCore Runtime (kr)" \
+      org.opencontainers.image.description="Kiro CLI, Node, uv, AWS CLI, AWS CDK and Playwright for AgentCore Runtime (kr)" \
       org.opencontainers.image.source="https://github.com/UBC-CIC/Kiro-AgentCore"
 
 # Base tooling plus the shared libraries headless Chromium needs (Playwright).
-RUN dnf install -y --allowerasing git curl python3 python3-pip jq tar gzip xz unzip which findutils libatomic tmux \
+RUN dnf install -y --allowerasing git curl python3 python3-pip jq tar gzip xz unzip which findutils libatomic tmux zip gcc gcc-c++ make awscli-2 \
       nss atk at-spi2-atk cups-libs libdrm libxkbcommon libXcomposite libXdamage libXrandr libXfixes \
       mesa-libgbm pango alsa-lib libxshmfence \
     && dnf clean all
 
-# Node.js pinned from nodejs.org (AL2023's packaged Node lags behind), verified by SHA256.
+# Node.js 24 LTS (the version the UBC CIC standards use), pinned from nodejs.org and verified by SHA256.
 # https://nodejs.org/dist/
-ARG NODE_VERSION=26.14.0
+ARG NODE_VERSION=24.23.0
 RUN set -eux; \
     cd /tmp; \
     tarball="node-v${NODE_VERSION}-linux-arm64.tar.xz"; \
@@ -26,7 +26,9 @@ RUN set -eux; \
 # Update them on purpose: npm view typescript version, npm view ts-node version.
 ARG TYPESCRIPT_VERSION=7.0.2
 ARG TS_NODE_VERSION=10.9.2
-RUN npm install -g "typescript@${TYPESCRIPT_VERSION}" "ts-node@${TS_NODE_VERSION}"
+# AWS CDK CLI for CDK v2 projects (cdk synth, cdk diff). Check the latest with: npm view aws-cdk version
+ARG AWS_CDK_VERSION=2.1149.0
+RUN npm install -g "typescript@${TYPESCRIPT_VERSION}" "ts-node@${TS_NODE_VERSION}" "aws-cdk@${AWS_CDK_VERSION}"
 
 # uv: per-project Python versions and virtual environments, without root and without
 # touching the system Python 3.9 that kr's own scripts use. https://docs.astral.sh/uv/
@@ -58,6 +60,9 @@ RUN curl -fsSL https://cli.kiro.dev/install | bash -s -- --version "${KIRO_CLI_V
     && test -x /home/agent/.local/bin/kiro-cli
 # Chromium for playwright-cli (Google Chrome has no Linux arm64 build), cached in ~/.cache/ms-playwright.
 RUN playwright-cli install-browser chromium
+# Python 3.12 (the version the UBC CIC standards use), in uv's default per-user folder, so the
+# first `uv run` doesn't download it. Other versions still download on demand.
+RUN uv python install 3.12
 USER root
 
 # boto3 + awscurl for AgentCore Identity Token Vault and MCP tool calls

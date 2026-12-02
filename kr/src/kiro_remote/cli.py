@@ -91,12 +91,16 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--memory", type=int, default=8192, choices=[1024, 2048, 4096, 8192],
                    help="Baseline MiB; sessions burst to 4x (default 8192: up to 8 vCPU / 32 GB)")
     p.add_argument("--idle-timeout", type=int, default=3600, help="Seconds before an idle session ends")
+    p.add_argument("--aws-access", choices=["none", "view"], default="none",
+                   help="AWS permissions inside the session: none (default) or view (read-only list and describe)")
     p.add_argument("--no-smoke-test", action="store_true")
     p.add_argument("--takeover", action="store_true",
                    help="Use a name even though another login created it (for example after your login name changed)")
 
     sub.add_parser("keys", parents=[common], help="Replace your Kiro key and GitHub token")
-    sub.add_parser("upgrade", parents=[common], help="Move your runtime to the latest agent image")
+    p = sub.add_parser("upgrade", parents=[common], help="Move your runtime to the latest agent image")
+    p.add_argument("--aws-access", choices=["none", "view"], default=None,
+                   help="Change the AWS permissions inside the session (default: keep the current setting)")
 
     p = sub.add_parser("offboard", parents=[common], help="Delete your runtime and keys")
     p.add_argument("--delete-files", action="store_true", help="Also delete your files on the shared storage")
@@ -118,11 +122,11 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.command == "onboard":
         return p.cmd_onboard(args.profile, args.region, args.prefix, args.name, args.memory, args.idle_timeout,
-                             not args.no_smoke_test, args.takeover)
+                             not args.no_smoke_test, args.takeover, args.aws_access)
     if args.command == "keys":
         return p.cmd_keys(args.profile, args.region)
     if args.command == "upgrade":
-        return p.cmd_upgrade(args.profile, args.region)
+        return p.cmd_upgrade(args.profile, args.region, args.aws_access)
     if args.command == "offboard":
         return p.cmd_offboard(args.profile, args.region, args.delete_files, args.yes)
     if args.command == "admin":

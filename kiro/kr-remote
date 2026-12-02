@@ -62,7 +62,7 @@ BLOCK_BYTES = 32768
 # Runtime environment variables. AgentCore sets them on PID 1 only, so shells
 # opened through the runtime shell API do not inherit them.
 RUNTIME_ENV_KEYS = (
-    "AWS_REGION", "AWS_DEFAULT_REGION", "GATEWAY_URL", "GITHUB_USERNAME",
+    "AWS_REGION", "AWS_DEFAULT_REGION", "GITHUB_USERNAME",
     "GIT_USER_NAME", "GIT_USER_EMAIL", "AGENTCORE_WORKLOAD_NAME",
     "AGENTCORE_CREDENTIAL_PROVIDER", "AGENTCORE_GITHUB_CREDENTIAL",
     "KR_BUCKET", "KR_DEVELOPER",

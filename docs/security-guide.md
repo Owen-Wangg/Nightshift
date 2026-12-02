@@ -45,8 +45,23 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 - Output markers are random per run, so job output cannot fake a job's exit status.
 
 **Image**
-- ECR scans on push. TypeScript, ts-node, Kiro CLI, boto3 and awscurl are pinned in
+- ECR scans on push. Node.js, AWS CDK, TypeScript, ts-node, uv, Kiro CLI, boto3 and awscurl are pinned in
   `kiro/Dockerfile`; the Kiro CLI installer verifies the package checksum.
+
+## AWS access in the session
+
+The `AwsAccess` parameter of `developer.yaml` (`kr onboard --aws-access`, `kr upgrade --aws-access`) sets what the runtime role may do with AWS.
+
+**Implemented (`kr/src/kiro_remote/templates/developer.yaml`)**
+- `none` (default): the role has only what kr needs. `aws` and `cdk` calls that reach AWS fail (checked: `ec2 describe-vpcs` returns `UnauthorizedOperation`).
+- `view`: the AWS managed policy `ViewOnlyAccess` is attached, and the inline policy `kr-aws-view-guard` denies `s3:ListBucket` on the shared bucket outside `agents/users/<name>/` and `exchange/<name>/`.
+- Checked as allowed with `view`: `ec2 describe-vpcs`, `cloudformation list-stacks`, `s3 ls` (bucket names) and `s3 ls` of the developer's own folder.
+- Checked as denied with `view`: listing another developer's folder or the bucket root, `secretsmanager get-secret-value`, `ssm get-parameter`, `logs filter-log-events`, `s3 cp` to another prefix, `ec2 create-security-group`, `iam create-role` and `cloudformation delete-stack`.
+- The credentials are the runtime role's, not the developer's SSO login.
+
+**Recommended**
+- Keep `none` unless the work needs it.
+- `view` exposes resource names and configuration across the whole account, to the agent and to anything it reads. Use it only in accounts where that is acceptable.
 
 ## Recommended, not configured by kr
 

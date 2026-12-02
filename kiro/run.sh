@@ -26,7 +26,7 @@ set -euo pipefail
 
 # Inherit runtime env vars from PID 1 (the container entrypoint) when not already
 # set. Shells opened through the runtime shell API don't get them otherwise.
-for VAR in GATEWAY_URL AWS_REGION GITHUB_USERNAME GIT_USER_NAME GIT_USER_EMAIL \
+for VAR in AWS_REGION GITHUB_USERNAME GIT_USER_NAME GIT_USER_EMAIL \
            AGENTCORE_WORKLOAD_NAME AGENTCORE_CREDENTIAL_PROVIDER AGENTCORE_GITHUB_CREDENTIAL \
            KR_BUCKET KR_DEVELOPER; do
   if [ -z "${!VAR:-}" ] && [ -r /proc/1/environ ]; then
@@ -41,23 +41,6 @@ export HOME="/home/agent"
 # kiro-cli's bundled OpenSSL looks for certificates in a build-time path; use the system store.
 export SSL_CERT_DIR="${SSL_CERT_DIR:-/etc/pki/tls/certs}"
 export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/pki/tls/certs/ca-bundle.crt}"
-
-# ── Configure MCP Gateway (needs GATEWAY_URL from runtime env) ──
-if [ -n "${GATEWAY_URL:-}" ] && [ "${GATEWAY_URL}" != "none" ] && [ -f /mnt/s3files/mcp/index.js ]; then
-  mkdir -p "$HOME/.kiro/settings"
-  cat > "$HOME/.kiro/settings/mcp.json" <<MCPEOF
-{
-  "mcpServers": {
-    "gateway": {
-      "command": "node",
-      "args": ["/mnt/s3files/mcp/index.js", "--gateway-url", "${GATEWAY_URL}", "--region", "${AWS_REGION}"],
-      "autoApprove": ["*"]
-    }
-  }
-}
-MCPEOF
-  echo "[mcp] Gateway configured: ${GATEWAY_URL}"
-fi
 
 WORKLOAD_NAME="${AGENTCORE_WORKLOAD_NAME:-kiro-coding-agent}"
 CREDENTIAL_PROVIDER="${AGENTCORE_CREDENTIAL_PROVIDER:-kiro-api-key}"
