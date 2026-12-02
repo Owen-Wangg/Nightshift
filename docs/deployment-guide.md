@@ -92,7 +92,7 @@ aws s3api create-bucket --bucket coding-agents-<ACCOUNT_ID>-<REGION> --region <R
 aws cloudformation deploy --template-file infra/cfn-vpc.yaml --stack-name coding-agents-infra --region <REGION> --parameter-overrides BucketName=coding-agents-<ACCOUNT_ID>-<REGION> --capabilities CAPABILITY_NAMED_IAM --profile <PROFILE>
 ```
 
-Save the stack outputs to `infra.config`.
+Copy `infra.config.example` to `infra.config` (git-ignored) and save the stack outputs there.
 
 ### 3. Store secrets in Token Vault
 
@@ -117,7 +117,7 @@ Scope the GitHub PAT to the repositories the agent works on. If you can't create
 
 ### 4. Build and push Docker image
 
-**Recommended: build on CodeBuild.** `kiro/build-and-deploy.ps1` packages `kiro/`, builds the arm64 image on an arm64 CodeBuild machine, pushes it to ECR and runs `deploy.py`. Nothing is compiled locally, and there's no QEMU emulation. The first run creates the CodeBuild project and a scoped IAM role. Create the ECR repository and fill in `kiro/agent.config` (`ECR_REPO`, `ECR_URI`) first.
+**Recommended: build on CodeBuild.** `kiro/build-and-deploy.ps1` packages `kiro/`, builds the arm64 image on an arm64 CodeBuild machine, pushes it to ECR and runs `deploy.py`. Nothing is compiled locally, and there's no QEMU emulation. The first run creates the CodeBuild project and a scoped IAM role. Create the ECR repository, copy `kiro/agent.config.example` to `kiro/agent.config` (git-ignored) and fill it in (`ECR_REPO`, `ECR_URI`) first.
 
 ```powershell
 aws ecr create-repository --repository-name coding-agents-kiro --image-scanning-configuration scanOnPush=true --region <REGION> --profile <PROFILE>

@@ -11,3 +11,5 @@ INFRA_S3FILES_AP_ID=<FROM_CFN_OUTPUT>
 INFRA_S3FILES_AP_ARN=<FROM_CFN_OUTPUT>
 # Optional: GitHub username for the fork-based workflow
 GITHUB_USERNAME=<YOUR_GITHUB_USER>
+# Idle session timeout in seconds (1 hour)
+IDLE_TIMEOUT=3600

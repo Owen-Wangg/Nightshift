@@ -119,7 +119,7 @@ def main():
         print("  Destroying Identity resources...")
         destroy_identity(region)
 
-    # Remove the generated runtime config. agent.config is a tracked template, so keep it.
+    # Remove the generated runtime config. agent.config is a local, git-ignored file, so keep it.
     path = os.path.join(SCRIPT_DIR, "runtime_config.json")
     if os.path.exists(path):
         os.remove(path)
