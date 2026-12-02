@@ -1,6 +1,6 @@
 """Minimal HTTP server for the AgentCore Runtime /ping health check.
 
-Reports "HealthyBusy" while a detached job (see job.sh) is running, so the
+Reports "HealthyBusy" while a detached job (see kr-remote) is running, so the
 session stays alive past the idle timeout, and "Healthy" otherwise so idle
 sessions are cleaned up.
 

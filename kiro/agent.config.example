@@ -1,3 +1,0 @@
-AGENT_NAME=kiro
-ECR_REPO=coding-agents-kiro
-ECR_URI=<YOUR_ACCOUNT_ID>.dkr.ecr.<YOUR_REGION>.amazonaws.com/coding-agents-kiro:latest

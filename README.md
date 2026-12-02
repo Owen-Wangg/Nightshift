@@ -2,10 +2,7 @@
 
 Run Kiro tasks, test suites and builds on Amazon Bedrock AgentCore instead of your laptop. Each developer gets their own cloud machine (a microVM with up to 8 vCPU and 32 GB) that keeps working when the laptop is closed. It is for teams that want Kiro to work on GitHub repositories, or want slow builds and tests off their own machines, without sharing keys.
 
-There are two ways to use this repository:
-
-- **`kr` (recommended):** an installable command-line tool. Every developer gets their own runtime and keys, and nobody needs Docker, Node.js or CDK on their laptop.
-- **Legacy setup:** one shared runtime driven by `kiro/connect_win.py` and `kiro/deploy.py`. It keeps working but is not safe to share between developers.
+You use this repository through `kr`, an installable command-line tool. Every developer gets their own runtime and keys, and nobody needs Docker, Node.js or CDK on their laptop.
 
 | Index | Description |
 | :---- | :---------- |
@@ -40,23 +37,16 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 
 ```text
 ├── .github/                      # CI workflow (ruff, pytest, pip-audit, gitleaks) and Dependabot
-├── infra.config.example          # Template for infra.config (legacy setup; the real file is git-ignored)
 ├── LICENSE                       # MIT
 ├── docs/                         # Guides
 │   └── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
-├── infra/
-│   └── cfn-vpc.yaml              # Legacy shared VPC + S3 Files stack
-├── kiro/                         # The agent image and the legacy client (Python, shell)
-│   ├── agent.config.example      # Template for agent.config (legacy setup; the real file is git-ignored)
+├── kiro/                         # The agent image (Python, shell)
 │   ├── Dockerfile                # Amazon Linux image: Node, uv, kiro-cli, Playwright CLI, tmux
 │   ├── kr-remote                 # Job runner inside the microVM, driven by kr (Python 3.9)
 │   ├── run.sh                    # Starts kiro-cli with the Kiro key from Token Vault
-│   ├── job.sh                    # Legacy detached jobs in tmux
 │   ├── healthcheck.py            # /ping endpoint (HealthyBusy while a job runs)
 │   ├── git-credential-tokenvault # git credential helper: GitHub token from Token Vault on demand
 │   ├── steering/                 # agent.md and project.example.md (plus organization standards)
-│   ├── deploy.py, connect.py, connect_win.py, cleanup.py   # Legacy runtime deploy and clients
-│   └── setup-secrets.ps1, build-and-deploy.ps1             # Legacy key and image scripts
 └── kr/                           # The kr CLI (Python 3.10+, uv)
     ├── src/kiro_remote/          # cli, commands, remote (runtime shell), gitlocal, config, provisioning, doctor, console
     │   └── templates/            # base.yaml (shared stack) and developer.yaml (per-developer stack)
@@ -65,7 +55,6 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 
 - `/kr`: the command-line client and its CloudFormation templates (Python)
 - `/kiro`: what runs on AgentCore: the image, job runner, health check and steering (Python, shell)
-- `/infra`: CloudFormation for the legacy setup
 - `/docs`: project documentation
 
 ## API Documentation

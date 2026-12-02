@@ -3,7 +3,7 @@
 # Kiro CLI launcher for AgentCore Runtime (headless, no browser)
 # ============================================================
 # This script is baked into the container image and called by kr-remote (kr run),
-# kr attach, and the legacy connect scripts.
+# kr attach.
 # The container already runs as the agent user (USER agent in Dockerfile).
 #
 # Security model:
@@ -17,7 +17,7 @@
 #   1. KIRO_API_KEY from AgentCore Identity Token Vault (Pro+ headless)
 #   2. Fallback: device-flow login (prints URL + code for browser auth)
 #
-# Usage (from connect.py):
+# Usage (inside the runtime):
 #   /app/run.sh                         # interactive kiro-cli
 #   /app/run.sh chat "fix the bug"      # non-interactive command
 #   /app/run.sh login                   # force re-login via device-flow
@@ -169,7 +169,7 @@ if [ -n "$GH_TOKEN_CHECK" ]; then
   if [ -n "$GH_EXPIRES" ] && GH_EXPIRES_TS="$(date -d "$GH_EXPIRES" +%s 2>/dev/null)"; then
     GH_DAYS_LEFT=$(( (GH_EXPIRES_TS - $(date +%s)) / 86400 ))
     if [ "$GH_DAYS_LEFT" -lt 14 ]; then
-      echo "[github] WARNING: GitHub token expires in ${GH_DAYS_LEFT} days (${GH_EXPIRES}). Rotate it with: kr keys (legacy setup: setup-secrets.ps1)."
+      echo "[github] WARNING: GitHub token expires in ${GH_DAYS_LEFT} days (${GH_EXPIRES}). Rotate it with: kr keys."
     else
       echo "[github] GitHub token expires ${GH_EXPIRES} (${GH_DAYS_LEFT} days)"
     fi

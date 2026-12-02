@@ -33,9 +33,9 @@ _STUCK = {"ROLLBACK_FAILED", "DELETE_FAILED", "UPDATE_ROLLBACK_FAILED"}
 # same short name (Jane.Doe and jane-doe) can't overwrite each other's runtime and keys.
 IDENTITY_TAG = "KrIdentity"
 LOG_RETENTION_DAYS = 30
-# project.md holds one developer's legacy defaults and project.example.md is a template;
+# project.md holds one developer's defaults and project.example.md is a template;
 # neither belongs in the shared image, where every steering file is loaded.
-_IMAGE_EXCLUDE = {"runtime_config.json", "agent.config", "project.md", "project.example.md", "__pycache__",
+_IMAGE_EXCLUDE = {"project.md", "project.example.md", "__pycache__",
                   ".DS_Store"}
 
 

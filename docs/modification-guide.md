@@ -1,6 +1,6 @@
 # Modification Guide
 
-How to change what the agent does and knows. The steering files are copied into the image, so changes need a rebuild: `kr admin build-image` then `kr upgrade` (or the legacy rebuild in the [Deployment Guide](deployment-guide.md#updating-the-image)).
+How to change what the agent does and knows. The steering files are copied into the image, so changes need a rebuild: `kr admin build-image` then `kr upgrade`.
 
 ## Agent Behavior
 
@@ -14,7 +14,7 @@ The agent's behavior is controlled by `kiro/steering/agent.md`. Key rules:
 
 ```bash
 cp kiro/steering/project.example.md kiro/steering/project.md
-# edit project.md, then rebuild the image and run deploy.py
+# edit project.md, then run `kr admin build-image` and `kr upgrade`
 ```
 
 `project.md` is git-ignored so your personal settings stay out of the repo, but every file in `kiro/steering/` is copied into the image. The same applies to organization standards you copy in (for example `ubc-cic-*.md`).
@@ -27,8 +27,8 @@ When you send a prompt to the agent, it starts with nothing but a blank workspac
 
 The simplest approach — tell the agent which repo to clone and what to do:
 
-```powershell
-python connect_win.py --prompt "Clone https://github.com/<USER>/my-app, read issue #5, fix it, and open a PR"
+```bash
+kr run "Clone https://github.com/<USER>/my-app, read issue #5, fix it, and push a branch"
 ```
 
 The agent will clone, read the project's own README/docs, and use that to understand the codebase. This works well when the target repo already has good documentation.
@@ -38,15 +38,15 @@ The agent will clone, read the project's own README/docs, and use that to unders
 For repos the agent works on repeatedly, pre-clone them to `/mnt/s3files` so every session starts with the code already present:
 
 ```bash
-# From inside a session (or via --cmd)
+# From inside a session (or with kr sh)
 cd /mnt/s3files
 git clone https://github.com/<USER>/my-app.git
 ```
 
 Then your prompts can skip the clone step:
 
-```powershell
-python connect_win.py --prompt "In /mnt/s3files/my-app, read issue #5, fix it, push to branch agent/fix-issue-5"
+```bash
+kr run "In /mnt/s3files/my-app, read issue #5, fix it, push to branch agent/fix-issue-5"
 ```
 
 Since S3 Files persists across sessions, the repo (and `node_modules`, build caches, etc.) will still be there next time.
@@ -55,7 +55,7 @@ Since S3 Files persists across sessions, the repo (and `node_modules`, build cac
 
 The steering file at `kiro/steering/agent.md` is the agent's permanent instruction set. Edit it to include project-specific context the agent should always know.
 
-> **Before you start writing your own steering files:** copy over the example steering docs first, then edit them — don't write `agent.md` from scratch. See [CIC Kiro project steering docs](https://github.com/UBC-CIC/CIC-Kiro-project-structure/tree/main/.kiro/steering) for a working example, or use the copy commands in [First-Time Setup](deployment-guide.md#first-time-setup) above. After copying and editing, remember to rebuild and push the image (step 4 in [Updating the Image](deployment-guide.md#updating-the-image)) so the changes take effect.
+> **Before you start writing your own steering files:** copy over the example steering docs first, then edit them — don't write `agent.md` from scratch. See [CIC Kiro project steering docs](https://github.com/UBC-CIC/CIC-Kiro-project-structure/tree/main/.kiro/steering) for a working example, or copy your organization's standards into `kiro/steering/`. After copying and editing, rebuild the image with `kr admin build-image` and run `kr upgrade` so the changes take effect.
 
 **Add repo defaults:**
 
@@ -100,9 +100,9 @@ The steering file at `kiro/steering/agent.md` is the agent's permanent instructi
 
 After editing the steering file, rebuild and push the image:
 
-```powershell
-docker buildx build --platform linux/arm64 -t "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/coding-agents-kiro:latest" -f kiro/Dockerfile kiro --push
-python deploy.py
+```bash
+kr admin build-image
+kr upgrade
 ```
 
 ### 4. Use multiple steering files for multi-repo setups
@@ -128,8 +128,8 @@ Kiro reads all `.md` files in the steering directory, so each file adds to the a
 
 For one-off context that doesn't belong in the image, include it directly in the prompt:
 
-```powershell
-python connect_win.py --prompt @"
+```bash
+kr run "
 Repository: /mnt/s3files/my-app
 Branch from: main
 
@@ -139,7 +139,7 @@ pattern to follow.
 
 Task: Update all route handlers in src/routes/ to use the Fastify pattern. 
 Run tests. Commit and push to branch agent/fastify-migration.
-"@
+"
 ```
 
 ### Summary

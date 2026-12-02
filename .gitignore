@@ -2,10 +2,6 @@
 *.env
 .env.*
 
-# Generated configs with runtime IDs and account-specific details
-kiro/runtime_config.json
-infra.config
-kiro/agent.config
 
 # Node modules (if gateway is added later)
 node_modules/

@@ -45,18 +45,3 @@ kr exec / run / attach  ──────────►  your runtime (one mic
 **AWS permissions.** `kr onboard`, `kr upgrade` and `kr offboard` create CloudFormation stacks with an IAM role, AgentCore resources and Token Vault keys. Everyday commands need `bedrock-agentcore:InvokeAgentRuntime` and the runtime shell and stop actions on your runtime, `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on `exchange/<name>/*` in the shared bucket, and read access to your stack and the `/<prefix>/agent-image-uri` SSM parameter.
 
 **Security notes.** [Security Guide](security-guide.md) lists what the kr templates enforce and what is only recommended.
-
-
-## Legacy architecture (one shared runtime)
-
-
-```
-Your machine                          AWS Cloud (<YOUR_REGION>)
-─────────────                         ────────────────────────
-connect.py ──WebSocket PTY──►  AgentCore Runtime (microVM)
-                                    │
-                                    ├─ Fetches KIRO_API_KEY from Token Vault
-                                    ├─ git fetches GITHUB_PAT from Token Vault on demand
-                                    │  (credential helper, never written to disk)
-                                    └─ Runs kiro-cli headless
-```
