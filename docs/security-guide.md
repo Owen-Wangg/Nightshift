@@ -18,7 +18,9 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 
 **Storage (`base.yaml`)**
 - The shared bucket is versioned, encrypted with SSE-S3, blocks public access, denies non-TLS
-  requests and is retained when the stack is deleted. `exchange/` objects expire after 7 days.
+  requests and is retained when the stack is deleted. `exchange/` objects expire after 7 days and everything under `agents/users/` after 35 days.
+  Replaced versions of those objects expire after 2 days (1 day for `exchange/` and `build/`); other
+  objects keep old versions for 30 days.
 
 **Per-developer isolation (`developer.yaml`)**
 - Each developer has their own runtime, IAM role, Token Vault keys and storage folder.
@@ -40,13 +42,84 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
   until everything has worked.
 
 **Jobs**
-- Jobs stop after 8 hours. A detached job whose Kiro key can't be fetched fails with exit code 3 instead
+- Jobs stop after 7 h 30 min by default (`JobTimeoutSeconds`, at most 8 hours). A detached Kiro job whose Kiro key can't be fetched fails with exit code 3 instead
   of waiting for a device-flow login that nobody can answer.
-- Output markers are random per run, so job output cannot fake a job's exit status.
+- The markers that frame a command's output in the runtime shell carry a random per-run token. Job logs are read as checksummed blocks, and the `__KR_EXIT__` line is a job's exit status only when it ends the stream, so job output cannot fake an exit status.
 
 **Image**
 - ECR scans on push. Node.js, AWS CDK, TypeScript, ts-node, uv, Kiro CLI, boto3 and awscurl are pinned in
   `kiro/Dockerfile`; the Kiro CLI installer verifies the package checksum.
+
+## kr office (local web page)
+
+`kr office` starts an HTTP server on `127.0.0.1` for as long as the command runs. It is read-only: it reads the S3 copy of one developer's job folders with that developer's own AWS credentials and the local `state.json`, and starts or changes nothing.
+
+- **What the token grants.** Anyone who holds the token can read the newest jobs (30 by default, at most 100) of that developer: prompts (up to 4000 characters), log tails and session ids. Logs are shown as written, not redacted.
+- **Checks on each request.** The `Host` header must be `127.0.0.1:PORT` or `localhost:PORT`. Requests with `Sec-Fetch-Site` of `cross-site` or `same-site` get 403. `/api/*` needs the token in the `X-Kr-Token` header. `/` takes the token in the query, a one-time `/open/<ticket>` (when `KR_OFFICE_HIDE_TOKEN=1`) or the cookie. No CORS headers are sent. `/static/` needs no token and serves only the page's own known file types.
+- **Page content.** Scripts run only with a per-response nonce; the page writes job text with `textContent`. Bidirectional, zero-width and control characters in job text are shown as escapes. Styles run only with the same per-response nonce (no inline styles), and `/static/index.html` returns 404 (the page is served only at `/`).
+- **Limits.** At most 32 requests run at once and 16 connections queue. The request line and headers must arrive within 10 seconds. A job's links are used only when they point at its repository or fork and have no `.`/`..` path segment.
+
+Known limits, not fixed:
+
+- The default URL (printed and passed to the browser) holds the token, so it can show in the process list, the browser history and terminal scrollback. This is a known limit and the default is unchanged. Setting `KR_OFFICE_HIDE_TOKEN=1` makes `kr office` print and open a one-time `/open/<ticket>` URL instead, but the long-lived token still works in `?token=`.
+- The cookie holds the API token, has no expiry, and browsers send cookies to every port on `127.0.0.1`. A local program with the cookie can read the page and the API.
+- The repository allow-list, state and branch come from `spec.json`, `result.json` and the log in the job folder, which the job itself (or an injected agent) can write. The Open button can be moved to another repository on github.com, and "blocked" or error badges can be faked by log lines. Mitigation, only when `kr office` runs inside a git repository with GitHub remotes: the page gets those remotes' owner/repo names from `/api/session` (`trusted_repos`) and shows a link to any other repository as plain text `unverified link to owner/repo`, without an anchor. Otherwise (outside a repository, or an older client) the button names its target (`Open owner/repo pr`) and its tooltip holds the full URL, so a moved link is visible but not blocked. State, branch and badges are not validated.
+
+## Guard layer for jobs
+
+`kr run` and `kr resume` start the agent as `kiro-cli chat --agent kr-guard` (Kiro engine) or as Claude Code with the same hook registered in its managed settings (see [Claude engine](#claude-engine-data-residency-iam-and-guard)). The `kr-guard` agent has one `preToolUse` hook (`/opt/kr/guard/hooks/run-guard.sh`) that checks every tool call and blocks: `git push` to `main`, `master` or `develop` (also inside subshells, groups, `if`/`while`, `$( )`, backticks, `bash -lc`, wrappers such as `timeout`, `env -i` and `nohup`, and scripts it runs), force pushes, git config that hides or redirects a push (`alias.*`, `include.*`, `remote.*.push`, `push.*`, `core.hooksPath`, `branch.*.merge`, the `GIT_CONFIG_*` variables), edits to `.github/workflows`, writes to kr's own files (`~/.kiro` except runtime state, `/app`, `/opt/kr`, `~/.gitconfig`, `/etc/gitconfig`) and to a repository's `.kiro/settings`, `.kiro/hooks`, `.kiro/steering` and `.kiro/agents`, and calls to the git credential helper (`git credential`, `git-credential-tokenvault`), `aws secretsmanager` and `aws bedrock-agentcore`. The full table is in `kiro/guard/README.md`. One more rule, no edits to existing test files, is off by default and on only for jobs started with `kr run --protect-tests`, because many tasks legitimately extend existing tests.
+
+How it is set up (`kiro/Dockerfile`, `kiro/run.sh`, `kiro/guard/`):
+- The guard files are copied to `/opt/kr/guard` in the image, owned by root and not writable by the `agent` user, so a job cannot edit the hook. The launcher files in `/app` are root-owned too (0755, `healthcheck.py` 0644), and the build fails if anything under `/app` or `/opt/kr` is group- or world-writable or owned by `agent`.
+- `run.sh` copies the agent JSON files into `~/.kiro/agents` at every launch (mode 0444), so a tampered copy does not survive to the next job.
+- `--agent kr-guard` is explicit. If the agent is missing, `kiro-cli` exits 4 instead of running unguarded.
+- `run.sh` exits 6 if the hook script is missing or not executable (`kiro-cli` would otherwise treat a missing hook as "allow").
+- Before `chat` and `resume` jobs, `run.sh` moves the repository's `.kiro/settings` (MCP servers), `.kiro/hooks` and `.kiro/agents` to `~/.kr-quarantine/` and logs one line; `.kiro/steering` is kept. A symbolic link as `.kiro` exits 6.
+- An agent named `general-task-execution` with the same hook is installed too, because the built-in one is not found under `--agent kr-guard`. Tested: with it, a sub-agent write to a protected file was blocked by the hook; without it, `invoke_sub_agent` returned "not found in registry".
+
+**Limits.** The guard is defense in depth, not a hard control. It is a heuristic parser of tool calls and shell text, and a determined agent (or a prompt-injected one) can get around it: a script in a language the guard does not read, obfuscated shell, `git checkout .` and other bulk operations, a push through a different tool or the GitHub API, or an `--agent`-less `kiro-cli` started from `kr attach`. The guard does not apply to interactive sessions. The controls that hold are file permissions and server-side branch protection on the fork and upstream. The image copies `/app` (the launcher, `kr-remote`, the credential helper, the health check) and `/opt/kr` (the guard and kr's Python environment) as root with modes 0755/0644, and the Docker build fails if anything under them is writable by group or others or owned by `agent`. `~/.kiro/agents` belongs to the agent user, so the guard's block on writes there (and the 0444 mode `run.sh` gives the installed files) is only a heuristic: `run.sh` copies the files again at the next launch. Turn on branch protection for `main`, `master` and `develop`, and scope GitHub tokens to the forks the agent pushes to. Details and test results: `kiro/guard/README.md` and `docs/research/guard-redteam.md`.
+
+**`KIRO_API_KEY` is visible to every tool process.** `run.sh` fetches the key from Token Vault into memory and exports it, and `kiro-cli` 3.8.1 reads it from that environment variable. The `kiro-cli login` and `kiro-cli chat` help pages list no other way to give it a key (no file, stdin or descriptor option), and `strings` on the binary finds `KIRO_API_KEY` only as an environment variable. So the shell commands the agent runs inherit it (`env`, `printenv`, `/proc/<pid>/environ` of the same user show it), and a prompt-injected agent could print or send it. Whether `kiro-cli` removes the variable from its tool subprocesses was not tested (it needs a real key). The guard does not try to hide it. What limits the damage: the key belongs to the developer and `kr keys` replaces it in Token Vault; it is not written to disk or to git; each job fetches a fresh copy. Rotate it if a job handled untrusted input and could have leaked it.
+
+## Claude engine: data residency, IAM and guard
+
+With the claude engine (the default, see [Choosing an engine](user-guide.md#choosing-an-engine)) the job runs Claude Code, which sends prompts, file contents and tool output to Amazon Bedrock. `run.sh` sets `CLAUDE_CODE_USE_BEDROCK=1` and `AWS_REGION=ca-central-1`, so every call is made to Bedrock in `ca-central-1` and signed with the runtime IAM role. Where the model then processes the data depends on the inference profile:
+
+| `--model` | Inference profile (called in `ca-central-1`) | Regions that can process the request |
+| --- | --- | --- |
+| `sonnet` (default) | `us.anthropic.claude-sonnet-5-5` | `ca-central-1`, `us-east-1`, `us-east-2`, `us-west-2` |
+| `haiku` | `us.anthropic.claude-haiku-5-5` | `ca-central-1`, `us-east-1`, `us-east-2`, `us-west-2` |
+| `opus` | `us.anthropic.claude-opus-5-5` | `ca-central-1`, `us-east-1`, `us-east-2`, `us-west-2` |
+
+- All three models can process data in Canada or the United States (cross-Region inference within North America). The Canada-only `ca.` profiles for Sonnet and Haiku are not used, and the runtime role does not allow them. A call through a profile needs every destination Region of that profile to be allowed, so an account whose policy denies Bedrock in `ca-west-1` would fail every `ca.` call with `AccessDeniedException`. Stored data (job folders, logs, the S3 bucket) stays in `ca-central-1`.
+- The Regions were checked on 2026-12-09 with `aws bedrock get-inference-profile`. AWS can change a profile's Regions, so re-check before relying on this table, and update the Region lists in `developer.yaml` when they change.
+- `global.` profiles are denied by an explicit IAM Deny (`NoGlobalInferenceProfiles`), because they can route to any Region. Note that Claude Code also uses Haiku for small background requests (`run.sh` sets `ANTHROPIC_SMALL_FAST_MODEL` to the Haiku profile), so a Sonnet or Opus job also calls Haiku.
+- For comparison, Kiro processes requests in US or EU geographies, according to the [Kiro data protection documentation](https://kiro.dev/docs/privacy-and-security/data-protection/). Kiro jobs do not use Bedrock in your account.
+
+**What the runtime role allows** (`developer.yaml`, statements starting with `Claude`):
+- `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on the three inference profile ARNs in `ca-central-1`, and `bedrock:GetInferenceProfile` on the same three (used by `kr doctor`).
+- The same two invoke actions on the foundation model of each profile in that profile's destination Regions, only when the call came through the matching profile (condition `bedrock:InferenceProfileArn`). A direct call to a model, or a call to any other model, is not allowed by these statements.
+- No `aws-marketplace` actions: Anthropic model access is enabled once by an admin in the account, not by the role.
+- Existing roles get these statements with `kr upgrade`.
+
+**Telemetry.** The image's managed settings and `run.sh` both set `DISABLE_TELEMETRY=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_AUTOUPDATER=1` and `DISABLE_ERROR_REPORTING=1`. The binary is Claude Code 2.1.341, installed at `/usr/local/bin/claude` with a pinned SHA-256. These are the vendor's documented switches; kr did not capture network traffic to confirm that nothing else leaves the VM.
+
+**Guard hook.** `/etc/claude-code/managed-settings.json` is installed root-owned in the image. It registers `/opt/kr/guard/hooks/run-guard.sh` as a `PreToolUse` hook for every tool (matcher `*`) and sets `allowManagedHooksOnly`, so hooks from a repository or the user's own settings do not run. The hook is the same `guard.py` as for Kiro: it blocks pushes to `main`, `master` and `develop`, force pushes, edits to `.github/workflows`, and writes to Claude Code configuration (`.claude/`, `~/.claude.json`, `/etc/claude-code`, `.mcp.json`, `CLAUDE.md`), and it blocks a nested `claude` run that changes settings or permissions. `run.sh` exits if the managed settings file is missing. The same limits as for the Kiro guard apply: it is a heuristic. Whether the hook also fires under `--permission-mode bypassPermissions` was not tested live (see `kiro/guard/README.md`).
+
+## Residual risk: secrets reachable from inside the runtime
+
+A prompt-injected or misbehaving agent has the same access to secrets as the job it runs in. The guard does not prevent this.
+
+- **The GitHub token can be fetched by any process in the runtime.** `git` gets it from the credential helper `/app/git-credential-tokenvault`, registered system-wide, and the helper calls Token Vault with the runtime role each time. The guard blocks the obvious `git credential fill` call and the helper binary, but it is a heuristic that does not cover every way to make git or curl print request headers (for example git's trace variables), so a process can still see the token as it passes through git, and the runtime role's own permissions (next bullet) let any process get the token another way, for example by calling Token Vault with the role's credentials. The helper never writes the token to disk, but that does not keep a process from asking for it.
+- **The runtime role can read both secrets.** The `developer.yaml` role allows `bedrock-agentcore:GetResourceApiKey` on the developer's `-kiro` and `-github` providers and `secretsmanager:GetSecretValue` on the two Token Vault secrets behind them (statements `OwnIdentity` and `OwnTokenVaultSecrets`). The agent's AWS credentials are enough to read both values directly, without the helper or `KIRO_API_KEY`, whatever `--aws-access` is set to. The scoping keeps other developers' secrets out of reach, not the agent's own.
+- **Outbound traffic is open** (see "Recommended, not configured by kr"), so nothing blocks a leaked value from leaving.
+
+What limits the damage:
+
+- Use a fine-grained GitHub token limited to the forks the agent pushes to, with only the permissions it needs, and a short expiry (for example 30 days). `kr doctor` warns 14 days before expiry. A token that only reaches the fork cannot touch the upstream repository.
+- Keep branch protection on `main`, `master` and `develop` of the fork, so a leaked token cannot rewrite them.
+- Rotate with `kr keys` (and revoke the old values at GitHub and where the Kiro key was issued) after any job that handled untrusted input, such as a prompt or repository you did not write. See [Rotate Token Vault secrets](#rotate-token-vault-secrets).
+- Run jobs on repositories and prompts you trust, and review the work before merging.
 
 ## AWS access in the session
 
@@ -62,6 +135,68 @@ The `AwsAccess` parameter of `developer.yaml` (`kr onboard --aws-access`, `kr up
 **Recommended**
 - Keep `none` unless the work needs it.
 - `view` exposes resource names and configuration across the whole account, to the agent and to anything it reads. Use it only in accounts where that is acceptable.
+
+## Incident runbook
+
+For a lead with AWS admin access to the account. Names come from the code: developer `<name>` has the stack `<prefix>-dev-<name>`, the Token Vault API key providers `<prefix>-<name>-kiro` and `<prefix>-<name>-github`, and the workload identity `<prefix>-<name>`. The default prefix is `kr`. Add `--profile <PROFILE> --region <REGION>` to every `aws` command, and run `kr doctor` afterwards.
+
+Order of work: cut access first (revoke at the source, then in AWS), then rotate, then investigate.
+
+### Revoke a developer's keys
+
+1. **Revoke at the source.** Deleting the Token Vault copy leaves the key valid elsewhere. Revoke the GitHub token on github.com (Settings, Developer settings) and the Kiro API key wherever it was issued.
+2. **Remove the stored copies** so no session can fetch them:
+
+   ```bash
+   aws bedrock-agentcore-control delete-api-key-credential-provider --name <prefix>-<name>-github
+   aws bedrock-agentcore-control delete-api-key-credential-provider --name <prefix>-<name>-kiro
+   ```
+
+   A detached job whose Kiro key cannot be fetched fails with exit code 3. The developer stores new keys later with `kr keys`.
+3. **Cut their AWS login** (for example disable the user in IAM Identity Center). `kr` calls AWS with the developer's own login, so this stops them from starting jobs or reading output.
+4. **End the running session** (see [Stop all runtimes](#stop-all-runtimes)). Branches already pushed to GitHub are not affected, so review them.
+
+### Rotate Token Vault secrets
+
+Each developer has two secrets, the two API key providers above. The base stack stores none.
+
+- **The developer rotates:** create a new Kiro key and GitHub token, then run `kr keys`. It updates the providers in place. Revoke the old tokens at the source afterwards.
+- **A lead rotates the GitHub token:** `aws bedrock-agentcore-control update-api-key-credential-provider --name <prefix>-<name>-github --api-key <NEW_TOKEN>`. Read the value from a hidden prompt or a secrets manager, not from shell history. Do the same with `-kiro` for the Kiro key.
+
+Sessions fetch keys on demand, so the new value applies to the next fetch. Run `kr stop` to be certain. To rotate for everyone, repeat for every developer.
+
+### Stop all runtimes
+
+`kr stop` ends only the caller's current session. A lead has these options:
+
+1. **Ask each developer to run `kr stop`.** Sessions also end after the idle timeout (default 3600 seconds, `kr onboard --idle-timeout`) and after at most 8 hours.
+2. **End a session whose ID you know:** `aws bedrock-agentcore stop-runtime-session --agent-runtime-arn <RUNTIME_ARN> --runtime-session-id <SESSION_ID>`. Find runtimes with `aws bedrock-agentcore-control list-agent-runtimes`. This guide has no way to list every session ID, so you need it from the developer or the runtime logs.
+3. **Delete the runtimes** by offboarding every developer (below). It is the supported route to remove a runtime.
+
+Attaching a deny-all policy to each developer's runtime role (the `RoleArn` output of `<prefix>-dev-<name>`) should also block key and storage access, but this has not been tested here, and a stack update may remove it.
+
+### Offboard a developer
+
+1. If you distrust the machine or the keys, do [Revoke a developer's keys](#revoke-a-developers-keys) first.
+2. The developer runs `kr offboard`. `--delete-files` also removes `agents/users/<name>/` and `exchange/<name>/` in the shared bucket. It deletes the stack, both providers and the workload identities, and keeps local settings if any step fails, so you can run it again.
+3. If the developer is unavailable, a lead does the same by hand: `aws cloudformation delete-stack --stack-name <prefix>-dev-<name>`, the two `delete-api-key-credential-provider` calls above, and `aws bedrock-agentcore-control delete-workload-identity --name <prefix>-<name>` (and again for the runtime's ID). The bucket is versioned, so files stay until you delete their versions too.
+4. Remove their AWS login and their GitHub access to your repositories.
+5. Leftover resources are listed in [Cleanup and retained resources](deployment-guide.md#cleanup-and-retained-resources-kr).
+## Cost guardrails
+
+The `MonthlyBudgetUsd` and `BudgetAlertEmail` parameters of `developer.yaml` (`kr onboard --monthly-budget --budget-email`, `kr upgrade --monthly-budget --budget-email`) limit a developer's surprise spend.
+
+**Implemented**
+- Off by default (`MonthlyBudgetUsd` 0, no email). Existing stacks get no new resources until a developer opts in. Both values are needed; `kr` rejects one without the other.
+- `CostBudget` (`AWS::Budgets::Budget`) filters on the `Owner` cost allocation tag, with email alerts at 80% actual, 100% actual and 100% forecast.
+- `RuntimeActivityAlarm` (`AWS::CloudWatch::Alarm`) on `MemoryUsed-GBHours` of the developer's runtime over 24 hours (`ActivityAlarmGbHours`, default 192), published to the SNS topic `CostAlertTopic`, which has one email subscription.
+- `RuntimeActivityHourlyAlarm`, the same metric over one hour (`ActivityAlarmHourlyGbHours`, default 32), so a runaway session is reported within about an hour. Both thresholds assume an 8 GB session; with a smaller `MemoryMiB` they fire later, so lower them.
+- Both only notify. Neither stops a runtime or changes permissions, and the runtime role gets no new access.
+
+**Limits**
+- The budget covers only resources tagged `Owner` (the developer's runtime and stack resources). The shared NAT gateway, ECR repository, bucket and S3 Files file system carry no `Owner` tag, so they are in no developer's budget. `kr doctor` does not check that the tag is active.
+- The budget sees no spend until the `Owner` tag is activated as a cost allocation tag. Budget data lags by up to a day, so it is not a hard cap.
+- The SNS topic has no customer KMS key: CloudWatch can't publish to a topic that uses the AWS managed key. It carries only the alarm name and the metric. The template skips Checkov `CKV_AWS_26` for it, with a comment.
 
 ## Recommended, not configured by kr
 
@@ -90,7 +225,33 @@ findings on the base stack are skipped for now. They are recommendations, not co
 | CKV_AWS_18 | S3 server access logging is off on the shared bucket | Add a logging bucket and LoggingConfiguration |
 | CKV_AWS_158 | Flow-log and build log groups use default encryption | Add a KMS key and KmsKeyId |
 | CKV_AWS_136 | The ECR repository uses AES256, not a customer KMS key | Set EncryptionConfiguration to KMS |
-| CKV_AWS_51 | ECR image tags are mutable | Set ImageTagMutability: IMMUTABLE after checking that nothing re-pushes a tag |
+| CKV_AWS_51 | `latest` and `git-*-dirty` ECR tags are mutable on purpose (`IMMUTABLE_WITH_EXCLUSION`); `build-<number>` tags are immutable | Drop the exclusions and use `IMMUTABLE` only after the build stops moving `latest` |
 
 cfn-lint ignores E3006, E3002, W3037 and W3005, because its schema doesn't know the AgentCore runtime and
 S3 Files resource types yet. Bandit and Semgrep findings that are false positives carry a # nosec comment with the reason.
+
+### Advisories in the CI scanner tools
+
+CI runs pip-audit on both lock files. `kr/uv.lock` (what users install) must be clean. `ci/uv.lock` holds
+the scanner tools themselves, which run only on throwaway CI runners with read-only permissions and are
+never shipped. These advisories in it are ignored, because the scanners pin the affected versions and a
+full `uv lock --upgrade` does not clear them. Any other advisory fails the build.
+
+| Package | Advisories | Why it can't be upgraded |
+| --- | --- | --- |
+| mcp 1.29.0 | CVE-2026-59951, CVE-2026-116684, CVE-2026-116685, CVE-2026-116686, CVE-2026-115563 | semgrep pins `mcp==1.29.0` |
+| wcmatch 8.5.2 | CVE-2026-132276 | semgrep requires `wcmatch<9` |
+| asteval 1.0.6 | PYSEC-2026-3807, GHSA-9w56-46f6-3qhx | checkov pins `asteval==1.0.6` |
+| ecdsa 0.19.2 | PYSEC-2026-1325 | no fixed release |
+| orjson 3.13.0 | PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406 | no fixed release (checkov, through cloudsplaining and policy-sentry) |
+
+When Dependabot raises semgrep or checkov, re-run the audit and remove each `--ignore-vuln` in
+.github/workflows/ci.yml that is no longer needed.
+
+### Image downloads
+
+The Node.js and uv tarballs are checked against SHA-256 values pinned in kiro/Dockerfile (`NODE_SHA256`,
+`UV_SHA256`), not against checksum files from the same host. Two downloads are not checksum-pinned: the
+Kiro CLI installer (`https://cli.kiro.dev/install`, pinned by `KIRO_CLI_VERSION` only) and the Chromium
+build that `playwright-cli install-browser` fetches (pinned by `PLAYWRIGHT_CLI_VERSION`, which fixes the
+browser revision, but Playwright does not verify a checksum). Both come over HTTPS from the vendor.

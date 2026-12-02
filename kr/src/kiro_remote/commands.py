@@ -522,7 +522,7 @@ def _fetch(ctx: Context, remote: Remote, job_id: str, paths: list[str], dest: Pa
                     target = (root / member.name).resolve()
                     if (target != root and root not in target.parents) or member.issym() or member.islnk():
                         raise KrError(f"Refusing unsafe path in archive: {member.name}")
-                tar.extractall(dest)
+                tar.extractall(dest)  # nosec B202 - every member was checked above
     say(f"Downloaded {result.get('bytes', 0) / 1024:.0f} KB into {dest}")
     for missing in result.get("missing") or []:
         say(f"  not found: {missing}")

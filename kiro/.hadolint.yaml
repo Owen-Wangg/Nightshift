@@ -1,0 +1,7 @@
+# Hadolint rules this image deliberately ignores. Used by the "image" job in .github/workflows/ci.yml.
+ignored:
+  # Amazon Linux 2023 serves one rolling repository; pinning dnf package versions breaks as soon as it advances.
+  # The base image is pinned by digest instead.
+  - DL3041
+  # The `cd /tmp` inside set -eux download steps stays inside a single RUN; WORKDIR would leak into later layers.
+  - DL3003

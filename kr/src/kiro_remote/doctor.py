@@ -141,7 +141,7 @@ def _check_log_retention(session, runtime_arn: str) -> None:
         logs = session.client("logs")
         found = [g for g in logs.describe_log_groups(logGroupNamePrefix=group)["logGroups"]
                  if g["logGroupName"] == group]
-    except Exception as error:  # noqa: BLE001 - optional check
+    except Exception as error:
         _report("info", f"Couldn't look at the runtime log group: {error}")
         return
     if found and not found[0].get("retentionInDays"):
