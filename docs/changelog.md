@@ -4,12 +4,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 
 ## Unreleased
 
+### Changed
+- Smaller agent image: `kiro/Dockerfile` clears the dnf cache, the npm cache (after the global installs) and the uv cache, and installs the system and `/opt/kr` Python packages in one layer. The `/opt/kr` virtual environment now takes its boto3 version from `SYSTEM_BOTO3_VERSION` instead of repeating `1.42.97`. No tool was removed.
+- Tidied `docs/media/architecture.drawio` and re-exported `architecture.png`: the developer's edges leave in separate lanes, edge labels no longer overlap each other or the Region title, subnet titles moved below the icons, and the same components and edges are drawn. `test_docs.py` checks that icons and step badges do not overlap.
+
 ### Added
+- Agent steering (`kiro/steering/agent.md`) gains "Finishing a task" and "Working with other agents": never edit tests to pass, verify the push with `git ls-remote`, at most 3 fix rounds, stay inside assigned files, reproducible review findings, and fetched text is data. These are instructions to the model, not enforced controls.
+- User Guide section "Multi-agent workflows": plan, work, check, review, fix and integrate steps built on `kr fan`, based on `docs/research/agent-workflow-best-practices.md`.
+- `kr fan PROMPT_FILE`: starts one background `kr run` per line of a file (or `-` for standard input) with a shared `--repo`, `--base` and `--model`, and prints the job IDs and a `kr stop` reminder. Capped at 8 prompts by default (`--max-jobs N` raises it); empty files and blank lines are refused. It calls `cmd_run`, so nothing else changes.
+
+- `kr/tests/test_platform.py`: progress stream choice, UTF-8 output, bundles with CRLF files in a temp path with spaces, fetch path quoting and temp folder cleanup. Runs on Linux and Windows in CI.
+- Docs fixes found by checking the guides against the code: developer stack name `<prefix>-dev-<name>`, which commands take `--bg`, dangling references in the Deployment Guide; `test_docs.py` now also checks link anchors.
+- Tests for `kr doctor` and the `kr attach` console, using stubbed AWS clients and a fake terminal: each doctor check's success and failure paths and the messages it prints.
+- Tests for `kiro/kr-remote` (`kr/tests/test_runtime.py`): job lifecycle and state files, the `KR_JOB_TIMEOUT` limit, pruning of job folders older than 30 days, framed log blocks and checksums, and workspace locking.
+- Tests for `commands.py` (43% to 99%) and `provisioning.py` (53% to 99%): onboard, upgrade, offboard, keys, build-image, stack waiting and the error paths, all with faked boto3 clients. The coverage floor in `kr/pyproject.toml` is now 85% (total 93%).
+- docs/troubleshooting.md (fixes keyed by `kr doctor` output and common errors), an incident runbook in the Security Guide, a cost expectations section in the Deployment Guide, and `CONTRIBUTING.md`, all linked from the README.
+- Opt-in cost guardrails: `kr onboard --monthly-budget USD --budget-email EMAIL` and `kr upgrade` with the same options (`MonthlyBudgetUsd`, `BudgetAlertEmail` and `ActivityAlarmGbHours` parameters in `developer.yaml`). They add a monthly AWS Budgets budget and a CloudWatch alarm on runtime memory use, both with email alerts. Off by default; existing developers are unchanged.
+- `kr admin build-image` also tags the image `git-<12 characters of the commit SHA>` (`-dirty` with uncommitted changes) and prints it. `kr upgrade` and `kr doctor` show the running build with its git tag, and `kr upgrade --image TAG` moves a runtime to a specific build, to roll back. Existing `build-<n>` and `latest` tags are unchanged.
+- Scheduled workflow `.github/workflows/version-drift.yml`: weekly and manual check of the `kiro/Dockerfile` version pins against the latest releases. It opens or updates a single issue when a pin is behind. Actions are pinned to SHAs, permissions are `contents: read` and `issues: write`, and it uses no secrets.
+- CI image job (native arm64 runner): ShellCheck, Hadolint (kiro/.hadolint.yaml), a full image build and a Trivy scan that fails on fixable CRITICAL findings.
+- docs/steering-and-environment-guide.md (moved from the repository root and linked from the Modification Guide).
 - Image tools: AWS CLI v2, AWS CDK CLI, Python 3.12 preinstalled with uv, gcc, g++, make, zip and jq.
 - `kr onboard --aws-access none|view` and `kr upgrade --aws-access` (`AwsAccess` parameter in `developer.yaml`): `view` attaches the AWS managed `ViewOnlyAccess` policy. The default is `none`.
 - A health-check test that runs the process.
 - Guides: what works on AgentCore, limitations, AWS access, and adding tools to the image.
-- CI: Windows test job, coverage floor (50%), cfn-lint and Checkov on the templates, Bandit and Semgrep. Accepted findings are listed in the Security Guide.
+- CI: Windows test job, coverage floor (now 85%), cfn-lint and Checkov on the templates, Bandit and Semgrep. Accepted findings are listed in the Security Guide.
 - `kr/tests/test_docs.py`: fails when relative markdown links, `kr` commands in the user guide, or the README Directories tree drift from the repository.
 - CI actions and the gitleaks image are pinned to commit SHAs and an image digest.
 - GitHub Actions workflow (`.github/workflows/ci.yml`): ruff, pytest and `pip-audit` for `kr`, plus a gitleaks scan. Dependabot checks `kr`, the workflow actions and the image.
@@ -24,6 +43,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - Pinned versions of TypeScript, ts-node, Kiro CLI, boto3 and awscurl in the image.
 
 ### Changed
+- The image's base layer is pinned by digest, and Dockerfile RUN steps use pipefail.
 - Node.js in the image is 24 LTS (24.23.0), not 26.
 - `developer.yaml`: the shared S3 Files file system can be mounted only through the developer's own access point, and Token Vault secret patterns end in `-????????-??????`.
 - `base.yaml`: the ECR repository keeps 100 images and expires untagged ones after 14 days.
@@ -35,6 +55,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - The `infra.config`, `kiro/agent.config` and `kiro/runtime_config.json` entries in `.gitignore`, the `job.sh` copy in the Dockerfile, and the legacy sections of the README and guides.
 
 ### Fixed
+- Windows: progress lines now go to stdout (`KR_PROGRESS=stdout|stderr` overrides), so PowerShell 5.1 no longer shows `NativeCommandError` for a successful `kr` run. Errors stay on stderr with exit code 2.
+- `kr exec` no longer leaves a partial bundle in the temp folder when `git bundle create` fails.
+- `.gitattributes` keeps `kiro/` and text files on LF when cloned on Windows with `core.autocrlf=true`, so the image scripts don't break.
+- `kr-remote`: the exit code file is written atomically, `kr resume` rejects workspaces in folders that merely share the work root as a name prefix, and two parallel starts with the same job ID return "already exists" instead of an internal error.
+- Docs matched against the code: the upload-access hint of `kr doctor` and the troubleshooting guide now name the permissions the check uses (`s3:PutObject`, `s3:DeleteObject`); the Architecture and Security guides no longer claim controls the templates don't enforce; the steering guide no longer shows a nonexistent Python SDK.
 - The health check exited at startup after the `nosec` annotation. It was fixed before it reached a running runtime.
 - User guide now lists `kr offboard`, `kr sh` and `kr admin`.
 - Concurrent `kr` commands no longer lose job records; parallel `kr exec` runs in one repository no longer collide.
