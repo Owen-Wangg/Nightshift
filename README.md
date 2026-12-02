@@ -22,34 +22,11 @@ There are two ways to use this repository:
 
 ## High-Level Architecture
 
-```mermaid
-flowchart LR
-  subgraph laptop[Your laptop]
-    kr[kr CLI]
-  end
-  subgraph aws[AWS account, one Region]
-    s3[(S3 bucket)]
-    s3f[S3 Files file system<br/>mounted at /mnt/s3files<br/>one access point per developer]
-    subgraph vpc[VPC, private subnets, one shared NAT gateway]
-      rt[AgentCore runtime<br/>one microVM per session]
-    end
-    tv[Token Vault<br/>Kiro key, GitHub token]
-    ecr[ECR agent image]
-    cb[CodeBuild]
-  end
-  gh[GitHub]
-  kr -- "runtime shell (WebSocket)" --> rt
-  kr -- "exec bundles, fetched files<br/>(exchange/)" --> s3
-  rt -- "bundles, fetch archives" --> s3
-  rt -- "job logs, saved files" --> s3f --> s3
-  rt -- "keys on demand" --> tv
-  rt -- "fork pushes, upstream fetches" --> gh
-  cb --> ecr --> rt
-```
+The following architecture diagram illustrates the AWS components used to deliver the solution. For an in-depth explanation of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md).
 
-For a walkthrough of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md).
+![Architecture Diagram](./docs/media/architecture.png)
 
-> **Note:** this Mermaid diagram stands in for a draw.io diagram with the official AWS icons. The editable source (`docs/media/architecture.drawio`) is still to be added.
+> Editable source: [`docs/media/architecture.drawio`](docs/media/architecture.drawio)
 
 ## Deployment Guide
 
@@ -63,6 +40,7 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 
 ```text
 ├── docs/                         # Guides
+│   └── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
 ├── infra/
 │   └── cfn-vpc.yaml              # Legacy shared VPC + S3 Files stack
 ├── kiro/                         # The agent image and the legacy client (Python, shell)

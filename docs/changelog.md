@@ -5,6 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 ## Unreleased
 
 ### Added
+- Architecture diagram (`docs/media/architecture.drawio`) and network diagram (`docs/media/network-diagram.drawio`), drawn with the official AWS Architecture Icons, with PNG exports.
 - `kr` client: `run`, `resume`, `exec`, `logs`, `status`, `fetch`, `attach`, `stop`, `sh`, `doctor`, `keys`, `onboard`, `upgrade`, `offboard`, and `admin deploy-base` / `build-image`.
 - Checked, numbered log blocks (`kr-remote logs --framed`), so output lost when a connection drops is requested again.
 - 8-hour job limit (`KR_JOB_TIMEOUT`), pruning of job folders older than 30 days, and `kr exec` running in the subfolder it was started from.

@@ -4,6 +4,11 @@ What the kr CloudFormation templates and client enforce, and what they leave to 
 Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 `kr admin deploy-base`) and `developer.yaml` (one per developer, deployed by `kr onboard`).
 
+## Network
+
+![Network Diagram](./media/network-diagram.png)
+
+> Editable source: [`media/network-diagram.drawio`](media/network-diagram.drawio)
 ## Implemented
 
 **Network (`base.yaml`)**

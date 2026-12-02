@@ -1,32 +1,25 @@
 # Architecture Deep Dive
 
-```mermaid
-flowchart LR
-  subgraph laptop[Your laptop]
-    kr[kr CLI]
-  end
-  subgraph aws[AWS account, one Region]
-    s3[(S3 bucket)]
-    s3f[S3 Files file system<br/>mounted at /mnt/s3files<br/>one access point per developer]
-    subgraph vpc[VPC, private subnets, one shared NAT gateway]
-      rt[AgentCore runtime<br/>one microVM per session]
-    end
-    tv[Token Vault<br/>Kiro key, GitHub token]
-    ecr[ECR agent image]
-    cb[CodeBuild]
-  end
-  gh[GitHub]
-  kr -- "runtime shell (WebSocket)" --> rt
-  kr -- "exec bundles, fetched files<br/>(exchange/)" --> s3
-  rt -- "bundles, fetch archives" --> s3
-  rt -- "job logs, saved files" --> s3f --> s3
-  rt -- "keys on demand" --> tv
-  rt -- "fork pushes, upstream fetches" --> gh
-  cb --> ecr --> rt
-```
+![Architecture Diagram](./media/architecture.png)
 
-> **Note:** this Mermaid diagram stands in for the draw.io diagram with AWS icons that the documentation standard asks for. The editable draw.io source is still to be added as `docs/media/architecture.drawio`.
+> Editable source: [`media/architecture.drawio`](media/architecture.drawio)
 
+## Walkthrough
+
+The numbers match the numbered steps in the diagram.
+
+1. **Developer sign-in.** Developers sign in with **AWS IAM Identity Center** (`aws sso login`). `kr` signs every request with those short-lived credentials (SigV4); it never stores a password or key of its own.
+2. **Local changes.** `kr exec` packages your working tree, including uncommitted files, as a git bundle and uploads it to the `exchange/<name>/` prefix of the shared **Amazon S3** bucket. The developer's role can write only under its own prefixes.
+3. **Runtime shell.** `kr` wakes the developer's session on **Amazon Bedrock AgentCore Runtime** and opens its runtime shell over a WebSocket. Each session is one microVM that runs in the private subnets of the **VPC**. Jobs run in tmux, so they keep going when the connection drops.
+4. **Keys.** Jobs fetch the Kiro key and the GitHub token on demand from the **AgentCore Token Vault**, which keeps them in **AWS Secrets Manager**. The runtime's **AWS IAM** role can read only that developer's two secrets, and the keys are never written to disk.
+5. **Outbound traffic.** The runtime reaches GitHub, Kiro, package registries and AWS APIs through one shared **NAT gateway** and the **internet gateway**. Nothing can connect in.
+6. **Job logs and files.** Job specs, logs and saved files go to **Amazon S3 Files**, mounted at `/mnt/s3files` through the developer's own access point and stored in the same bucket under `agents/users/<name>/`. `kr logs` reads them back in numbered, checksummed blocks and asks again for any block that a dropped connection lost.
+7. **Downloads.** `kr fetch` packs the requested files into an archive in the `exchange/` prefix. `kr` downloads it and deletes it.
+8. **Image build.** `kr admin build-image` uploads the source of `kiro/` to the bucket's `build/` prefix. **AWS CodeBuild** builds the arm64 image and pushes it to **Amazon ECR**, which scans it on push.
+9. **Image pull.** The runtime pulls the image when a session starts. The latest tag is published in an **AWS Systems Manager** Parameter Store parameter, and `kr upgrade` moves a developer to it.
+10. **Setup.** `kr admin deploy-base` and `kr onboard` deploy **AWS CloudFormation** stacks: one shared base stack (VPC, bucket, file system, registry, build project) and one stack per developer (access point, IAM role, runtime). **Amazon CloudWatch** receives the VPC flow logs for rejected traffic, the build logs and the runtime logs, which `kr onboard` and `kr upgrade` keep for 30 days.
+
+For the VPC layout, subnets and routes, see the network diagram in the [Security Guide](security-guide.md#network).
 ## kr: how it works
 
 ```
