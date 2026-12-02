@@ -20,3 +20,4 @@ __pycache__/
 # Personal steering: project settings and copied org standards (still baked into the image)
 kiro/steering/project.md
 kiro/steering/ubc-cic-*.md
+.coverage
