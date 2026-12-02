@@ -15,7 +15,7 @@ import os
 import threading
 import time
 
-MARKER_DIR = "/tmp/agent-jobs"
+MARKER_DIR = "/tmp/agent-jobs"  # nosec B108 - microVM-local job markers
 PROC_DIR = "/proc"
 REAP_INTERVAL_SECONDS = 5
 
@@ -106,4 +106,4 @@ if __name__ == "__main__":
     print("Health check server on :8080 - interact via WebSocket PTY or InvokeAgentRuntimeCommand")
     if os.getpid() == 1:
         threading.Thread(target=_reap_zombies, daemon=True).start()
-    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", 8080), Handler)  # nosec B104 - AgentCore requires 0.0.0.0:8080.serve_forever()

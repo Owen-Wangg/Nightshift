@@ -331,7 +331,7 @@ def check_github_token(token: str) -> tuple[str, str | None]:
     request = urllib.request.Request("https://api.github.com/user", headers={
         "Authorization": f"Bearer {token}", "User-Agent": "kr", "Accept": "application/vnd.github+json"})
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.urlopen(request, timeout=15) as response:  # nosec B310 - fixed https URL
             return json.load(response)["login"], response.headers.get("github-authentication-token-expiration")
     except urllib.error.HTTPError as error:
         raise KrError(f"GitHub rejected that token (HTTP {error.code}). Check it and try again.") from None

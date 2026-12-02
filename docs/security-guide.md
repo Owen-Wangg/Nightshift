@@ -68,3 +68,18 @@ These need a test deployment to change safely, because a wrong edit stops the mo
   with the single file system and removing it in a test account.
 - The runtime role also trusts `elasticfilesystem.amazonaws.com`. It is probably unnecessary.
 - `kr-remote` and `kr` do not restrict which GitHub repositories a job can reach beyond what the token allows.
+
+## Accepted scanner findings
+
+CI runs Checkov and cfn-lint on kr/src/kiro_remote/templates/ (see .github/workflows/ci.yml). These Checkov
+findings on the base stack are skipped for now. They are recommendations, not configured:
+
+| Check | Finding | What to do if your policy needs it |
+| --- | --- | --- |
+| CKV_AWS_18 | S3 server access logging is off on the shared bucket | Add a logging bucket and LoggingConfiguration |
+| CKV_AWS_158 | Flow-log and build log groups use default encryption | Add a KMS key and KmsKeyId |
+| CKV_AWS_136 | The ECR repository uses AES256, not a customer KMS key | Set EncryptionConfiguration to KMS |
+| CKV_AWS_51 | ECR image tags are mutable | Set ImageTagMutability: IMMUTABLE after checking that nothing re-pushes a tag |
+
+cfn-lint ignores E3006, E3002, W3037 and W3005, because its schema doesn't know the AgentCore runtime and
+S3 Files resource types yet. Bandit and Semgrep findings that are false positives carry a # nosec comment with the reason.
