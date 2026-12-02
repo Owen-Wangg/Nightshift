@@ -108,7 +108,7 @@ See [docs/changelog.md](docs/changelog.md).
 
 ## Credits
 
-Built by the UBC Cloud Innovation Centre (UBC CIC). The `kr` client was written by Contributor. Powered by AWS.
+Built by the UBC Cloud Innovation Centre (UBC CIC). Powered by AWS.
 
 ## License
 
