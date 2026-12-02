@@ -42,6 +42,9 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr doctor` | Checks the AWS login, runtime, image, keys and token expiry, and says what to fix |
 | `kr keys` | Replaces your Kiro key and GitHub token (no redeploy) |
 | `kr upgrade` | Moves your runtime to the latest agent image |
+| `kr offboard` | Deletes your runtime and keys |
+| `kr sh "ls /mnt/s3files"` | Runs a raw shell command on the microVM (debugging) |
+| `kr admin deploy-base` / `kr admin build-image` | Account setup, done once by a lead (see the [Deployment Guide](deployment-guide.md)) |
 
 Every command also takes `--bg` where it makes sense (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
 
