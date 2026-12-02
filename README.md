@@ -39,11 +39,15 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 ## Directories
 
 ```text
+├── .github/                      # CI workflow (ruff, pytest, pip-audit, gitleaks) and Dependabot
+├── infra.config.example          # Template for infra.config (legacy setup; the real file is git-ignored)
+├── LICENSE                       # MIT
 ├── docs/                         # Guides
 │   └── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
 ├── infra/
 │   └── cfn-vpc.yaml              # Legacy shared VPC + S3 Files stack
 ├── kiro/                         # The agent image and the legacy client (Python, shell)
+│   ├── agent.config.example      # Template for agent.config (legacy setup; the real file is git-ignored)
 │   ├── Dockerfile                # Amazon Linux image: Node, uv, kiro-cli, Playwright CLI, tmux
 │   ├── kr-remote                 # Job runner inside the microVM, driven by kr (Python 3.9)
 │   ├── run.sh                    # Starts kiro-cli with the Kiro key from Token Vault
@@ -90,4 +94,4 @@ Built by the UBC Cloud Innovation Centre (UBC CIC). Powered by AWS.
 
 ## License
 
-No `LICENSE` file is committed yet. The CIC default is MIT; add the file before the repository is made public. Notable dependencies keep their own licenses: [boto3](https://github.com/boto/boto3) and [bedrock-agentcore](https://github.com/aws/bedrock-agentcore-sdk-python) (Apache-2.0), [uv](https://github.com/astral-sh/uv) (MIT or Apache-2.0), and [Playwright CLI](https://github.com/microsoft/playwright-cli) (Apache-2.0). Kiro CLI is subject to the [Kiro terms](https://kiro.dev).
+Released under the [MIT License](LICENSE). Notable dependencies keep their own licenses: [boto3](https://github.com/boto/boto3) and [bedrock-agentcore](https://github.com/aws/bedrock-agentcore-sdk-python) (Apache-2.0), [uv](https://github.com/astral-sh/uv) (MIT or Apache-2.0), and [Playwright CLI](https://github.com/microsoft/playwright-cli) (Apache-2.0). Kiro CLI is subject to the [Kiro terms](https://kiro.dev).

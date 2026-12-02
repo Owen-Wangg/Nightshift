@@ -5,6 +5,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 ## Unreleased
 
 ### Added
+- GitHub Actions workflow (`.github/workflows/ci.yml`): ruff, pytest and `pip-audit` for `kr`, plus a gitleaks scan. Dependabot checks `kr`, the workflow actions and the image.
+- MIT `LICENSE`, and the README license section now links to it.
+- `infra.config.example` and `kiro/agent.config.example`. The real `infra.config` and `kiro/agent.config` are no longer tracked; copy the examples to create them.
 - Architecture diagram (`docs/media/architecture.drawio`) and network diagram (`docs/media/network-diagram.drawio`), drawn with the official AWS Architecture Icons, with PNG exports.
 - `kr` client: `run`, `resume`, `exec`, `logs`, `status`, `fetch`, `attach`, `stop`, `sh`, `doctor`, `keys`, `onboard`, `upgrade`, `offboard`, and `admin deploy-base` / `build-image`.
 - Checked, numbered log blocks (`kr-remote logs --framed`), so output lost when a connection drops is requested again.
