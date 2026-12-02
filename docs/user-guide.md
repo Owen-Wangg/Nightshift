@@ -33,6 +33,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr exec "npm test"` | Runs a command on your **current local changes**, uncommitted ones included, and streams the output. No AI, no Kiro credits. Its exit code is the command's. |
 | `kr exec "npm run build" --fetch dist` | Same, then downloads `dist/` into the current folder |
 | `kr run "Fix the flaky login test"` | Gives Kiro a task in a fresh copy of the repository. Kiro pushes an `agent/*` branch to your fork and prints a link for opening the PR. |
+| `kr fan prompts.txt` | Starts one background `kr run` per line of the file (`-` reads standard input), all with the same `--repo`, `--base` and `--model`, and prints the job IDs. Refuses an empty file, a blank line, or more than 8 prompts (`--max-jobs N` raises the limit). |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`) |
 | `kr status` | Lists your recent jobs and their state |
 | `kr logs [job]` | Follows a job's output (`--no-follow` to just print it) |
@@ -41,12 +42,31 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr stop` | Ends the session now, so it stops billing |
 | `kr doctor` | Checks the AWS login, runtime, image, keys and token expiry, and says what to fix |
 | `kr keys` | Replaces your Kiro key and GitHub token (no redeploy) |
-| `kr upgrade` | Moves your runtime to the latest agent image |
+| `kr upgrade` | Moves your runtime to the latest agent image (`--image build-7` rolls back to a specific build) |
 | `kr offboard` | Deletes your runtime and keys |
 | `kr sh "ls /mnt/s3files"` | Runs a raw shell command on the microVM (debugging) |
 | `kr admin deploy-base` / `kr admin build-image` | Account setup, done once by a lead (see the [Deployment Guide](deployment-guide.md)) |
 
-Every command also takes `--bg` where it makes sense (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
+`kr run`, `kr resume` and `kr exec` also take `--bg` (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
+
+`kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed.
+## Multi-agent workflows
+
+Start with one `kr run` agent. Use several only when the work splits into parts that touch different files, each with its own test. The research behind this is in [agent-workflow-best-practices.md](research/agent-workflow-best-practices.md). The steps below are a convention that uses `kr fan` and `kr run`; `kr` does not enforce them. Only the 8-prompt limit of `kr fan` is enforced by code.
+
+1. **Plan.** Write a plan yourself or with one `kr run` agent: the goal, decisions already made (interfaces, names), one task per worker with the files it may change, and the test command that proves each task.
+2. **Work.** Put one task per line in a prompt file and start them with `kr fan tasks.txt --repo OWNER/NAME`. Each prompt should say its goal, the files it owns, the acceptance test and the decisions that are fixed. Each worker pushes its own `agent/*` branch.
+3. **Check.** Fetch the branches (`git fetch fork`) and run the tests on each with `kr exec`. Test and lint output decides pass or fail, not the agent's own summary.
+4. **Review.** Start one read-only reviewer per branch with `kr fan`. The prompt gives the task, the branch and the test command, and asks for findings that each name a file and a command that reproduces them. Drop findings that do not reproduce.
+5. **Fix.** Send confirmed findings back to the worker's branch as a new `kr run --base agent/<name>`. Allow at most 3 rounds, and stop if the same failure repeats.
+6. **Integrate.** Merge the branches into an `integration/*` branch yourself, run the full tests with `kr exec`, then open the PR.
+
+Agents push only `agent/*` branches, and the steering in `kiro/steering/agent.md` asks them to check their own push with `git ls-remote` and to report failures instead of claiming success. Both are instructions to the model, not technical controls. Check `git ls-remote --heads fork 'agent/*'` yourself before you rely on a branch.
+## Windows and macOS notes
+
+- Progress lines go to stderr on macOS and Linux and to stdout on Windows, so Windows PowerShell 5.1 doesn't report `NativeCommandError`. Set `KR_PROGRESS=stdout` or `KR_PROGRESS=stderr` to choose. Errors always use stderr.
+- `kr` switches its output to UTF-8, so Windows code pages don't break job output.
+- Git bundles are binary, so line endings in your files reach the runtime unchanged. The repository's `.gitattributes` keeps `kiro/` files on LF when you clone on Windows with `core.autocrlf=true`.
 
 ## Browser testing
 
@@ -67,6 +87,23 @@ kr upgrade --aws-access view      # or --aws-access none to switch it off again
 
 - **`none` (default).** Use it when the work needs no AWS calls: builds, tests, `cdk synth`, code changes.
 - **`view`.** Attaches the AWS managed policy `ViewOnlyAccess` (list and describe calls) and denies listing other developers' folders in the shared bucket. Use it when the agent must inspect existing resources, for example to find a VPC or a stack. It never allows creating, changing or deleting resources. It does not allow reading object contents, secrets, parameters or log events. Do not use it if the account holds resource names or configuration you do not want the agent, or anything it reads from the web, to see. See the [Security Guide](security-guide.md#aws-access-in-the-session).
+
+## Cost guardrails
+
+Off by default. To get email alerts about what your runtime costs, set a monthly amount and an address when you onboard or upgrade:
+
+```bash
+kr onboard --monthly-budget 100 --budget-email you@example.com
+kr upgrade --monthly-budget 100 --budget-email you@example.com
+kr upgrade --monthly-budget 0     # switch the guardrails off again
+```
+
+You need both options. `kr upgrade` keeps the current values when you leave them out, and takes one option alone if the other is already set. AWS sends a confirmation email to the address; accept it, or the alarm emails are not delivered.
+
+- **Budget.** An AWS Budgets budget (USD per month) on resources tagged `Owner=<your name>`. It emails at 80% of the amount spent, at 100% spent and when the forecast passes 100%. The `Owner` cost allocation tag must be activated once in the Billing console (a lead does this), and AWS shows spend there after up to 24 hours.
+- **Alarm.** A CloudWatch alarm on the runtime's memory use (`MemoryUsed-GBHours`). It emails when the runtime uses more than 192 GB-hours in 24 hours, which is one 8 GB session running all day.
+
+Neither stops the runtime. Use `kr stop` to end a session.
 
 ## Project MCP servers, agents and hooks
 
