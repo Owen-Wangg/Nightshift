@@ -214,7 +214,7 @@ class Remote:
         # a line over 4095 bytes is cut off. So the command travels as a base64 file (short
         # lines, before the begin marker) and runs with bash; the shell only sees one line.
         script = "stty -echo 2>/dev/null\n"
-        name = f"/tmp/kr-{uuid.uuid4().hex}"
+        name = f"/tmp/kr-{uuid.uuid4().hex}"  # nosec B108 - path on the microVM, random name
         script += heredoc(f"{name}.cmd.b64", command.encode("utf-8"))
         run = f"base64 -d {name}.cmd.b64 > {name}.sh && rm -f {name}.cmd.b64 && bash {name}.sh"
         if stdin is not None:

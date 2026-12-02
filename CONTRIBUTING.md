@@ -1,0 +1,69 @@
+# Contributing
+
+This repository has two parts: `kr/` (the command-line client, Python 3.10+, managed with uv) and `kiro/` (the agent image: Dockerfile, shell scripts and a Python 3.9 job runner). Docs are in `docs/`.
+
+## Set up
+
+```bash
+cd kr
+uv sync --frozen
+```
+
+You do not need Docker, Node.js or CDK to work on `kr`. The agent image is built on CodeBuild by `kr admin build-image`.
+
+## Check your change
+
+Run these from `kr/` before every commit. `ruff` and `pytest-cov` are pinned in the dev dependency group of `kr/pyproject.toml`, so `uv run` uses the same versions everywhere.
+
+```bash
+uv sync --frozen
+uv run ruff check .
+uv run pytest -q --cov=kiro_remote --cov-report=term-missing:skip-covered
+```
+
+The coverage floor (`fail_under` in `kr/pyproject.toml`) applies to that last command.
+
+If you change anything under `kiro/`, also run these from the repository root:
+
+```bash
+bash kiro/guard/test-guard.sh
+python3 -m py_compile kiro/kr-remote kiro/healthcheck.py kiro/guard/hooks/guard.py
+bash -n kiro/run.sh kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh
+(cd kr && uv run ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py)
+```
+
+`test-guard.sh` needs only bash, python3, git and `/tmp`. The `kiro/` Python runs on Python 3.9, so use a 3.9 interpreter for `py_compile`; `kiro/ruff.toml` sets the lint target to `py39`.
+
+CI also runs cfn-lint and Checkov on the templates, Bandit and Semgrep, `pip-audit`, gitleaks, and an image job (ShellCheck, Hadolint, a build and a Trivy scan). See [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+The Windows and macOS test jobs run only in the upstream repository (UBC-CIC/Kiro-AgentCore). A fork runs the two Linux test jobs, because GitHub bills a private fork's Windows minutes at 2x and macOS minutes at 10x against the fork owner's quota. Code with Windows or macOS paths is checked only after it reaches upstream, so keep such changes small.
+
+## Code style
+
+- Line length is 120 (ruff, configured in `kr/pyproject.toml`). Follow the style of the file you edit.
+- `kiro/kr-remote` runs in the microVM on the system Python 3.9, so keep it compatible.
+- Pin versions and commit lock files. See [Dependency Management](docs/dependency-management.md).
+- Never put keys or tokens in code, tests, logs or docs.
+- Keep the CloudFormation templates least-privilege, and explain any new IAM permission in your pull request.
+
+## Docs
+
+`kr/tests/test_docs.py` fails when docs and code disagree:
+
+- relative markdown links in the README and `docs/` must resolve;
+- every path in the README `Directories` tree must exist;
+- every `kr` command in `kr --help` must appear in `docs/user-guide.md`, and every `kr` command used there must exist;
+- every `kr <command> --flag` written in the docs must exist in `kr/src/kiro_remote/cli.py`, and no doc may run `kr stop` with a bare session ID (it takes `--session`);
+- every `ARG ..._VERSION` in `kiro/Dockerfile` must appear in the pinned versions table of `docs/dependency-management.md` with the same value.
+
+When you add or change a command, a template parameter or a file, update the matching guide and add a line under `Unreleased` in [docs/changelog.md](docs/changelog.md). Do not state in a guide something the code does not do. The [Security Guide](docs/security-guide.md) separates "Implemented" from "Recommended" on purpose.
+
+## Commits and pull requests
+
+- Work on a branch, not on `main`.
+- Use [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>): <Subject>`, with types `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore` and `ci`. Use the imperative mood, a capitalized subject of at most 50 characters and no trailing period. Wrap the body at 72 characters and reference issues as `Refs #N`.
+- In the pull request, say what changed, why, and how you tested it.
+
+## Security problems
+
+Do not post keys, tokens or exploit details in a public issue. For a leak in a deployed account, follow the [incident runbook](docs/security-guide.md#incident-runbook).

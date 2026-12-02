@@ -13,3 +13,11 @@ updates:
     directory: /kiro
     schedule:
       interval: weekly
+  - package-ecosystem: uv
+    directory: /ci
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /ci
+    schedule:
+      interval: weekly

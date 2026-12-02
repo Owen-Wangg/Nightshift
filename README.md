@@ -10,9 +10,11 @@ You use this repository through `kr`, an installable command-line tool. Every de
 | [Deployment Guide](#deployment-guide) | Account setup for leads, developer onboarding, cleanup |
 | [User Guide](#user-guide) | Everyday `kr` commands |
 | [Directories](#directories) | Repository layout |
-| [Security](#security) | What is enforced and what is only recommended |
+| [Troubleshooting](#troubleshooting) | Fixes keyed by `kr doctor` output |
+| [Security](#security) | What is enforced and what is only recommended, and the incident runbook |
 | [Modification Guide](#modification-guide) | Change the agent's behavior and steering |
 | [Dependency Management](#dependency-management) | Lock files and pinned versions |
+| [Contributing](#contributing) | Set up, test and submit changes |
 | [Changelog](#changelog) | Release history |
 | [Credits](#credits) | The team |
 | [License](#license) | License details |
@@ -27,7 +29,7 @@ The following architecture diagram illustrates the AWS components used to delive
 
 ## Deployment Guide
 
-See [docs/deployment-guide.md](docs/deployment-guide.md). A lead runs `kr admin deploy-base` and `kr admin build-image` once per account; each developer then runs `kr onboard`.
+See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost expectations](docs/deployment-guide.md#cost-expectations). A lead runs `kr admin deploy-base` and `kr admin build-image` once per account; each developer then runs `kr onboard`.
 
 ## User Guide
 
@@ -36,7 +38,8 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 ## Directories
 
 ```text
-├── .github/                      # CI workflow (ruff, pytest, pip-audit, gitleaks) and Dependabot
+├── .github/                      # CI workflow (ruff, pytest, pip-audit, gitleaks), version-drift check and Dependabot
+├── CONTRIBUTING.md               # How to set up, test and submit changes
 ├── LICENSE                       # MIT
 ├── docs/                         # Guides
 │   └── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
@@ -61,9 +64,13 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 
 Not applicable: this project exposes no HTTP API of its own. `kr` talks to AWS APIs and the AgentCore runtime shell.
 
+## Troubleshooting
+
+See [docs/troubleshooting.md](docs/troubleshooting.md). Start with `kr doctor`.
+
 ## Security
 
-See [docs/security-guide.md](docs/security-guide.md).
+See [docs/security-guide.md](docs/security-guide.md). Its [incident runbook](docs/security-guide.md#incident-runbook) covers revoking keys, rotating Token Vault secrets, stopping runtimes and offboarding.
 
 ## Modification Guide
 
@@ -72,6 +79,10 @@ See [docs/modification-guide.md](docs/modification-guide.md) for steering files,
 ## Dependency Management
 
 See [docs/dependency-management.md](docs/dependency-management.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Changelog
 

@@ -14,6 +14,7 @@ HealthyBusy, so the session outlives the idle timeout.
 
 Commands:
   kr-remote start <job-id>               spec JSON on stdin; returns immediately
+  kr-remote start-many                   JSON list of {"job", "spec"} on stdin; per-job results
   kr-remote import-bundle <job-id>       spec JSON on stdin; imports a kr exec bundle
   kr-remote logs <job-id> [--follow] [--from N]
   kr-remote status
@@ -25,33 +26,67 @@ Runs on the system Python 3.9 through /opt/kr (a virtual environment with boto3)
 
 import argparse
 import base64
+import errno
+import fnmatch
 import fcntl
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import zlib
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 JOBS_DIR = Path(os.environ.get("KR_JOBS_DIR", "/mnt/s3files/jobs"))
 WORK_ROOT = Path(os.environ.get("KR_WORK_ROOT", "/home/agent/work"))
 REPO_CACHE = Path(os.environ.get("KR_REPO_CACHE", "/home/agent/repos"))
-MARKER_DIR = Path("/tmp/agent-jobs")
+MARKER_DIR = Path("/tmp/agent-jobs")  # nosec B108 - fixed marker dir inside the single-user job VM
 SELF = "/app/kr-remote"
 HEARTBEAT_SECONDS = 30
 HEARTBEAT_STALE_SECONDS = 90
-# A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
+HEARTBEAT_LIVE_SECONDS = 60  # how often the heartbeat-live object is put straight to S3 (see heartbeat_live)
+OUTPUT_FINAL_MAX_BYTES = 8 * 1024 * 1024  # largest output-final.log put through the S3 API (else the tail)
+LOG_TAIL_LIVE_BYTES = 64 * 1024  # the last bytes of output.log that log-tail-live holds (see heartbeat_live)
+SWEEP_GRACE_SECONDS = 2  # escaped job processes get this long after SIGTERM, then SIGKILL
+STATUS_LIMIT = 50  # `status` reads at most this many of the newest job folders
+FETCH_BACKOFF_SECONDS = (1, 3, 9)  # waits before retries 1, 2 and 3 of a failed fetch
+BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
+EXIT_NOT_PUSHED = 5  # the agent left commits that are not on origin
+KILL_GRACE_SECONDS = 5  # a timed-out or terminated job gets this long to exit after SIGTERM, then SIGKILL
+WORKSPACE_OWNER_FILE = ".kr-job"  # in an exec workspace: the job that last used it
+STALE_START_DIR_DAYS = 1  # half-built `.start-*` folders left by a crashed `start` are removed after this
 JOB_KEEP_DAYS = 30  # finished jobs older than this are deleted from the shared storage
-JOB_TIMEOUT_SECONDS = int(os.environ.get("KR_JOB_TIMEOUT", str(8 * 3600)))
-JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
-SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# A finished job's worktree leaves the session's local disk this long after the job ended; `kr resume` rebuilds it.
+WORKTREE_KEEP_SECONDS = 2 * 3600
+RESULT_FILE = "result.json"  # in the job folder: what became of the job's work (see preserve_work)
+STATE_DIR = "kiro-state"  # in the job folder: the part of Kiro's data folder that `kr resume` needs
+# Kiro's conversation store: sessions and their index files. Credentials, logs, agents and caches are left out.
+KIRO_STATE_PATHS = ("sessions", "session-index", "session-relationships")
+ENGINES = ("kiro", "claude")  # spec["engine"]; absent means kiro
+HANDOFF_TASK_MAX = 20000  # characters of the original prompt a handoff job records
+HANDOFF_LOG_LINES = 30  # lines of the old job's output a handoff prompt carries
+CLAUDE_MODELS = {"sonnet": "us.anthropic.claude-sonnet-5-5", "haiku": "us.anthropic.claude-haiku-5-5",
+                 "opus": "us.anthropic.claude-opus-5-5"}  # the only models the runtime role may invoke
+CLAUDE_SESSION_FILE = "claude-session-id"  # in the job folder: the Claude session the job ran (kr-claude-log)
+CLAUDE_STATE_DIR = "claude-state"  # in the job folder: the saved ~/.claude/projects conversation files
+STATE_MAX_BYTES = 200 * 1024 * 1024  # a job's saved conversation state stops growing here
+PUSH_TIMEOUT_SECONDS = 120  # for the safety branch push
+GIT_TIMEOUT_SECONDS = 60  # every other git call of the runner (git_safe, git_read)
+SHUTDOWN_BUDGET_SECONDS = 600  # the whole end-of-job path (push check, safety push, result.json, state copy)
+# A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
+JOB_TIMEOUT_SECONDS = 8 * 3600  # apply_job_timeout() overrides it from KR_JOB_TIMEOUT
+JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+GITHUB_HTTPS_URL = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+BUNDLE_REF_PATTERN = re.compile(r"^refs/kr/[A-Za-z0-9._/-]+\Z")
+SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 EXIT_MARKER = "__KR_EXIT__"
 # `logs --framed` sends numbered, checksummed blocks so the client can tell when a
 # dropped WebSocket lost or damaged output, and re-request it instead of printing a gap.
@@ -65,7 +100,7 @@ RUNTIME_ENV_KEYS = (
     "AWS_REGION", "AWS_DEFAULT_REGION", "GITHUB_USERNAME",
     "GIT_USER_NAME", "GIT_USER_EMAIL", "AGENTCORE_WORKLOAD_NAME",
     "AGENTCORE_CREDENTIAL_PROVIDER", "AGENTCORE_GITHUB_CREDENTIAL",
-    "KR_BUCKET", "KR_DEVELOPER",
+    "KR_BUCKET", "KR_DEVELOPER", "KR_JOB_TIMEOUT",
 )
 
 # Kept when a reused kr exec workspace is cleaned, so repeat runs skip reinstalls.
@@ -82,6 +117,32 @@ class JobError(Exception):
 # ------------------------------------------------------------------ helpers
 
 
+def apply_job_timeout() -> None:
+    """Use KR_JOB_TIMEOUT from the runtime environment (AgentCore sets it on PID 1 only, so it is not
+    visible when this module is imported). An unusable value keeps the default."""
+    global JOB_TIMEOUT_SECONDS
+    try:
+        seconds = int(os.environ.get("KR_JOB_TIMEOUT", ""))
+    except ValueError:
+        return
+    if seconds > 0:
+        JOB_TIMEOUT_SECONDS = seconds
+
+
+apply_job_timeout()  # also at import, where an unusable value must not crash the tool
+
+
+def timeout_text(seconds: int) -> str:
+    hours, minutes = divmod(seconds // 60, 60)
+    if seconds < 60:
+        return f"{seconds} seconds"
+    secs = seconds % 60
+    parts = ([f"{hours} hour{'s' * (hours != 1)}"] if hours else []) + (
+        [f"{minutes} minute{'s' * (minutes != 1)}"] if minutes else []) + (
+        [f"{secs} second{'s' * (secs != 1)}"] if secs else [])
+    return " ".join(parts)
+
+
 def load_runtime_env() -> None:
     try:
         raw = Path("/proc/1/environ").read_bytes()
@@ -91,6 +152,7 @@ def load_runtime_env() -> None:
         key, sep, value = item.decode("utf-8", "replace").partition("=")
         if sep and key in RUNTIME_ENV_KEYS:
             os.environ.setdefault(key, value)
+    apply_job_timeout()
     os.environ.setdefault("AWS_DEFAULT_REGION", os.environ.get("AWS_REGION", "us-west-2"))
     os.environ["HOME"] = "/home/agent"
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
@@ -120,9 +182,33 @@ def read_text(path: Path, default: str = "") -> str:
         return default
 
 
+def boot_id() -> str:
+    return read_text(BOOT_ID_FILE)
+
+
+def job_process_alive(d: Path, job_id: str) -> bool:
+    """True when the job's own process (recorded at start in `pid`) still runs on this microVM."""
+    parts = read_text(d / "pid").split()
+    if len(parts) != 2 or not parts[0].isdigit() or parts[1] != boot_id() or not boot_id():
+        return False  # no record, or written by an earlier microVM: PIDs mean nothing here
+    pid = int(parts[0])
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass  # exists but belongs to someone else: fall through to the command line check
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    # A recycled PID would belong to some other command, not `kr-remote _run <job>`.
+    return b"_run" in cmdline and job_id.encode() in cmdline
+
+
 def job_state(job_id: str) -> str:
     d = job_dir(job_id)
-    code = read_text(d / "exit_code")
+    code = read_text(d / "exit_code") or read_text(exit_fallback_file(job_id))  # the fallback: see write_exit_code
     if code:
         return f"finished:{code}"
     beat_file = d / "heartbeat"
@@ -134,16 +220,32 @@ def job_state(job_id: str) -> str:
             beat = int(beat_file.stat().st_mtime)
         except OSError:
             beat = 0
-    return "running" if time.time() - beat < HEARTBEAT_STALE_SECONDS else "stopped"
+    if time.time() - beat < HEARTBEAT_STALE_SECONDS:
+        return "running"
+    # A stalled storage write makes the heartbeat stale while the job lives on.
+    return "running" if job_process_alive(d, job_id) else "stopped"
+
+
+GIT_PREP_TIMEOUT_SECONDS = 300  # git during job preparation (clone, fetch); GIT_TIMEOUT_SECONDS is for the end of the job
 
 
 def git(*args: str, cwd: Optional[Path] = None, check: bool = True, log=None) -> subprocess.CompletedProcess:
-    result = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=False)
+    """Run git with a time limit, so a stalled network or credential helper cannot hang job preparation."""
+    try:
+        result = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, text=True,
+                                check=False, timeout=GIT_PREP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        result = subprocess.CompletedProcess(["git", *args], 124, "", f"timed out after {GIT_PREP_TIMEOUT_SECONDS}s")
     if log is not None and (result.returncode != 0 or result.stderr.strip()):
         log(f"git {' '.join(args)}: {result.stderr.strip()}")
     if check and result.returncode != 0:
         raise JobError(f"git {args[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
     return result
+
+
+def kiro_dir() -> Path:
+    """Kiro's per-user data folder (KR_KIRO_DIR overrides it for tests)."""
+    return Path(os.environ.get("KR_KIRO_DIR") or os.path.join(os.path.expanduser("~"), ".kiro"))
 
 
 def cache_path(slug: str) -> Path:
@@ -176,8 +278,15 @@ def ensure_cache(slug: str, remotes: Dict[str, str], log) -> Path:
 
 
 def fetch(cache: Path, remote: str, log, required: bool = True) -> bool:
+    """Fetch is idempotent, so a transient failure is retried with backoff before it counts."""
     log(f"fetching {remote}")
     result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
+    for attempt, wait in enumerate(FETCH_BACKOFF_SECONDS, start=1):
+        if result.returncode == 0:
+            break
+        log(f"fetch of {remote} failed; retry {attempt} of {len(FETCH_BACKOFF_SECONDS)} in {wait}s")
+        time.sleep(wait)
+        result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
     if result.returncode != 0 and required:
         raise JobError(f"could not fetch {remote}: {result.stderr.strip()}. Check that the repository exists "
                        "and that your GitHub token can read it (kr doctor shows the token).",
@@ -220,22 +329,32 @@ def cmd_import_bundle(job_id: str) -> int:
     full bundle when the cache is missing the commits the bundle builds on.
     """
     load_runtime_env()
+    if job_dir(job_id).exists():  # the import below would overwrite refs/kr/jobs/<id> of that job
+        raise JobError(f"job {job_id} already exists")
     spec = json.load(sys.stdin)
     messages: List[str] = []
     log = messages.append
     bundle = spec["bundle"]
+    if not isinstance(bundle.get("ref"), str) or not BUNDLE_REF_PATTERN.match(bundle["ref"]) \
+            or ".." in bundle["ref"] or bundle["ref"].endswith((".lock", "/", ".")):
+        raise JobError(f"bundle ref must be a refs/kr/ name of letters, digits and ._/- only, got {bundle.get('ref')!r}")
     if not bundle["key"].startswith(exchange_prefix()):
         raise JobError("bundle key is outside this developer's exchange prefix")
+    remotes = spec["repo"].get("remotes") or []  # null counts as none, as in validate_spec
+    if not all(isinstance(url, str) and GITHUB_HTTPS_URL.match(url) for url in remotes):
+        raise JobError("remote URLs must be https://github.com/<owner>/<repo> URLs")  # also blocks option and ext:: injection
     cache = ensure_cache(spec["repo"]["slug"], {}, log)
     # Fetch by URL into hidden refs rather than adding remotes: the cache is shared with
     # `kr run` worktrees, where the agent should only see "origin" and "upstream".
-    for i, url in enumerate(spec["repo"].get("remotes", [])):
+    for i, url in enumerate(remotes):
         log(f"fetching {url}")
         git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False, log=log)
 
-    local = Path(f"/tmp/kr-{check_job_id(job_id)}.bundle")
-    s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
+    check_job_id(job_id)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="kr-bundle-"))  # mode 0700, unpredictable name
+    local = tmp_dir / "job.bundle"
     try:
+        s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
         verify = git("bundle", "verify", str(local), cwd=cache, check=False)
         if verify.returncode != 0:
             missing = "prerequisite" in (verify.stderr + verify.stdout).lower()
@@ -251,7 +370,7 @@ def cmd_import_bundle(job_id: str) -> int:
             return 0
         commit = git("rev-parse", f"refs/kr/jobs/{job_id}", cwd=cache).stdout.strip()
     finally:
-        local.unlink(missing_ok=True)
+        shutil.rmtree(str(tmp_dir), ignore_errors=True)
     print(json.dumps({"ok": True, "commit": commit, "log": messages}))
     return 0
 
@@ -259,8 +378,47 @@ def cmd_import_bundle(job_id: str) -> int:
 # ------------------------------------------------------------------ start / run
 
 
+def workdir_in_use_by_other_job(workdir: Path, job_id: str) -> bool:
+    """True when another job's workdir file names this path (a resume job reuses the worktree)."""
+    try:
+        others = list(JOBS_DIR.iterdir())
+    except OSError:
+        return False
+    for other in others:
+        if other.name == job_id or other.name.startswith(".start-"):
+            continue
+        if read_text(other / "workdir").strip() == str(workdir):
+            return True
+    return False
+
+
+def remove_job_workspace(folder: Path, job_id: str) -> None:
+    """Remove the job's own worktree and its imported bundle ref. A shared exec workspace is left alone."""
+    workdir = Path(read_text(folder / "workdir") or "/nonexistent")
+    try:
+        slug = (json.loads((folder / "spec.json").read_text()).get("repo") or {}).get("slug", "")
+    except (OSError, ValueError, AttributeError):
+        slug = ""
+    if not SLUG_PATTERN.match(slug or ""):
+        return
+    cache = cache_path(slug)
+    if not cache.is_dir():
+        return
+    own = workdir.name == job_id or not workdir.name.startswith("exec-")  # a resume job's folder names its parent's worktree
+    if own and workdir.is_dir() and workdir.parent == WORK_ROOT \
+            and not workdir_in_use_by_other_job(workdir, job_id):
+        git("worktree", "remove", "--force", str(workdir), cwd=cache, check=False)
+        shutil.rmtree(str(workdir), ignore_errors=True)
+        git("worktree", "prune", cwd=cache, check=False)
+    git("update-ref", "-d", f"refs/kr/jobs/{job_id}", cwd=cache, check=False)
+
+
 def prune_old_jobs(days: int = JOB_KEEP_DAYS) -> None:
-    """Delete job folders older than days from the shared storage, which otherwise only grows."""
+    """Delete job folders older than days from the shared storage, which otherwise only grows.
+
+    Finished jobs and stopped ones (no exit code, no live process) both go. Pruning also removes the
+    job's worktree and its refs/kr/jobs/<id> ref, and half-built `.start-*` folders of a crashed start.
+    """
     cutoff = time.time() - days * 86400
     try:
         folders = list(JOBS_DIR.iterdir())
@@ -268,29 +426,311 @@ def prune_old_jobs(days: int = JOB_KEEP_DAYS) -> None:
         return
     for folder in folders:
         try:
-            if folder.is_dir() and JOB_ID_PATTERN.match(folder.name) and folder.stat().st_mtime < cutoff \
-                    and read_text(folder / "exit_code"):
-                shutil.rmtree(str(folder), ignore_errors=True)
+            if not folder.is_dir():
+                continue
+            if folder.name.startswith(".start-"):
+                if folder.stat().st_mtime < time.time() - STALE_START_DIR_DAYS * 86400:
+                    shutil.rmtree(str(folder), ignore_errors=True)
+                continue
+            if not JOB_ID_PATTERN.match(folder.name) or folder.stat().st_mtime >= cutoff:
+                continue
+            if not read_text(folder / "exit_code") and job_state(folder.name) == "running":
+                continue
+            try:
+                remove_job_workspace(folder, folder.name)
+            except Exception:  # cleanup of the workspace must not keep the folder from being pruned
+                pass
+            shutil.rmtree(str(folder), ignore_errors=True)
+            try:
+                exit_fallback_file(folder.name).unlink()
+            except OSError:
+                pass
         except OSError:
             continue
+
+
+def _finished_before(folder: Path, cutoff: float) -> bool:
+    """True when the job has an exit code written before cutoff and a result.json (what restore_workspace needs)."""
+    try:
+        code = folder / "exit_code"
+        return bool(read_text(code).strip()) and code.stat().st_mtime < cutoff and (folder / RESULT_FILE).is_file()
+    except OSError:
+        return False
+
+
+def prune_finished_worktrees(keep_seconds: float = WORKTREE_KEEP_SECONDS) -> None:
+    """Remove from the session's local disk the worktrees of jobs that ended more than keep_seconds ago.
+
+    Without this every `kr run` on a long session keeps a full checkout (and its build output) until the session
+    ends. A worktree goes only when every job that names it ended before the cutoff and wrote result.json, and no
+    unfinished job resumes one of them: `kr resume` then rebuilds it from the saved work (restore_workspace).
+    Shared `exec-*` workspaces are kept, they cache dependencies. Never raises.
+    """
+    cutoff = time.time() - keep_seconds
+    try:
+        candidates = {p.name for p in WORK_ROOT.iterdir()
+                      if p.is_dir() and JOB_ID_PATTERN.match(p.name) and not p.name.startswith("exec-")}
+        folders = list(JOBS_DIR.iterdir()) if candidates else []
+    except OSError:
+        return
+    if not candidates:
+        return
+    oldest = min(candidates)  # job IDs start with a timestamp: older folders can't name these worktrees
+    owners: dict = {}
+    busy = set()
+    for folder in folders:
+        try:
+            if not JOB_ID_PATTERN.match(folder.name) or folder.name < oldest or not folder.is_dir():
+                continue
+            named = Path(read_text(folder / "workdir").strip() or "/nonexistent")
+            if named.parent == WORK_ROOT and named.name in candidates:
+                owners.setdefault(named.name, []).append(folder)
+            if not read_text(folder / "exit_code").strip():
+                # A resume job that is starting has no workdir file yet: keep the worktree it will reuse.
+                try:
+                    spec = json.loads((folder / "spec.json").read_text())
+                except (OSError, ValueError):
+                    spec = {}
+                previous = spec.get("resume_job") if isinstance(spec, dict) else None
+                if isinstance(previous, str) and JOB_ID_PATTERN.match(previous):
+                    busy.add(Path(read_text(JOBS_DIR / previous / "workdir").strip() or "/nonexistent").name)
+        except OSError:
+            continue
+    for name, jobs in owners.items():
+        if name in busy or not all(_finished_before(folder, cutoff) for folder in jobs):
+            continue
+        try:
+            _remove_worktree(WORK_ROOT / name, jobs[0])
+        except Exception:  # cleanup must never fail the start that triggered it
+            pass
+
+
+def _remove_worktree(workdir: Path, folder: Path) -> None:
+    """git worktree remove, holding the worktree's resume lock so a resume that starts now waits or fails cleanly."""
+    try:
+        slug = (json.loads((folder / "spec.json").read_text()).get("repo") or {}).get("slug", "")
+    except (OSError, ValueError, AttributeError):
+        return
+    if not SLUG_PATTERN.match(slug or "") or not cache_path(slug).is_dir():
+        return
+    with open(str(WORK_ROOT / f".resume-{workdir.name}.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # a resume holds it
+        cache = cache_path(slug)
+        git("worktree", "remove", "--force", str(workdir), cwd=cache, check=False)
+        shutil.rmtree(str(workdir), ignore_errors=True)
+        git("worktree", "prune", cwd=cache, check=False)
+
+
+HOUSEKEEPING_MARKER = WORK_ROOT / ".kr-housekeeping"
+HOUSEKEEPING_INTERVAL_SECONDS = 600
+
+
+def housekeeping() -> None:
+    """Both prune passes, in one place so the detached `_prune` command and tests share them."""
+    prune_old_jobs()
+    prune_finished_worktrees()
+
+
+def spawn_housekeeping() -> None:
+    """Run the prune passes in a detached process, at most once per HOUSEKEEPING_INTERVAL_SECONDS.
+
+    Both passes walk every job folder on the shared mount, so the start response must not wait for them.
+    Best effort: any failure here leaves the folders for the next start. Never raises.
+    """
+    try:
+        if time.time() - HOUSEKEEPING_MARKER.stat().st_mtime < HOUSEKEEPING_INTERVAL_SECONDS:
+            return
+    except OSError:
+        pass
+    try:
+        HOUSEKEEPING_MARKER.parent.mkdir(parents=True, exist_ok=True)
+        HOUSEKEEPING_MARKER.touch()  # claimed before the spawn, so a burst of starts spawns one pass
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_prune"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                         close_fds=True)
+    except Exception:
+        pass
 
 
 def cmd_start(job_id: str) -> int:
     load_runtime_env()
     spec = json.load(sys.stdin)
-    prune_old_jobs()
+    start_job(job_id, spec)
+    spawn_housekeeping()  # after the job is placed, and off the response path
+    print(json.dumps({"ok": True, "job": job_id}))
+    return 0
+
+
+def cmd_start_many() -> int:
+    """Start several jobs from one JSON list of {"job": id, "spec": {...}}; one result per job.
+
+    Each job is validated and started exactly as `start` does it; one failing job does not stop the rest.
+    """
+    load_runtime_env()
+    items = json.load(sys.stdin)
+    if not isinstance(items, list) or not all(isinstance(i, dict) and isinstance(i.get("spec"), dict)
+                                              and isinstance(i.get("job"), str) for i in items):
+        raise JobError('start-many expects a JSON list of {"job": "<id>", "spec": {...}}')
+    results = []
+    for item in items:
+        try:
+            start_job(item["job"], item["spec"])
+            results.append({"job": item["job"], "ok": True})
+        except JobError as error:
+            results.append({"job": item["job"], "ok": False, "reason": error.reason, "error": str(error)})
+        except Exception as error:  # one broken job must not hide the results of the others
+            results.append({"job": item["job"], "ok": False, "reason": "internal",
+                            "error": f"{type(error).__name__}: {error}"})
+    spawn_housekeeping()
+    print(json.dumps({"ok": True, "results": results}))
+    return 0
+
+
+def job_engine(job_id: str) -> Optional[str]:
+    """The engine of an earlier job (kiro when its spec has none); None when its spec cannot be read."""
+    try:
+        spec = json.loads((JOBS_DIR / job_id / "spec.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(spec, dict):
+        return None
+    engine = spec.get("engine")
+    return engine if engine in ENGINES else "kiro"
+
+
+def spec_engine(spec: dict) -> str:
+    return "claude" if spec.get("engine") == "claude" else "kiro"
+
+
+def original_prompt(job_id: str) -> str:
+    """The task a job (or the job chain it continues) was started with: the prompt of the oldest run job, or
+    the task a handoff recorded."""
+    for job in state_chain(job_id):
+        try:
+            spec = json.loads(read_text(JOBS_DIR / job / "spec.json") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(spec, dict):
+            continue
+        handoff = spec.get("handoff_from")
+        if isinstance(handoff, dict) and isinstance(handoff.get("task"), str) and handoff["task"]:
+            return handoff["task"]
+        if spec.get("mode") == "run" and isinstance(spec.get("prompt"), str):
+            return spec["prompt"]
+    return ""
+
+
+def validate_engine(spec: dict) -> None:
+    """Check spec["engine"] and, for the claude engine, the model. A resume uses its job's engine; only a
+    handoff (spec["handoff_from"], sent by `kr resume --engine OTHER`) may name the other one. A resume spec
+    without an engine takes the engine of the job it continues."""
+    engine = spec.get("engine")
+    if engine is not None and engine not in ENGINES:
+        raise JobError(f"engine must be one of {', '.join(ENGINES)}, got {engine!r}")
+    handoff = spec.pop("handoff_from", None)
+    if handoff is not None and spec.get("mode") != "resume":
+        raise JobError("handoff_from belongs to a resume job")
+    if spec.get("mode") == "resume" and isinstance(spec.get("resume_job"), str) \
+            and JOB_ID_PATTERN.match(spec["resume_job"]):
+        previous = job_engine(spec["resume_job"])
+        if previous is not None:
+            if handoff is not None:
+                if engine is None or engine == previous:
+                    raise JobError(f"a handoff continues job {spec['resume_job']} on the other engine; "
+                                   f"it ran on {previous}")
+                reason = handoff.get("reason") if isinstance(handoff, dict) else None
+                if not (isinstance(reason, str) and re.fullmatch(r"[a-z-]{1,30}", reason)):
+                    reason = None
+                result = read_result(spec["resume_job"]).get("engine_unavailable")
+                if isinstance(result, dict) and isinstance(result.get("reason"), str):
+                    reason = result["reason"]  # what the old job recorded wins over what the client says
+                spec["handoff_from"] = {"job": spec["resume_job"], "engine": previous, "reason": reason,
+                                        "task": original_prompt(spec["resume_job"])[:HANDOFF_TASK_MAX]}
+            elif engine is None:
+                if previous != "kiro":
+                    spec["engine"] = previous
+            elif engine != previous:
+                raise JobError(f"job {spec['resume_job']} ran on the {previous} engine; a resume must use the same "
+                               f"engine, not {engine}. Use `kr resume --engine {engine}` to hand the task over, "
+                               "or start a new job.")
+    elif handoff is not None:
+        raise JobError("a handoff needs resume_job")
+    if spec.get("engine") == "claude":
+        model = spec.get("model")
+        if model is not None and model not in CLAUDE_MODELS and model not in CLAUDE_MODELS.values():
+            raise JobError(f"model {model!r} is not allowed for the claude engine; use sonnet, haiku or opus "
+                           f"({', '.join(CLAUDE_MODELS.values())})")
+
+
+def validate_spec(spec: dict) -> None:
+    """Reject a spec that would only fail later, asynchronously, inside the job."""
+    mode = spec["mode"]
+    validate_engine(spec)
+    repo = spec.get("repo")
+    if mode == "run" or repo is not None:
+        slug = repo.get("slug") if isinstance(repo, dict) else None
+        if not isinstance(slug, str) or not SLUG_PATTERN.match(slug):
+            raise JobError(f"a {mode} job needs repo.slug as owner/name, got {slug!r}")
+        remotes = repo.get("remotes")
+        if remotes is not None and not (isinstance(remotes, list) and all(isinstance(r, str) for r in remotes)):
+            raise JobError("repo.remotes must be a list of URL strings")
+        for field in ("upstream", "fork"):  # these reach `git remote add` / `git fetch`: no options, no ext:: or file:
+            url = repo.get(field)
+            if url is not None and not (isinstance(url, str) and GITHUB_HTTPS_URL.match(url)):
+                raise JobError(f"repo.{field} must be an https://github.com/<owner>/<repo> URL, got {url!r}")
+        if mode == "run" and not repo.get("upstream"):  # the workspace setup reads repo["upstream"]
+            raise JobError("a run job needs repo.upstream, an https://github.com/<owner>/<repo> URL")
+    if mode in ("run", "resume") and not (isinstance(spec.get("prompt"), str) and (spec["prompt"] or
+                                                                                    spec.get("handoff_from"))):
+        raise JobError(f"a {mode} job needs a prompt")
+    if mode == "exec" and not (isinstance(spec.get("command"), str) and spec["command"]):
+        raise JobError("an exec job needs a command")
+    if mode == "resume":
+        previous = spec.get("resume_job")
+        if not isinstance(previous, str) or not JOB_ID_PATTERN.match(previous):
+            raise JobError(f"a resume job needs resume_job, got {previous!r}")
+
+
+def start_job(job_id: str, spec: dict) -> None:
     if spec.get("mode") not in ("run", "resume", "exec"):
         raise JobError(f"unknown mode: {spec.get('mode')!r}")
+    if not isinstance(spec.get("protect_tests", False), bool):
+        raise JobError(f"protect_tests must be true or false, got {spec['protect_tests']!r}")
+    validate_spec(spec)
     d = job_dir(job_id)
-    if d.exists():
-        raise JobError(f"job {job_id} already exists")
-    d.mkdir(parents=True)
+    d.parent.mkdir(parents=True, exist_ok=True)
     marker = MARKER_DIR / job_id
+    # Build the whole job folder under a temporary name (hidden from `status` and pruning), then rename it
+    # into place. A reader sees either no job or a complete one with a fresh heartbeat. Renaming onto an
+    # existing job folder fails (it is not empty), which keeps one winner for two starts with the same id.
+    staging = Path(tempfile.mkdtemp(prefix=f".start-{job_id}-", dir=str(d.parent)))
+    placed = False
     try:
-        (d / "spec.json").write_text(json.dumps(spec))
-        (d / "output.log").write_bytes(b"")
-        (d / "started_at").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-        write_atomic(d / "heartbeat", str(int(time.time())))
+        # mkdtemp makes the folder 0700; give it the 0755 that mkdir gives every other job folder.
+        # It holds job files of this one user, no secrets.
+        os.chmod(str(staging), 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # nosec B103 - folder holds this user's job files, no secrets
+        (staging / "spec.json").write_text(json.dumps(spec))
+        (staging / "output.log").write_bytes(b"")
+        (staging / "started_at").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        write_atomic(staging / "heartbeat", str(int(time.time())))
+        if d.exists():
+            raise JobError(f"job {job_id} already exists")
+        try:
+            os.rename(str(staging), str(d))
+        except OSError as error:
+            if error.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR):
+                raise JobError(f"job {job_id} already exists") from None
+            raise
+        placed = True
+        try:
+            # A stale code from an earlier job with this id on this microVM. Only after this start won the
+            # rename: a duplicate start must not delete the code of the job that owns the id.
+            exit_fallback_file(job_id).unlink()
+        except OSError:
+            pass
         MARKER_DIR.mkdir(parents=True, exist_ok=True)
         marker.touch()
         started = subprocess.run(["tmux", "new-session", "-d", "-s", job_id, "-x", "200", "-y", "50",
@@ -300,17 +740,16 @@ def cmd_start(job_id: str) -> int:
             raise JobError(f"could not start the job in tmux: {started.stderr.strip()}")
     except BaseException:
         # Don't leave a half-made job that looks like it exists but never runs.
-        shutil.rmtree(str(d), ignore_errors=True)
-        try:
-            marker.unlink()
-        except OSError:
-            pass
+        shutil.rmtree(str(d if placed else staging), ignore_errors=True)
+        if placed:
+            try:
+                marker.unlink()
+            except OSError:
+                pass
         raise
-    print(json.dumps({"ok": True, "job": job_id}))
-    return 0
 
 
-def run_context(spec: dict, workdir: Path, base: str, commit: str) -> str:
+def run_context(spec: dict, workdir: Path, base: str, commit: str, remote: str = "upstream") -> str:
     repo = spec["repo"]
     lines = ["Context for this task (from kr):", f"- Repository: {repo['slug']}."]
     if repo.get("fork"):
@@ -318,12 +757,19 @@ def run_context(spec: dict, workdir: Path, base: str, commit: str) -> str:
         lines.append(f"- Your fork: {repo['fork']} (git remote \"origin\"). Push your branch here.")
         owner, name = repo["slug"].split("/")
         fork_owner = repo["fork"].rstrip("/").removesuffix(".git").split("/")[-2]
-        lines.append(f"- Compare link for the PR: https://github.com/{owner}/{name}/compare/{base}..."
-                     f"{fork_owner}:{name}:<branch>?expand=1")
+        if remote == "origin":  # the base only exists on the fork, so the PR compares inside the fork
+            lines.append(f"- Compare link for the PR: https://github.com/{fork_owner}/{name}/compare/{base}..."
+                         "<branch>?expand=1")
+        else:
+            lines.append(f"- Compare link for the PR: https://github.com/{owner}/{name}/compare/{base}..."
+                         f"{fork_owner}:{name}:<branch>?expand=1")
     else:
         lines.append(f"- Push your branch to {repo['upstream']} (git remote \"origin\").")
-    lines.append(f"- You are in {workdir}, a git worktree detached at upstream/{base} ({commit[:12]}). "
+    lines.append(f"- You are in {workdir}, a git worktree detached at {remote}/{base} ({commit[:12]}). "
                  "Create your branch from here.")
+    if remote == "origin":
+        lines.append(f"- Base branch {base!r} was not found on upstream; it comes from your fork "
+                     "(git remote \"origin\").")
     lines.append("- This directory is on the session's local disk and is deleted when the session ends. "
                  "Commit and push before you finish.")
     return "\n".join(lines) + "\n\nTask:\n" + spec["prompt"]
@@ -334,11 +780,34 @@ def prepare(job_id: str, spec: dict, log):
     mode = spec["mode"]
     if mode == "resume":
         previous = check_job_id(spec["resume_job"])
+        if job_state(previous) == "running":
+            raise JobError(f"job {previous} is still running. Wait for it to finish, or stop it, then resume.",
+                           reason="job-running")
         workdir = Path(read_text(JOBS_DIR / previous / "workdir"))
-        if not workdir.is_dir() or not str(workdir).startswith(str(WORK_ROOT)):
+        # Compare path components: a plain string prefix would also accept /home/agent/work-other.
+        inside = workdir.is_absolute() and WORK_ROOT.resolve() in workdir.resolve().parents
+        if not inside:
             raise JobError(f"job {previous}'s workspace is gone: its session ended. Start a new "
                            "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
-        return workdir, None
+        # Two resumes would share one worktree: one lock per worktree (not per resumed job: resuming job A and
+        # resuming job B, which itself resumed A, use the same one), held until the resuming job ends (the
+        # caller closes it). The lock file is on local disk, next to the workspaces.
+        WORK_ROOT.mkdir(parents=True, exist_ok=True)
+        lock = open(str(WORK_ROOT / f".resume-{workdir.name}.lock"), "w")
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise JobError(f"another job is already resuming job {previous}. Wait for it to finish.",
+                               reason="job-running") from None
+            if not workdir.is_dir():
+                # The session that ran the job ended. Rebuild the workspace at the same path (Kiro keeps
+                # conversations per directory) from the work the runner saved when that job ended.
+                restore_workspace(previous, workdir, spec, log)
+        except BaseException:
+            lock.close()
+            raise
+        return workdir, lock
 
     repo = spec["repo"]
     if mode == "run":
@@ -348,19 +817,29 @@ def prepare(job_id: str, spec: dict, log):
         if repo.get("fork"):
             check = git("ls-remote", "--heads", "origin", cwd=cache, check=False)
             if check.returncode != 0:
-                raise JobError(f"can't reach your fork {repo['fork']}. Fork {repo['slug']} on GitHub and make "
-                               "sure your GitHub token can access the fork.", reason="fork-unreachable")
+                detail = (check.stderr.strip() or check.stdout.strip())[-300:]
+                raise JobError(f"can't reach your fork {repo['fork']} ({detail or 'no reason from git'}). Fork "
+                               f"{repo['slug']} on GitHub and make sure your GitHub token can access the fork.",
+                               reason="fork-unreachable")
         base = spec.get("base") or default_branch(cache, "upstream")
+        source = "upstream"
         found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{base}^{{commit}}", cwd=cache,
                     check=False)
+        if found.returncode != 0 and repo.get("fork"):
+            # A base such as agent/<name> from an earlier job exists only on the fork.
+            fetch(cache, "origin", log)
+            source = "origin"
+            found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base}^{{commit}}", cwd=cache,
+                        check=False)
         if found.returncode != 0:
-            raise JobError(f"branch {base!r} doesn't exist in {repo['slug']}. Check the spelling, or leave "
+            where = f"{repo['slug']} or your fork" if repo.get("fork") else repo["slug"]
+            raise JobError(f"branch {base!r} doesn't exist in {where}. Check the spelling, or leave "
                            "--base out to start from the default branch.", reason="no-such-branch")
         commit = found.stdout.strip()
         workdir = WORK_ROOT / job_id
         add_worktree(cache, workdir, commit)
-        spec["_context"] = run_context(spec, workdir, base, commit)
-        log(f"workspace {workdir} at upstream/{base} {commit[:12]}")
+        spec["_context"] = run_context(spec, workdir, base, commit, source)
+        log(f"workspace {workdir} at {source}/{base} {commit[:12]}")
         return workdir, None
 
     # exec: import-bundle already imported the local changes as refs/kr/jobs/<job-id>.
@@ -379,33 +858,1079 @@ def prepare(job_id: str, spec: dict, log):
         lock = None
         workdir = WORK_ROOT / job_id
         log("another kr exec is using the shared workspace; using a fresh one (dependencies are not cached)")
-    if (workdir / ".git").exists():
+    try:
+        if not (workdir / ".git").exists():
+            raise FileNotFoundError(".git")
         git("checkout", "--quiet", "--force", "--detach", commit, cwd=workdir)
         clean = ["clean", "-ffdxq"] + [arg for keep in KEEP_ON_CLEAN for arg in ("-e", keep)]
         git(*clean, cwd=workdir)
-    else:
+    except (JobError, FileNotFoundError) as error:
+        if isinstance(error, JobError) or workdir.exists():  # a workspace that exists but is broken: rebuild it
+            log(f"the workspace {workdir} is unusable ({error}); rebuilding it")
+            shutil.rmtree(str(workdir), ignore_errors=True)
         add_worktree(cache, workdir, commit)
     log(f"workspace {workdir} at your local changes ({commit[:12]})")
     return workdir, lock
 
 
-def write_atomic(path: Path, text: str) -> None:
-    """Replace a file in one step, so readers never see it empty or half-written."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    os.replace(str(tmp), str(path))
+_shutdown_deadline: Optional[float] = None  # time.monotonic() value; set by save_results for its whole run
 
 
-def heartbeat(path: Path, stop: threading.Event) -> None:
-    while not stop.wait(HEARTBEAT_SECONDS):
+def shutdown_time_left() -> Optional[float]:
+    """Seconds left of the shutdown budget, or None when no budget is running."""
+    return None if _shutdown_deadline is None else _shutdown_deadline - time.monotonic()
+
+
+def git_safe(*args: str, cwd: Path, env: Optional[dict] = None, timeout: int = 60,
+             input: Optional[str] = None) -> subprocess.CompletedProcess:
+    """Run git for the work-saving step: never raises, and a hung git (a push) ends after `timeout`
+    (or earlier, when the shutdown budget is nearly used up: then the call fails at once, like a timeout)."""
+    left = shutdown_time_left()
+    if left is not None:
+        if left <= 0:
+            return subprocess.CompletedProcess(args, 124, "", f"git {args[0]} skipped: shutdown budget used up")
+        timeout = max(1, min(timeout, int(left) + 1))
+    try:
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False,
+                              env=env, timeout=timeout, input=input)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"git {args[0]} timed out after {timeout}s")
+    except OSError as error:
+        return subprocess.CompletedProcess(args, 127, "", str(error))
+
+
+SAFETY_MAX_FILE_BYTES = 5 * 1024 * 1024  # an untracked file bigger than this is not put on the safety branch
+# The name and token lists below mirror the kr exec snapshot filter in kr/src/kiro_remote/gitlocal.py.
+# kr/tests/test_secret_filter_drift.py fails when they differ.
+SAFETY_SKIP_NAMES = (
+    ".env", ".env.*", "*.env", ".envrc", ".pgpass", ".boto", ".s3cfg",
+    "*.pem", "*.key", "*.p8", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.gpg", "*.asc", "*.ppk", "*.kdbx",
+    "*.tfvars", "*.tfvars.json", "*.tfstate", "*.tfstate.*", "terraform.tfstate*",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "id_xmss*",
+    "credentials", "credentials.json", "credentials.csv", "credentials.ini", "credentials.txt", "credentials.yaml",
+    "credentials.yml", "credentials.tfrc.json", "application_default_credentials.json",
+    "secret.json", "secret.yaml", "secret.yml", "secret.toml", "secret.ini", "secret.txt", "secret.env",
+    "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml", "secrets.ini", "secrets.txt", "secrets.env",
+    "service-account*.json", "service_account*.json", "kubeconfig", "kubeconfig.*", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+    ".htpasswd", ".dockercfg", ".my.cnf", ".dev.vars", ".vault-token",
+    "token.txt", "token.json", "token.yaml", "token.yml", "tokens.txt", "tokens.json", "tokens.yaml", "tokens.yml",
+    "*-key.json", "firebase-adminsdk-*.json",
+)
+SAFETY_SECRET_DIRS = (".aws", ".ssh", ".gnupg", ".kube", ".azure")  # any file inside, whatever its name
+SAFETY_TOKEN_PATTERNS = (
+    # PEM and OpenSSH private keys, a PGP private key block
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+    # AWS access key ids
+    rb"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])",
+    # GitHub tokens
+    rb"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})(?![A-Za-z0-9_])",
+    # Slack, Stripe live, Google API and GitLab personal access tokens
+    rb"(?<![A-Za-z0-9])xox[abprs]-[0-9A-Za-z-]{10,}",
+    rb"(?<![A-Za-z0-9])sk_live_[0-9A-Za-z]{16,}",
+    rb"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])",
+    rb"(?<![A-Za-z0-9_-])glpat-[0-9A-Za-z_-]{20,}",
+)
+SAFETY_TOKEN_RE = re.compile(b"|".join(SAFETY_TOKEN_PATTERNS))
+# Not secrets, though they match .env.* or id_*:
+SAFETY_KEEP_NAMES = (".env.example", ".env.sample", ".env.template", ".env.dist", "id_*.pub")
+SAFETY_SKIP_DIRS = KEEP_ON_CLEAN + ("__pycache__", ".tox", ".mypy_cache", ".ruff_cache", ".pytest_cache")
+SAFETY_SKIPPED_LIMIT = 100  # result.json lists at most this many skipped paths
+
+
+def safety_skip_reason(path: str, workdir: Path) -> str:
+    """Why an untracked file stays off the safety branch (it is pushed to the fork): "" when it may go."""
+    if path.endswith("/") or (workdir / path / ".git").exists():
+        return "nested git repository"  # git add would store an empty gitlink, not the files
+    parts = path.split("/")
+    for part in parts[:-1]:
+        if part in SAFETY_SKIP_DIRS:
+            return f"inside {part}/"
+    if any(part.lower() in SAFETY_SECRET_DIRS for part in parts[:-1]):
+        return "looks like a secret"
+    name = parts[-1].lower()
+    kept = any(fnmatch.fnmatchcase(name, keep) for keep in SAFETY_KEEP_NAMES)
+    if not kept and any(fnmatch.fnmatchcase(name, pat) for pat in SAFETY_SKIP_NAMES):
+        return "looks like a secret"
+    try:
+        info = (workdir / path).lstat()
+        if info.st_size > SAFETY_MAX_FILE_BYTES:
+            return f"over {SAFETY_MAX_FILE_BYTES // (1024 * 1024)} MB"
+        if stat.S_ISREG(info.st_mode):
+            with (workdir / path).open("rb") as handle:
+                if SAFETY_TOKEN_RE.search(handle.read(SAFETY_MAX_FILE_BYTES)):
+                    return "looks like a secret"
+    except OSError:
+        return "unreadable"
+    return ""
+
+
+def safety_commit(workdir: Path, job_id: str, head: str, skipped: Optional[List[dict]] = None) -> str:
+    """Commit the working tree (respecting .gitignore) on top of HEAD without touching the index, the working
+    tree or any branch: a private index file, write-tree and commit-tree. Changes to tracked files are all
+    included; new untracked files are included unless safety_skip_reason says no (secrets, big files,
+    dependency folders), and those are appended to `skipped` as {"path", "reason"}. Returns the sha, or raises
+    JobError."""
+    gitdir = git_safe("rev-parse", "--absolute-git-dir", cwd=workdir).stdout.strip()
+    if not gitdir:
+        raise JobError("not a git workspace")
+    index = Path(gitdir) / f"kr-safety-index-{job_id}"
+    env = dict(os.environ, GIT_INDEX_FILE=str(index))
+    for var, value in (("GIT_AUTHOR_NAME", "kr"), ("GIT_COMMITTER_NAME", "kr"),
+                       ("GIT_AUTHOR_EMAIL", "kr@localhost"), ("GIT_COMMITTER_EMAIL", "kr@localhost")):
+        env.setdefault(var, value)
+    try:
+        for args in (("read-tree", head), ("add", "-u")):
+            step = git_safe(*args, cwd=workdir, env=env)
+            if step.returncode != 0:
+                raise JobError(f"git {args[0]} failed: {step.stderr.strip()}")
+        listed = git_safe("ls-files", "-z", "--others", "--exclude-standard", cwd=workdir, env=env)
+        if listed.returncode != 0:
+            raise JobError(f"git ls-files failed: {listed.stderr.strip()}")
+        wanted = []
+        for path in filter(None, listed.stdout.split("\0")):
+            reason = safety_skip_reason(path, workdir)
+            if reason:
+                if skipped is not None:
+                    skipped.append({"path": path, "reason": reason})
+            else:
+                wanted.append(path)
+        literal = dict(env, GIT_LITERAL_PATHSPECS="1")
+        for i in range(0, len(wanted), 200):
+            step = git_safe("add", "--", *wanted[i:i + 200], cwd=workdir, env=literal)
+            if step.returncode != 0:
+                raise JobError(f"git add failed: {step.stderr.strip()}")
+        tree = git_safe("write-tree", cwd=workdir, env=env)
+        if tree.returncode != 0:
+            raise JobError(f"git write-tree failed: {tree.stderr.strip()}")
+        if tree.stdout.strip() == git_safe("rev-parse", f"{head}^{{tree}}", cwd=workdir).stdout.strip():
+            return head  # only ignored or empty things changed: nothing to snapshot
+        commit = git_safe("commit-tree", tree.stdout.strip(), "-p", head, "-m",
+                          f"wip: kr safety snapshot of job {job_id}\n\nUncommitted changes left in the workspace "
+                          "when the job ended. Saved by kr-remote; review before using.", cwd=workdir, env=env)
+        if commit.returncode != 0 or not commit.stdout.strip():
+            raise JobError(f"git commit-tree failed: {commit.stderr.strip()}")
+        return commit.stdout.strip()
+    finally:
         try:
-            write_atomic(path, str(int(time.time())))
+            index.unlink()
         except OSError:
             pass
 
 
-class Terminated(Exception):
-    """Raised by the signal handler so cleanup (exit code, marker) still runs."""
+def safety_branch_name(workdir: Path, job_id: str, head_branch: str, sha: str) -> str:
+    """agent/<topic>-wip when the agent worked on agent/<topic> and that name is free (or only needs a
+    fast-forward); otherwise agent/safety-<job-id>, which no other job uses."""
+    fallback = f"agent/safety-{job_id}"
+    if not head_branch or not head_branch.startswith("agent/") or head_branch.endswith("-wip"):
+        return fallback
+    candidate = head_branch + "-wip"
+    if git_safe("check-ref-format", "--branch", candidate, cwd=workdir).returncode != 0:
+        return fallback
+    listed = git_safe("ls-remote", "origin", f"refs/heads/{candidate}", cwd=workdir, timeout=PUSH_TIMEOUT_SECONDS)
+    if listed.returncode != 0:
+        return fallback
+    existing = listed.stdout.split()[0] if listed.stdout.strip() else ""
+    if not existing or existing == sha or git_safe("merge-base", "--is-ancestor", existing, sha,
+                                                    cwd=workdir).returncode == 0:
+        return candidate
+    return fallback
+
+
+def push_checked(workdir: Path, sha: str, name: str) -> str:
+    """Push sha to refs/heads/<name> on origin (a plain push, never forced), then ask origin for that exact
+    ref, as the push check does. Returns "" on success, otherwise the reason."""
+    ref = f"refs/heads/{name}"
+    git_safe("update-ref", ref, sha, "", cwd=workdir)  # keeps the commit reachable here; fails if the name exists
+    pushed = git_safe("push", "origin", f"{sha}:{ref}", cwd=workdir, timeout=PUSH_TIMEOUT_SECONDS)
+    if pushed.returncode != 0:
+        return f"git push failed: {(pushed.stderr.strip() or pushed.stdout.strip())[-300:]}"
+    listed = git_safe("ls-remote", "origin", ref, cwd=workdir, timeout=PUSH_TIMEOUT_SECONDS)
+    found = listed.stdout.split()[0] if listed.returncode == 0 and listed.stdout.strip() else ""
+    if found != sha:
+        return f"the push finished but origin has {found[:12] or 'no such branch'} at {ref}, not {sha[:12]}"
+    return ""
+
+
+def preserve_work(workdir: Path, job_id: str, problems: List[str], log) -> dict:
+    """Save work that exists only in this workspace: uncommitted changes and commits that are not on origin.
+
+    The work goes to a new branch (agent/<topic>-wip, else agent/safety-<job-id>) built with commit-tree, so the
+    branch the agent used and the working tree are not touched, and is pushed without force. Returns the record
+    for result.json: status clean, preserved or failed, plus branch, sha and reason."""
+    record = {"status": "clean", "dirty": False, "unpushed": list(problems)}
+    status = git_safe("status", "--porcelain", "--untracked-files=all", cwd=workdir)
+    if status.returncode != 0:
+        record.update(status="failed", reason=f"git status failed: {status.stderr.strip() or 'no git workspace'}")
+        log(f"error: could not check the workspace for unsaved work: {record['reason']}")
+        return record
+    head = git_safe("rev-parse", "HEAD", cwd=workdir).stdout.strip()
+    head_branch = git_safe("symbolic-ref", "-q", "--short", "HEAD", cwd=workdir).stdout.strip()
+    record.update(head_sha=head, head_branch=head_branch or None)
+    dirty = bool(status.stdout.strip())
+    if not dirty and not problems:
+        return record
+    record["dirty"] = dirty
+    reasons: List[str] = []
+    targets: List[tuple] = []  # (sha, branch name)
+    skipped: List[dict] = []
+    primary = ""
+    if dirty:
+        try:  # its own try: a failed snapshot must not stop the push of commits that are already made
+            primary = safety_commit(workdir, job_id, head, skipped)
+        except JobError as error:
+            reasons.append(str(error))
+    try:
+        if primary == head and not (head_branch in problems or "HEAD (detached)" in problems):
+            primary = ""  # nothing but skipped files changed: HEAD itself is not unsaved work
+        if not primary and (head_branch in problems or "HEAD (detached)" in problems):
+            primary = head
+        if primary:
+            targets.append((primary, safety_branch_name(workdir, job_id, head_branch, primary)))
+        for name in problems:
+            if name in (head_branch, "HEAD (detached)"):
+                continue
+            ref = name[len(ORPHAN_PREFIX):] if name.startswith(ORPHAN_PREFIX) else f"refs/heads/{name}"
+            tip = git_safe("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", cwd=workdir).stdout.strip()
+            if not tip or (primary and git_safe("merge-base", "--is-ancestor", tip, primary,
+                                                cwd=workdir).returncode == 0):
+                continue  # already inside the primary snapshot
+            targets.append((tip, f"agent/safety-{job_id}-{len(targets) + 1}"))
+    except JobError as error:
+        reasons.append(str(error))
+    for item in skipped:
+        if item["reason"] == "nested git repository":
+            log(f"warning: {item['path']} is a nested git repository and was not saved; "
+                "commit and push it from inside that repository")
+    if skipped:
+        record["skipped"] = skipped[:SAFETY_SKIPPED_LIMIT]
+        record["skipped_total"] = len(skipped)
+        log(f"{len(skipped)} untracked files were not put on the safety branch (secrets, big files, "
+            f"dependency folders); see {RESULT_FILE}")
+    if not targets and not reasons:
+        return record  # status stays clean; "skipped" lists what was left out
+    pushed = []
+    for sha, name in targets:
+        reason = push_checked(workdir, sha, name)
+        if reason:
+            reasons.append(f"{name}: {reason} (commit {sha[:12]} is only on this session's disk)")
+            record.setdefault("local_sha", sha)
+        else:
+            pushed.append({"branch": name, "sha": sha})
+            log(f"work preserved: pushed refs/heads/{name} at {sha[:12]}")
+    if pushed:
+        record.update(branch=pushed[0]["branch"], sha=pushed[0]["sha"])
+        if len(pushed) > 1:
+            record["more"] = pushed[1:]
+    if reasons or not pushed:
+        record.update(status="failed", reason="; ".join(reasons) or "nothing could be saved")
+        log(f"error: could not preserve the work: {record['reason']}")
+    else:
+        record["status"] = "preserved"
+    return record
+
+
+DIFF_MAX_LINES = 20000  # `git diff --numstat` lines summed for result.json; a bigger change is counted by its lines
+
+
+def diff_summary(workdir: Path, start_commit: str) -> Optional[dict]:
+    """What the job committed since it started, for result.json and kr office: {"files", "added", "deleted",
+    "commits", "subject"} (subject: the newest commit's first line). None when nothing was committed or git
+    could not say. Binary files count as a file and add no lines. Never raises."""
+    count = git_safe("rev-list", "--count", f"{start_commit}..HEAD", cwd=workdir)
+    if count.returncode != 0 or not count.stdout.strip().isdigit() or int(count.stdout) == 0:
+        return None
+    stat = git_safe("diff", "--numstat", start_commit, "HEAD", cwd=workdir)
+    if stat.returncode != 0:
+        return None
+    lines = stat.stdout.splitlines()
+    added = deleted = 0
+    for line in lines[:DIFF_MAX_LINES]:
+        first, _, rest = line.partition("\t")
+        second, _, _path = rest.partition("\t")
+        added += int(first) if first.isdigit() else 0
+        deleted += int(second) if second.isdigit() else 0
+    subject = git_safe("log", "-1", "--format=%s", cwd=workdir).stdout.strip()[:120]
+    return {"files": len(lines), "added": added, "deleted": deleted, "commits": int(count.stdout), "subject": subject}
+
+
+COUNT_MAX_BYTES = 64 * 1024 * 1024  # output.log bytes read for the counts in result.json; more is left out ("truncated")
+COUNT_GUARD_KINDS = 10  # distinct guard messages kept in the counts
+COUNT_LINE_BYTES = 65536  # a longer line is read in pieces and only its first piece is looked at
+
+
+def log_counts(path: Path) -> Optional[dict]:
+    """Whole-log counters for result.json and kr office: {"tools", "subagents", "blocked", "guard": [{"msg", "hint",
+    "count"}], "truncated"}. Counts the lines kr office counts in a log tail: `[tool]` lines (not `[tool] status`),
+    `[tool] Sub-agent` lines and `kr-guard BLOCKED` lines; a block's `Hint:` line follows it. Guard messages are
+    grouped by their first 80 characters, at most COUNT_GUARD_KINDS kinds. Streams at most COUNT_MAX_BYTES.
+    None when the log cannot be read. Never raises."""
+    mark = "kr-guard BLOCKED"
+    tools = subagents = blocked = read = 0
+    kinds: dict = {}
+    pending = None  # the guard entry waiting for its Hint: line
+    truncated = skipping = False
+    try:
+        with open(path, "rb") as f:
+            while True:
+                raw = f.readline(COUNT_LINE_BYTES)
+                if not raw:
+                    break
+                read += len(raw)
+                if read > COUNT_MAX_BYTES:
+                    truncated = True
+                    break
+                whole = raw.endswith(b"\n")
+                if skipping:  # the rest of a very long line
+                    skipping = not whole
+                    continue
+                skipping = not whole and len(raw) >= COUNT_LINE_BYTES
+                line = raw.decode("utf-8", "replace").rstrip()
+                if mark in line:
+                    blocked += 1
+                elif line.startswith("[tool]") and not line.startswith("[tool] status"):
+                    if line.startswith("[tool] Sub-agent"):
+                        subagents += 1
+                    else:
+                        tools += 1
+                pending = _count_line(line, mark, kinds, pending)
+    except OSError:
+        return None
+    return {"tools": tools, "subagents": subagents, "blocked": blocked, "truncated": truncated,
+            "guard": list(kinds.values())}
+
+
+def _count_line(line: str, mark: str, kinds: dict, pending: Optional[dict]) -> Optional[dict]:
+    """One log line for log_counts' guard list: adds or counts a block message, or attaches a Hint: line."""
+    if mark in line:
+        msg = line.split(mark, 1)[1].lstrip(": ").strip()[:200] or mark
+        key = msg[:80]
+        entry = kinds.get(key)
+        if entry is None and len(kinds) < COUNT_GUARD_KINDS:
+            entry = kinds[key] = {"msg": msg, "hint": "", "count": 0}
+        if entry is not None:
+            entry["count"] += 1
+        return entry
+    if pending is not None and line.startswith("Hint:") and not pending["hint"]:
+        pending["hint"] = line[5:].strip()[:200]
+    return None
+
+
+def previous_repo(previous: str) -> dict:
+    """The repository of an earlier job; a resume job's spec carries only the slug, so follow the chain."""
+    for _ in range(50):
+        try:
+            spec = json.loads(read_text(JOBS_DIR / previous / "spec.json") or "{}")
+        except ValueError:
+            return {}
+        repo = spec.get("repo") or {}
+        if repo.get("upstream"):
+            return dict(repo, base=spec.get("base"))
+        previous = str(spec.get("resume_job") or "")
+        if not JOB_ID_PATTERN.match(previous):
+            return {}
+    return {}
+
+
+def read_result(job_id: str) -> dict:
+    try:
+        data = json.loads(read_text(JOBS_DIR / job_id / RESULT_FILE) or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def restore_workspace(previous: str, workdir: Path, spec: dict, log) -> None:
+    """Recreate an ended job's workspace on a fresh session, at the commit its result.json recorded."""
+    repo = previous_repo(previous)
+    if not repo.get("slug") or not repo.get("upstream"):
+        raise JobError(f"job {previous}'s workspace is gone and its repository is unknown. Start a new "
+                       "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
+    result = read_result(previous)
+    remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
+    cache = ensure_cache(repo["slug"], remotes, log)
+    fetch(cache, "upstream", log)
+    if repo.get("fork"):
+        fetch(cache, "origin", log, required=False)
+    saved = f"the work saved on {result['branch']}" if result.get("branch") else "the saved work"
+    for sha, what in ((result.get("sha"), saved), (result.get("head_sha"), "the last commit of the job"),
+                      (result.get("start_commit"), "the commit the job started from")):
+        if sha and re.fullmatch(r"[0-9a-f]{40}", str(sha)) and git(
+                "cat-file", "-e", f"{sha}^{{commit}}", cwd=cache, check=False).returncode == 0:
+            add_worktree(cache, workdir, sha)
+            log(f"the session of job {previous} ended; workspace {workdir} rebuilt at {what} ({sha[:12]})")
+            spec["_restored"] = f"{what} ({sha[:12]})"
+            return
+    base = repo.get("base") or default_branch(cache, "upstream")
+    found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{base}^{{commit}}", cwd=cache,
+                check=False)
+    if found.returncode != 0:
+        raise JobError(f"job {previous}'s workspace is gone and nothing it saved could be found. Start a new "
+                       "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
+    sha = found.stdout.strip()
+    add_worktree(cache, workdir, sha)
+    log(f"warning: job {previous} left no saved work (it may have been killed before it could save); workspace "
+        f"{workdir} rebuilt at upstream/{base} ({sha[:12]}). Its uncommitted work is lost.")
+    spec["_restored"] = f"upstream/{base} ({sha[:12]}); the earlier job left no saved work"
+
+
+STATE_COMPLETE = "state-complete"  # in kiro-state/: written last by a finished save
+STATE_INCOMPLETE = "state-incomplete"  # in kiro-state/: written first, removed when the save finished
+
+
+def state_entries() -> set:
+    """(folder, name) of every top-level entry in Kiro's conversation folders; one entry is one session's files."""
+    found = set()
+    root = kiro_dir()
+    for name in KIRO_STATE_PATHS:
+        try:
+            found.update((name, entry) for entry in os.listdir(str(root / name)))
+        except OSError:
+            pass
+    return found
+
+
+def copy_with_mtime(src: Path, dst: Path) -> None:
+    """Copy file contents and the modification time only. shutil.copy2 also copies extended attributes
+    (SELinux labels), which the shared storage mount rejects with ENOTSUPP (errno 524), so the conversation
+    files were not saved. Restore compares mtimes, so those are kept."""
+    shutil.copyfile(str(src), str(dst))
+    info = os.stat(str(src))
+    try:
+        os.utime(str(dst), (info.st_atime, info.st_mtime))
+    except OSError:
+        pass
+
+
+def save_kiro_state(d: Path, since: float, log, baseline: Optional[set] = None, carried: Optional[set] = None) -> int:
+    """Copy this job's Kiro conversation files into the job folder on shared storage, so `kr resume` works
+    after the session ends. Returns the number of files saved. Never raises.
+
+    With `baseline` (state_entries() from before kiro-cli started), only the sessions this job created or
+    carried over from the job it resumed (`carried`) are saved, and all their files, so every job's folder is
+    self-contained and a chain of resumes loses nothing. Sessions of other jobs on the same microVM that
+    started during this job cannot be told apart and are saved too. Without `baseline`, every file that
+    changed since `since` is saved. The copy stays on shared storage for JOB_KEEP_DAYS days (prune_old_jobs)
+    and holds conversation text: treat it like the job's output.log. A state-complete marker is written last;
+    a save cut short by the shutdown budget leaves state-incomplete instead (files skipped for the size limit
+    do not count as cut short)."""
+    saved = total = 0
+    root = kiro_dir()
+    wanted = None if baseline is None else (state_entries() - baseline) | set(carried or ())
+    state = d / STATE_DIR
+    stopped = False
+    skipped = False  # a file left out for size: the saved state is then not complete
+    for name in KIRO_STATE_PATHS:
+        for base, dirs, files in os.walk(str(root / name)):
+            dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
+            for file in files:
+                src = Path(base) / file
+                try:
+                    rel = src.relative_to(root)
+                    if wanted is not None and (name, rel.parts[1]) not in wanted:
+                        continue
+                    left = shutdown_time_left()
+                    if left is not None and left <= 0:
+                        if not stopped:
+                            log("warning: the shutdown time budget is used up; the conversation state is incomplete")
+                        stopped = True
+                        continue
+                    info = src.lstat()
+                    if not stat.S_ISREG(info.st_mode) or (wanted is None and info.st_mtime < since - 2):
+                        continue
+                    if total + info.st_size > STATE_MAX_BYTES:
+                        log(f"warning: the conversation state is over {STATE_MAX_BYTES // (1024 * 1024)} MB; "
+                            f"not saving {rel}")
+                        skipped = True  # a partly saved session must not be marked complete
+                        continue
+                    dst = state / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if not saved:
+                        (state / STATE_INCOMPLETE).write_text(str(int(time.time())))
+                        try:
+                            (state / STATE_COMPLETE).unlink()
+                        except OSError:
+                            pass
+                    tmp = dst.with_name(dst.name + ".tmp")
+                    try:
+                        copy_with_mtime(src, tmp)
+                        os.replace(str(tmp), str(dst))
+                    except OSError:
+                        tmp.unlink(missing_ok=True)  # no half-copied file is left in the saved state
+                        raise
+                    total += info.st_size
+                    saved += 1
+                except OSError as error:
+                    log(f"warning: could not save {file}: {error}")
+    if saved and not stopped and not skipped:
+        try:
+            (state / STATE_COMPLETE).write_text(str(int(time.time())))
+            (state / STATE_INCOMPLETE).unlink()
+        except OSError as error:
+            log(f"warning: could not mark the conversation state complete: {error}")
+    return saved
+
+
+def state_chain(previous: str) -> List[str]:
+    """`previous` and the jobs it resumed, newest first (older saves may not be self-contained)."""
+    chain: List[str] = []
+    while previous and previous not in chain and len(chain) < 50 and JOB_ID_PATTERN.match(previous):
+        chain.append(previous)
+        try:
+            spec = json.loads(read_text(JOBS_DIR / previous / "spec.json") or "{}")
+        except ValueError:
+            break
+        # A handoff does not continue the old conversation (the engines' formats differ): the chain ends there.
+        previous = str(spec.get("resume_job") or "") if isinstance(spec, dict) and not spec.get("handoff_from") else ""
+    return chain
+
+
+def restore_kiro_state(previous: str, log, carried: Optional[set] = None) -> int:
+    """Copy a job's saved conversation state back into Kiro's data folder before kiro-cli starts, then the
+    state of the jobs it resumed (newest first). A saved file replaces an existing one only when it is newer
+    (mtime), so a live session's own newer state wins. A job whose save did not finish (state-incomplete and
+    no state-complete) is skipped; jobs saved before the markers existed have neither and are restored.
+    `carried` receives the (folder, session) entries seen, for save_kiro_state. Returns the files restored."""
+    dest_root = kiro_dir()
+    restored = 0
+    for job in state_chain(previous):
+        src_root = JOBS_DIR / job / STATE_DIR
+        if (src_root / STATE_INCOMPLETE).exists() and not (src_root / STATE_COMPLETE).exists():
+            log(f"warning: the conversation state saved by job {job} is incomplete; not restoring it")
+            continue
+        count = 0
+        for name in KIRO_STATE_PATHS:
+            for base, dirs, files in os.walk(str(src_root / name)):
+                dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
+                for file in files:
+                    src = Path(base) / file
+                    if file.endswith(".tmp") or src.is_symlink():
+                        continue
+                    rel = src.relative_to(src_root)
+                    dst = dest_root / rel
+                    try:
+                        if carried is not None:
+                            carried.add((name, rel.parts[1]))
+                        if dst.is_symlink() or (dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime):
+                            continue
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = dst.with_name(dst.name + ".tmp")
+                        try:
+                            copy_with_mtime(src, tmp)
+                            os.replace(str(tmp), str(dst))
+                        except OSError:
+                            tmp.unlink(missing_ok=True)
+                            raise
+                        count += 1
+                    except OSError as error:
+                        log(f"warning: could not restore {file}: {error}")
+        restored += count
+        if count:
+            log(f"restored {count} Kiro conversation files saved by job {job}")
+    return restored
+
+
+def claude_projects_dir() -> Path:
+    """Claude Code's conversation folder (KR_CLAUDE_DIR overrides ~/.claude for tests)."""
+    return Path(os.environ.get("KR_CLAUDE_DIR") or os.path.join(os.path.expanduser("~"), ".claude")) / "projects"
+
+
+def claude_project_name(path: Path) -> str:
+    """The folder name Claude Code gives a working directory: every character but letters and digits becomes -."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def save_claude_state(d: Path, since: float, log, sessions: Optional[set] = None) -> int:
+    """Copy this job's Claude conversation files (~/.claude/projects/<folder>/<session>.jsonl and its folder)
+    into the job folder, so `kr resume` works after the session ends. Saved: files changed since the job began
+    and every file of the session ids in `sessions` (the one this job resumed and the one it wrote to
+    claude-session-id). Same size limit and markers as save_kiro_state. Returns the number of files saved.
+    Never raises."""
+    root = claude_projects_dir()
+    state = d / CLAUDE_STATE_DIR
+    own = read_text(d / CLAUDE_SESSION_FILE)
+    wanted = set(sessions or ()) | ({own} if own else set())
+    saved = total = 0
+    skipped = stopped = False
+    for base, dirs, files in os.walk(str(root)):
+        dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
+        for file in files:
+            src = Path(base) / file
+            try:
+                rel = src.relative_to(root)
+                if len(rel.parts) < 2:
+                    continue
+                info = src.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                in_session = any(part == w or part == w + ".jsonl" for w in wanted for part in rel.parts[1:2])
+                if not in_session and info.st_mtime < since - 2:
+                    continue
+                left = shutdown_time_left()
+                if left is not None and left <= 0:
+                    if not stopped:
+                        log("warning: the shutdown time budget is used up; the Claude conversation state is incomplete")
+                    stopped = True
+                    continue
+                if total + info.st_size > STATE_MAX_BYTES:
+                    log(f"warning: the conversation state is over {STATE_MAX_BYTES // (1024 * 1024)} MB; "
+                        f"not saving {rel}")
+                    skipped = True
+                    continue
+                dst = state / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if not saved:
+                    (state / STATE_INCOMPLETE).write_text(str(int(time.time())))
+                    try:
+                        (state / STATE_COMPLETE).unlink()
+                    except OSError:
+                        pass
+                tmp = dst.with_name(dst.name + ".tmp")
+                try:
+                    copy_with_mtime(src, tmp)
+                    os.replace(str(tmp), str(dst))
+                except OSError:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                total += info.st_size
+                saved += 1
+            except OSError as error:
+                log(f"warning: could not save {file}: {error}")
+    if saved and not stopped and not skipped:
+        try:
+            (state / STATE_COMPLETE).write_text(str(int(time.time())))
+            (state / STATE_INCOMPLETE).unlink()
+        except OSError as error:
+            log(f"warning: could not mark the Claude conversation state complete: {error}")
+    return saved
+
+
+def restore_claude_state(previous: str, workdir: Path, log) -> int:
+    """Copy the saved Claude conversation files of a job and the jobs it resumed back under ~/.claude/projects
+    before claude starts. Claude finds a conversation by the folder name of the working directory, which differs
+    when the workspace was rebuilt elsewhere, so every file goes under the name of `workdir`. A saved file
+    replaces an existing one only when it is newer. Incomplete saves are skipped as in restore_kiro_state."""
+    dest_root = claude_projects_dir() / claude_project_name(workdir)
+    restored = 0
+    for job in state_chain(previous):
+        src_root = JOBS_DIR / job / CLAUDE_STATE_DIR
+        if (src_root / STATE_INCOMPLETE).exists() and not (src_root / STATE_COMPLETE).exists():
+            log(f"warning: the Claude conversation state saved by job {job} is incomplete; not restoring it")
+            continue
+        count = 0
+        for base, dirs, files in os.walk(str(src_root)):
+            dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
+            for file in files:
+                src = Path(base) / file
+                if file.endswith(".tmp") or src.is_symlink() or file in (STATE_COMPLETE, STATE_INCOMPLETE):
+                    continue
+                rel = src.relative_to(src_root)
+                if len(rel.parts) < 2:
+                    continue
+                dst = dest_root.joinpath(*rel.parts[1:])
+                try:
+                    if dst.is_symlink() or (dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime):
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dst.with_name(dst.name + ".tmp")
+                    try:
+                        copy_with_mtime(src, tmp)
+                        os.replace(str(tmp), str(dst))
+                    except OSError:
+                        tmp.unlink(missing_ok=True)
+                        raise
+                    count += 1
+                except OSError as error:
+                    log(f"warning: could not restore {file}: {error}")
+        restored += count
+        if count:
+            log(f"restored {count} Claude conversation files saved by job {job}")
+    return restored
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Replace a file in one step, so readers never see it empty or half-written."""
+    # A name of its own per process and thread: the heartbeat thread and the main thread must not share one.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(str(tmp), "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+EXIT_WRITE_BACKOFF = (0, 1, 2, 4, 8)  # seconds waited before each try of writing exit_code
+
+
+def exit_fallback_file(job_id: str) -> Path:
+    """Where the exit code goes when shared storage refuses it; on this microVM's disk, next to MARKER_DIR (not
+    inside it: healthcheck.py counts the files there as running jobs)."""
+    return MARKER_DIR.with_name(MARKER_DIR.name + "-exit") / job_id
+
+
+def write_exit_code(d: Path, job_id: str, code: int, log) -> bool:
+    """Write the job's exit_code, retrying with backoff (stalled shared storage). If every try fails, keep a
+    copy on the local disk, which job_state reads while this microVM lives. Returns True when the shared file
+    was written. Never raises OSError."""
+    last: Optional[OSError] = None
+    for wait in EXIT_WRITE_BACKOFF:
+        if wait:
+            time.sleep(wait)
+        try:
+            write_atomic(d / "exit_code", str(code))
+            return True
+        except OSError as error:
+            last = error
+    try:
+        fallback = exit_fallback_file(job_id)
+        fallback.parent.mkdir(parents=True, exist_ok=True)
+        fallback.write_text(str(code))
+        where = f"kept in {fallback}"
+    except OSError:
+        where = "and the local copy failed too"
+    try:
+        log(f"error: could not write exit_code ({last}); {where}")
+    except OSError:
+        pass
+    return False
+
+
+def heartbeat(path: Path, stop: threading.Event, log=None) -> None:
+    warned = False
+    while not stop.wait(HEARTBEAT_SECONDS):
+        try:
+            write_atomic(path, str(int(time.time())))
+        except OSError as error:
+            # Keep trying, but say so once: clients may show the job as stopped meanwhile.
+            if log is not None and not warned:
+                warned = True
+                try:
+                    log(f"heartbeat write failed ({error}); the job keeps running")
+                except OSError:
+                    pass
+
+
+def heartbeat_live_key(job_id: str) -> str:
+    """Where the live heartbeat goes: next to the job folder the mount syncs, under a name the mount never writes."""
+    developer = os.environ.get("KR_DEVELOPER", "")
+    if not developer:
+        raise JobError("KR_DEVELOPER is not set on this runtime")
+    return f"agents/users/{developer}/jobs/{job_id}/heartbeat-live"
+
+
+def log_tail_live_key(job_id: str) -> str:
+    """Where the live log tail goes: the same folder as heartbeat-live, under a name the mount never writes."""
+    return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/log-tail-live"
+
+
+def exit_code_live_key(job_id: str) -> str:
+    """Where the live exit code goes: the same folder as heartbeat-live, under a name the mount never writes."""
+    return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/exit_code-live"
+
+
+def output_final_live_key(job_id: str) -> str:
+    """Where the complete final log goes: beside exit_code-live, under a name the mount never writes."""
+    return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/output-final.log"
+
+
+def late_log(message: str) -> None:
+    """Report a problem after the job's log is complete, without adding to output.log."""
+    try:
+        print(f"[kr] {message}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def put_output_final_live(job_id: str, log=None) -> bool:
+    """Put the finished output.log (the last OUTPUT_FINAL_MAX_BYTES if larger) to S3 as output-final.log, so
+    readers need not wait about a minute for the mount to export it. Best effort: never raises. Skipped
+    quietly without KR_BUCKET (not on a runtime)."""
+    if not os.environ.get("KR_BUCKET"):
+        return False
+    try:
+        data = read_log_tail(job_id, OUTPUT_FINAL_MAX_BYTES)
+        if data is None:
+            return False
+        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=output_final_live_key(job_id), Body=data[0],
+                               Metadata={"log-size": str(data[1])})
+        return True
+    except BaseException as error:  # noqa: BLE001 - nothing here may keep the job from finishing
+        if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+            raise
+        if log is not None:
+            try:
+                log(f"live final log put failed ({error!r})")
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def put_exit_code_live(job_id: str, code: int, log=None) -> bool:
+    """Put the exit code to S3 as exit_code-live, so readers need not wait for the mount to export exit_code
+    (about a minute). Also covers a job whose shared exit_code write failed. Best effort: a failed put is
+    logged and never raises. Readers prefer this object and fall back to the mounted file. Skipped quietly
+    without KR_BUCKET (not on a runtime)."""
+    if not os.environ.get("KR_BUCKET"):
+        return False
+    try:
+        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=exit_code_live_key(job_id),
+                               Body=str(code).encode())
+        return True
+    except BaseException as error:  # noqa: BLE001 - nothing here may keep the job from finishing
+        if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+            raise
+        if log is not None:
+            try:
+                log(f"live exit code put failed ({error!r})")
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+ENGINE_UNAVAILABLE_FILE = "engine-unavailable-live"  # in the job's S3 folder: the JSON of result.json's engine_unavailable
+ENGINE_UNAVAILABLE_TAIL_BYTES = 6000  # the end of output.log that classify_engine_unavailable reads
+# Exit codes that are never an engine problem: 5 commits not pushed, 6 guard stop, 124 timeout; 128+ signals (cancel).
+NOT_ENGINE_EXITS = (0, EXIT_NOT_PUSHED, 6, 124)
+# One table of every engine-unavailable error: (engine, reason, pattern, what happened). The first match for the
+# job's engine wins, so the order inside an engine matters. Texts come from kiro-cli 3.8 (its retry classifier
+# logs "Monthly limit error detected"; its throttle error is ClientThrottleError), from Bedrock's error names,
+# and from Claude Code, which prints the API error as "API Error: <status> ..." in its result.
+ENGINE_UNAVAILABLE = (
+    ("kiro", "kiro-credits",
+     r"monthly limit|usage limit|out of credits|MONTHLY_REQUEST_COUNT|(?:no|insufficient) credits"
+     r"|credits? (?:have been |are |is )?(?:used up|exhausted|depleted)",
+     "Kiro credits or monthly limit used up"),
+    ("kiro", "kiro-throttle",
+     r"ClientThrottleError|ThrottlingError|too many requests|model (?:is )?overloaded|rate limit (?:exceeded|reached)",
+     "Kiro is throttling requests"),
+    ("kiro", "kiro-auth",
+     r"not logged in|invalid (?:or expired )?(?:kiro )?api key|api key[^\n]{0,40}(?:invalid|expired|revoked|rejected)"
+     r"|KIRO_API_KEY[^\n]{0,40}(?:not set|missing|empty)",
+     "Kiro API key missing or rejected"),
+    ("claude", "bedrock-quota",
+     r"ServiceQuotaExceeded",
+     "Bedrock service quota exceeded"),
+    ("claude", "bedrock-throttle",
+     r"ThrottlingException|too many requests|API Error: 429|\"api_error_status\": ?429",
+     "Bedrock is throttling requests"),
+    ("claude", "bedrock-denied",
+     r"AccessDenied(?:Exception)?[\s\S]{0,200}(?:InvokeModel|bedrock)|(?:InvokeModel|bedrock:)[\s\S]{0,200}AccessDenied"
+     r"|(?:don't|do not) have access to the model|model access (?:is )?(?:not|isn't) enabled",
+     "no access to the Bedrock model"),
+)
+_ENGINE_UNAVAILABLE_RES = tuple((engine, reason, re.compile(pattern, re.IGNORECASE), what)
+                                for engine, reason, pattern, what in ENGINE_UNAVAILABLE)
+
+
+def classify_engine_unavailable(engine: str, code: int, tail: str) -> Optional[dict]:
+    """{"reason", "engine", "message"} when a job that exited with `code` stopped because its engine is
+    unavailable (credits, throttling, authentication, quota, model access), else None. `tail` is the end of its
+    output log. The message is fixed text from ENGINE_UNAVAILABLE, so it never carries a secret from the log."""
+    if code in NOT_ENGINE_EXITS or code >= 128 or code < 0:
+        return None
+    if engine == "claude" and re.search(r"\[claude\] result: success", tail):
+        return None  # Claude finished its task; a matching word in the log is not the engine's failure
+    for name, reason, pattern, what in _ENGINE_UNAVAILABLE_RES:
+        if name == engine and pattern.search(tail):
+            return {"reason": reason, "engine": engine, "message": what}
+    return None
+
+
+def job_engine_unavailable(job_id: str, engine: str, code: int) -> Optional[dict]:
+    """classify_engine_unavailable for a job's own log; None when the log can't be read."""
+    if code in NOT_ENGINE_EXITS or code >= 128 or code < 0:
+        return None
+    tail = read_log_tail(job_id, ENGINE_UNAVAILABLE_TAIL_BYTES)
+    if tail is None:
+        return None
+    return classify_engine_unavailable(engine, code, tail[0].decode("utf-8", "replace"))
+
+
+def engine_unavailable_key(job_id: str) -> str:
+    """Where the live engine-unavailable record goes: beside exit_code-live."""
+    return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/" + ENGINE_UNAVAILABLE_FILE
+
+
+def put_engine_unavailable_live(job_id: str, record: Optional[dict], log=None) -> bool:
+    """Put the engine_unavailable record to S3 (only when there is one), like put_exit_code_live, so clients
+    see it within seconds. Best effort: never raises."""
+    if not record or not os.environ.get("KR_BUCKET"):
+        return False
+    try:
+        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=engine_unavailable_key(job_id),
+                               Body=json.dumps(record).encode())
+        return True
+    except BaseException as error:  # noqa: BLE001 - nothing here may keep the job from finishing
+        if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+            raise
+        if log is not None:
+            try:
+                log(f"live engine-unavailable put failed ({error!r})")
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def read_log_tail(job_id: str, limit: int = LOG_TAIL_LIVE_BYTES) -> Optional[Tuple[bytes, int]]:
+    """(the last `limit` bytes of the job's output.log, the log's size), or None when it has no log yet.
+
+    The size is read first and exactly the bytes up to it are returned, so a log that grows meanwhile cannot
+    make the bytes and the size disagree."""
+    try:
+        with open(job_dir(job_id) / "output.log", "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            start = max(0, size - limit)
+            f.seek(start)
+            return f.read(size - start), size
+    except (OSError, JobError):  # no log yet, or not a valid job id
+        return None
+
+
+def heartbeat_live(job_id: str, stop: threading.Event, log=None, interval: float = HEARTBEAT_LIVE_SECONDS) -> None:
+    """Put the current unix time to S3 as heartbeat-live every `interval` seconds, until stop is set.
+
+    The S3 Files mount exports a file only after it has stopped changing for about a minute, so the
+    `heartbeat` file never reaches S3 while the job runs. This object is written through the S3 API only
+    (never through the mount), so the two never write the same key. A failed put never affects the job: it is
+    logged once and tried again at the next interval. Runs in its own thread so a slow S3 call cannot delay
+    the mount heartbeat.
+
+    The same thread puts the last LOG_TAIL_LIVE_BYTES of output.log as log-tail-live (metadata log-size: the
+    log's full size) whenever the log has grown, and once more when the job stops. `output.log` itself reaches
+    S3 late for the same reason as the heartbeat, so `kr office` reads the tail to show a running job's
+    activity. Its failures are logged once, separately, and never affect the heartbeat or the job."""
+    warned = tail_warned = False
+    client = None
+    tail_size = -1  # size of the log at the last successful put
+    while True:
+        try:
+            if client is None:
+                client = s3_client()
+            client.put_object(Bucket=os.environ["KR_BUCKET"], Key=heartbeat_live_key(job_id),
+                              Body=str(int(time.time())).encode())
+        except BaseException as error:  # noqa: BLE001 - nothing here may reach the job
+            if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+                raise
+            if log is not None and not warned:
+                warned = True
+                try:
+                    log(f"live heartbeat put failed ({error!r}); the job keeps running")
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            tail = read_log_tail(job_id) if client is not None else None
+            if tail is not None and tail[1] != tail_size:
+                client.put_object(Bucket=os.environ["KR_BUCKET"], Key=log_tail_live_key(job_id), Body=tail[0],
+                                  Metadata={"log-size": str(tail[1])})
+                tail_size = tail[1]
+        except BaseException as error:  # noqa: BLE001 - nothing here may reach the job
+            if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+                raise
+            if log is not None and not tail_warned:
+                tail_warned = True
+                try:
+                    log(f"live log tail put failed ({error!r}); the job keeps running")
+                except Exception:  # noqa: BLE001
+                    pass
+        if stop.wait(interval):
+            if client is not None:
+                try:  # one last put so the end of the log is there before the mount exports the file
+                    tail = read_log_tail(job_id)
+                    if tail is not None and tail[1] != tail_size:
+                        client.put_object(Bucket=os.environ["KR_BUCKET"], Key=log_tail_live_key(job_id),
+                                          Body=tail[0], Metadata={"log-size": str(tail[1])})
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+            return
+
+
+def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE_SECONDS) -> int:
+    """Stop processes the job left behind that left its process group (setsid, double fork).
+
+    A process is the job's when its environment holds exactly KR_JOB_ID=<job_id> or its session id is the
+    job leader's pid. SIGTERM first, SIGKILL after `grace` seconds for what is still there. Never touches
+    kr-remote itself, other jobs (a different marker) or processes without the marker. Best effort: a process
+    that cannot be read is skipped. `env -i` removes the marker, so such a process is only found through its
+    session. Returns how many processes were signalled."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    marker = f"KR_JOB_ID={job_id}".encode()
+    me = os.getpid()
+
+    def find() -> List[int]:
+        found = []
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return found
+        for name in names:
+            if not name.isdigit() or int(name) == me:
+                continue
+            pid = int(name)
+            try:
+                with open(f"/proc/{pid}/stat", "rb") as f:
+                    stat = f.read()
+                fields = stat[stat.rindex(b")") + 2:].split()
+                if fields[0] == b"Z":
+                    continue  # already dead; only waiting to be reaped
+                mine = int(fields[3]) == leader_pid
+            except (OSError, ValueError, IndexError):
+                continue
+            if not mine:
+                try:
+                    with open(f"/proc/{pid}/environ", "rb") as f:
+                        mine = marker in f.read().split(b"\0")
+                except OSError:
+                    continue
+            if mine:
+                found.append(pid)
+        return found
+
+    saved = {}
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        try:
+            saved[signum] = signal.signal(signum, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
+    signalled = 0
+    try:
+        victims = find()
+        for pid in victims:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                signalled += 1
+            except OSError:
+                pass
+        deadline = time.monotonic() + grace
+        while victims and time.monotonic() < deadline:
+            time.sleep(0.05)
+            victims = [pid for pid in find() if pid in victims]
+        for pid in find():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+    finally:
+        for signum, handler in saved.items():
+            try:
+                signal.signal(signum, handler)
+            except (ValueError, OSError, TypeError):
+                pass
+    return signalled
+
+
+class Terminated(BaseException):
+    """Raised by the signal handler so cleanup (exit code, marker) still runs.
+
+    A BaseException, so an `except Exception` around a step can't swallow a SIGTERM."""
 
     def __init__(self, signum: int):
         super().__init__(f"terminated by signal {signum}")
@@ -421,23 +1946,388 @@ def _raise_terminated(signum, _frame) -> None:
     raise Terminated(signum)
 
 
+def git_read(*args: str, cwd: Path, input: Optional[str] = None) -> subprocess.CompletedProcess:
+    """Like git(check=False) for the push check. Never raises and never blocks for good: a git that does not
+    answer within GIT_TIMEOUT_SECONDS counts as a failure (return code 124), as in git_safe."""
+    return git_safe(*args, cwd=cwd, timeout=GIT_TIMEOUT_SECONDS, input=input)
+
+
+def kill_process_group(proc: subprocess.Popen) -> None:
+    """SIGTERM the job's whole process group, wait up to KILL_GRACE_SECONDS, then SIGKILL what is left."""
+    saved = {}
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        try:
+            saved[signum] = signal.signal(signum, signal.SIG_IGN)  # a second signal must not cut this short
+        except (ValueError, OSError):
+            pass
+    try:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + KILL_GRACE_SECONDS
+        group_empty = False
+        while time.monotonic() < deadline:
+            proc.poll()  # reaps the leader, otherwise its zombie keeps the group alive
+            try:
+                os.killpg(proc.pid, 0)
+            except OSError:
+                group_empty = True  # nobody left in the group
+                break
+            time.sleep(0.05)
+        if not group_empty:  # an empty group's id may already belong to another process
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        for signum, handler in saved.items():
+            try:
+                signal.signal(signum, handler)
+            except (ValueError, OSError, TypeError):
+                pass
+
+
+def _kill_new_sessions_of_ours() -> None:
+    """Kill the direct children of this process: the process group of those that lead their own session
+    (jobs started with start_new_session), the child itself for one that has not reached setsid yet.
+    Covers a termination that lands inside Popen, after the fork but before the Popen object exists, so
+    the new job is not left running. Best effort: /proc may be unreadable."""
+    me = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+            ppid, sid = int(fields[1]), int(fields[3])
+        except (OSError, IndexError, ValueError):
+            continue
+        if ppid != me:
+            continue
+        if sid == int(entry):
+            try:
+                os.killpg(int(entry), signal.SIGKILL)
+            except OSError:
+                pass
+        else:
+            # Forked but not yet in its own session (setsid runs in the child just before exec): killing
+            # only the group would leave it running on its own.
+            try:
+                os.kill(int(entry), signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def run_job_process(cmd: List[str], timeout: float, job_id: Optional[str] = None, **kwargs) -> int:
+    """Run cmd in its own session and return its exit status. On timeout or when kr-remote itself is
+    terminated, the whole process group (kiro-cli, test runners, sleep ...) is stopped, not just the child.
+
+    Signals are not blocked around the spawn: a child inherits the signal mask, so blocking SIGTERM
+    here would leave every job unable to receive SIGTERM, SIGINT or SIGHUP (kr cancel, timeout,
+    Ctrl-C). A termination during the spawn itself is handled by _kill_new_sessions_of_ours."""
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+        code = proc.wait(timeout=timeout)
+    except BaseException:  # TimeoutExpired, Terminated, KeyboardInterrupt
+        if proc is not None:
+            kill_process_group(proc)
+            if job_id:
+                sweep_job_processes(job_id, proc.pid)
+        else:
+            _kill_new_sessions_of_ours()
+        raise
+    # The job exited by itself: stop what it left running in the group (background servers, watchers).
+    try:
+        os.killpg(proc.pid, 0)
+    except OSError:
+        pass
+    else:
+        kill_process_group(proc)
+    if job_id:  # then what escaped the group (setsid, double fork), found by the KR_JOB_ID marker or the session
+        sweep_job_processes(job_id, proc.pid)
+    return code
+
+ORPHAN_PREFIX = "detached "  # unpushed_work entries for reflog-only commits: saved, but no exit 5
+REFLOG_LIMIT = 200  # HEAD reflog entries read when looking for commits made on a detached HEAD
+
+
+def reflog_commits(workdir: Path) -> List[str]:
+    """Commits the agent made in this worktree (HEAD reflog), minus ones it replaced or threw away on purpose:
+    the old commit of an amend, commits a reset moved away from, and commits before a finished rebase."""
+    out = git_read("reflog", "show", "-n", str(REFLOG_LIMIT), "--format=%H%x09%gs", "HEAD", cwd=workdir).stdout
+    entries = [line.partition("\t") for line in out.splitlines()]
+    kept: List[str] = []
+    for sha, _, subject in reversed(entries):  # oldest first
+        sha = sha.strip()
+        if subject.startswith("commit (amend)"):
+            if kept:
+                kept.pop()  # the commit it replaced
+            kept.append(sha)
+        elif subject.startswith(("commit:", "commit (initial)", "commit (merge)")):
+            kept.append(sha)
+        elif subject.startswith("reset:") or "(finish)" in subject:
+            kept = [c for c in kept if git_read("merge-base", "--is-ancestor", c, sha, cwd=workdir).returncode == 0]
+    return list(dict.fromkeys(kept))
+
+
+def unpushed_work(workdir: Path, start: str, log) -> List[str]:
+    """Describe work that exists only in this workspace; an empty list means everything is on origin.
+
+    Checks the branches this workspace checked out (and a detached HEAD) for commits after `start`. An agent/* branch must be
+    on origin under exactly that name at the same commit; any other branch must be contained in some
+    origin ref. Uncommitted changes are only logged as a warning. When origin cannot be asked (ls-remote
+    fails or times out), every branch that is ahead is returned.
+    """
+    problems: List[str] = []
+    status = git_read("status", "--porcelain", cwd=workdir)
+    if status.returncode == 0 and status.stdout.strip():
+        log("warning: the workspace has uncommitted changes that are not part of any branch or push")
+    # The job worktrees share one bare repository, so refs/heads/ also holds the branches of other jobs that
+    # run at the same time. Only look at branches this worktree checked out (its own HEAD reflog is per
+    # worktree), so another job's unpushed branch is never reported or "saved" as this job's work.
+    mine = set()
+    current = git_read("symbolic-ref", "-q", "--short", "HEAD", cwd=workdir)
+    if current.returncode == 0 and current.stdout.strip():
+        mine.add(current.stdout.strip())
+    for subject in git_read("reflog", "show", "--format=%gs", "HEAD", cwd=workdir).stdout.splitlines():
+        match = re.match(r"checkout: moving from (\S+) to (\S+)$", subject)
+        if match:
+            mine.update(match.groups())
+    tips = {}
+    for line in git_read("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/",
+                         cwd=workdir).stdout.splitlines():
+        name, _, sha = line.rpartition(" ")
+        if name and name in mine:
+            tips[name] = sha
+    if git_read("symbolic-ref", "-q", "HEAD", cwd=workdir).returncode != 0:
+        head = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
+        if head:
+            tips["HEAD (detached)"] = head
+    # Commits made on a detached HEAD stay in the HEAD reflog after the agent switched to a branch; they are
+    # on no branch, so they are tips of their own (the newest of a chain only). The "detached " entries are
+    # saved to safety branches but do not fail the job (see ORPHAN_PREFIX).
+    orphans = []
+    for sha in reflog_commits(workdir):
+        if sha in tips.values():
+            continue
+        left = git_read("rev-list", "--count", sha, "--not", start, "--branches", "--remotes", cwd=workdir)
+        if left.stdout.strip().isdigit() and int(left.stdout) > 0:
+            orphans.append(sha)
+    for sha in orphans:
+        if not any(other != sha and git_read("merge-base", "--is-ancestor", sha, other,
+                                             cwd=workdir).returncode == 0 for other in orphans):
+            tips[ORPHAN_PREFIX + sha[:12]] = sha
+    ahead = {}
+    for name, sha in tips.items():
+        count = git_read("rev-list", "--count", f"{start}..{sha}", cwd=workdir).stdout.strip()
+        if not count.isdigit() or int(count) > 0:  # unknown counts as ahead: never hide work
+            ahead[name] = sha
+    if not ahead:
+        return problems
+    remote = git_read("ls-remote", "origin", cwd=workdir)
+    if remote.returncode != 0:
+        # Unknown is not "pushed": every branch that is ahead is reported, so preserve_work still pushes it.
+        log(f"couldn't check whether the work was pushed ({remote.stderr.strip()}); "
+            "treating every branch with new commits as not pushed")
+        return list(ahead)
+    remote_refs = {}
+    for line in remote.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref and not ref.endswith("^{}"):
+            remote_refs[ref.strip()] = sha.strip()
+    known = [sha for sha in set(remote_refs.values())
+             if git_read("cat-file", "-e", f"{sha}^{{commit}}", cwd=workdir).returncode == 0]
+
+    def on_remote(local: str, remote_sha: str) -> bool:
+        if remote_sha == local:
+            return True
+        result = git_read("merge-base", "--is-ancestor", local, remote_sha, cwd=workdir)
+        if result.returncode == 128:  # an unknown object (the remote commit is not here yet), not "no"
+            git_read("fetch", "--quiet", "origin", remote_sha, cwd=workdir)
+            result = git_read("merge-base", "--is-ancestor", local, remote_sha, cwd=workdir)
+        return result.returncode == 0  # still unknown (128): not proven pushed, so it is reported
+
+    for name, sha in ahead.items():
+        if name.startswith("agent/"):
+            remote_sha = remote_refs.get(f"refs/heads/{name}")
+            if remote_sha is None:
+                log(f"error: branch {name} has commits but is not on origin (refs/heads/{name} is missing there). "
+                    "The agent's push did not happen; the work is only on this session's disk.")
+                problems.append(name)
+            elif not on_remote(sha, remote_sha):
+                log(f"error: branch {name} has commits that are not on origin (origin has {remote_sha[:12]}, "
+                    f"the workspace has {sha[:12]}). The latest push did not happen.")
+                problems.append(name)
+        else:
+            exclude = "".join(f"^{k}\n" for k in [start, *known])
+            left = git_read("rev-list", "--count", sha, "--stdin", cwd=workdir,
+                            input=exclude).stdout.strip()
+            if left != "0":
+                log(f"error: {name} has commits that are not contained in any origin ref. "
+                    "The work is only on this session's disk.")
+                problems.append(name)
+    return problems
+
+
+def record_workspace_owner(workdir: Path, job_id: str) -> None:
+    """Note which job uses an exec workspace, so fetch and workdir of an older job can tell it was reused."""
+    try:
+        (workdir / WORKSPACE_OWNER_FILE).write_text(job_id)
+        exclude = git_read("rev-parse", "--git-path", "info/exclude", cwd=workdir).stdout.strip()
+        if exclude:
+            path = Path(exclude) if os.path.isabs(exclude) else workdir / exclude
+            if WORKSPACE_OWNER_FILE not in read_text(path).splitlines():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(str(path), "a") as f:
+                    f.write("\n" + WORKSPACE_OWNER_FILE + "\n")
+    except OSError:
+        pass  # only the reuse warning is lost
+
+
+def check_workspace_owner(workdir: Path, job_id: str) -> None:
+    owner = read_text(workdir / WORKSPACE_OWNER_FILE)
+    if owner and owner != job_id:
+        raise JobError(f"job {job_id}'s workspace was reused by job {owner}; its files are gone. Files the agent "
+                       "saved under /mnt/s3files can still be fetched by absolute path.", code=4)
+
+
+def save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, problems, code: int,
+                 began: float, log, baseline: Optional[set] = None, carried: Optional[set] = None,
+                 unavailable: Optional[dict] = None) -> None:
+    """At the end of every job: save unsaved work to a safety branch, write result.json, and copy the
+    conversation state to the job folder. Each step is independent; a failure of one is logged, not raised.
+    The whole path has one budget, SHUTDOWN_BUDGET_SECONDS: when it is used up, git calls fail at once and
+    the state copy stops, so the caller can still write exit_code."""
+    global _shutdown_deadline
+    _shutdown_deadline = time.monotonic() + SHUTDOWN_BUDGET_SECONDS
+    try:
+        _save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log, baseline, carried,
+                      unavailable)
+    finally:
+        _shutdown_deadline = None
+
+
+def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, problems, code: int,
+                  began: float, log, baseline: Optional[set], carried: Optional[set],
+                  unavailable: Optional[dict] = None) -> None:
+    record = {"job": job_id, "mode": spec.get("mode"), "exit_code": code, "status": "skipped",
+              "reason": "no git workspace for this job"}
+    if workdir is not None and start_commit:
+        if problems is None:  # the push check did not run (timeout, signal, error): do it now
+            try:
+                problems = unpushed_work(workdir, start_commit, log)
+            except (Exception, Terminated) as error:
+                problems = []
+                log(f"couldn't check for a push: {error!r}")
+        record = dict(preserve_work(workdir, job_id, problems, log), job=job_id, mode=spec.get("mode"),
+                      exit_code=code, start_commit=start_commit)
+        summary = diff_summary(workdir, start_commit)
+        if summary:
+            record["diff"] = summary
+    elif workdir is not None:
+        record["reason"] = "exec jobs have no branch to save; their workspace is a copy of your local changes"
+    record["engine_unavailable"] = unavailable  # null unless the engine itself stopped the job
+    if isinstance(spec.get("handoff_from"), dict):
+        record["handoff_from"] = {k: v for k, v in spec["handoff_from"].items() if k != "task"}
+    record.update(began_at=int(began), ended_at=int(time.time()))  # kr office shows how long the job ran
+    counts = log_counts(d / "output.log")  # whole-log counters; kr office falls back to its log tail without them
+    if counts:
+        record["counts"] = counts
+    try:
+        write_atomic(d / RESULT_FILE, json.dumps(record, indent=1, sort_keys=True))
+    except OSError as error:
+        log(f"couldn't write {RESULT_FILE}: {error}")
+    if spec.get("mode") in ("run", "resume") and spec_engine(spec) == "claude":
+        resumed = {read_text(JOBS_DIR / job / CLAUDE_SESSION_FILE) for job in state_chain(str(spec.get("resume_job") or ""))}
+        count = save_claude_state(d, began, log, resumed - {""})
+        if count:
+            log(f"saved {count} Claude conversation files for kr resume")
+    elif spec.get("mode") in ("run", "resume"):
+        count = save_kiro_state(d, began, log, baseline, carried)
+        if count:
+            log(f"saved {count} Kiro conversation files for kr resume")
+
+
+def handoff_prompt(spec: dict, workdir) -> str:
+    """The prompt of a handoff job: the original task, a note about the engine that stopped, and the last
+    lines of its output. The old conversation is not restored (the engines' formats differ), so the new agent
+    works from the repository."""
+    handoff = spec["handoff_from"]
+    old = handoff["job"]
+    reasons = {reason: what for _, reason, _, what in ENGINE_UNAVAILABLE}
+    because = f"because {reasons[handoff['reason']]}" if handoff.get("reason") in reasons else "before it finished"
+    result = read_result(old)
+    branch = result.get("branch") or result.get("head_branch")
+    base = previous_repo(old).get("base")
+    against = f"upstream/{base}" if base else "the base branch"
+    note = (f"A previous agent on {handoff['engine']} stopped partway {because}. Inspect git log and git diff "
+            f"against {against} and continue the task."
+            + (f" Its work is on branch {branch}; this workspace holds it." if branch else ""))
+    tail = read_log_tail(old, 16 * 1024)
+    lines = tail[0].decode("utf-8", "replace").splitlines()[-HANDOFF_LOG_LINES:] if tail else []
+    parts = [handoff.get("task") or "(the original prompt is not available)"]
+    if spec.get("prompt"):
+        parts.append("Additional instruction:\n" + spec["prompt"])
+    parts.append(note)
+    if lines:
+        parts.append(f"Last {len(lines)} lines of the previous agent's output:\n" + "\n".join(line[:300] for line in lines))
+    return "\n\n".join(parts)
+
+
 def cmd_run(job_id: str) -> int:
     load_runtime_env()
     d = job_dir(job_id)
-    spec = json.loads((d / "spec.json").read_text())
     stop = threading.Event()
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, _raise_terminated)
-    threading.Thread(target=heartbeat, args=(d / "heartbeat", stop), daemon=True).start()
+    spec: dict = {}
     code = 1
     lock = None
+    workdir = None
+    start_commit = ""
+    problems = None  # the push check's findings; None until it has run
+    began = time.time()
+    baseline = None  # Kiro's conversation entries before the agent starts (see save_kiro_state)
+    carried: set = set()
     with open(d / "output.log", "ab", buffering=0) as out:
         def log(message: str) -> None:
             out.write(f"[kr] {message}\n".encode())
 
+        threading.Thread(target=heartbeat, args=(d / "heartbeat", stop, log), daemon=True).start()
+        threading.Thread(target=heartbeat_live, args=(job_id, stop, log), daemon=True).start()
+
         try:
+            # The first statement of the try that ends in the exit_code write: a SIGTERM or SIGHUP from here on
+            # becomes Terminated inside it. (Before this point the default action ends the process, and
+            # a job that never started has nothing to save.)
+            for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                signal.signal(signum, _raise_terminated)
+            try:
+                spec = json.loads((d / "spec.json").read_text())
+            except (OSError, ValueError) as error:
+                raise JobError(f"can't read the job's spec.json: {error}", code=2) from None
+            try:
+                write_atomic(d / "pid", f"{os.getpid()} {boot_id()}")
+            except OSError:
+                pass  # the heartbeat still works; only the stalled-storage fallback is lost
+            if spec.get("mode") == "run":
+                # Recorded before the worktree exists, so a job stopped half-way still lets prune find it.
+                try:
+                    write_atomic(d / "workdir", str(WORK_ROOT / job_id))
+                except OSError:
+                    pass
             workdir, lock = prepare(job_id, spec, log)
-            (d / "workdir").write_text(str(workdir))
+            write_atomic(d / "workdir", str(workdir))
+            if spec["mode"] == "exec":
+                record_workspace_owner(workdir, job_id)
             start_dir = workdir
             subdir = spec.get("subdir")
             if subdir and spec["mode"] == "exec":
@@ -446,25 +2336,67 @@ def cmd_run(job_id: str) -> int:
                     start_dir = candidate
                 else:
                     log(f"folder {subdir!r} isn't in the workspace; running at its root")
-            env = dict(os.environ, KIRO_WORKDIR=str(start_dir))
+            env = dict(os.environ, KIRO_WORKDIR=str(start_dir), KR_JOB_ID=job_id)  # the marker sweep_job_processes looks for
+            # Only an explicit boolean true from the spec turns the guard's test-file rule on.
+            env.pop("KR_GUARD_PROTECT_TESTS", None)
+            if spec.get("protect_tests") is True:
+                env["KR_GUARD_PROTECT_TESTS"] = "1"
+            engine = spec_engine(spec)
             model = ["--model", spec["model"]] if spec.get("model") else []
+            if engine == "claude":
+                model = ["--engine", "claude", *model]
+                env["KR_CLAUDE_SESSION_FILE"] = str(d / CLAUDE_SESSION_FILE)  # kr-claude-log writes the session id
+                env.pop("KR_CLAUDE_RESUME_FILE", None)
+            restored = 0
+            if spec["mode"] in ("run", "resume") and engine == "kiro":
+                baseline = state_entries()
+            handoff = spec.get("handoff_from") if spec["mode"] == "resume" else None
+            if spec["mode"] == "resume" and engine == "claude" and not handoff:
+                restored = restore_claude_state(spec["resume_job"], start_dir, log)  # before claude starts
+                for job in state_chain(spec["resume_job"]):  # the newest job that has a session id
+                    if read_text(JOBS_DIR / job / CLAUDE_SESSION_FILE):
+                        env["KR_CLAUDE_RESUME_FILE"] = str(JOBS_DIR / job / CLAUDE_SESSION_FILE)
+                        break
+            elif spec["mode"] == "resume" and not handoff:
+                restored = restore_kiro_state(spec["resume_job"], log, carried)  # before kiro-cli starts
             if spec["mode"] == "exec":
                 log(f"$ {spec['command']}")
                 cmd = ["bash", "-c", spec["command"]]
             elif spec["mode"] == "run":
                 cmd = ["/app/run.sh", *model, "chat", spec["_context"]]
             else:
-                cmd = ["/app/run.sh", *model, "resume", spec["prompt"]]
+                prompt = spec["prompt"]
+                if handoff:
+                    prompt = handoff_prompt(spec, workdir)
+                elif spec.get("_restored"):
+                    prompt = ("Context for this task (from kr): the session that ran the earlier job ended, so "
+                              f"this workspace was rebuilt at {spec['_restored']}. Uncommitted changes of that job "
+                              "are on its agent/*-wip or agent/safety-* branch if the runner could save them. "
+                              + ("Your earlier conversation was restored." if restored else
+                                 "Your earlier conversation could not be restored; rely on the files here.")
+                              + "\n\nTask:\n" + prompt)
+                # A handoff starts a fresh conversation on the new engine: "chat", not "resume".
+                cmd = ["/app/run.sh", *model, "chat" if handoff else "resume", prompt]
+            start_commit = ""
+            if spec["mode"] in ("run", "resume"):
+                start_commit = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
             try:
-                code = exit_code_of(subprocess.run(
-                    cmd, cwd=str(start_dir), env=env, stdout=out, stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL, timeout=JOB_TIMEOUT_SECONDS, check=False).returncode)
+                code = exit_code_of(run_job_process(
+                    cmd, JOB_TIMEOUT_SECONDS, job_id=job_id, cwd=str(start_dir), env=env, stdout=out, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL))
             except subprocess.TimeoutExpired:
-                log(f"error: the job ran longer than {JOB_TIMEOUT_SECONDS // 3600} hours and was stopped")
+                log(f"error: the job ran longer than {timeout_text(JOB_TIMEOUT_SECONDS)} and was stopped")
                 code = 124
+            if start_commit and code != 124:
+                try:
+                    problems = unpushed_work(workdir, start_commit, log)
+                    if code == 0 and any(not p.startswith(ORPHAN_PREFIX) for p in problems):
+                        code = EXIT_NOT_PUSHED  # reflog-only commits are saved to safety branches, not failed
+                except Exception as error:  # the check must never hide the agent's own result
+                    log(f"couldn't check for a push: {error!r}")
         except Terminated as error:
+            code = 128 + error.signum  # first: a second signal during the log write must not lose it
             log(f"error: {error}")
-            code = 128 + error.signum
         except JobError as error:
             log(f"error: {error}")
             code = error.code
@@ -472,15 +2404,56 @@ def cmd_run(job_id: str) -> int:
             log(f"unexpected error: {error!r}")
             code = 2
         finally:
-            stop.set()
-            if lock is not None:
-                lock.close()
-            log(f"finished with exit code {code}")
-            (d / "exit_code").write_text(str(code))
+            # A signal here would skip the exit code and leave the job "stopped" for good.
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                for _attempt in range(3):  # a signal arriving right now raises Terminated: try again
+                    try:
+                        signal.signal(signum, signal.SIG_IGN)
+                        break
+                    except Terminated:
+                        continue
+                    except (ValueError, OSError):
+                        break
+            unavailable = None
+            if spec.get("mode") in ("run", "resume"):
+                try:
+                    unavailable = job_engine_unavailable(job_id, spec_engine(spec), code)
+                    if unavailable:
+                        log(f"engine unavailable ({unavailable['reason']}): {unavailable['message']}")
+                except Exception as error:  # noqa: BLE001 - a classifier bug must not hide the job's result
+                    log(f"couldn't classify the end of the job: {error!r}")
+            # Save the work while the heartbeat still runs (a push can take a while), before the exit code
+            # marks the job finished. It never changes the exit code (see EXIT_NOT_PUSHED above).
             try:
-                (MARKER_DIR / job_id).unlink()
-            except FileNotFoundError:
+                save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log, baseline, carried,
+                             unavailable)
+            except BaseException as error:  # whatever happens here, exit_code must still be written
+                try:
+                    log(f"couldn't save the job's results: {error!r}")
+                except OSError:
+                    pass
+            # The last log line goes in before the final tail put (stop.set) and before the exit code.
+            try:
+                log(f"finished with exit code {code}")
+            except OSError:
                 pass
+            stop.set()
+            # Atomic: a reader that saw "1" of "124" would report the job as finished with the wrong code.
+            # Written first: nothing after it may keep the job from being recorded as finished.
+            try:
+                # Before the exit code: a client that sees the job end finds the record already there.
+                put_engine_unavailable_live(job_id, unavailable, log)
+                write_exit_code(d, job_id, code, log)
+                # The log is complete: later problems go to stderr so its last line stays the exit code.
+                put_output_final_live(job_id, late_log)
+                put_exit_code_live(job_id, code, late_log)
+            finally:
+                if lock is not None:
+                    lock.close()
+                try:
+                    (MARKER_DIR / job_id).unlink()
+                except OSError:
+                    pass
     return 0
 
 
@@ -493,15 +2466,21 @@ def write_block(out, position: int, data: bytes) -> None:
     out.flush()
 
 
+def check_offset(offset: int) -> None:
+    if offset < 0:
+        raise JobError(f"--from must be 0 or more, got {offset}")
+
+
 def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
     """Like cmd_logs, but as `__KR_BLK__ <offset> <crc32> <base64>` lines and a final
     `__KR_END__ <offset> <state>` line. Content can't be mistaken for markers, and a
     client that missed a block sees the offset jump."""
+    check_offset(offset)
     path = job_dir(job_id) / "output.log"
     if not path.exists():
         raise JobError(f"no job {job_id}")
     out = sys.stdout.buffer
-    position = offset
+    position = offset = min(offset, path.stat().st_size)  # an offset past the end must not be echoed back
     with open(str(path), "rb") as f:
         f.seek(offset)
         while True:
@@ -513,7 +2492,7 @@ def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
             if follow and job_state(job_id) == "running":
                 time.sleep(0.5)
                 continue
-            rest = f.read()  # the job writes its last log line before exit_code
+            rest = f.read()  # the job's last log line may land just after exit_code
             while rest:
                 write_block(out, position, rest[:BLOCK_BYTES])
                 position += len(rest[:BLOCK_BYTES])
@@ -527,6 +2506,7 @@ def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
 
 
 def cmd_logs(job_id: str, follow: bool, offset: int) -> int:
+    check_offset(offset)
     path = job_dir(job_id) / "output.log"
     if not path.exists():
         raise JobError(f"no job {job_id}")
@@ -542,7 +2522,7 @@ def cmd_logs(job_id: str, follow: bool, offset: int) -> int:
             if follow and job_state(job_id) == "running":
                 time.sleep(0.5)
                 continue
-            # The job writes its last log line before exit_code; drain anything left.
+            # The job's last log line may land just after exit_code; drain anything left.
             out.write(f.read())
             break
     state = job_state(job_id)
@@ -552,27 +2532,36 @@ def cmd_logs(job_id: str, follow: bool, offset: int) -> int:
     return 0
 
 
-def cmd_status() -> int:
+def cmd_status(limit: int = STATUS_LIMIT) -> int:
     jobs = []
-    if JOBS_DIR.is_dir():
-        for d in JOBS_DIR.iterdir():
-            if not (d.is_dir() and JOB_ID_PATTERN.match(d.name) and (d / "spec.json").exists()):
-                continue
-            try:
-                spec = json.loads((d / "spec.json").read_text())
-            except ValueError:
-                continue
-            jobs.append({
-                "id": d.name,
-                "mode": spec.get("mode"),
-                "repo": (spec.get("repo") or {}).get("slug"),
-                "summary": (spec.get("command") or spec.get("prompt") or "")[:120],
-                "started_at": read_text(d / "started_at"),
-                "state": job_state(d.name),
-                "workdir_here": Path(read_text(d / "workdir") or "/nonexistent").is_dir(),
-            })
+    try:
+        # Job ids start with a timestamp, so the newest sort first when reversed. Read only as many folders as
+        # needed instead of five files from every folder (217 folders took 2 s warm, 10 s cold).
+        names = sorted((n for n in os.listdir(JOBS_DIR) if JOB_ID_PATTERN.match(n)), reverse=True)
+    except OSError:
+        names = []
+    for name in names:
+        if len(jobs) >= limit:
+            break
+        d = JOBS_DIR / name
+        try:
+            spec = json.loads((d / "spec.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(spec, dict):
+            continue
+        repo = spec.get("repo")
+        jobs.append({
+            "id": d.name,
+            "mode": spec.get("mode"),
+            "repo": repo.get("slug") if isinstance(repo, dict) else None,
+            "summary": str(spec.get("command") or spec.get("prompt") or "")[:120],
+            "started_at": read_text(d / "started_at"),
+            "state": job_state(d.name),
+            "workdir_here": Path(read_text(d / "workdir") or "/nonexistent").is_dir(),
+        })
     jobs.sort(key=lambda job: job["started_at"], reverse=True)
-    print(json.dumps(jobs[:50]))
+    print(json.dumps(jobs[:limit]))
     return 0
 
 
@@ -599,18 +2588,23 @@ def cmd_fetch(job_id: str, key: str, paths: List[str]) -> int:
     if needs_workspace and not workdir.is_dir():
         raise JobError(f"job {job_id}'s workspace is gone: its session ended. Files the agent saved under "
                        "/mnt/s3files can still be fetched by absolute path.", code=4)
+    if needs_workspace:
+        check_workspace_owner(workdir, job_id)
     root = workdir.resolve() if workdir.is_dir() else Path("/nonexistent")
-    archive = Path(f"/tmp/kr-fetch-{job_id}.tar.gz")
+    handle, archive_name = tempfile.mkstemp(prefix=f"kr-fetch-{job_id}-", suffix=".tar.gz")
+    os.close(handle)
+    archive = Path(archive_name)
     missing = []
     try:
         with tarfile.open(str(archive), "w:gz") as tar:
-            for rel in paths:
+            for index, rel in enumerate(paths):
                 target = resolve_fetch_path(root, rel)
                 if not target.exists():
                     missing.append(rel)
                     continue
                 if rel.startswith("/"):
-                    arcname = target.name or "s3files"
+                    # The index keeps two files with the same name from different folders apart.
+                    arcname = f"{index}-{target.name or 's3files'}"
                 else:
                     arcname = str(target.relative_to(root)) if target != root else "."
                 tar.add(str(target), arcname=arcname)
@@ -632,8 +2626,43 @@ def cmd_workdir(job_id: str) -> int:
     workdir = Path(text) if text else None
     if workdir is None or not workdir.is_dir():
         raise JobError(f"job {job_id} has no workspace on this session: it ended or never got that far", code=4)
+    check_workspace_owner(workdir, job_id)
     print(workdir)
     return 0
+
+
+DOCTOR_HELPER_TIMEOUT_SECONDS = 30
+CLAUDE_DOCTOR_REGION = "ca-central-1"  # the Region of the inference profiles the runtime role may invoke
+
+
+def claude_doctor_report() -> dict:
+    """The claude engine's health: the binary and version, and Bedrock access for the default profile.
+
+    Uses boto3 with the runtime role (no aws CLI, no shell), so the result always comes back inside the
+    doctor JSON. The access check is one converse call with max tokens 1 on the default profile."""
+    out: dict = {"claude_profile": CLAUDE_MODELS["sonnet"]}
+    binary = shutil.which("claude") or ("/usr/local/bin/claude" if os.access("/usr/local/bin/claude", os.X_OK) else None)
+    if not binary:
+        out["claude_version"] = None
+        return out
+    try:
+        done = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=20, check=False)
+        out["claude_version"] = done.stdout.strip().splitlines()[0] if done.stdout.strip() else None
+    except Exception as error:
+        out["claude_version"] = None
+        out["claude_version_error"] = type(error).__name__
+    try:
+        import boto3
+
+        runtime = boto3.client("bedrock-runtime", region_name=CLAUDE_DOCTOR_REGION)
+        runtime.converse(modelId=CLAUDE_MODELS["sonnet"], messages=[{"role": "user", "content": [{"text": "hi"}]}],
+                         inferenceConfig={"maxTokens": 1})
+        out["claude_access"] = True
+    except Exception as error:
+        code = getattr(error, "response", {}).get("Error", {}).get("Code") if hasattr(error, "response") else None
+        out["claude_access"] = False
+        out["claude_access_error"] = (code or type(error).__name__)[:100]  # the message may carry request details
+    return out
 
 
 def cmd_doctor() -> int:
@@ -662,6 +2691,8 @@ def cmd_doctor() -> int:
     report["storage_mounted"] = os.path.ismount("/mnt/s3files")
     report["developer"] = os.environ.get("KR_DEVELOPER")
 
+    report.update(claude_doctor_report())
+
     try:
         import boto3
 
@@ -674,10 +2705,14 @@ def cmd_doctor() -> int:
         report["kiro_key"] = bool(key)
     except Exception as error:
         report["kiro_key"] = False
-        report["kiro_key_error"] = str(error)[:300]
+        report["kiro_key_error"] = type(error).__name__  # the message may carry request details
 
-    helper = subprocess.run(["/app/git-credential-tokenvault", "get"], input="protocol=https\nhost=github.com\n\n",
-                            capture_output=True, text=True, check=False)
+    try:
+        helper = subprocess.run(["/app/git-credential-tokenvault", "get"],
+                                input="protocol=https\nhost=github.com\n\n", capture_output=True, text=True,
+                                check=False, timeout=DOCTOR_HELPER_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError) as error:
+        helper = subprocess.CompletedProcess([], 124, "", f"credential helper failed: {type(error).__name__}")
     token = next((line[len("password="):] for line in helper.stdout.splitlines() if line.startswith("password=")), "")
     report["github_token"] = bool(token)
     if not token:
@@ -686,7 +2721,7 @@ def cmd_doctor() -> int:
         request = urllib.request.Request("https://api.github.com/user", headers={
             "Authorization": f"Bearer {token}", "User-Agent": "kr-doctor", "Accept": "application/vnd.github+json"})
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=10) as response:  # nosec B310 - fixed https://api.github.com URL
                 report["github_login"] = json.load(response).get("login")
                 report["github_token_expires"] = response.headers.get("github-authentication-token-expiration")
         except urllib.error.HTTPError as error:
@@ -708,6 +2743,8 @@ def main() -> int:
     logs.add_argument("--follow", action="store_true")
     logs.add_argument("--from", dest="offset", type=int, default=0)
     logs.add_argument("--framed", action="store_true")
+    sub.add_parser("start-many")
+    sub.add_parser("_prune")
     sub.add_parser("status")
     sub.add_parser("doctor")
     fetch_parser = sub.add_parser("fetch")
@@ -718,6 +2755,11 @@ def main() -> int:
     try:
         if args.command == "start":
             return cmd_start(args.job)
+        if args.command == "start-many":
+            return cmd_start_many()
+        if args.command == "_prune":
+            housekeeping()
+            return 0
         if args.command == "import-bundle":
             return cmd_import_bundle(args.job)
         if args.command == "_run":
@@ -736,6 +2778,12 @@ def main() -> int:
     except JobError as error:
         print(json.dumps({"ok": False, "reason": error.reason, "error": str(error)}))
         return error.code
+    except BrokenPipeError:  # the client went away mid-stream: nobody is left to tell
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # no second error at exit
+        except OSError:
+            pass
+        return 1
     except Exception as error:  # the client expects JSON, not a traceback
         print(json.dumps({"ok": False, "reason": "internal", "error": f"{type(error).__name__}: {error}"}))
         return 1

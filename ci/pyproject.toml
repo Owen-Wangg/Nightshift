@@ -1,0 +1,18 @@
+# CI scanner tools, pinned and locked so Dependabot (uv ecosystem, /ci) can update them.
+# kr itself does not depend on any of these; they only run in .github/workflows/ci.yml:
+#   uv run --frozen --project ci <tool>
+[project]
+name = "kr-ci-tools"
+version = "0.0.0"
+description = "Pinned security and lint scanners for CI"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "bandit==1.9.4",
+    "semgrep==1.187.0",
+    "cfn-lint==1.61.0",
+    "checkov==3.4.14",
+    "pip-audit==2.10.1",
+]
+
+[tool.uv]
+package = false

@@ -19,7 +19,8 @@
 #
 # Usage (inside the runtime):
 #   /app/run.sh                         # interactive kiro-cli
-#   /app/run.sh chat "fix the bug"      # non-interactive command
+#   /app/run.sh chat "fix the bug"      # non-interactive command, runs as --agent kr-guard
+#   /app/run.sh resume "go on"          # same, continues the last conversation
 #   /app/run.sh login                   # force re-login via device-flow
 # ============================================================
 set -euo pipefail
@@ -45,60 +46,198 @@ export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/pki/tls/certs/ca-bundle.crt}"
 WORKLOAD_NAME="${AGENTCORE_WORKLOAD_NAME:-kiro-coding-agent}"
 CREDENTIAL_PROVIDER="${AGENTCORE_CREDENTIAL_PROVIDER:-kiro-api-key}"
 
+# Paths of the image. They are plain variables, not environment lookups, so a job cannot
+# redirect them. kr/tests/test_image_scripts.py overrides them after sourcing this file with
+# KR_RUN_SH_LIB=1, which stops the script right after the function definitions. (The Python
+# path in fetch_api_key stays literal: tests substitute it in a copy of this file.)
+KR_GITHUB_HELPER="/app/git-credential-tokenvault"
+KR_GUARD_DIR="/opt/kr/guard"
+KR_GITHUB_RETRY_DELAY=1
+
 # ── Fetch KIRO_API_KEY from AgentCore Identity Token Vault ───
 fetch_api_key() {
+  # The values reach Python as environment variables, never as part of the source text, so a
+  # quote in AGENTCORE_WORKLOAD_NAME cannot change the code that runs. Every failure (missing
+  # module, bad region, API error) is caught and reported as one line, with exit status 1.
+  KR_REGION="$AWS_DEFAULT_REGION" KR_WORKLOAD="$WORKLOAD_NAME" KR_PROVIDER="$CREDENTIAL_PROVIDER" \
   /opt/kr/bin/python -s -E -W ignore -c "
-import boto3, sys, warnings
+import os, sys, warnings
 warnings.filterwarnings('ignore')
-
-from botocore.config import Config
-
-config = Config(connect_timeout=5, read_timeout=10, retries={'max_attempts': 2})
-client = boto3.client('bedrock-agentcore', region_name='${AWS_DEFAULT_REGION}', config=config)
-
 try:
-    token = client.get_workload_access_token(workloadName='${WORKLOAD_NAME}')['workloadAccessToken']
+    import boto3
+    from botocore.config import Config
+
+    config = Config(connect_timeout=5, read_timeout=10, retries={'max_attempts': 2})
+    client = boto3.client('bedrock-agentcore', region_name=os.environ['KR_REGION'], config=config)
+    token = client.get_workload_access_token(workloadName=os.environ['KR_WORKLOAD'])['workloadAccessToken']
     key = client.get_resource_api_key(
         workloadIdentityToken=token,
-        resourceCredentialProviderName='${CREDENTIAL_PROVIDER}'
+        resourceCredentialProviderName=os.environ['KR_PROVIDER']
     )['apiKey']
+    if not key:
+        raise RuntimeError('empty apiKey')
     print(key, end='')
-except Exception as e:
-    print(f'[identity] Failed to fetch key: {e}', file=sys.stderr)
+except BaseException as e:
+    print(f'[identity] Failed to fetch key: {type(e).__name__}: {e}', file=sys.stderr)
+    sys.exit(1)
 "
 }
 
-echo "[auth] Fetching KIRO_API_KEY from AgentCore Identity Token Vault..."
-KIRO_API_KEY="$(fetch_api_key)"
-export KIRO_API_KEY
+# ── GitHub token check ───────────────────────────────────────
+# Fails closed: a helper that errors, or a token GitHub rejects, stops the job (exit 4) with a
+# message instead of letting git fail later. No token at all stays a warning (jobs on public
+# repositories still work). An expiry check that cannot run is reported, not hidden.
+check_github_token() {
+  local token="" expires="" expires_ts="" days_left response status attempt=1 errfile
+  errfile="$(mktemp)"
+  # A throttle or timeout in Token Vault is usually gone a second later: try three times.
+  until token="$(printf 'host=github.com\nprotocol=https\n\n' | "$KR_GITHUB_HELPER" get 2>"$errfile")"; do
+    if [ "$attempt" -ge 3 ]; then
+      echo "[github] ERROR: the credential helper $KR_GITHUB_HELPER failed: $(tr '\n' ' ' < "$errfile" | cut -c1-300). Run: kr keys (then kr doctor)." >&2
+      rm -f "$errfile"
+      exit 4
+    fi
+    attempt=$((attempt + 1))
+    sleep "$KR_GITHUB_RETRY_DELAY"
+  done
+  rm -f "$errfile"
+  token="$(printf '%s\n' "$token" | sed -n 's/^password=//p')"
+  if [ -z "$token" ]; then
+    echo "[github] WARNING: Could not retrieve GitHub PAT from Token Vault"
+    return 0
+  fi
+  echo "[github] Token Vault credential helper ready for ${GITHUB_USERNAME:-x-access-token}"
+  # Fine-grained PATs report their expiry in a response header. The token goes to
+  # curl on stdin (-K -), so it never appears in the process list.
+  if ! response="$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+    | curl -s -m 10 -o /dev/null -D - -K - https://api.github.com/user)"; then
+    echo "[github] WARNING: could not reach api.github.com to check the token (curl failed); expiry not checked"
+    return 0
+  fi
+  # Behind a proxy the first status line is "200 Connection established"; the last one is the answer.
+  status="$(printf '%s\n' "$response" | grep -i '^HTTP/' | tail -1 | sed -n 's/^HTTP[^ ]* \([0-9]*\).*/\1/p')"
+  if [ "$status" = "401" ]; then
+    echo "[github] ERROR: GitHub rejected the token (HTTP 401): it is expired or revoked. Rotate it with: kr keys." >&2
+    exit 4
+  fi
+  case "$status" in
+    2??) ;;
+    *) echo "[github] WARNING: api.github.com answered HTTP ${status:-?} to the token check; expiry not checked" ;;
+  esac
+  expires="$(printf '%s\n' "$response" | sed -n 's/^github-authentication-token-expiration: *//Ip' | tr -d '\r')"
+  if [ -n "$expires" ] && expires_ts="$(date -d "$expires" +%s 2>/dev/null)"; then
+    days_left=$(( (expires_ts - $(date +%s)) / 86400 ))
+    if [ "$days_left" -lt 14 ]; then
+      echo "[github] WARNING: GitHub token expires in ${days_left} days (${expires}). Rotate it with: kr keys."
+    else
+      echo "[github] GitHub token expires ${expires} (${days_left} days)"
+    fi
+  fi
+}
 
-if [ -n "$KIRO_API_KEY" ]; then
-  echo "[auth] KIRO_API_KEY retrieved successfully (Pro+ headless mode)"
-elif [ -t 0 ]; then
-  echo "[auth] WARNING: Could not retrieve KIRO_API_KEY from Token Vault"
-  echo "[auth] Falling back to device-flow login..."
-else
-  # A detached job has no terminal: device-flow login would wait for a person forever.
-  echo "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: kr keys (then kr doctor)." >&2
-  exit 3
-fi
+# ── Guard layer (chat and resume only) ───────────────────────
+# The guard files are root-owned under /opt/kr/guard. The agent JSON files are copied into
+# ~/.kiro/agents at every launch, so a copy a previous job tampered with never survives.
+# This is defense in depth (a heuristic hook), not a hard control; see docs/security-guide.md.
 
-# ── Parse --model flag ───────────────────────────────────────
+# Repository-supplied Kiro configuration that would run code or change tools in a job that has
+# --trust-all-tools: MCP servers (.kiro/settings/mcp.json and the rest of settings), hooks and
+# agents. They are moved out of the worktree before kiro-cli starts; .kiro/steering is kept.
+# Tracked files are hidden from git (skip-worktree) so the move is not committed as a deletion.
+quarantine_repo_kiro_config() {
+  local name dest="" moved=""
+  if [ -L .kiro ]; then
+    echo "[guard] ERROR: .kiro in the repository is a symbolic link. Remove it from the branch and start the job again." >&2
+    exit 6
+  fi
+  for name in settings hooks agents; do
+    if [ -e ".kiro/$name" ] || [ -L ".kiro/$name" ]; then
+      if [ -z "$dest" ]; then
+        dest="$HOME/.kr-quarantine/$(date +%s)-$$"
+        mkdir -p "$dest" || { echo "[guard] ERROR: could not create $dest." >&2; exit 6; }
+      fi
+      git ls-files -z -- ".kiro/$name" 2>/dev/null | xargs -0 -r git update-index --skip-worktree -- 2>/dev/null || true
+      mv -- ".kiro/$name" "$dest/$name" || { echo "[guard] ERROR: could not set aside .kiro/$name." >&2; exit 6; }
+      moved="$moved .kiro/$name"
+    fi
+  done
+  if [ -n "$moved" ]; then
+    echo "[guard] set aside repository config:$moved (moved to $dest; .kiro/steering kept)"
+  fi
+}
+
+install_guard() {
+  quarantine_repo_kiro_config
+  if [ ! -x "$KR_GUARD_DIR/hooks/run-guard.sh" ]; then
+    # Without this check kiro-cli would run the missing hook as "allow".
+    echo "[guard] ERROR: $KR_GUARD_DIR/hooks/run-guard.sh is missing or not executable. Rebuild the image: kr admin build-image, then kr upgrade." >&2
+    exit 6
+  fi
+  local src name
+  for src in "$KR_GUARD_DIR/kr-guard.json" "$KR_GUARD_DIR"/agents/*.json; do
+    [ -f "$src" ] || { echo "[guard] ERROR: $src is missing." >&2; exit 6; }
+    name="$(basename "$src")"
+    # A project-level agent file with the same name overrides the global one. The quarantine
+    # above already moved .kiro/agents away; this stays as a second check.
+    if [ -e ".kiro/agents/$name" ] || [ -L ".kiro/agents/$name" ]; then
+      echo "[guard] ERROR: the repository contains .kiro/agents/$name, which would replace the guard agent. Remove it from the branch and start the job again." >&2
+      exit 6
+    fi
+  done
+  mkdir -p "$HOME/.kiro/agents"
+  for src in "$KR_GUARD_DIR/kr-guard.json" "$KR_GUARD_DIR"/agents/*.json; do
+    # Jobs started together (kr fan) install at the same moment, and two "cp -f" onto one file
+    # can fail with "File exists". A copy to a private temp file plus a rename is atomic.
+    local tmp=""
+    # The copy is read-only (0444) so an accidental or scripted edit fails; the guard hook also
+    # blocks writes to ~/.kiro. The directory belongs to the agent user, so this is not a hard control.
+    if ! { tmp="$(mktemp "$HOME/.kiro/agents/.install.XXXXXX")" && cp "$src" "$tmp" \
+           && chmod 0444 "$tmp" && mv -f "$tmp" "$HOME/.kiro/agents/$(basename "$src")"; }; then
+      rm -f "$tmp"
+      echo "[guard] ERROR: could not install $src into ~/.kiro/agents." >&2
+      exit 6
+    fi
+  done
+  echo "[guard] kr-guard agent installed"
+}
+
+# Tests source this file for the functions above and stop here (executing it fails closed).
+if [ -n "${KR_RUN_SH_LIB:-}" ]; then return 0; fi
+
+# ── Parse --model flag and the action ────────────────────────
+# Arguments are read before anything touches the network, so a bad call fails at once and
+# login does not need a Token Vault key.
+# --model is read only in front of the action word (kr-remote puts it there), so a prompt
+# that mentions "--model" is left alone. "--model=x" works too; "--" ends the options.
 MODEL="auto"
-REMAINING_ARGS=()
+MODEL_SET=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --model)
-      MODEL="$2"
-      shift 2
+    --model|--model=*)
+      if [ "$1" = "--model" ]; then
+        if [ $# -lt 2 ]; then value=""; else value="$2"; fi
+        used=2
+      else
+        value="${1#--model=}"
+        used=1
+      fi
+      if [ -z "$value" ] || [ "${value#-}" != "$value" ]; then
+        echo "[args] --model needs a value" >&2
+        exit 2
+      fi
+      if ! [[ $value =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+        echo "[args] --model value has characters that are not allowed" >&2
+        exit 2
+      fi
+      MODEL="$value"
+      MODEL_SET=1
+      shift "$used"
       ;;
-    *)
-      REMAINING_ARGS+=("$1")
-      shift
-      ;;
+    --) shift; break ;;
+    *) break ;;
   esac
 done
-set -- "${REMAINING_ARGS[@]}"
+unset value used
 
 # The model goes on the command line for jobs. A shared settings file would let parallel
 # jobs overwrite each other's choice; it is only written for interactive sessions.
@@ -107,15 +246,53 @@ if [ "$MODEL" != "auto" ]; then MODEL_ARGS=(--model "$MODEL"); fi
 
 # ── Determine the action ─────────────────────────────────────
 ACTION="${1:-interactive}"
-if [ "$ACTION" = "interactive" ]; then
-  mkdir -p "$HOME/.kiro/settings"
-  printf '{\n  "chat.defaultModel": "%s"\n}\n' "$MODEL" > "$HOME/.kiro/settings/cli.json"
-fi
+case "$ACTION" in
+  -h|--help|help)
+    sed -n '/^# Usage/,/^# =====/p' "$0" | sed '$d; s/^# \{0,1\}//'
+    exit 0
+    ;;
+esac
 shift 2>/dev/null || true
 PROMPT="$*"
+case "$ACTION" in
+  chat|resume)
+    if [ -z "$PROMPT" ]; then
+      echo "[args] a prompt is required for $ACTION" >&2
+      exit 2
+    fi
+    # Without a real job directory the guard setup would treat $HOME/.kiro as repository config.
+    if [ -z "${KIRO_WORKDIR:-}" ] || [ ! -d "$KIRO_WORKDIR" ] \
+       || [ "$(cd "$KIRO_WORKDIR" && pwd -P)" = "$(cd "$HOME" && pwd -P)" ]; then
+      echo "[args] $ACTION needs KIRO_WORKDIR set to an existing directory other than \$HOME" >&2
+      exit 2
+    fi
+    ;;
+esac
+
+# ── Fetch KIRO_API_KEY (every action except an explicit login) ──
+if [ "$ACTION" = "login" ]; then
+  KIRO_API_KEY=""
+else
+  echo "[auth] Fetching KIRO_API_KEY from AgentCore Identity Token Vault..."
+  KIRO_API_KEY="$(fetch_api_key)" || KIRO_API_KEY=""
+fi
+export KIRO_API_KEY
+
+if [ -n "$KIRO_API_KEY" ]; then
+  echo "[auth] KIRO_API_KEY retrieved successfully (Pro+ headless mode)"
+elif [ "$ACTION" = "login" ]; then
+  :
+elif [ "$ACTION" = "interactive" ] && [ -t 0 ]; then
+  echo "[auth] WARNING: Could not retrieve KIRO_API_KEY from Token Vault"
+  echo "[auth] Falling back to device-flow login..."
+else
+  # A job (chat, resume, passthrough) or a detached session: device-flow login would wait for a person forever.
+  echo "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: kr keys (then kr doctor)." >&2
+  exit 3
+fi
 
 # kr sets KIRO_WORKDIR to the job's git worktree; Kiro keeps conversations per directory.
-cd "${KIRO_WORKDIR:-$HOME}"
+cd "${KIRO_WORKDIR:-$HOME}" || { echo "[args] cannot enter ${KIRO_WORKDIR:-$HOME}" >&2; exit 2; }
 
 # Commit as the developer when the runtime provides an identity.
 if [ -n "${GIT_USER_NAME:-}" ]; then
@@ -137,44 +314,43 @@ if [ "$ACTION" = "login" ] || [ -z "$KIRO_API_KEY" ]; then
 fi
 
 # ── GitHub credentials ───────────────────────────────────────
-# git fetches the PAT from Token Vault on demand through
-# /app/git-credential-tokenvault (set system-wide in the Dockerfile), so the
-# token is never written to disk. Remove a file left by older images.
+# git fetches the PAT from Token Vault on demand through /app/git-credential-tokenvault (set
+# system-wide in the Dockerfile), so the token is never written to disk. Remove a file left
+# by older images.
 rm -f "$HOME/.git-credentials"
-GH_TOKEN_CHECK="$(printf 'host=github.com\nprotocol=https\n' | /app/git-credential-tokenvault get | sed -n 's/^password=//p')"
-if [ -n "$GH_TOKEN_CHECK" ]; then
-  echo "[github] Token Vault credential helper ready for ${GITHUB_USERNAME:-x-access-token}"
-  # Fine-grained PATs report their expiry in a response header. The token goes to
-  # curl on stdin (-K -), so it never appears in the process list.
-  GH_EXPIRES="$(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN_CHECK" \
-    | curl -s -m 10 -o /dev/null -D - -K - https://api.github.com/user \
-    | sed -n 's/^github-authentication-token-expiration: *//Ip' | tr -d '\r')"
-  if [ -n "$GH_EXPIRES" ] && GH_EXPIRES_TS="$(date -d "$GH_EXPIRES" +%s 2>/dev/null)"; then
-    GH_DAYS_LEFT=$(( (GH_EXPIRES_TS - $(date +%s)) / 86400 ))
-    if [ "$GH_DAYS_LEFT" -lt 14 ]; then
-      echo "[github] WARNING: GitHub token expires in ${GH_DAYS_LEFT} days (${GH_EXPIRES}). Rotate it with: kr keys."
-    else
-      echo "[github] GitHub token expires ${GH_EXPIRES} (${GH_DAYS_LEFT} days)"
-    fi
-  fi
-else
-  echo "[github] WARNING: Could not retrieve GitHub PAT from Token Vault"
-fi
-unset GH_TOKEN_CHECK
+# Only jobs that use git need a valid token; an interactive shell or a passthrough command
+# must not fail (or wait for api.github.com) because of it.
+case "$ACTION" in
+  chat|resume) check_github_token ;;
+esac
 
 # ── Launch kiro-cli ──────────────────────────────────────────
 case "$ACTION" in
   interactive)
+    # Only an explicit --model touches the settings file, and it keeps the other keys.
+    if [ -n "$MODEL_SET" ]; then
+      mkdir -p "$HOME/.kiro/settings"
+      settings="$HOME/.kiro/settings/cli.json"
+      [ -s "$settings" ] || echo '{}' > "$settings"
+      if jq --arg m "$MODEL" '. + {"chat.defaultModel": $m}' "$settings" > "$settings.tmp.$$"; then
+        mv -f "$settings.tmp.$$" "$settings"
+      else
+        rm -f "$settings.tmp.$$"
+      fi
+    fi
     exec kiro-cli
     ;;
   chat)
-    exec kiro-cli chat "${MODEL_ARGS[@]}" --no-interactive --trust-all-tools -- "$PROMPT"
+    install_guard
+    exec kiro-cli chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent kr-guard --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
   resume)
-    # Continue the most recent conversation in $HOME on this microVM.
-    exec kiro-cli chat "${MODEL_ARGS[@]}" --resume --no-interactive --trust-all-tools -- "$PROMPT"
+    # Continue the most recent conversation of this directory. kr-remote restored the saved conversation
+    # files from the job folder (shared storage) before calling this, so it also works on a fresh session.
+    install_guard
+    exec kiro-cli chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent kr-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
   *)
-    exec kiro-cli "$ACTION" "$PROMPT"
+    exec kiro-cli "$ACTION" "$@"
     ;;
 esac

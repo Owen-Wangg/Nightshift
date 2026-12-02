@@ -26,4 +26,5 @@ Pinned image versions (build 13):
 - **AWS CDK:** `npm view aws-cdk version`, then change `AWS_CDK_VERSION` in `kiro/Dockerfile`.
 - **AWS CLI:** it comes from the AL2023 package, so a rebuild picks up the latest package. Check with `dnf info awscli-2` on Amazon Linux 2023.
 - **Python 3.12:** change the `uv python install 3.12` line in `kiro/Dockerfile`.
+- **Drift check:** `.github/workflows/version-drift.yml` runs weekly (and on manual dispatch). It compares every image `ARG` pin above (Node.js within its major line) with the latest release on nodejs.org, npm, PyPI and the Kiro CLI download site. When something is behind, it opens or updates one issue titled "Image tool versions are behind the latest releases", and closes it when nothing is. It uses only the automatic `GITHUB_TOKEN` (`contents: read`, `issues: write`). Lint workflow changes with [actionlint](https://github.com/rhysd/actionlint).
 - Rebuild the image after any change under `kiro/`; running sessions keep the image they started with.

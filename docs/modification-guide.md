@@ -30,6 +30,8 @@ cp kiro/steering/project.example.md kiro/steering/project.md
 
 ## Giving the Agent Context (Repos, Instructions, README)
 
+For background on why steering files and environment variables matter on AgentCore, see the [Steering Files and Environment Configuration Guide](steering-and-environment-guide.md).
+
 When you send a prompt to the agent, it starts with nothing but a blank workspace and the steering file baked into the image. To make it productive, you need to tell it what to work on. There are three layers to this.
 
 ### 1. Include the repo in the prompt
