@@ -1,0 +1,745 @@
+#!/opt/kr/bin/python -sE
+# kr's own virtual environment (see the Dockerfile), with -s -E: projects may pip-install old
+# versions of boto3 and others into ~/.local or set PYTHON* variables; neither may change what kr runs.
+"""kr-remote: job runner inside the AgentCore microVM, driven by the `kr` client.
+
+Jobs run in tmux, so they keep going when the client disconnects. Job files
+(spec, output log, heartbeat, exit code) live on the developer's shared storage
+in /mnt/s3files/jobs/<job-id>/. Workspaces live on the microVM's local disk
+(/home/agent/work/), which is much faster for installs and builds and is deleted
+when the session ends.
+
+While a job runs, a marker in /tmp/agent-jobs/ makes healthcheck.py report
+HealthyBusy, so the session outlives the idle timeout.
+
+Commands:
+  kr-remote start <job-id>               spec JSON on stdin; returns immediately
+  kr-remote import-bundle <job-id>       spec JSON on stdin; imports a kr exec bundle
+  kr-remote logs <job-id> [--follow] [--from N]
+  kr-remote status
+  kr-remote fetch <job-id> <s3-key> <path>...
+  kr-remote workdir <job-id>
+
+Runs on the system Python 3.9 through /opt/kr (a virtual environment with boto3).
+"""
+
+import argparse
+import base64
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import zlib
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+JOBS_DIR = Path(os.environ.get("KR_JOBS_DIR", "/mnt/s3files/jobs"))
+WORK_ROOT = Path(os.environ.get("KR_WORK_ROOT", "/home/agent/work"))
+REPO_CACHE = Path(os.environ.get("KR_REPO_CACHE", "/home/agent/repos"))
+MARKER_DIR = Path("/tmp/agent-jobs")
+SELF = "/app/kr-remote"
+HEARTBEAT_SECONDS = 30
+HEARTBEAT_STALE_SECONDS = 90
+# A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
+JOB_KEEP_DAYS = 30  # finished jobs older than this are deleted from the shared storage
+JOB_TIMEOUT_SECONDS = int(os.environ.get("KR_JOB_TIMEOUT", str(8 * 3600)))
+JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+EXIT_MARKER = "__KR_EXIT__"
+# `logs --framed` sends numbered, checksummed blocks so the client can tell when a
+# dropped WebSocket lost or damaged output, and re-request it instead of printing a gap.
+BLOCK_MARKER = "__KR_BLK__"
+END_MARKER = "__KR_END__"
+BLOCK_BYTES = 32768
+
+# Runtime environment variables. AgentCore sets them on PID 1 only, so shells
+# opened through the runtime shell API do not inherit them.
+RUNTIME_ENV_KEYS = (
+    "AWS_REGION", "AWS_DEFAULT_REGION", "GATEWAY_URL", "GITHUB_USERNAME",
+    "GIT_USER_NAME", "GIT_USER_EMAIL", "AGENTCORE_WORKLOAD_NAME",
+    "AGENTCORE_CREDENTIAL_PROVIDER", "AGENTCORE_GITHUB_CREDENTIAL",
+    "KR_BUCKET", "KR_DEVELOPER",
+)
+
+# Kept when a reused kr exec workspace is cleaned, so repeat runs skip reinstalls.
+KEEP_ON_CLEAN = ("node_modules", ".venv", "venv", ".pnpm-store")
+
+
+class JobError(Exception):
+    def __init__(self, message: str, code: int = 2, reason: str = "error"):
+        super().__init__(message)
+        self.code = code
+        self.reason = reason
+
+
+# ------------------------------------------------------------------ helpers
+
+
+def load_runtime_env() -> None:
+    try:
+        raw = Path("/proc/1/environ").read_bytes()
+    except OSError:
+        raw = b""
+    for item in raw.split(b"\0"):
+        key, sep, value = item.decode("utf-8", "replace").partition("=")
+        if sep and key in RUNTIME_ENV_KEYS:
+            os.environ.setdefault(key, value)
+    os.environ.setdefault("AWS_DEFAULT_REGION", os.environ.get("AWS_REGION", "us-west-2"))
+    os.environ["HOME"] = "/home/agent"
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    name, email = os.environ.get("GIT_USER_NAME"), os.environ.get("GIT_USER_EMAIL")
+    if name:
+        os.environ.setdefault("GIT_AUTHOR_NAME", name)
+        os.environ.setdefault("GIT_COMMITTER_NAME", name)
+    if email:
+        os.environ.setdefault("GIT_AUTHOR_EMAIL", email)
+        os.environ.setdefault("GIT_COMMITTER_EMAIL", email)
+
+
+def check_job_id(job_id: str) -> str:
+    if not JOB_ID_PATTERN.match(job_id):
+        raise JobError(f"invalid job id: {job_id!r}")
+    return job_id
+
+
+def job_dir(job_id: str) -> Path:
+    return JOBS_DIR / check_job_id(job_id)
+
+
+def read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return default
+
+
+def job_state(job_id: str) -> str:
+    d = job_dir(job_id)
+    code = read_text(d / "exit_code")
+    if code:
+        return f"finished:{code}"
+    beat_file = d / "heartbeat"
+    try:
+        beat = int(read_text(beat_file, "0"))
+    except ValueError:
+        # Unreadable content (for example a write caught half-way): use when it was last touched.
+        try:
+            beat = int(beat_file.stat().st_mtime)
+        except OSError:
+            beat = 0
+    return "running" if time.time() - beat < HEARTBEAT_STALE_SECONDS else "stopped"
+
+
+def git(*args: str, cwd: Optional[Path] = None, check: bool = True, log=None) -> subprocess.CompletedProcess:
+    result = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=False)
+    if log is not None and (result.returncode != 0 or result.stderr.strip()):
+        log(f"git {' '.join(args)}: {result.stderr.strip()}")
+    if check and result.returncode != 0:
+        raise JobError(f"git {args[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
+    return result
+
+
+def cache_path(slug: str) -> Path:
+    return REPO_CACHE / (slug.replace("/", "__") + ".git")
+
+
+def ensure_cache(slug: str, remotes: Dict[str, str], log) -> Path:
+    """A bare repository on local disk that worktrees are created from."""
+    if not SLUG_PATTERN.match(slug):
+        raise JobError(f"invalid repository: {slug!r}")
+    cache = cache_path(slug)
+    # Parallel jobs on a fresh session all arrive here at once. Without the lock two of them run
+    # `git init` in the same folder ("File exists"), or edit the config at the same time.
+    REPO_CACHE.mkdir(parents=True, exist_ok=True)
+    with open(str(cache) + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (cache / "HEAD").exists():
+            cache.mkdir(parents=True, exist_ok=True)
+            git("init", "--bare", "--quiet", str(cache))
+        existing = set(git("remote", cwd=cache).stdout.split())
+        for name, url in remotes.items():
+            if name in existing:
+                git("remote", "set-url", name, url, cwd=cache)
+            else:
+                git("remote", "add", name, url, cwd=cache)
+        if remotes:  # kr run: the agent should see exactly these remotes
+            for extra in existing - set(remotes):
+                git("remote", "remove", extra, cwd=cache, check=False)
+    return cache
+
+
+def fetch(cache: Path, remote: str, log, required: bool = True) -> bool:
+    log(f"fetching {remote}")
+    result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
+    if result.returncode != 0 and required:
+        raise JobError(f"could not fetch {remote}: {result.stderr.strip()}. Check that the repository exists "
+                       "and that your GitHub token can read it (kr doctor shows the token).",
+                       reason="fetch-failed")
+    return result.returncode == 0
+
+
+def default_branch(cache: Path, remote: str) -> str:
+    out = git("ls-remote", "--symref", remote, "HEAD", cwd=cache).stdout
+    match = re.search(r"^ref: refs/heads/(\S+)\s+HEAD", out, re.MULTILINE)
+    return match.group(1) if match else "main"
+
+
+def add_worktree(cache: Path, path: Path, commit: str) -> None:
+    git("worktree", "prune", cwd=cache, check=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    git("worktree", "add", "--detach", "--force", str(path), commit, cwd=cache)
+
+
+def s3_client():
+    import boto3  # imported lazily so `status` and `logs` stay fast
+
+    return boto3.client("s3", region_name=os.environ.get("AWS_REGION"))
+
+
+def exchange_prefix() -> str:
+    developer = os.environ.get("KR_DEVELOPER", "")
+    if not developer:
+        raise JobError("KR_DEVELOPER is not set on this runtime")
+    return f"exchange/{developer}/"
+
+
+# ------------------------------------------------------------------ import-bundle
+
+
+def cmd_import_bundle(job_id: str) -> int:
+    """Download a kr exec bundle from S3 and import it into the repo cache.
+
+    Runs synchronously before the job starts, so the client can retry with a
+    full bundle when the cache is missing the commits the bundle builds on.
+    """
+    load_runtime_env()
+    spec = json.load(sys.stdin)
+    messages: List[str] = []
+    log = messages.append
+    bundle = spec["bundle"]
+    if not bundle["key"].startswith(exchange_prefix()):
+        raise JobError("bundle key is outside this developer's exchange prefix")
+    cache = ensure_cache(spec["repo"]["slug"], {}, log)
+    # Fetch by URL into hidden refs rather than adding remotes: the cache is shared with
+    # `kr run` worktrees, where the agent should only see "origin" and "upstream".
+    for i, url in enumerate(spec["repo"].get("remotes", [])):
+        log(f"fetching {url}")
+        git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False, log=log)
+
+    local = Path(f"/tmp/kr-{check_job_id(job_id)}.bundle")
+    s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
+    try:
+        verify = git("bundle", "verify", str(local), cwd=cache, check=False)
+        if verify.returncode != 0:
+            missing = "prerequisite" in (verify.stderr + verify.stdout).lower()
+            print(json.dumps({"ok": False, "reason": "missing-prerequisites" if missing else "invalid-bundle",
+                              "detail": verify.stderr.strip()[-500:], "log": messages}))
+            return 0
+        # A bundle can pass verify and still be incomplete (for example, made from a shallow clone).
+        imported = git("fetch", "--quiet", str(local), f"+{bundle['ref']}:refs/kr/jobs/{job_id}", cwd=cache,
+                       check=False)
+        if imported.returncode != 0:
+            print(json.dumps({"ok": False, "reason": "invalid-bundle", "detail": imported.stderr.strip()[-500:],
+                              "log": messages}))
+            return 0
+        commit = git("rev-parse", f"refs/kr/jobs/{job_id}", cwd=cache).stdout.strip()
+    finally:
+        local.unlink(missing_ok=True)
+    print(json.dumps({"ok": True, "commit": commit, "log": messages}))
+    return 0
+
+
+# ------------------------------------------------------------------ start / run
+
+
+def prune_old_jobs(days: int = JOB_KEEP_DAYS) -> None:
+    """Delete job folders older than days from the shared storage, which otherwise only grows."""
+    cutoff = time.time() - days * 86400
+    try:
+        folders = list(JOBS_DIR.iterdir())
+    except OSError:
+        return
+    for folder in folders:
+        try:
+            if folder.is_dir() and JOB_ID_PATTERN.match(folder.name) and folder.stat().st_mtime < cutoff \
+                    and read_text(folder / "exit_code"):
+                shutil.rmtree(str(folder), ignore_errors=True)
+        except OSError:
+            continue
+
+
+def cmd_start(job_id: str) -> int:
+    load_runtime_env()
+    spec = json.load(sys.stdin)
+    prune_old_jobs()
+    if spec.get("mode") not in ("run", "resume", "exec"):
+        raise JobError(f"unknown mode: {spec.get('mode')!r}")
+    d = job_dir(job_id)
+    if d.exists():
+        raise JobError(f"job {job_id} already exists")
+    d.mkdir(parents=True)
+    marker = MARKER_DIR / job_id
+    try:
+        (d / "spec.json").write_text(json.dumps(spec))
+        (d / "output.log").write_bytes(b"")
+        (d / "started_at").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        write_atomic(d / "heartbeat", str(int(time.time())))
+        MARKER_DIR.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        started = subprocess.run(["tmux", "new-session", "-d", "-s", job_id, "-x", "200", "-y", "50",
+                                  f"/opt/kr/bin/python -s -E {SELF} _run {job_id}"],
+                                 capture_output=True, text=True, check=False)
+        if started.returncode != 0:
+            raise JobError(f"could not start the job in tmux: {started.stderr.strip()}")
+    except BaseException:
+        # Don't leave a half-made job that looks like it exists but never runs.
+        shutil.rmtree(str(d), ignore_errors=True)
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+        raise
+    print(json.dumps({"ok": True, "job": job_id}))
+    return 0
+
+
+def run_context(spec: dict, workdir: Path, base: str, commit: str) -> str:
+    repo = spec["repo"]
+    lines = ["Context for this task (from kr):", f"- Repository: {repo['slug']}."]
+    if repo.get("fork"):
+        lines.append(f"- Upstream: {repo['upstream']} (git remote \"upstream\", fetch only).")
+        lines.append(f"- Your fork: {repo['fork']} (git remote \"origin\"). Push your branch here.")
+        owner, name = repo["slug"].split("/")
+        fork_owner = repo["fork"].rstrip("/").removesuffix(".git").split("/")[-2]
+        lines.append(f"- Compare link for the PR: https://github.com/{owner}/{name}/compare/{base}..."
+                     f"{fork_owner}:{name}:<branch>?expand=1")
+    else:
+        lines.append(f"- Push your branch to {repo['upstream']} (git remote \"origin\").")
+    lines.append(f"- You are in {workdir}, a git worktree detached at upstream/{base} ({commit[:12]}). "
+                 "Create your branch from here.")
+    lines.append("- This directory is on the session's local disk and is deleted when the session ends. "
+                 "Commit and push before you finish.")
+    return "\n".join(lines) + "\n\nTask:\n" + spec["prompt"]
+
+
+def prepare(job_id: str, spec: dict, log):
+    """Set up the job's workspace. Returns (workdir, lock); keep the lock open until the job ends."""
+    mode = spec["mode"]
+    if mode == "resume":
+        previous = check_job_id(spec["resume_job"])
+        workdir = Path(read_text(JOBS_DIR / previous / "workdir"))
+        if not workdir.is_dir() or not str(workdir).startswith(str(WORK_ROOT)):
+            raise JobError(f"job {previous}'s workspace is gone: its session ended. Start a new "
+                           "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
+        return workdir, None
+
+    repo = spec["repo"]
+    if mode == "run":
+        remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
+        cache = ensure_cache(repo["slug"], remotes, log)
+        fetch(cache, "upstream", log)
+        if repo.get("fork"):
+            check = git("ls-remote", "--heads", "origin", cwd=cache, check=False)
+            if check.returncode != 0:
+                raise JobError(f"can't reach your fork {repo['fork']}. Fork {repo['slug']} on GitHub and make "
+                               "sure your GitHub token can access the fork.", reason="fork-unreachable")
+        base = spec.get("base") or default_branch(cache, "upstream")
+        found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{base}^{{commit}}", cwd=cache,
+                    check=False)
+        if found.returncode != 0:
+            raise JobError(f"branch {base!r} doesn't exist in {repo['slug']}. Check the spelling, or leave "
+                           "--base out to start from the default branch.", reason="no-such-branch")
+        commit = found.stdout.strip()
+        workdir = WORK_ROOT / job_id
+        add_worktree(cache, workdir, commit)
+        spec["_context"] = run_context(spec, workdir, base, commit)
+        log(f"workspace {workdir} at upstream/{base} {commit[:12]}")
+        return workdir, None
+
+    # exec: import-bundle already imported the local changes as refs/kr/jobs/<job-id>.
+    # Reuse one workspace per repository so node_modules and other caches survive
+    # between runs; fall back to a fresh one when another exec job holds it.
+    cache = cache_path(repo["slug"])
+    commit = git("rev-parse", f"refs/kr/jobs/{job_id}", cwd=cache).stdout.strip()
+    shared = WORK_ROOT / ("exec-" + repo["slug"].replace("/", "__"))
+    WORK_ROOT.mkdir(parents=True, exist_ok=True)
+    lock = open(str(shared) + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        workdir = shared
+    except BlockingIOError:
+        lock.close()
+        lock = None
+        workdir = WORK_ROOT / job_id
+        log("another kr exec is using the shared workspace; using a fresh one (dependencies are not cached)")
+    if (workdir / ".git").exists():
+        git("checkout", "--quiet", "--force", "--detach", commit, cwd=workdir)
+        clean = ["clean", "-ffdxq"] + [arg for keep in KEEP_ON_CLEAN for arg in ("-e", keep)]
+        git(*clean, cwd=workdir)
+    else:
+        add_worktree(cache, workdir, commit)
+    log(f"workspace {workdir} at your local changes ({commit[:12]})")
+    return workdir, lock
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Replace a file in one step, so readers never see it empty or half-written."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(str(tmp), str(path))
+
+
+def heartbeat(path: Path, stop: threading.Event) -> None:
+    while not stop.wait(HEARTBEAT_SECONDS):
+        try:
+            write_atomic(path, str(int(time.time())))
+        except OSError:
+            pass
+
+
+class Terminated(Exception):
+    """Raised by the signal handler so cleanup (exit code, marker) still runs."""
+
+    def __init__(self, signum: int):
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
+
+
+def exit_code_of(returncode: int) -> int:
+    """Shell convention: 128+n when a signal killed the process."""
+    return 128 + min(-returncode, 127) if returncode < 0 else returncode
+
+
+def _raise_terminated(signum, _frame) -> None:
+    raise Terminated(signum)
+
+
+def cmd_run(job_id: str) -> int:
+    load_runtime_env()
+    d = job_dir(job_id)
+    spec = json.loads((d / "spec.json").read_text())
+    stop = threading.Event()
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, _raise_terminated)
+    threading.Thread(target=heartbeat, args=(d / "heartbeat", stop), daemon=True).start()
+    code = 1
+    lock = None
+    with open(d / "output.log", "ab", buffering=0) as out:
+        def log(message: str) -> None:
+            out.write(f"[kr] {message}\n".encode())
+
+        try:
+            workdir, lock = prepare(job_id, spec, log)
+            (d / "workdir").write_text(str(workdir))
+            start_dir = workdir
+            subdir = spec.get("subdir")
+            if subdir and spec["mode"] == "exec":
+                candidate = (workdir / subdir).resolve()
+                if candidate.is_dir() and (candidate == workdir.resolve() or workdir.resolve() in candidate.parents):
+                    start_dir = candidate
+                else:
+                    log(f"folder {subdir!r} isn't in the workspace; running at its root")
+            env = dict(os.environ, KIRO_WORKDIR=str(start_dir))
+            model = ["--model", spec["model"]] if spec.get("model") else []
+            if spec["mode"] == "exec":
+                log(f"$ {spec['command']}")
+                cmd = ["bash", "-c", spec["command"]]
+            elif spec["mode"] == "run":
+                cmd = ["/app/run.sh", *model, "chat", spec["_context"]]
+            else:
+                cmd = ["/app/run.sh", *model, "resume", spec["prompt"]]
+            try:
+                code = exit_code_of(subprocess.run(
+                    cmd, cwd=str(start_dir), env=env, stdout=out, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL, timeout=JOB_TIMEOUT_SECONDS, check=False).returncode)
+            except subprocess.TimeoutExpired:
+                log(f"error: the job ran longer than {JOB_TIMEOUT_SECONDS // 3600} hours and was stopped")
+                code = 124
+        except Terminated as error:
+            log(f"error: {error}")
+            code = 128 + error.signum
+        except JobError as error:
+            log(f"error: {error}")
+            code = error.code
+        except Exception as error:  # keep the job record consistent on unexpected failures
+            log(f"unexpected error: {error!r}")
+            code = 2
+        finally:
+            stop.set()
+            if lock is not None:
+                lock.close()
+            log(f"finished with exit code {code}")
+            (d / "exit_code").write_text(str(code))
+            try:
+                (MARKER_DIR / job_id).unlink()
+            except FileNotFoundError:
+                pass
+    return 0
+
+
+# ------------------------------------------------------------------ logs / status / fetch
+
+
+def write_block(out, position: int, data: bytes) -> None:
+    line = f"{BLOCK_MARKER} {position} {zlib.crc32(data):08x} {base64.b64encode(data).decode()}\n"
+    out.write(line.encode())
+    out.flush()
+
+
+def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
+    """Like cmd_logs, but as `__KR_BLK__ <offset> <crc32> <base64>` lines and a final
+    `__KR_END__ <offset> <state>` line. Content can't be mistaken for markers, and a
+    client that missed a block sees the offset jump."""
+    path = job_dir(job_id) / "output.log"
+    if not path.exists():
+        raise JobError(f"no job {job_id}")
+    out = sys.stdout.buffer
+    position = offset
+    with open(str(path), "rb") as f:
+        f.seek(offset)
+        while True:
+            chunk = f.read(BLOCK_BYTES)
+            if chunk:
+                write_block(out, position, chunk)
+                position += len(chunk)
+                continue
+            if follow and job_state(job_id) == "running":
+                time.sleep(0.5)
+                continue
+            rest = f.read()  # the job writes its last log line before exit_code
+            while rest:
+                write_block(out, position, rest[:BLOCK_BYTES])
+                position += len(rest[:BLOCK_BYTES])
+                rest = rest[BLOCK_BYTES:]
+            break
+    state = job_state(job_id)
+    code = state.split(":", 1)[1] if state.startswith("finished:") else state
+    out.write(f"{END_MARKER} {position} {code}\n".encode())
+    out.flush()
+    return 0
+
+
+def cmd_logs(job_id: str, follow: bool, offset: int) -> int:
+    path = job_dir(job_id) / "output.log"
+    if not path.exists():
+        raise JobError(f"no job {job_id}")
+    out = sys.stdout.buffer
+    with open(path, "rb") as f:
+        f.seek(offset)
+        while True:
+            chunk = f.read(65536)
+            if chunk:
+                out.write(chunk)
+                out.flush()
+                continue
+            if follow and job_state(job_id) == "running":
+                time.sleep(0.5)
+                continue
+            # The job writes its last log line before exit_code; drain anything left.
+            out.write(f.read())
+            break
+    state = job_state(job_id)
+    code = state.split(":", 1)[1] if state.startswith("finished:") else state
+    out.write(f"\n{EXIT_MARKER} {code}\n".encode())
+    out.flush()
+    return 0
+
+
+def cmd_status() -> int:
+    jobs = []
+    if JOBS_DIR.is_dir():
+        for d in JOBS_DIR.iterdir():
+            if not (d.is_dir() and JOB_ID_PATTERN.match(d.name) and (d / "spec.json").exists()):
+                continue
+            try:
+                spec = json.loads((d / "spec.json").read_text())
+            except ValueError:
+                continue
+            jobs.append({
+                "id": d.name,
+                "mode": spec.get("mode"),
+                "repo": (spec.get("repo") or {}).get("slug"),
+                "summary": (spec.get("command") or spec.get("prompt") or "")[:120],
+                "started_at": read_text(d / "started_at"),
+                "state": job_state(d.name),
+                "workdir_here": Path(read_text(d / "workdir") or "/nonexistent").is_dir(),
+            })
+    jobs.sort(key=lambda job: job["started_at"], reverse=True)
+    print(json.dumps(jobs[:50]))
+    return 0
+
+
+def resolve_fetch_path(root: Path, rel: str) -> Path:
+    """A path inside the job's workspace, or (absolute) inside the shared storage."""
+    shared = Path("/mnt/s3files").resolve()
+    if rel.startswith("/"):
+        target = Path(rel).resolve()
+        if target != shared and shared not in target.parents:
+            raise JobError(f"absolute paths must be under /mnt/s3files: {rel}")
+        return target
+    target = (root / rel).resolve()
+    if target != root and root not in target.parents:
+        raise JobError(f"path escapes the workspace: {rel}")
+    return target
+
+
+def cmd_fetch(job_id: str, key: str, paths: List[str]) -> int:
+    load_runtime_env()
+    if not key.startswith(exchange_prefix()):
+        raise JobError("fetch key is outside this developer's exchange prefix")
+    workdir = Path(read_text(job_dir(job_id) / "workdir") or "/nonexistent")
+    needs_workspace = any(not p.startswith("/") for p in paths)
+    if needs_workspace and not workdir.is_dir():
+        raise JobError(f"job {job_id}'s workspace is gone: its session ended. Files the agent saved under "
+                       "/mnt/s3files can still be fetched by absolute path.", code=4)
+    root = workdir.resolve() if workdir.is_dir() else Path("/nonexistent")
+    archive = Path(f"/tmp/kr-fetch-{job_id}.tar.gz")
+    missing = []
+    try:
+        with tarfile.open(str(archive), "w:gz") as tar:
+            for rel in paths:
+                target = resolve_fetch_path(root, rel)
+                if not target.exists():
+                    missing.append(rel)
+                    continue
+                if rel.startswith("/"):
+                    arcname = target.name or "s3files"
+                else:
+                    arcname = str(target.relative_to(root)) if target != root else "."
+                tar.add(str(target), arcname=arcname)
+        if missing and len(missing) == len(paths):
+            raise JobError(f"not found in the workspace: {', '.join(missing)}", code=4)
+        size = archive.stat().st_size
+        s3_client().upload_file(str(archive), os.environ["KR_BUCKET"], key)
+    finally:
+        try:
+            archive.unlink()
+        except OSError:
+            pass
+    print(json.dumps({"ok": True, "bytes": size, "missing": missing}))
+    return 0
+
+
+def cmd_workdir(job_id: str) -> int:
+    text = read_text(job_dir(job_id) / "workdir")
+    workdir = Path(text) if text else None
+    if workdir is None or not workdir.is_dir():
+        raise JobError(f"job {job_id} has no workspace on this session: it ended or never got that far", code=4)
+    print(workdir)
+    return 0
+
+
+def cmd_doctor() -> int:
+    """Health of this runtime. Reports whether keys work, never the keys themselves."""
+    import urllib.error
+    import urllib.request
+
+    load_runtime_env()
+    report = {"ok": True}
+
+    def version(cmd: List[str]) -> str:
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False).stdout.strip().splitlines()[0]
+        except Exception as error:  # report, don't fail the whole check
+            return f"error: {error}"
+
+    report["kiro_cli"] = version(["kiro-cli", "--version"])
+    report["node"] = version(["node", "--version"])
+    report["cpus"] = os.cpu_count()
+    try:
+        mem_kb = int(next(line for line in Path("/proc/meminfo").read_text().splitlines()
+                          if line.startswith("MemTotal")).split()[1])
+        report["memory_gb"] = round(mem_kb / 1048576)
+    except (OSError, StopIteration, ValueError):
+        report["memory_gb"] = None
+    report["storage_mounted"] = os.path.ismount("/mnt/s3files")
+    report["developer"] = os.environ.get("KR_DEVELOPER")
+
+    try:
+        import boto3
+
+        client = boto3.client("bedrock-agentcore", region_name=os.environ.get("AWS_REGION"))
+        workload = client.get_workload_access_token(
+            workloadName=os.environ.get("AGENTCORE_WORKLOAD_NAME", "kiro-coding-agent"))["workloadAccessToken"]
+        key = client.get_resource_api_key(
+            workloadIdentityToken=workload,
+            resourceCredentialProviderName=os.environ.get("AGENTCORE_CREDENTIAL_PROVIDER", "kiro-api-key"))["apiKey"]
+        report["kiro_key"] = bool(key)
+    except Exception as error:
+        report["kiro_key"] = False
+        report["kiro_key_error"] = str(error)[:300]
+
+    helper = subprocess.run(["/app/git-credential-tokenvault", "get"], input="protocol=https\nhost=github.com\n\n",
+                            capture_output=True, text=True, check=False)
+    token = next((line[len("password="):] for line in helper.stdout.splitlines() if line.startswith("password=")), "")
+    report["github_token"] = bool(token)
+    if not token:
+        report["github_token_error"] = helper.stderr.strip()[:300]
+    else:
+        request = urllib.request.Request("https://api.github.com/user", headers={
+            "Authorization": f"Bearer {token}", "User-Agent": "kr-doctor", "Accept": "application/vnd.github+json"})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                report["github_login"] = json.load(response).get("login")
+                report["github_token_expires"] = response.headers.get("github-authentication-token-expiration")
+        except urllib.error.HTTPError as error:
+            report["github_token_error"] = f"GitHub rejected the token (HTTP {error.code})"
+        except Exception as error:
+            report["github_token_error"] = f"couldn't reach GitHub: {error}"
+    del token
+    print(json.dumps(report))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="kr-remote")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("start", "import-bundle", "_run", "workdir"):
+        sub.add_parser(name).add_argument("job")
+    logs = sub.add_parser("logs")
+    logs.add_argument("job")
+    logs.add_argument("--follow", action="store_true")
+    logs.add_argument("--from", dest="offset", type=int, default=0)
+    logs.add_argument("--framed", action="store_true")
+    sub.add_parser("status")
+    sub.add_parser("doctor")
+    fetch_parser = sub.add_parser("fetch")
+    fetch_parser.add_argument("job")
+    fetch_parser.add_argument("key")
+    fetch_parser.add_argument("paths", nargs="+")
+    args = parser.parse_args()
+    try:
+        if args.command == "start":
+            return cmd_start(args.job)
+        if args.command == "import-bundle":
+            return cmd_import_bundle(args.job)
+        if args.command == "_run":
+            return cmd_run(args.job)
+        if args.command == "logs":
+            if args.framed:
+                return cmd_logs_framed(args.job, args.follow, args.offset)
+            return cmd_logs(args.job, args.follow, args.offset)
+        if args.command == "status":
+            return cmd_status()
+        if args.command == "doctor":
+            return cmd_doctor()
+        if args.command == "fetch":
+            return cmd_fetch(args.job, args.key, args.paths)
+        return cmd_workdir(args.job)
+    except JobError as error:
+        print(json.dumps({"ok": False, "reason": error.reason, "error": str(error)}))
+        return error.code
+    except Exception as error:  # the client expects JSON, not a traceback
+        print(json.dumps({"ok": False, "reason": "internal", "error": f"{type(error).__name__}: {error}"}))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

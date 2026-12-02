@@ -9,30 +9,63 @@ current time on every ping would stop the idle timeout from ever firing.
 https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-long-run.html
 """
 
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import subprocess
 import threading
 import time
 
 MARKER_DIR = "/tmp/agent-jobs"
+PROC_DIR = "/proc"
+REAP_INTERVAL_SECONDS = 5
 
 _lock = threading.Lock()
 _state = {"status": "Healthy", "changed_at": int(time.time())}
 
 
-def _job_running() -> bool:
-    """True if any job marker has a live tmux session (ignores stale markers)."""
+def _running_job_ids() -> set:
+    """Job IDs whose `kr-remote _run <id>` process is alive.
+
+    Reads /proc instead of asking tmux: no child process to wait for (the reaper below
+    would race with it), and no way for a hung tmux server to hang /ping.
+    """
+    running = set()
     try:
-        job_ids = os.listdir(MARKER_DIR)
+        entries = os.listdir(PROC_DIR)
+    except OSError:
+        return running
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(os.path.join(PROC_DIR, entry, "cmdline"), "rb") as handle:
+                args = handle.read().rstrip(b"\0").split(b"\0")  # cmdline ends with a NUL
+        except OSError:
+            continue  # the process exited while we looked
+        if len(args) >= 3 and args[-3].endswith(b"kr-remote") and args[-2] == b"_run":
+            running.add(args[-1].decode("utf-8", "replace"))
+    return running
+
+
+def _job_running() -> bool:
+    """True if any job marker belongs to a live job (stale markers are ignored)."""
+    try:
+        job_ids = set(os.listdir(MARKER_DIR))
     except FileNotFoundError:
         return False
-    for job_id in job_ids:
-        result = subprocess.run(["tmux", "has-session", "-t", job_id], capture_output=True)
-        if result.returncode == 0:
-            return True
-    return False
+    return bool(job_ids and job_ids & _running_job_ids())
+
+
+def _reap_zombies() -> None:
+    """This process is PID 1 in the container, so processes whose parent exited (for example
+    a tmux server) are handed to it and stay as zombies until someone waits for them."""
+    while True:
+        time.sleep(REAP_INTERVAL_SECONDS)
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0] != 0:
+                pass
+        except ChildProcessError:
+            pass  # no children right now
 
 
 def current_status() -> dict:
@@ -71,4 +104,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     print("Health check server on :8080 - interact via WebSocket PTY or InvokeAgentRuntimeCommand")
-    HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    if os.getpid() == 1:
+        threading.Thread(target=_reap_zombies, daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()

@@ -1,0 +1,243 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Kiro remote (kr) developer runtime: one AgentCore runtime, IAM role and private
+  storage folder per developer. Deployed by `kr onboard`, removed by `kr offboard`.
+  Needs the shared base stack (base.yaml) with the same Prefix.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: kr
+    AllowedPattern: "^[a-z][a-z0-9-]{0,14}$"
+  DeveloperName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9-]{1,30}$"
+    Description: Short, unique name for the developer (resource names and storage folder).
+  RuntimeName:
+    Type: String
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,47}$"
+    Description: AgentCore runtime name (letters, digits and underscores only).
+  GitHubUsername:
+    Type: String
+  GitUserName:
+    Type: String
+    Default: Agent
+  GitUserEmail:
+    Type: String
+    Default: agent@example.com
+  ImageUri:
+    Type: String
+    Description: Agent image, normally <repo-uri>:build-<n> published by `kr admin build-image`.
+  MemoryMiB:
+    Type: Number
+    Default: 8192
+    AllowedValues: [1024, 2048, 4096, 8192]
+    Description: Baseline memory. vCPU is 1 per 4 GB; sessions burst to 4x the baseline.
+  IdleTimeoutSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 60
+    MaxValue: 28800
+  MaxLifetimeSeconds:
+    Type: Number
+    Default: 28800
+    MinValue: 60
+    MaxValue: 28800
+
+Resources:
+  # Private folder on the shared storage, mounted at /mnt/s3files in the runtime.
+  AccessPoint:
+    Type: AWS::S3Files::AccessPoint
+    Properties:
+      FileSystemId: { "Fn::ImportValue": !Sub "${Prefix}-FileSystemArn" }
+      PosixUser:
+        Uid: 1000
+        Gid: 1000
+      RootDirectory:
+        Path: !Sub "/users/${DeveloperName}"
+        CreationPermissions:
+          OwnerUid: 1000
+          OwnerGid: 1000
+          Permissions: "755"
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
+
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub "kr runtime role for ${DeveloperName}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+          - Effect: Allow
+            Principal: { Service: elasticfilesystem.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              ArnLike: { "aws:SourceArn": !Sub "arn:aws:s3files:${AWS::Region}:${AWS::AccountId}:file-system/*" }
+      Policies:
+        - PolicyName: kr-runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/*"
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: "*"
+              - Sid: EcrAuth
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: EcrPull
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: { "Fn::ImportValue": !Sub "${Prefix}-ImageRepositoryArn" }
+              - Sid: S3FilesDescribe
+                Effect: Allow
+                Action:
+                  - s3files:GetAccessPoint
+                  - s3files:GetFileSystem
+                  - s3files:GetMountTarget
+                  - s3files:ListMountTargets
+                Resource:
+                  - !GetAtt AccessPoint.AccessPointArn
+                  - { "Fn::ImportValue": !Sub "${Prefix}-FileSystemArn" }
+              # The file system is shared by every developer. Without this condition any role that can
+              # mount it could do so through another developer's access point and read their files.
+              # https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-files-access-point-policy-examples.html
+              - Sid: S3FilesMountOwnAccessPointOnly
+                Effect: Allow
+                Action:
+                  - s3files:ClientMount
+                  - s3files:ClientWrite
+                  - s3files:ClientRootAccess
+                Resource: { "Fn::ImportValue": !Sub "${Prefix}-FileSystemArn" }
+                Condition:
+                  StringEquals:
+                    s3files:AccessPointArn: !GetAtt AccessPoint.AccessPointArn
+              - Sid: EfsMount
+                Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                  - elasticfilesystem:ClientWrite
+                  - elasticfilesystem:DescribeAccessPoints
+                  - elasticfilesystem:DescribeMountTargets
+                Resource:
+                  - !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/*"
+                  - !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
+              # Only this developer's storage folder and exchange area (kr exec bundles, kr fetch).
+              - Sid: OwnObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject*
+                  - s3:PutObject*
+                  - s3:DeleteObject*
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - !Sub
+                    - "${BucketArn}/agents/users/${DeveloperName}/*"
+                    - BucketArn: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+                  - !Sub
+                    - "${BucketArn}/exchange/${DeveloperName}/*"
+                    - BucketArn: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+              - Sid: ListOwnPrefixes
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - !Sub "agents/users/${DeveloperName}/*"
+                      - !Sub "exchange/${DeveloperName}/*"
+              # Only this developer's workload identity and Token Vault keys.
+              - Sid: OwnIdentity
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetResourceApiKey
+                Resource:
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${Prefix}-${DeveloperName}"
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default"
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-kiro"
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-github"
+              - Sid: OwnTokenVaultSecrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  # Token Vault names its secrets <provider>-<8 characters>-<6 characters>. A "-*" wildcard
+                  # would also match developer "bob-kiro"'s secrets for developer "bob"; the fixed-length
+                  # "-????????-??????" cannot, because the longer name has more characters.
+                  - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/apikey/${Prefix}-${DeveloperName}-kiro-????????-??????"
+                  - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/apikey/${Prefix}-${DeveloperName}-github-????????-??????"
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
+
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Ref RuntimeName
+      Description: !Sub "kr agent for ${DeveloperName}"
+      RoleArn: !GetAtt RuntimeRole.Arn
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !Ref ImageUri
+      NetworkConfiguration:
+        NetworkMode: VPC
+        NetworkModeConfig:
+          Subnets:
+            - { "Fn::ImportValue": !Sub "${Prefix}-PrivateSubnet1" }
+            - { "Fn::ImportValue": !Sub "${Prefix}-PrivateSubnet2" }
+          SecurityGroups:
+            - { "Fn::ImportValue": !Sub "${Prefix}-SecurityGroup" }
+      ProtocolConfiguration: HTTP
+      PlatformVersion: V2
+      ResourceConfigurations:
+        - MinimumMemoryInMiB: !Ref MemoryMiB
+      LifecycleConfiguration:
+        IdleRuntimeSessionTimeout: !Ref IdleTimeoutSeconds
+        MaxLifetime: !Ref MaxLifetimeSeconds
+      FilesystemConfigurations:
+        - S3FilesAccessPoint:
+            AccessPointArn: !GetAtt AccessPoint.AccessPointArn
+            MountPath: /mnt/s3files
+      EnvironmentVariables:
+        AWS_REGION: !Ref "AWS::Region"
+        GATEWAY_URL: none
+        GITHUB_USERNAME: !Ref GitHubUsername
+        GIT_USER_NAME: !Ref GitUserName
+        GIT_USER_EMAIL: !Ref GitUserEmail
+        AGENTCORE_WORKLOAD_NAME: !Sub "${Prefix}-${DeveloperName}"
+        AGENTCORE_CREDENTIAL_PROVIDER: !Sub "${Prefix}-${DeveloperName}-kiro"
+        AGENTCORE_GITHUB_CREDENTIAL: !Sub "${Prefix}-${DeveloperName}-github"
+        KR_BUCKET: { "Fn::ImportValue": !Sub "${Prefix}-BucketName" }
+        KR_DEVELOPER: !Ref DeveloperName
+      Tags:
+        Project: !Ref Prefix
+        Owner: !Ref DeveloperName
+
+Outputs:
+  RuntimeArn:
+    Value: !GetAtt Runtime.AgentRuntimeArn
+  RuntimeId:
+    Value: !GetAtt Runtime.AgentRuntimeId
+  AccessPointArn:
+    Value: !GetAtt AccessPoint.AccessPointArn
+  RoleArn:
+    Value: !GetAtt RuntimeRole.Arn

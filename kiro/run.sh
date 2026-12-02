@@ -2,7 +2,8 @@
 # ============================================================
 # Kiro CLI launcher for AgentCore Runtime (headless, no browser)
 # ============================================================
-# This script is baked into the container image and called by connect.py.
+# This script is baked into the container image and called by kr-remote (kr run),
+# kr attach, and the legacy connect scripts.
 # The container already runs as the agent user (USER agent in Dockerfile).
 #
 # Security model:
@@ -23,20 +24,17 @@
 # ============================================================
 set -euo pipefail
 
-# Inherit env vars from PID 1 (container entrypoint) if not already set
-if [ -z "${GATEWAY_URL:-}" ] && [ -r /proc/1/environ ]; then
-  GATEWAY_URL=$(cat /proc/1/environ | tr '\0' '\n' | grep ^GATEWAY_URL= | cut -d= -f2- || true)
-  export GATEWAY_URL
-fi
-if [ -z "${AWS_REGION:-}" ] && [ -r /proc/1/environ ]; then
-  AWS_REGION=$(cat /proc/1/environ | tr '\0' '\n' | grep ^AWS_REGION= | cut -d= -f2- || true)
-  export AWS_REGION
-fi
-if [ -z "${GITHUB_USERNAME:-}" ] && [ -r /proc/1/environ ]; then
-  GITHUB_USERNAME=$(cat /proc/1/environ | tr '\0' '\n' | grep ^GITHUB_USERNAME= | cut -d= -f2- || true)
-  export GITHUB_USERNAME
-fi
-
+# Inherit runtime env vars from PID 1 (the container entrypoint) when not already
+# set. Shells opened through the runtime shell API don't get them otherwise.
+for VAR in GATEWAY_URL AWS_REGION GITHUB_USERNAME GIT_USER_NAME GIT_USER_EMAIL \
+           AGENTCORE_WORKLOAD_NAME AGENTCORE_CREDENTIAL_PROVIDER AGENTCORE_GITHUB_CREDENTIAL \
+           KR_BUCKET KR_DEVELOPER; do
+  if [ -z "${!VAR:-}" ] && [ -r /proc/1/environ ]; then
+    VALUE="$(tr '\0' '\n' < /proc/1/environ | sed -n "s/^${VAR}=//p" | head -1)"
+    [ -n "$VALUE" ] && export "$VAR=$VALUE"
+  fi
+done
+unset VAR VALUE
 export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-${AWS_REGION:-us-west-2}}"
 export AWS_REGION="${AWS_REGION:-$AWS_DEFAULT_REGION}"
 export HOME="/home/agent"
@@ -66,7 +64,7 @@ CREDENTIAL_PROVIDER="${AGENTCORE_CREDENTIAL_PROVIDER:-kiro-api-key}"
 
 # ── Fetch KIRO_API_KEY from AgentCore Identity Token Vault ───
 fetch_api_key() {
-  python3 -W ignore -c "
+  /opt/kr/bin/python -s -E -W ignore -c "
 import boto3, sys, warnings
 warnings.filterwarnings('ignore')
 
@@ -93,9 +91,13 @@ export KIRO_API_KEY
 
 if [ -n "$KIRO_API_KEY" ]; then
   echo "[auth] KIRO_API_KEY retrieved successfully (Pro+ headless mode)"
-else
+elif [ -t 0 ]; then
   echo "[auth] WARNING: Could not retrieve KIRO_API_KEY from Token Vault"
   echo "[auth] Falling back to device-flow login..."
+else
+  # A detached job has no terminal: device-flow login would wait for a person forever.
+  echo "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: kr keys (then kr doctor)." >&2
+  exit 3
 fi
 
 # ── Parse --model flag ───────────────────────────────────────
@@ -115,19 +117,30 @@ while [ $# -gt 0 ]; do
 done
 set -- "${REMAINING_ARGS[@]}"
 
-mkdir -p "$HOME/.kiro/settings"
-cat > "$HOME/.kiro/settings/cli.json" <<EOF
-{
-  "chat.defaultModel": "${MODEL}"
-}
-EOF
+# The model goes on the command line for jobs. A shared settings file would let parallel
+# jobs overwrite each other's choice; it is only written for interactive sessions.
+MODEL_ARGS=()
+if [ "$MODEL" != "auto" ]; then MODEL_ARGS=(--model "$MODEL"); fi
 
 # ── Determine the action ─────────────────────────────────────
 ACTION="${1:-interactive}"
+if [ "$ACTION" = "interactive" ]; then
+  mkdir -p "$HOME/.kiro/settings"
+  printf '{\n  "chat.defaultModel": "%s"\n}\n' "$MODEL" > "$HOME/.kiro/settings/cli.json"
+fi
 shift 2>/dev/null || true
 PROMPT="$*"
 
-cd "$HOME"
+# kr sets KIRO_WORKDIR to the job's git worktree; Kiro keeps conversations per directory.
+cd "${KIRO_WORKDIR:-$HOME}"
+
+# Commit as the developer when the runtime provides an identity.
+if [ -n "${GIT_USER_NAME:-}" ]; then
+  export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-$GIT_USER_NAME}" GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$GIT_USER_NAME}"
+fi
+if [ -n "${GIT_USER_EMAIL:-}" ]; then
+  export GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-$GIT_USER_EMAIL}" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$GIT_USER_EMAIL}"
+fi
 
 # ── Login flow (explicit or fallback) ────────────────────────
 if [ "$ACTION" = "login" ] || [ -z "$KIRO_API_KEY" ]; then
@@ -156,7 +169,7 @@ if [ -n "$GH_TOKEN_CHECK" ]; then
   if [ -n "$GH_EXPIRES" ] && GH_EXPIRES_TS="$(date -d "$GH_EXPIRES" +%s 2>/dev/null)"; then
     GH_DAYS_LEFT=$(( (GH_EXPIRES_TS - $(date +%s)) / 86400 ))
     if [ "$GH_DAYS_LEFT" -lt 14 ]; then
-      echo "[github] WARNING: GitHub token expires in ${GH_DAYS_LEFT} days (${GH_EXPIRES}). Rotate it with setup-secrets.ps1."
+      echo "[github] WARNING: GitHub token expires in ${GH_DAYS_LEFT} days (${GH_EXPIRES}). Rotate it with: kr keys (legacy setup: setup-secrets.ps1)."
     else
       echo "[github] GitHub token expires ${GH_EXPIRES} (${GH_DAYS_LEFT} days)"
     fi
@@ -172,11 +185,11 @@ case "$ACTION" in
     exec kiro-cli
     ;;
   chat)
-    exec kiro-cli chat --no-interactive --trust-all-tools "$PROMPT"
+    exec kiro-cli chat "${MODEL_ARGS[@]}" --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
   resume)
     # Continue the most recent conversation in $HOME on this microVM.
-    exec kiro-cli chat --resume --no-interactive --trust-all-tools "$PROMPT"
+    exec kiro-cli chat "${MODEL_ARGS[@]}" --resume --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
   *)
     exec kiro-cli "$ACTION" "$PROMPT"

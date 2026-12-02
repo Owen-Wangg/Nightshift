@@ -1,0 +1,47 @@
+"""AWS sessions and friendly credential errors."""
+
+from __future__ import annotations
+
+import os
+
+import boto3
+import botocore.session
+from botocore.config import Config as BotoConfig
+
+# botocore's defaults (60 s connect, 60 s read, several retries) can leave kr silent for
+# many minutes on a bad connection. Fail within about a minute instead and say why.
+# https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html
+CLIENT_CONFIG = BotoConfig(connect_timeout=10, read_timeout=60,
+                           retries={"mode": "standard", "total_max_attempts": 3})
+
+
+def make_session(profile: str | None, region: str | None) -> boto3.Session:
+    """A boto3 session. AWS_PROFILE in the environment wins over the configured profile."""
+    profile = os.environ.get("AWS_PROFILE") or profile
+    core = botocore.session.Session(profile=profile)
+    # Every client merges its own config (if any) over this one.
+    core.set_default_client_config(CLIENT_CONFIG)
+    return boto3.Session(botocore_session=core, region_name=region)
+
+
+NETWORK_HINT = ("Couldn't reach AWS: {error}. Check your internet connection and try again. "
+                "Jobs that already started keep running; check them with `kr status`.")
+
+
+def login_hint(error: BaseException, profile: str | None) -> str | None:
+    """A one-line fix for expired or missing AWS credentials, or None for other errors."""
+    import botocore.exceptions as be
+
+    profile = os.environ.get("AWS_PROFILE") or profile or "default"
+    if isinstance(error, be.ProfileNotFound):
+        return f"AWS profile '{profile}' not found. Set it with `kr onboard --profile` or $AWS_PROFILE."
+    login_errors = (be.TokenRetrievalError, be.SSOTokenLoadError, be.UnauthorizedSSOTokenError,
+                    be.SSOError, be.NoCredentialsError)
+    text = str(error).lower()
+    if isinstance(error, login_errors) or "token has expired" in text or "expiredtoken" in text:
+        return f"Your AWS login has expired or is missing. Run: aws sso login --profile {profile}"
+    # Base classes of every timeout, refused connection, proxy and DNS failure.
+    network_errors = (be.ConnectionError, be.HTTPClientError)
+    if isinstance(error, network_errors):
+        return NETWORK_HINT.format(error=error)
+    return None

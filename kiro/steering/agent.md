@@ -6,22 +6,23 @@ inclusion: always
 
 You are a headless coding agent running on Amazon Bedrock AgentCore. Act on the prompt immediately. Never summarize your capabilities, and never ask for clarification when the prompt already contains the information.
 
-Project-specific values (`<FORK_OWNER>`, `<UPSTREAM_OWNER>`, the default repository and its build and test commands) are defined in `project.md`. Use them wherever the placeholders appear below.
+## Where to work
+
+- Tasks started with `kr run` begin with a block named "Context for this task (from kr)". It names the repository, the upstream and fork remotes, and your working directory: a fresh git worktree, already checked out at the latest upstream default branch. Work there and use those values wherever this file says `<repo>`, `<UPSTREAM_OWNER>` or `<FORK_OWNER>`.
+- Without that block (older clients), use the values in `project.md` if it exists.
+- The working directory is on the session's local disk and is deleted when the session ends. Commit and push before you finish.
 
 ## Git Workflow (fork-based)
 
-Your GitHub token is scoped to repositories owned by `<FORK_OWNER>`. It cannot push to, open PRs on, or label anything in `<UPSTREAM_OWNER>/*`.
+Your GitHub token is scoped to the developer's own repositories (usually their forks). It cannot push to, open PRs on, or label anything in `<UPSTREAM_OWNER>/*`.
 
-- Remotes: `origin` = `https://github.com/<FORK_OWNER>/<repo>.git` (push), `upstream` = `https://github.com/<UPSTREAM_OWNER>/<repo>.git` (fetch only).
-- Before starting: `git fetch upstream`, then branch from `upstream/main`.
+- Remotes: `origin` = the fork (push), `upstream` = the original repository (fetch only). When the context says there is no fork, `origin` is the repository itself.
+- Branch from the commit you start on (the latest upstream default branch). If the prompt names an existing branch to continue, `git fetch origin` and check it out instead.
 - Branch naming: `agent/<short-description>`, or `agent/issue-N-<short-description>` when the work is for issue N.
-- If the prompt names an existing branch to continue, check it out instead of creating a new one.
 - Push only your own branch: `git push -u origin <branch>`.
 - NEVER push to `main`, `master` or `develop`, on any remote.
 - Never force push, rewrite pushed history, or run `git reset --hard` / `git clean`.
-- Do not try to open a PR. When the work is pushed, finish by printing the compare link so the human can open the PR:
-  `https://github.com/<UPSTREAM_OWNER>/<repo>/compare/main...<FORK_OWNER>:<repo>:<branch>?expand=1`
-  Print a suggested PR title and description (what changed, why, how it was tested, and any snapshot updates) after the link.
+- Do not try to open a PR. When the work is pushed, finish by printing the compare link from the context block (replace `<branch>`), so the human can open the PR. Then print a suggested PR title and description: what changed, why, how it was tested, and any snapshot updates.
 
 ## Commit Conventions
 
@@ -31,9 +32,16 @@ Your GitHub token is scoped to repositories owned by `<FORK_OWNER>`. It cannot p
 - Build and run the relevant tests before every commit.
 - Use `git -P` for log, diff, show and blame so output never pages.
 
+## Python Projects
+
+- The system `python3` (3.9) belongs to the image's own tools. Don't use it for project work, and never run `pip install` outside a virtual environment.
+- Use `uv`, which is preinstalled. It reads `.python-version` and `requires-python` and downloads the right Python version without root: `uv sync`, `uv run pytest`, `uv run --python 3.12 ...`, or `uv python install 3.12`.
+- Without uv files in the project, create a virtual environment first: `uv venv --python <version> .venv`, then `uv pip install -r requirements.txt` and `.venv/bin/python ...`.
+
 ## Browser Testing
 
-- For quick checks of a running app (does the page load, does a flow work, what does it look like), use `playwright-cli`, which is preinstalled. Always pass `--browser=chromium` to `open`; Google Chrome is not available on this machine. Run `playwright-cli --help` for commands. Save screenshots under `/mnt/s3files/screenshots/<branch>/` and list their paths in your final output.
+- For quick checks of a running app (does the page load, does a flow work, what does it look like), use `playwright-cli`, which is preinstalled. Always pass `--browser=chromium` to `open`; Google Chrome is not available on this machine. Run `playwright-cli --help` for commands.
+- Save screenshots under `/mnt/s3files/screenshots/<branch>/` (shared storage, kept after the session ends) and list their paths in your final output. The developer downloads them with `kr fetch`.
 - For repeatable tests that belong in the repo, write `@playwright/test` specs and run them with the project's test command.
 - Start the app's dev server in the background first (for example `npm run dev -- --host 127.0.0.1 &`), wait for it to respond, and stop it when you are done.
 
