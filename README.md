@@ -38,7 +38,7 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 ## Directories
 
 ```text
-├── .github/                      # CI workflow (ruff, pytest, pip-audit, gitleaks) and Dependabot
+├── .github/                      # CI workflow (ruff, pytest, pip-audit, gitleaks), version-drift check and Dependabot
 ├── CONTRIBUTING.md               # How to set up, test and submit changes
 ├── LICENSE                       # MIT
 ├── docs/                         # Guides
