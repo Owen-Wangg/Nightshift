@@ -143,5 +143,6 @@ Not in the image, on purpose: Docker and Podman (they cannot run in the microVM;
 | Open outbound internet | Traffic leaves through the shared NAT gateway to any destination. |
 | Kiro API key | Kiro signs in with a Kiro API key, which needs a plan that allows API keys. |
 | GitHub vs local files | `kr run` works on GitHub and sees only pushed code. `kr exec` sends your local changes. |
+| Push check | After a `kr run` or `kr resume` job, `kr` checks that every local `agent/*` branch with new commits exists on your fork. If one is missing, the log says so and the job exits with code 5, even if the agent claimed a push. Jobs without new commits are not affected. |
 | Time limits | A job stops after 8 hours. A session lasts at most 8 hours and ends after 1 hour idle by default (`kr onboard --idle-timeout`). |
 | AWS access | `none` by default; `view` is read-only. See [AWS access in the session](#aws-access-in-the-session). |

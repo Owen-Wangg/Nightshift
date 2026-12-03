@@ -47,8 +47,9 @@ MARKER_DIR = Path("/tmp/agent-jobs")
 SELF = "/app/kr-remote"
 HEARTBEAT_SECONDS = 30
 HEARTBEAT_STALE_SECONDS = 90
-# A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
+EXIT_NOT_PUSHED = 5  # the agent committed on an agent/* branch that is missing on origin
 JOB_KEEP_DAYS = 30  # finished jobs older than this are deleted from the shared storage
+# A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
 JOB_TIMEOUT_SECONDS = int(os.environ.get("KR_JOB_TIMEOUT", str(8 * 3600)))
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -425,6 +426,31 @@ def _raise_terminated(signum, _frame) -> None:
     raise Terminated(signum)
 
 
+def git_read(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    """Like git(check=False) for the push check, without going through subprocess.run."""
+    proc = subprocess.Popen(["git", *args], cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out, err = proc.communicate()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def unpushed_branches(workdir: Path, start: str, log) -> List[str]:
+    """agent/* branches with commits after `start` that `git ls-remote --heads origin` doesn't list."""
+    refs = git_read("for-each-ref", "--format=%(refname:short)", "refs/heads/agent/", cwd=workdir).stdout.split()
+    missing = []
+    for branch in refs:
+        count = git_read("rev-list", "--count", f"{start}..{branch}", cwd=workdir).stdout.strip()
+        if not count.isdigit() or int(count) == 0:
+            continue
+        remote = git_read("ls-remote", "--heads", "origin", branch, cwd=workdir)
+        if remote.returncode != 0:
+            log(f"couldn't check whether {branch} was pushed: {remote.stderr.strip()}")
+        elif not remote.stdout.strip():
+            log(f"error: branch {branch} has commits but is not on origin (git ls-remote --heads origin found "
+                f"nothing). The agent's push did not happen; the work is only on this session's disk.")
+            missing.append(branch)
+    return missing
+
+
 def cmd_run(job_id: str) -> int:
     load_runtime_env()
     d = job_dir(job_id)
@@ -459,6 +485,9 @@ def cmd_run(job_id: str) -> int:
                 cmd = ["/app/run.sh", *model, "chat", spec["_context"]]
             else:
                 cmd = ["/app/run.sh", *model, "resume", spec["prompt"]]
+            start_commit = ""
+            if spec["mode"] in ("run", "resume"):
+                start_commit = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
             try:
                 code = exit_code_of(subprocess.run(
                     cmd, cwd=str(start_dir), env=env, stdout=out, stderr=subprocess.STDOUT,
@@ -466,6 +495,12 @@ def cmd_run(job_id: str) -> int:
             except subprocess.TimeoutExpired:
                 log(f"error: the job ran longer than {JOB_TIMEOUT_SECONDS // 3600} hours and was stopped")
                 code = 124
+            if start_commit and code != 124:
+                try:
+                    if unpushed_branches(workdir, start_commit, log) and code == 0:
+                        code = EXIT_NOT_PUSHED
+                except Exception as error:  # the check must never hide the agent's own result
+                    log(f"couldn't check for a push: {error!r}")
         except Terminated as error:
             log(f"error: {error}")
             code = 128 + error.signum

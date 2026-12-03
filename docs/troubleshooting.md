@@ -44,6 +44,7 @@ Start with `kr doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL
 | `kr admin deploy-base` fails again after a failed first deploy | `kr` removes the leftover bucket when it is empty. If it holds data, `kr` stops and says so. Empty or rename the bucket, then retry. |
 | `kr offboard` ends with "incomplete" | The failed steps are listed above that line. Fix the cause (usually permissions) and run `kr offboard` again. Your local settings were kept for that. |
 | Job shows "stopped" | The session ended (`maxLifetime`, or the microVM was replaced) before the job finished. Read it with `kr logs`, then start a new task that continues on the same branch. |
+| A job ended with exit code 5 | The agent committed on an `agent/*` branch but that branch is not on your fork (`git ls-remote --heads origin` found nothing). The commits exist only on the session's disk. Run `kr resume <job>` and ask the agent to push, or `kr fetch` the work before the session ends. |
 | A job ended after 8 hours | Jobs have an 8-hour limit (`KR_JOB_TIMEOUT`). Split the work. |
 | Output is missing after the connection dropped | Run `kr logs <job>`. Output is read in numbered, checksummed blocks, and missing blocks are requested again. This needs an image built with that feature: ask a lead to run `kr admin build-image`, then run `kr upgrade`. |
 | `aws` or `cdk` calls inside a session fail with `UnauthorizedOperation` or `AccessDenied` | Expected with the default `--aws-access none`. See [AWS access in the session](user-guide.md#aws-access-in-the-session). |

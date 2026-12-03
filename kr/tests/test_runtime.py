@@ -713,3 +713,53 @@ def test_start_with_an_existing_job_id_is_decided_by_mkdir_not_a_prior_check(kr_
     with pytest.raises(kr_remote.JobError, match="already exists"):
         _start_job(kr_remote, monkeypatch, "job-race")
     assert (tmp_path / "jobs" / "job-race" / "spec.json").read_text()  # the first job is untouched
+
+
+def _git(cwd, *args):
+    import subprocess
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True,
+                          env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}).stdout
+
+
+def _push_check_job(kr_remote, tmp_path, monkeypatch, job_id, branch, commit, push, mode="run"):
+    """Run a job in a real git repo whose fake agent optionally creates `branch`, commits and pushes."""
+    import subprocess
+    real_run = subprocess.run
+    remote, work = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "--bare", "-q", str(remote))
+    _git(tmp_path, "init", "-q", str(work))
+    _git(work, "commit", "-q", "--allow-empty", "-m", "start")
+    _git(work, "remote", "add", "origin", str(remote))
+
+    def agent(cmd, **kw):
+        if cmd[0] != "/app/run.sh":
+            return real_run(cmd, **kw)
+        if branch:
+            _git(work, "switch", "-q", "-c", branch)
+            if commit:
+                _git(work, "commit", "-q", "--allow-empty", "-m", "work")
+            if push:
+                _git(work, "push", "-q", "origin", branch)
+        return types.SimpleNamespace(returncode=0)
+
+    spec = {"mode": mode, "prompt": "p", "_context": "c", "repo": {"slug": "a/b"}}
+    job = _run_job(kr_remote, tmp_path, monkeypatch, job_id, agent, spec, prepare=lambda *a: (work, None))
+    return (job / "exit_code").read_text(), (job / "output.log").read_text()
+
+
+def test_a_job_with_commits_on_an_unpushed_agent_branch_exits_with_5(kr_remote, tmp_path, monkeypatch):
+    code, log = _push_check_job(kr_remote, tmp_path, monkeypatch, "job-p1", "agent/x", commit=True, push=False)
+    assert code == str(kr_remote.EXIT_NOT_PUSHED) == "5"
+    assert "branch agent/x has commits but is not on origin" in log
+
+
+def test_a_pushed_agent_branch_keeps_exit_code_0(kr_remote, tmp_path, monkeypatch):
+    code, log = _push_check_job(kr_remote, tmp_path, monkeypatch, "job-p2", "agent/x", commit=True, push=True)
+    assert code == "0" and "not on origin" not in log
+
+
+@pytest.mark.parametrize("branch,commit", [(None, False), ("agent/x", False), ("feature/y", True)])
+def test_jobs_without_agent_commits_are_not_checked(kr_remote, tmp_path, monkeypatch, branch, commit):
+    code, log = _push_check_job(kr_remote, tmp_path, monkeypatch, "job-p3", branch, commit=commit, push=False)
+    assert code == "0" and "not on origin" not in log
