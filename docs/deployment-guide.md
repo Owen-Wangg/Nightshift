@@ -4,6 +4,7 @@
 
 - [kr: setting up an account (leads)](#kr-setting-up-an-account-leads)
 - [Session lifecycle](#session-lifecycle-idle-timeout--max-duration)
+- [Cost expectations](#cost-expectations)
 - [Troubleshooting](#troubleshooting)
 
 ## kr: setting up an account (leads)
@@ -26,7 +27,11 @@ kr admin build-image --profile <PROFILE> --region <REGION>   # about 3 minutes, 
 
 `build-image` packages `kiro/`, builds it on CodeBuild, and publishes the image tag in the `/kr/agent-image-uri` SSM parameter. `kr onboard` uses that tag for new developers, and `kr upgrade` moves existing ones to it. Rebuild after changing the Dockerfile, scripts or steering.
 
+**Tracing and rolling back an image.** Each build gets three tags: `build-<number>` (the one `kr upgrade` uses), `latest`, and `git-<12 characters of the commit SHA>` of the repository that holds `kiro/`, which `build-image` prints when it finishes. If the source has uncommitted changes the tag ends in `-dirty`, and if it isn't in a git repository there is no git tag. Rebuilding the same commit moves its git tag to the newest image. `kr upgrade` and `kr doctor` show the build running as `build-7 (git-1a2b3c4d5e6f)`. They read the tags from ECR, so developers' AWS roles need `ecr:DescribeImages` on the `<prefix>-agent` repository; without it only `build-7` is shown. To roll back, run `kr upgrade --image build-7` (or `--image git-1a2b3c4d5e6f`). The SSM parameter keeps pointing at the latest build, so a plain `kr upgrade` moves forward again. The registry keeps the 100 most recent images, which limits how far back you can go.
+
 **Names.** `kr onboard` derives your short name from your AWS login (`Jane.Doe` becomes `jane-doe`) and records your login on the stack as the `KrIdentity` tag. If someone else's login reduces to the same name, onboarding stops before it touches their runtime or keys; pick another with `--name`. `--takeover` overrides the check, for example after your login name changed.
+
+**Cost guardrails.** `kr onboard --monthly-budget <USD> --budget-email <address>` (off by default) sets the `MonthlyBudgetUsd` and `BudgetAlertEmail` parameters of the developer stack, which then also creates a monthly budget on the `Owner` tag, an SNS topic with the email subscription and a CloudWatch alarm on runtime memory use. `kr upgrade` changes them later (`--monthly-budget 0` removes them) and keeps the current values when the options are left out. The account needs the `Owner` cost allocation tag activated in the Billing console, and each address must confirm its SNS subscription. Details are in the [Security Guide](security-guide.md#cost-guardrails) and the [User Guide](user-guide.md#cost-guardrails).
 
 **AWS access in sessions.** `kr onboard --aws-access none|view` (default `none`) sets what the runtime role may do with AWS. `none` leaves the role with only what kr needs, so `aws` and `cdk` calls that reach AWS fail. `view` attaches the AWS managed policy `ViewOnlyAccess` plus a deny on listing other developers' folders in the shared bucket, so the agent can list and describe resources, never change them. It sets the `AwsAccess` parameter of the developer stack. `kr upgrade --aws-access <value>` changes it later, and `kr upgrade` without the option keeps the current value. Running sessions pick it up after `kr stop`. Details are in the [Security Guide](security-guide.md#aws-access-in-the-session) and the [User Guide](user-guide.md#aws-access-in-the-session).
 
@@ -89,7 +94,45 @@ CloudFormation owns the runtime, so the next stack update resets such a change. 
 
 Reference: [AgentCore Lifecycle Settings docs](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-lifecycle-settings.html)
 
+## Cost expectations
+
+This guide gives no prices. They change and differ by Region, and this repository cannot check them. Use the [AWS Pricing Calculator](https://calculator.aws/) and each service's pricing page.
+
+### Verified from the templates and image
+
+**Fixed resources**, present from `kr admin deploy-base` until the stack is deleted, whether or not anyone uses them (`base.yaml`):
+
+- One NAT gateway with an Elastic IP, shared by every developer. The template calls it the main fixed cost. All outbound traffic from sessions goes through it.
+- An S3 Files file system with two mount targets.
+- The S3 bucket. It is versioned and retained, so old versions and `agents/users/` data keep costing until you remove them. `exchange/` objects expire after 7 days.
+- The ECR repository, which keeps up to 100 images and expires untagged ones after 14 days.
+- Two log groups (VPC flow logs of rejected traffic, and image builds) kept for `LogRetentionDays` (default 30).
+
+**Per developer** (`developer.yaml`):
+
+- One AgentCore runtime with `MemoryMiB` of 1024, 2048, 4096 or 8192 (default 8192), 1 vCPU per 4 GB. The parameter description says sessions can burst to 4 times the baseline.
+- A session ends after `IdleTimeoutSeconds` idle (default 3600) or `MaxLifetimeSeconds` (at most 8 hours). `kr doctor` warns of a session "billed while idle"; `kr stop` ends it.
+- A runtime log group created by AgentCore. `kr onboard` and `kr upgrade` set 30-day retention. Until then it is kept forever.
+- Two Token Vault API key providers and workload identities. This repository does not say what they cost.
+
+**Per image build** (`kr admin build-image`): one CodeBuild run on `BUILD_GENERAL1_SMALL` with `aws/codebuild/amazonlinux-aarch64-standard:3.0`, with a 30-minute timeout. The Dockerfile downloads Node.js, uv, the Playwright CLI and the Kiro CLI, and installs system packages, so builds use outbound traffic.
+
+**Jobs:** `kr exec` uses no Kiro credits but still uses session time. A job stops after 8 hours.
+
+### Estimates to check
+
+Nothing below is verified here.
+
+- The monthly total of the fixed resources. Work it out from NAT gateway, S3 Files and mount target prices in your Region.
+- The hourly cost of a session at each memory size, and how much of the burst you use. Read the AgentCore Runtime pricing page, then compare with a real bill after a trial week.
+- The size of the agent image and its ECR storage. Read it with `aws ecr describe-images` after the first build. The image includes Chromium libraries, Node.js, the AWS CLI and a Python toolchain, so expect it to be large.
+- NAT data processing for package downloads and git clones.
+- Kiro credits and subscription limits, which are billed outside AWS.
+- Cost allocation. `base.yaml` tags some resources with `Project`, but not every resource has been checked. Review Cost Explorer for untagged spend.
+
 ## Troubleshooting
+
+For what `kr doctor` prints, see the [Troubleshooting guide](troubleshooting.md). Common problems:
 
 | Issue | Fix |
 |-------|-----|

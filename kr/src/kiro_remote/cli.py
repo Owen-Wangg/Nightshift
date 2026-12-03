@@ -7,13 +7,14 @@ import sys
 
 from . import __version__
 from .aws import login_hint
-from .config import KrError
+from .config import Config, KrError
 
 EXAMPLES = """\
 everyday:
   kr exec "npm test"                 run a command on your current changes (no AI, no Kiro credits)
   kr exec "npm ci && npm run build" --fetch dist
   kr run "Fix the flaky login test"  give Kiro a task; it pushes an agent/* branch to your fork
+  kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
   kr resume "Also add a test"        follow up on the last task
   kr status                          list your jobs
   kr logs [JOB]                      follow a job's output
@@ -46,11 +47,26 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
+    p.add_argument("--protect-tests", action="store_true",
+                   help="Also block edits to existing test files (safety net, not a permission boundary)")
+
+    p = sub.add_parser("fan", parents=[common], help="Start one background kr run per line of a prompt file")
+    p.add_argument("prompt_file", metavar="PROMPT_FILE", help="One prompt per line ('-' reads standard input)")
+    p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
+    p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
+    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--max-jobs", type=int, default=8, metavar="N",
+                   help="Refuse more than N prompts (default: 8; raise it on purpose)")
+    p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
+    p.add_argument("--protect-tests", action="store_true",
+                   help="Also block edits to existing test files (safety net, not a permission boundary)")
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
     p.add_argument("--model")
     p.add_argument("--bg", action="store_true")
+    p.add_argument("--protect-tests", action="store_true",
+                   help="Also block edits to existing test files (safety net, not a permission boundary)")
 
     p = sub.add_parser("exec", parents=[common], help="Run a shell command on your current local changes")
     p.add_argument("shell_command", metavar="COMMAND")
@@ -93,6 +109,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--idle-timeout", type=int, default=3600, help="Seconds before an idle session ends")
     p.add_argument("--aws-access", choices=["none", "view"], default="none",
                    help="AWS permissions inside the session: none (default) or view (read-only list and describe)")
+    p.add_argument("--monthly-budget", type=float, metavar="USD",
+                   help="Turn on cost guardrails: a monthly budget in USD with email alerts (needs --budget-email)")
+    p.add_argument("--budget-email", metavar="EMAIL", help="Where the budget and activity alerts are sent")
     p.add_argument("--no-smoke-test", action="store_true")
     p.add_argument("--takeover", action="store_true",
                    help="Use a name even though another login created it (for example after your login name changed)")
@@ -101,6 +120,13 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("upgrade", parents=[common], help="Move your runtime to the latest agent image")
     p.add_argument("--aws-access", choices=["none", "view"], default=None,
                    help="Change the AWS permissions inside the session (default: keep the current setting)")
+    p.add_argument("--monthly-budget", type=float, metavar="USD",
+                   help="Set the monthly budget in USD; 0 switches the cost guardrails off (default: keep)")
+    p.add_argument("--budget-email", metavar="EMAIL", help="Change where the budget and activity alerts are sent")
+    p.add_argument("--image", metavar="TAG", default=None,
+                   help="Move to a specific build, such as build-7 or git-1a2b3c4d5e6f, instead of the latest (roll back)")
+    p.add_argument("--no-wait", action="store_true",
+                   help="Start the stack update and return at once; check progress with kr doctor")
 
     p = sub.add_parser("offboard", parents=[common], help="Delete your runtime and keys")
     p.add_argument("--delete-files", action="store_true", help="Also delete your files on the shared storage")
@@ -122,11 +148,13 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.command == "onboard":
         return p.cmd_onboard(args.profile, args.region, args.prefix, args.name, args.memory, args.idle_timeout,
-                             not args.no_smoke_test, args.takeover, args.aws_access)
+                             not args.no_smoke_test, args.takeover, args.aws_access,
+                             args.monthly_budget, args.budget_email)
     if args.command == "keys":
         return p.cmd_keys(args.profile, args.region)
     if args.command == "upgrade":
-        return p.cmd_upgrade(args.profile, args.region, args.aws_access)
+        return p.cmd_upgrade(args.profile, args.region, args.aws_access, args.monthly_budget, args.budget_email,
+                             args.image, not args.no_wait)
     if args.command == "offboard":
         return p.cmd_offboard(args.profile, args.region, args.delete_files, args.yes)
     if args.command == "admin":
@@ -140,12 +168,16 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     ctx = c.Context(args.profile, args.region)
     if args.command == "run":
-        return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session)
+        return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session,
+                         args.protect_tests)
+    if args.command == "fan":
+        return c.cmd_fan(ctx, args.prompt_file, args.repo, args.base, args.model, args.new_session, args.max_jobs,
+                         args.protect_tests)
     if args.command == "resume":
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')
         job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
-        return c.cmd_resume(ctx, job, prompt, args.model, args.bg)
+        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests)
     if args.command == "exec":
         return c.cmd_exec(ctx, args.shell_command, args.bg, args.full, args.fetch, args.new_session)
     if args.command == "logs":
@@ -183,7 +215,13 @@ def main(argv: list[str] | None = None) -> int:
         print("\nInterrupted.", file=sys.stderr)
         return 130
     except Exception as error:
-        hint = login_hint(error, getattr(args, "profile", None))
+        profile = getattr(args, "profile", None)
+        if profile is None:
+            try:
+                profile = Config.load().profile
+            except KrError:
+                pass
+        hint = login_hint(error, profile)
         if hint is None:
             raise
         print(f"kr: {hint}", file=sys.stderr)

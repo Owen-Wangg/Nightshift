@@ -1,0 +1,10 @@
+# Files that run in the Linux image or are parsed by Linux tools must keep LF line endings,
+# even when Windows git is set to core.autocrlf=true.
+kiro/** text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.bundle binary

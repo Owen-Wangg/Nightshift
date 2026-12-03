@@ -1,0 +1,69 @@
+# Troubleshooting
+
+Start with `kr doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL]` or `[info]`, and a `fix:` line under anything that needs action. `kr doctor --quick` skips the check that starts a session (runtime session, storage, keys). The table below is keyed by the text `kr doctor` prints. Replace `<PROFILE>` with your own AWS profile.
+
+## Table of contents
+
+- [kr doctor output](#kr-doctor-output)
+- [Common errors](#common-errors)
+- [Still stuck](#still-stuck)
+
+## kr doctor output
+
+| Doctor line | Meaning | Fix |
+| --- | --- | --- |
+| `[FAIL] Settings not found` | `kr onboard` has not run on this machine, or the settings file was removed (`kr offboard` removes it). | Run `kr onboard`. |
+| `[FAIL] AWS login` | The saved profile cannot call AWS, usually because the SSO login expired. | `aws sso login --profile <PROFILE>`, then `kr doctor`. |
+| `[FAIL] git installed` | `git` is not on your `PATH`. | Install git. `kr exec` and repository detection need it. |
+| `[warn] Runtime ...: CREATING` or `UPDATING` | A change is under way, usually right after `kr upgrade`. | Wait a minute or two and run `kr doctor` again. |
+| `[FAIL] Runtime ...` with a status other than `READY` | The runtime is in a failed state. | Run `kr upgrade`. If it keeps failing, run `kr onboard` again. |
+| `[FAIL] Runtime` followed by an error | `kr` could not read the runtime, for example because it was deleted or your role lacks access. | Run `kr onboard` again. |
+| `[warn] Stack ...: UPDATE_IN_PROGRESS (runtime on A, stack parameter B)` | A stack update is running, for example after `kr upgrade --no-wait` or a Ctrl+C during `kr upgrade`. The runtime is still on image A and moves to B when it finishes. | Wait a few minutes and run `kr doctor` again. |
+| `[warn] Stack ...: UPDATE_ROLLBACK_COMPLETE` | The last update failed and CloudFormation rolled it back. | Read the stack events in the CloudFormation console, fix the cause, run `kr upgrade`. |
+| `[FAIL] Stack ...: <status>` | The stack is in a failed state such as `UPDATE_ROLLBACK_FAILED`. | Read the stack events. Continue the rollback in the console, or run `kr onboard` again. |
+| `[warn] Stack ...` with different runtime and stack images | The stack finished but the runtime isn't on its image yet. | Wait a minute, or run `kr upgrade`. |
+| `[warn] Image: newer one available (...)` | A lead published a newer agent image. | `kr upgrade`. |
+| `[warn] Couldn't check for a newer image` | Reading the `/<prefix>/agent-image-uri` SSM parameter failed. `kr admin build-image` creates it. | Ask a lead whether the image was built, and check that your role can read that parameter. |
+| `[FAIL] Upload access for kr exec` | `kr exec` stages files under `exchange/<name>/` in the shared bucket, and your AWS role cannot write there. | Your AWS role needs `s3:PutObject` and `s3:DeleteObject` on that prefix (the check writes a test object and deletes it; `kr fetch` also needs `s3:GetObject`). Ask a lead to grant it. |
+| `[info] Couldn't look at the runtime log group` | Your role cannot describe log groups, or the group does not exist yet. | Informational. AgentCore creates the group with the first session. |
+| `[warn] Runtime logs are kept forever (and billed)` | The AgentCore-created log group has no retention. | `kr upgrade` sets 30-day retention. |
+| `[FAIL] Runtime session` | The short-lived check session could not start or run `kr-remote doctor`. | Read the message. For a login problem, see `AWS login` above. Otherwise try `kr sh "echo hi"` and see [Still stuck](#still-stuck). |
+| `[FAIL] Shared storage mounted at /mnt/s3files` | The session started without the shared file system. | Check the developer stack (`<prefix>-dev-<name>`) in CloudFormation and its runtime role. `kr upgrade` re-applies the stack. |
+| `[FAIL] Kiro API key in Token Vault` | The Kiro key is missing or cannot be read. | `kr keys` and enter a new Kiro key. A detached job without a readable key fails with exit code 3 instead of waiting for a login. |
+| `[FAIL] GitHub token in Token Vault` | The GitHub token is missing or cannot be read. | `kr keys`. |
+| `[FAIL] GitHub token: <error>` | The stored token has a problem, such as an expiry or a failed lookup (the error text says which). | Create a new fine-grained token and run `kr keys`. |
+| `[warn] GitHub token for <login>: couldn't read its expiry date` | The expiry date has a format `kr` does not parse. | Check the expiry under github.com, Settings, Developer settings. |
+| `[warn] GitHub token (<login>) expires in N days` | The token expires in under 14 days. | `kr keys` with a new token. |
+| `[warn] Token is for <a> but kr is configured for <b>` | The stored token belongs to a different GitHub user than the one saved at onboarding. | `kr keys` with the right token. |
+| `[info] Session ...xxxxxx may still be running (billed while idle)` | A session started recently is probably still alive. | `kr stop` when you are done. It also ends on its own after the idle timeout. |
+| `N problem(s) found.` | At least one `[FAIL]`. The exit code is 1. | Fix each `fix:` line, then run `kr doctor` again. |
+
+## Common errors
+
+| Issue | Fix |
+| --- | --- |
+| `Your AWS login has expired` or `Token has expired` | `aws sso login --profile <PROFILE>`. The message names the profile kr used: `--profile`, `$AWS_PROFILE`, or the one saved by `kr onboard` (admin commands too). |
+| `kr onboard` says the name belongs to another person | Two logins reduced to the same short name. Pick another with `--name`. Use `--takeover` only if the stack is yours, for example after your login name changed. |
+| `kr` says a stack is `*_IN_PROGRESS` or `*_FAILED` | Wait for the running change. For `ROLLBACK_FAILED`, `DELETE_FAILED` or `UPDATE_ROLLBACK_FAILED`, continue the rollback or delete the stack in the CloudFormation console, then run the command again. |
+| `kr admin deploy-base` fails again after a failed first deploy | `kr` removes the leftover bucket when it is empty. If it holds data, `kr` stops and says so. Empty or rename the bucket, then retry. |
+| `kr offboard` ends with "incomplete" | The failed steps are listed above that line. Fix the cause (usually permissions) and run `kr offboard` again. Your local settings were kept for that. |
+| Job shows "stopped" | A job counts as running while its heartbeat is under 90 s old, or while the process recorded in the job's `pid` file is alive on the same microVM (so a stalled storage write does not stop it; `kr logs` shows `heartbeat write failed` once). If neither holds, the session ended (`maxLifetime`, or the microVM was replaced) before the job finished. Read it with `kr logs`, then start a new task that continues on the same branch. |
+| `kr logs` shows `fetch of ... failed; retry N of 3` | Job setup retries `git fetch` 3 times after waits of 1, 3 and 9 s. The job fails with `could not fetch` only when all four attempts fail: check the repository name and that your GitHub token can read it (`kr doctor`). |
+| `kr status` or `kr logs` says `Couldn't read ... from S3` | Your AWS role can't read `agents/users/<developer>/jobs/` in the bucket (for example `AccessDenied`), or the objects aren't there yet. kr continues through the session, which is slower because it may start a microVM. The S3 copy can also lag the live state by a short time, so a job that just ended may still show `running`. A job with no exit code and no recent heartbeat in S3 shows `stale`: it stopped, or the copy is behind. `kr logs <job>` checks it live. |
+| A job ended with exit code 5 | The agent committed on an `agent/*` branch but that branch is not on your fork (`git ls-remote --heads origin` found nothing). The commits exist only on the session's disk. Run `kr resume <job>` and ask the agent to push, or `kr fetch` the work before the session ends. |
+| A job ended with exit code 4 | `kiro-cli` could not find the `kr-guard` agent (`agent "kr-guard" not found`). The job did not run unguarded. The image's `/opt/kr/guard` or `~/.kiro/agents` is broken. Ask a lead to run `kr admin build-image`, then `kr upgrade`. |
+| A job ended with exit code 6 | `run.sh` refused to start the guard. The `[guard] ERROR` line in `kr logs` says why: the hook script `/opt/kr/guard/hooks/run-guard.sh` is missing or not executable (rebuild the image as for exit code 4), or the repository contains `.kiro/agents/kr-guard.json` (or `.kiro/agents/general-task-execution.json`), which would replace the guard. Remove that file from the branch and start the job again. |
+| A job ended after 8 hours | Jobs have an 8-hour limit (`KR_JOB_TIMEOUT`). Split the work. |
+| Output is missing after the connection dropped | Run `kr logs <job>`. Output is read in numbered, checksummed blocks, and missing blocks are requested again. This needs an image built with that feature: ask a lead to run `kr admin build-image`, then run `kr upgrade`. |
+| `aws` or `cdk` calls inside a session fail with `UnauthorizedOperation` or `AccessDenied` | Expected with the default `--aws-access none`. See [AWS access in the session](user-guide.md#aws-access-in-the-session). |
+| `exec format error` during an image build | The image is arm64. Use `kr admin build-image`, which builds on an arm64 CodeBuild machine. For a local build on another architecture, run `docker run --rm --privileged multiarch/qemu-user-static --reset -p yes` first. |
+| `kr exec "..."` gets the command wrong on Windows | Windows PowerShell 5.1 mangles double quotes inside an argument to a native program. Use single quotes inside the command (`kr exec "echo 'a b'"`), or use PowerShell 7 or `cmd`. |
+| PowerShell shows `NativeCommandError` and `$?` is false although `kr` worked | PowerShell 5.1 treats any native stderr text as an error when stderr is redirected. On Windows, `kr` therefore prints progress lines (`Job ...`, `Uploaded ...`) to stdout. Errors still go to stderr with exit code 2. Set `KR_PROGRESS=stderr` to move progress back, for example to keep it out of `kr sh` output you pipe. |
+
+## Still stuck
+
+- `kr sh "<command>"` runs a raw command on the microVM for debugging.
+- Short log streams named `runtime-logs-kr-<dev>-<uuid>` that last a few seconds are `kr status`, `kr logs` or `kr doctor` using a short-lived session when no current session is running. `kr status` and `kr logs` of a finished job read S3 first and only start one if that fails or the job is still running. `kr` stops it afterwards. If it can't, it prints `Couldn't end the short-lived session` with the ID; run `kr stop <id>`.
+- Runtime logs are in CloudWatch Logs under `/aws/bedrock-agentcore/runtimes/<runtime-id>-DEFAULT`.
+- Problems with the shared base stack or the image build are in the [Deployment Guide](deployment-guide.md).
+- For a suspected leak or misuse, follow the [incident runbook](security-guide.md#incident-runbook).

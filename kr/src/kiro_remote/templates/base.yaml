@@ -439,11 +439,13 @@ Resources:
             build:
               commands:
                 - docker build --platform linux/arm64 -t $IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER -t $IMAGE_REPO:latest -f Dockerfile .
+                - if [ -n "$GIT_IMAGE_TAG" ]; then docker tag $IMAGE_REPO:latest $IMAGE_REPO:$GIT_IMAGE_TAG; fi
             post_build:
               commands:
                 - test "$CODEBUILD_BUILD_SUCCEEDING" = "1"
                 - docker push $IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER
                 - docker push $IMAGE_REPO:latest
+                - if [ -n "$GIT_IMAGE_TAG" ]; then docker push $IMAGE_REPO:$GIT_IMAGE_TAG; fi
       Artifacts:
         Type: NO_ARTIFACTS
       Environment:

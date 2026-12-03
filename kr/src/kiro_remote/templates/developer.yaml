@@ -52,9 +52,33 @@ Parameters:
       do what kr needs. "view": adds the AWS managed ViewOnlyAccess policy (list and describe calls
       only, no reading of objects, secrets or log contents) so Kiro can inspect resources and run
       cdk diff. It never allows creating, changing or deleting anything.
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 1000000
+    Description: >-
+      Opt-in cost guardrail. 0 (default) creates no budget and no alarm. A value above 0, together with
+      BudgetAlertEmail, creates a monthly AWS Budgets budget (USD) for this developer's resources and a
+      CloudWatch alarm on runtime activity. Both only send email; neither stops the runtime.
+  BudgetAlertEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Email address that receives the budget and alarm notifications. Needed when MonthlyBudgetUsd is above 0.
+  ActivityAlarmGbHours:
+    Type: Number
+    Default: 192
+    MinValue: 1
+    Description: >-
+      Alarm threshold for the cost guardrail: GB-hours of runtime memory used in 24 hours. The default is
+      one 8 GB session running all day.
 
 Conditions:
   AwsView: !Equals [!Ref AwsAccess, view]
+  CostGuardrails: !And
+    - !Not [!Equals [!Ref MonthlyBudgetUsd, 0]]
+    - !Not [!Equals [!Ref BudgetAlertEmail, ""]]
 
 Resources:
   # Private folder on the shared storage, mounted at /mnt/s3files in the runtime.
@@ -250,6 +274,85 @@ Resources:
       Tags:
         Project: !Ref Prefix
         Owner: !Ref DeveloperName
+
+  # Cost guardrails (opt in with MonthlyBudgetUsd and BudgetAlertEmail). Both only notify.
+  # The budget needs the cost allocation tag "Owner" to be activated in the Billing console;
+  # without it the budget stays at 0 spend and never alerts.
+  # https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/activating-tags.html
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    Condition: CostGuardrails
+    Properties:
+      Budget:
+        BudgetName: !Sub "${Prefix}-${DeveloperName}-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+        CostFilters:
+          TagKeyValue:
+            - !Sub "user:Owner$${DeveloperName}"
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetAlertEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetAlertEmail }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetAlertEmail }
+
+  CostAlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: CostGuardrails
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_26
+            comment: CloudWatch alarms cannot publish to a topic that uses the AWS managed SNS key. The topic carries only an alarm name.
+    Properties:
+      TopicName: !Sub "${Prefix}-${DeveloperName}-cost-alerts"
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref BudgetAlertEmail }
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
+
+  RuntimeActivityAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CostGuardrails
+    Properties:
+      AlarmName: !Sub "${Prefix}-${DeveloperName}-runtime-activity"
+      AlarmDescription: !Sub "Runtime memory use of ${DeveloperName} is above ${ActivityAlarmGbHours} GB-hours in 24 hours."
+      Namespace: AWS/Bedrock-AgentCore
+      MetricName: MemoryUsed-GBHours
+      Dimensions:
+        - { Name: Service, Value: AgentCore.Runtime }
+        - { Name: Resource, Value: !GetAtt Runtime.AgentRuntimeArn }
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: !Ref ActivityAlarmGbHours
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref CostAlertTopic]
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
 
 Outputs:
   RuntimeArn:

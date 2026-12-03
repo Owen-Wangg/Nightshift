@@ -24,6 +24,15 @@ def make_session(profile: str | None, region: str | None) -> boto3.Session:
     return boto3.Session(botocore_session=core, region_name=region)
 
 
+HEARTBEAT_STALE_SECONDS = 90  # same threshold as job_state() in kiro/kr-remote
+
+
+def job_prefix(developer: str, job_id: str | None = None) -> str:
+    """Where the runtime syncs job folders in the bucket: agents/users/<developer>/jobs/[<job_id>/]."""
+    base = f"agents/users/{developer}/jobs/"
+    return f"{base}{job_id}/" if job_id else base
+
+
 NETWORK_HINT = ("Couldn't reach AWS: {error}. Check your internet connection and try again. "
                 "Jobs that already started keep running; check them with `kr status`.")
 
@@ -36,10 +45,10 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
     if isinstance(error, be.ProfileNotFound):
         return f"AWS profile '{profile}' not found. Set it with `kr onboard --profile` or $AWS_PROFILE."
     login_errors = (be.TokenRetrievalError, be.SSOTokenLoadError, be.UnauthorizedSSOTokenError,
-                    be.SSOError, be.NoCredentialsError)
+                    be.SSOError, be.NoCredentialsError, be.LoginError)
     text = str(error).lower()
     if isinstance(error, login_errors) or "token has expired" in text or "expiredtoken" in text:
-        return f"Your AWS login has expired or is missing. Run: aws sso login --profile {profile}"
+        return f"Your AWS login has expired or is missing (profile '{profile}'). Run: aws sso login --profile {profile}"
     # Base classes of every timeout, refused connection, proxy and DNS failure.
     network_errors = (be.ConnectionError, be.HTTPClientError)
     if isinstance(error, network_errors):
