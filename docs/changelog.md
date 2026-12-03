@@ -5,6 +5,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 ## Unreleased
 
 ### Added
+- Tests for `kr doctor` and the `kr attach` console, using stubbed AWS clients and a fake terminal: each doctor check's success and failure paths and the messages it prints.
+- Tests for `kiro/kr-remote` (`kr/tests/test_runtime.py`): job lifecycle and state files, the `KR_JOB_TIMEOUT` limit, pruning of job folders older than 30 days, framed log blocks and checksums, and workspace locking.
+- Tests for `commands.py` (43% to 99%) and `provisioning.py` (53% to 99%): onboard, upgrade, offboard, keys, build-image, stack waiting and the error paths, all with faked boto3 clients. The coverage floor in `kr/pyproject.toml` is now 77% (total 81%).
+- docs/troubleshooting.md (fixes keyed by `kr doctor` output and common errors), an incident runbook in the Security Guide, a cost expectations section in the Deployment Guide, and `CONTRIBUTING.md`, all linked from the README.
+- Opt-in cost guardrails: `kr onboard --monthly-budget USD --budget-email EMAIL` and `kr upgrade` with the same options (`MonthlyBudgetUsd`, `BudgetAlertEmail` and `ActivityAlarmGbHours` parameters in `developer.yaml`). They add a monthly AWS Budgets budget and a CloudWatch alarm on runtime memory use, both with email alerts. Off by default; existing developers are unchanged.
+- `kr admin build-image` also tags the image `git-<12 characters of the commit SHA>` (`-dirty` with uncommitted changes) and prints it. `kr upgrade` and `kr doctor` show the running build with its git tag, and `kr upgrade --image TAG` moves a runtime to a specific build, to roll back. Existing `build-<n>` and `latest` tags are unchanged.
 - CI image job (native arm64 runner): ShellCheck, Hadolint (kiro/.hadolint.yaml), a full image build and a Trivy scan that fails on fixable CRITICAL findings.
 - docs/steering-and-environment-guide.md (moved from the repository root and linked from the Modification Guide).
 - Image tools: AWS CLI v2, AWS CDK CLI, Python 3.12 preinstalled with uv, gcc, g++, make, zip and jq.

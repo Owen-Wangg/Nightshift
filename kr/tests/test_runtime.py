@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.machinery
 import importlib.util
 import io
 import json
+import os
+import re
 import sys
+import time
 import types
+import zlib
 from pathlib import Path
 
 import pytest
@@ -268,3 +273,411 @@ def test_healthcheck_process_keeps_serving_ping():
     finally:
         proc.kill()
         proc.wait(timeout=10)
+
+
+# ------------------------------------------------------------------ job lifecycle, time limit, framing, locking
+
+
+def _start_job(kr_remote, monkeypatch, job_id, spec=None, returncode=0):
+    """Run `kr-remote start` with tmux replaced by a recorder. Returns the recorded tmux command lines."""
+    spec = spec or {"mode": "exec", "command": "true", "repo": {"slug": "a/b"}}
+    tmux = []
+    monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO(json.dumps(spec)))
+    monkeypatch.setattr(kr_remote.subprocess, "run", lambda cmd, **kw: tmux.append(cmd) or types.SimpleNamespace(
+        returncode=returncode, stderr="", stdout=""))
+    kr_remote.cmd_start(job_id)
+    return tmux
+
+
+def _run_job(kr_remote, tmp_path, monkeypatch, job_id, run, spec=None, prepare=None):
+    job = tmp_path / "jobs" / job_id
+    job.mkdir()
+    spec = spec or {"mode": "exec", "command": "true", "repo": {"slug": "a/b"}}
+    (job / "spec.json").write_text(json.dumps(spec))
+    monkeypatch.setattr(kr_remote, "prepare", prepare or (lambda *a: (tmp_path, None)))
+    monkeypatch.setattr(kr_remote.subprocess, "run", run)
+    monkeypatch.setattr(kr_remote.signal, "signal", lambda *a: None)
+    kr_remote.MARKER_DIR.mkdir(exist_ok=True)
+    (kr_remote.MARKER_DIR / job_id).touch()
+    assert kr_remote.cmd_run(job_id) == 0
+    return job
+
+
+def test_start_writes_the_job_files_marker_and_tmux_session(kr_remote, tmp_path, monkeypatch, capsys):
+    tmux = _start_job(kr_remote, monkeypatch, "job-a")
+    job = tmp_path / "jobs" / "job-a"
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "job": "job-a"}
+    assert json.loads((job / "spec.json").read_text())["command"] == "true"
+    assert (job / "output.log").read_bytes() == b""
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", (job / "started_at").read_text())
+    assert kr_remote.job_state("job-a") == "running"  # fresh heartbeat, no exit code
+    assert (kr_remote.MARKER_DIR / "job-a").exists()
+    assert not list(job.glob("*.tmp"))
+    assert tmux[0][:5] == ["tmux", "new-session", "-d", "-s", "job-a"]
+    assert tmux[0][-1].endswith("_run job-a")
+
+
+def test_start_rejects_bad_ids_unknown_modes_and_duplicates(kr_remote, tmp_path, monkeypatch):
+    for bad in ("../x", "1abc", "a b", "a" * 65, ""):
+        with pytest.raises(kr_remote.JobError, match="invalid job id"):
+            _start_job(kr_remote, monkeypatch, bad)
+    with pytest.raises(kr_remote.JobError, match="unknown mode"):
+        _start_job(kr_remote, monkeypatch, "job-b", {"mode": "nope"})
+    assert not (tmp_path / "jobs" / "job-b").exists()
+    _start_job(kr_remote, monkeypatch, "job-c")
+    with pytest.raises(kr_remote.JobError, match="already exists"):
+        _start_job(kr_remote, monkeypatch, "job-c")
+    assert (tmp_path / "jobs" / "job-c" / "spec.json").exists()  # the duplicate attempt didn't remove the job
+
+
+def test_job_state_is_running_stopped_or_finished(kr_remote, tmp_path):
+    job = tmp_path / "jobs" / "job-d"
+    job.mkdir()
+    (job / "heartbeat").write_text(str(int(time.time())))
+    assert kr_remote.job_state("job-d") == "running"
+    (job / "heartbeat").write_text(str(int(time.time()) - kr_remote.HEARTBEAT_STALE_SECONDS - 5))
+    assert kr_remote.job_state("job-d") == "stopped"
+    (job / "exit_code").write_text("7")
+    assert kr_remote.job_state("job-d") == "finished:7"  # the exit code wins over a stale heartbeat
+    assert kr_remote.job_state("never-started") == "stopped"
+
+
+def test_a_successful_job_records_exit_code_workdir_and_clears_its_marker(kr_remote, tmp_path, monkeypatch):
+    seen = {}
+
+    def ok(cmd, **kw):
+        seen.update(cmd=cmd, **kw)
+        return types.SimpleNamespace(returncode=0)
+
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-e", ok, {
+        "mode": "exec", "command": "echo hi", "repo": {"slug": "a/b"}})
+    assert seen["cmd"] == ["bash", "-c", "echo hi"] and seen["cwd"] == str(tmp_path)
+    assert seen["timeout"] == kr_remote.JOB_TIMEOUT_SECONDS
+    assert (job / "exit_code").read_text() == "0"
+    assert (job / "workdir").read_text() == str(tmp_path)
+    log = (job / "output.log").read_text()
+    assert "[kr] $ echo hi" in log and log.endswith("[kr] finished with exit code 0\n")
+    assert not (kr_remote.MARKER_DIR / "job-e").exists()
+    assert kr_remote.job_state("job-e") == "finished:0"
+
+
+def test_run_and_resume_jobs_start_the_agent_with_the_model(kr_remote, tmp_path, monkeypatch):
+    commands = []
+
+    def record(cmd, **kw):
+        commands.append(cmd)
+        return types.SimpleNamespace(returncode=0)
+
+    run_spec = {"mode": "run", "prompt": "p", "model": "m1", "_context": "ctx", "repo": {"slug": "a/b"}}
+    _run_job(kr_remote, tmp_path, monkeypatch, "job-f", record, run_spec)
+    resume_spec = {"mode": "resume", "prompt": "more", "resume_job": "job-f", "repo": {"slug": "a/b"}}
+    _run_job(kr_remote, tmp_path, monkeypatch, "job-g", record, resume_spec)
+    assert commands == [["/app/run.sh", "--model", "m1", "chat", "ctx"], ["/app/run.sh", "resume", "more"]]
+
+
+def test_a_failing_job_keeps_its_exit_code_and_a_killed_one_follows_the_shell_convention(
+        kr_remote, tmp_path, monkeypatch):
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-h", lambda *a, **k: types.SimpleNamespace(returncode=3))
+    assert (job / "exit_code").read_text() == "3"
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-i", lambda *a, **k: types.SimpleNamespace(returncode=-9))
+    assert (job / "exit_code").read_text() == "137"
+
+
+def test_job_errors_and_crashes_are_written_to_the_log_with_their_codes(kr_remote, tmp_path, monkeypatch):
+    def refuse(*args):
+        raise kr_remote.JobError("workspace is gone", code=4)
+
+    def crash(*args):
+        raise RuntimeError("disk on fire")
+
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-j", None, prepare=refuse)
+    assert (job / "exit_code").read_text() == "4"
+    assert "[kr] error: workspace is gone" in (job / "output.log").read_text()
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-k", None, prepare=crash)
+    assert (job / "exit_code").read_text() == "2"
+    assert "unexpected error: RuntimeError('disk on fire')" in (job / "output.log").read_text()
+    assert not list(kr_remote.MARKER_DIR.iterdir())
+
+
+def test_job_timeout_defaults_to_eight_hours_and_comes_from_kr_job_timeout(kr_remote, monkeypatch):
+    def load():
+        loader = importlib.machinery.SourceFileLoader("kr_remote_timeout", str(SCRIPT))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        return module
+
+    monkeypatch.delenv("KR_JOB_TIMEOUT", raising=False)
+    assert load().JOB_TIMEOUT_SECONDS == 8 * 3600
+    monkeypatch.setenv("KR_JOB_TIMEOUT", "7200")
+    assert load().JOB_TIMEOUT_SECONDS == 7200
+
+
+def test_timeout_message_names_the_limit_in_hours(kr_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(kr_remote, "JOB_TIMEOUT_SECONDS", 2 * 3600)
+
+    def too_slow(*args, **kwargs):
+        assert kwargs["timeout"] == 7200
+        raise kr_remote.subprocess.TimeoutExpired("x", 7200)
+
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-l", too_slow)
+    assert (job / "exit_code").read_text() == "124"
+    log = (job / "output.log").read_text()
+    assert "the job ran longer than 2 hours and was stopped" in log
+    assert log.endswith("[kr] finished with exit code 124\n")
+    assert not (kr_remote.MARKER_DIR / "job-l").exists()
+
+
+def _age(path, days):
+    then = time.time() - days * 86400
+    os.utime(path, (then, then))
+
+
+def test_pruning_only_removes_finished_job_folders_older_than_the_limit(kr_remote, tmp_path):
+    jobs = tmp_path / "jobs"
+    assert kr_remote.JOB_KEEP_DAYS == 30
+    names = ["old-done", "just-over", "just-under", "old-running", "old-empty-code", "bad name", "9starts-digit"]
+    for name in names:
+        (jobs / name).mkdir()
+        (jobs / name / "exit_code").write_text("0")
+    (jobs / "old-running" / "exit_code").unlink()
+    (jobs / "old-empty-code" / "exit_code").write_text("")
+    (jobs / "stray-file").write_text("x")
+    for name in ("old-done", "just-over", "old-running", "old-empty-code", "bad name", "9starts-digit", "stray-file"):
+        _age(jobs / name, 31 if name == "just-over" else 90)
+    _age(jobs / "just-under", 29)
+    kr_remote.prune_old_jobs()
+    survivors = sorted(p.name for p in jobs.iterdir())
+    assert survivors == sorted(["just-under", "old-running", "old-empty-code", "bad name", "9starts-digit",
+                                "stray-file"])
+    kr_remote.prune_old_jobs(days=28)  # the limit is a parameter: 29 days is now too old
+    assert not (jobs / "just-under").exists() and (jobs / "old-running").exists()
+
+
+def test_pruning_survives_a_missing_jobs_folder_and_runs_on_start(kr_remote, tmp_path, monkeypatch):
+    kr_remote.JOBS_DIR = tmp_path / "does-not-exist"
+    kr_remote.prune_old_jobs()  # must not raise
+    kr_remote.JOBS_DIR = tmp_path / "jobs"
+    old = tmp_path / "jobs" / "old-done"
+    old.mkdir()
+    (old / "exit_code").write_text("0")
+    _age(old, 60)
+    _start_job(kr_remote, monkeypatch, "job-m")
+    assert not old.exists() and (tmp_path / "jobs" / "job-m").exists()
+
+
+def _framed(kr_remote, monkeypatch, job_id, follow=False, offset=0):
+    buffer = io.BytesIO()
+    with monkeypatch.context() as patch:
+        patch.setattr(kr_remote.sys, "stdout", types.SimpleNamespace(buffer=buffer))
+        assert kr_remote.cmd_logs_framed(job_id, follow, offset) == 0
+    return buffer.getvalue().decode().splitlines()
+
+
+def test_framed_blocks_carry_offset_checksum_and_payload(kr_remote, tmp_path, monkeypatch):
+    job = tmp_path / "jobs" / "job-n"
+    job.mkdir()
+    (job / "exit_code").write_text("5")
+    size = kr_remote.BLOCK_BYTES
+    payload = bytes(range(256)) * (size // 256) + b"tail\n"  # one full block and a short one, with binary bytes
+    (job / "output.log").write_bytes(payload)
+    lines = _framed(kr_remote, monkeypatch, "job-n")
+    assert len(lines) == 3
+    position = 0
+    for line, expected in zip(lines[:2], (payload[:size], payload[size:])):
+        marker, offset, crc, body = line.split(" ")
+        assert marker == "__KR_BLK__" and int(offset) == position
+        assert crc == f"{zlib.crc32(expected):08x}" and base64.b64decode(body) == expected
+        position += len(expected)
+    assert lines[2] == f"__KR_END__ {len(payload)} 5"
+
+
+def test_framed_logs_resume_from_an_offset_and_report_the_job_state(kr_remote, tmp_path, monkeypatch):
+    job = tmp_path / "jobs" / "job-o"
+    job.mkdir()
+    (job / "output.log").write_bytes(b"0123456789")
+    lines = _framed(kr_remote, monkeypatch, "job-o", offset=4)
+    assert lines[0].startswith("__KR_BLK__ 4 ") and base64.b64decode(lines[0].split(" ")[3]) == b"456789"
+    assert lines[1] == "__KR_END__ 10 stopped"  # no heartbeat, no exit code
+    assert _framed(kr_remote, monkeypatch, "job-o", offset=10) == ["__KR_END__ 10 stopped"]
+    (job / "heartbeat").write_text(str(int(time.time())))
+    assert _framed(kr_remote, monkeypatch, "job-o", offset=10) == ["__KR_END__ 10 running"]
+
+
+def test_framed_follow_streams_until_the_job_finishes_and_drains_the_last_line(kr_remote, tmp_path, monkeypatch):
+    job = tmp_path / "jobs" / "job-p"
+    job.mkdir()
+    (job / "heartbeat").write_text(str(int(time.time())))
+    (job / "output.log").write_bytes(b"first\n")
+
+    finished = []
+
+    def finish_meanwhile(seconds):
+        # time.sleep is patched on the shared time module, so a thread left over from another test can
+        # call this too: act only once.
+        if finished:
+            return
+        finished.append(True)
+        with open(job / "output.log", "ab") as log:
+            log.write(b"last\n")  # written before the exit code, as cmd_run does
+        (job / "exit_code").write_text("0")
+
+    monkeypatch.setattr(kr_remote.time, "sleep", finish_meanwhile)
+    lines = _framed(kr_remote, monkeypatch, "job-p", follow=True)
+    bodies = b"".join(base64.b64decode(line.split(" ")[3]) for line in lines[:-1])
+    assert bodies == b"first\nlast\n" and lines[-1] == "__KR_END__ 11 0"
+
+
+def test_framed_logs_for_an_unknown_job_is_an_error(kr_remote):
+    with pytest.raises(kr_remote.JobError, match="no job nope"):
+        kr_remote.cmd_logs_framed("nope", False, 0)
+    with pytest.raises(kr_remote.JobError, match="invalid job id"):
+        kr_remote.cmd_logs_framed("../etc", False, 0)
+
+
+def test_the_client_rejects_framed_output_that_lost_or_changed_a_block(kr_remote, tmp_path, monkeypatch):
+    from kiro_remote.commands import Desync, FramedReader
+
+    job = tmp_path / "jobs" / "job-q"
+    job.mkdir()
+    (job / "output.log").write_bytes(b"x" * (kr_remote.BLOCK_BYTES + 10))
+    first, second, end = _framed(kr_remote, monkeypatch, "job-q")
+
+    def read(*lines):
+        reader = FramedReader()
+        reader.feed("".join(line + "\n" for line in lines))
+        return reader
+
+    assert read(first, second, end).exit == "stopped"
+    with pytest.raises(Desync):
+        read(second)  # the first block never arrived
+    with pytest.raises(Desync):
+        read(first, end)  # output ended before all of it arrived
+    marker, offset, crc, body = first.split(" ")
+    flipped = base64.b64encode(b"y" + base64.b64decode(body)[1:]).decode()
+    with pytest.raises(Desync):
+        read(f"{marker} {offset} {crc} {flipped}")
+
+
+def test_unframed_logs_end_with_the_exit_marker(kr_remote, tmp_path, monkeypatch):
+    job = tmp_path / "jobs" / "job-r"
+    job.mkdir()
+    (job / "output.log").write_bytes(b"hello\n")
+    (job / "exit_code").write_text("0")
+    buffer = io.BytesIO()
+    monkeypatch.setattr(kr_remote.sys, "stdout", types.SimpleNamespace(buffer=buffer))
+    kr_remote.cmd_logs("job-r", False, 2)
+    assert buffer.getvalue() == b"llo\n\n__KR_EXIT__ 0\n"
+
+
+def test_status_lists_jobs_newest_first_with_their_state(kr_remote, tmp_path, capsys):
+    for name, started, code in (("job-s", "2025-01-01T00:00:00Z", "0"), ("job-t", "2025-02-01T00:00:00Z", None)):
+        job = tmp_path / "jobs" / name
+        job.mkdir()
+        (job / "spec.json").write_text(json.dumps({"mode": "exec", "command": "make", "repo": {"slug": "a/b"}}))
+        (job / "started_at").write_text(started)
+        if code is not None:
+            (job / "exit_code").write_text(code)
+        else:
+            (job / "heartbeat").write_text(str(int(time.time())))
+    (tmp_path / "jobs" / "no-spec").mkdir()
+    (tmp_path / "jobs" / "bad-spec").mkdir()
+    (tmp_path / "jobs" / "bad-spec" / "spec.json").write_text("{")
+    kr_remote.cmd_status()
+    jobs = json.loads(capsys.readouterr().out)
+    assert [(j["id"], j["state"], j["summary"]) for j in jobs] == [
+        ("job-t", "running", "make"), ("job-s", "finished:0", "make")]
+
+
+class _FakeFcntl:
+    """flock that behaves like the real one for separate open files: one holder at a time per path."""
+
+    LOCK_EX, LOCK_NB = 2, 4
+
+    def __init__(self):
+        self.held = {}
+        self.calls = []
+
+    def flock(self, handle, mode):
+        self.calls.append(mode)
+        if self.held.get(handle.name) not in (None, handle) and mode & self.LOCK_NB:
+            raise BlockingIOError
+        self.held[handle.name] = handle
+
+
+def _exec_prepare_setup(kr_remote, tmp_path, monkeypatch):
+    fake = _FakeFcntl()
+    monkeypatch.setattr(kr_remote, "fcntl", fake)
+    monkeypatch.setattr(kr_remote, "WORK_ROOT", tmp_path / "work")
+    monkeypatch.setattr(kr_remote, "REPO_CACHE", tmp_path / "repos")
+    commands = []
+    monkeypatch.setattr(kr_remote, "git", lambda *a, **k: commands.append(a) or types.SimpleNamespace(
+        returncode=0, stdout="abc123def456\n", stderr=""))
+    monkeypatch.setattr(kr_remote, "add_worktree", lambda cache, path, commit: path.mkdir(parents=True))
+    return fake, commands
+
+
+def test_exec_jobs_share_one_workspace_per_repository_while_nobody_holds_it(kr_remote, tmp_path, monkeypatch):
+    fake, _ = _exec_prepare_setup(kr_remote, tmp_path, monkeypatch)
+    spec = {"mode": "exec", "repo": {"slug": "a/b"}}
+    workdir, lock = kr_remote.prepare("job-u", spec, lambda m: None)
+    assert workdir == tmp_path / "work" / "exec-a__b" and lock is not None and not lock.closed
+    assert fake.calls == [fake.LOCK_EX | fake.LOCK_NB]  # never blocks waiting for the other job
+    assert (tmp_path / "work" / "exec-a__b.lock").exists()
+    lock.close()
+
+
+def test_a_second_exec_job_gets_a_fresh_workspace_and_no_lock(kr_remote, tmp_path, monkeypatch):
+    _exec_prepare_setup(kr_remote, tmp_path, monkeypatch)
+    messages = []
+    spec = {"mode": "exec", "repo": {"slug": "a/b"}}
+    first, first_lock = kr_remote.prepare("job-v", spec, messages.append)
+    second, second_lock = kr_remote.prepare("job-w", spec, messages.append)
+    assert second == tmp_path / "work" / "job-w" and second != first
+    assert second_lock is None
+    assert any("another kr exec is using the shared workspace" in m for m in messages)
+    first_lock.close()
+
+
+def test_a_reused_exec_workspace_is_cleaned_but_keeps_dependency_folders(kr_remote, tmp_path, monkeypatch):
+    _, commands = _exec_prepare_setup(kr_remote, tmp_path, monkeypatch)
+    shared = tmp_path / "work" / "exec-a__b"
+    (shared / ".git").mkdir(parents=True)
+    workdir, lock = kr_remote.prepare("job-x", {"mode": "exec", "repo": {"slug": "a/b"}}, lambda m: None)
+    lock.close()
+    assert workdir == shared
+    assert ("checkout", "--quiet", "--force", "--detach", "abc123def456") in commands
+    clean = next(c for c in commands if c[0] == "clean")
+    for keep in kr_remote.KEEP_ON_CLEAN:
+        assert clean[clean.index(keep) - 1] == "-e"
+
+
+def test_the_workspace_lock_is_released_when_the_job_ends(kr_remote, tmp_path, monkeypatch):
+    class Lock:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    lock = Lock()
+    _run_job(kr_remote, tmp_path, monkeypatch, "job-y", lambda *a, **k: types.SimpleNamespace(returncode=0),
+             prepare=lambda *a: (tmp_path, lock))
+    assert lock.closed
+    lock = Lock()
+    _run_job(kr_remote, tmp_path, monkeypatch, "job-z", lambda *a, **k: (_ for _ in ()).throw(
+        kr_remote.Terminated(15)), prepare=lambda *a: (tmp_path, lock))
+    assert lock.closed
+
+
+def test_resume_reuses_the_earlier_workspace_only_when_it_is_under_the_work_root(kr_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(kr_remote, "WORK_ROOT", tmp_path / "work")
+    earlier = tmp_path / "work" / "job-old"
+    earlier.mkdir(parents=True)
+    old_job = tmp_path / "jobs" / "job-old"
+    old_job.mkdir()
+    (old_job / "workdir").write_text(str(earlier))
+    spec = {"mode": "resume", "resume_job": "job-old"}
+    assert kr_remote.prepare("job-new", spec, lambda m: None) == (earlier, None)
+    (old_job / "workdir").write_text(str(tmp_path))  # outside the work root
+    with pytest.raises(kr_remote.JobError, match="workspace is gone") as raised:
+        kr_remote.prepare("job-new", spec, lambda m: None)
+    assert raised.value.code == 4 and raised.value.reason == "workspace-gone"

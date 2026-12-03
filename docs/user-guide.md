@@ -41,7 +41,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr stop` | Ends the session now, so it stops billing |
 | `kr doctor` | Checks the AWS login, runtime, image, keys and token expiry, and says what to fix |
 | `kr keys` | Replaces your Kiro key and GitHub token (no redeploy) |
-| `kr upgrade` | Moves your runtime to the latest agent image |
+| `kr upgrade` | Moves your runtime to the latest agent image (`--image build-7` rolls back to a specific build) |
 | `kr offboard` | Deletes your runtime and keys |
 | `kr sh "ls /mnt/s3files"` | Runs a raw shell command on the microVM (debugging) |
 | `kr admin deploy-base` / `kr admin build-image` | Account setup, done once by a lead (see the [Deployment Guide](deployment-guide.md)) |
@@ -67,6 +67,23 @@ kr upgrade --aws-access view      # or --aws-access none to switch it off again
 
 - **`none` (default).** Use it when the work needs no AWS calls: builds, tests, `cdk synth`, code changes.
 - **`view`.** Attaches the AWS managed policy `ViewOnlyAccess` (list and describe calls) and denies listing other developers' folders in the shared bucket. Use it when the agent must inspect existing resources, for example to find a VPC or a stack. It never allows creating, changing or deleting resources. It does not allow reading object contents, secrets, parameters or log events. Do not use it if the account holds resource names or configuration you do not want the agent, or anything it reads from the web, to see. See the [Security Guide](security-guide.md#aws-access-in-the-session).
+
+## Cost guardrails
+
+Off by default. To get email alerts about what your runtime costs, set a monthly amount and an address when you onboard or upgrade:
+
+```bash
+kr onboard --monthly-budget 100 --budget-email you@example.com
+kr upgrade --monthly-budget 100 --budget-email you@example.com
+kr upgrade --monthly-budget 0     # switch the guardrails off again
+```
+
+You need both options. `kr upgrade` keeps the current values when you leave them out, and takes one option alone if the other is already set. AWS sends a confirmation email to the address; accept it, or the alarm emails are not delivered.
+
+- **Budget.** An AWS Budgets budget (USD per month) on resources tagged `Owner=<your name>`. It emails at 80% of the amount spent, at 100% spent and when the forecast passes 100%. The `Owner` cost allocation tag must be activated once in the Billing console (a lead does this), and AWS shows spend there after up to 24 hours.
+- **Alarm.** A CloudWatch alarm on the runtime's memory use (`MemoryUsed-GBHours`). It emails when the runtime uses more than 192 GB-hours in 24 hours, which is one 8 GB session running all day.
+
+Neither stops the runtime. Use `kr stop` to end a session.
 
 ## Project MCP servers, agents and hooks
 

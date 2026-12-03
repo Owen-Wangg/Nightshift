@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from .aws import login_hint, make_session
 from .config import Config, KrError, State, config_dir
-from .provisioning import image_parameter, runtime_log_group
+from .provisioning import describe_image, image_parameter, runtime_log_group
 
 _failures = 0
 
@@ -74,9 +74,10 @@ def run_doctor(quick: bool) -> int:
     try:
         latest = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
         if runtime_image and runtime_image != latest:
-            _report("warn", f"Image: newer one available ({latest.rsplit(':', 1)[-1]})", "kr upgrade")
+            _report("warn", f"Image: {describe_image(session, runtime_image)}; newer one available "
+                            f"({describe_image(session, latest)})", "kr upgrade")
         elif runtime_image:
-            _report("ok", f"Image: {runtime_image.rsplit(':', 1)[-1]} (latest)")
+            _report("ok", f"Image: {describe_image(session, runtime_image)} (latest)")
     except Exception as error:
         _report("warn", f"Couldn't check for a newer image: {error}")
 

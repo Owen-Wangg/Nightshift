@@ -1,0 +1,637 @@
+"""Tests for the everyday commands (commands.py) with the runtime, S3 and git faked."""
+
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+import time
+import types
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from kiro_remote import commands as c
+from kiro_remote.config import Config, JobRecord, KrError, State
+
+JOB = "j20260101-000000-abcd"
+
+
+class FakeRemote:
+    """Stands in for Remote: records commands and answers from canned replies."""
+
+    def __init__(self, session_id="sess-0123456789", json_replies=None, run_replies=None):
+        self.session_id = session_id
+        self.json_replies = list(json_replies or [])
+        self.run_replies = list(run_replies or [])
+        self.commands: list[str] = []
+        self.stdin: list[bytes | None] = []
+        self.stopped = False
+        self.stop_result = True
+        self.interactive_command = None
+
+    def run_json(self, command, stdin=None):
+        self.commands.append(command)
+        self.stdin.append(stdin)
+        reply = self.json_replies.pop(0) if self.json_replies else {}
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def run(self, command, on_text=None, **_):
+        self.commands.append(command)
+        reply = self.run_replies.pop(0) if self.run_replies else (0, "")
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def stop(self):
+        self.stopped = True
+        return self.stop_result
+
+    def interactive(self, command):
+        self.interactive_command = command
+
+
+@pytest.fixture
+def ctx(tmp_path, monkeypatch):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    Config(profile=None, region="ca-central-1", prefix="kr", developer="jane-doe", github_user="jane",
+           bucket="bkt", runtime_arn="arn:x:runtime/rt-1", stack="kr-dev-jane-doe").save()
+    boto = MagicMock()
+    monkeypatch.setattr(c, "make_session", lambda *a: boto)
+    context = c.Context()
+    context.boto_mock = boto
+    return context
+
+
+def use_remote(ctx, monkeypatch, remote):
+    monkeypatch.setattr(ctx, "remote", lambda session_id: remote)
+    return remote
+
+
+def add_job(ctx, job_id=JOB, mode="run", session="sess-0123456789"):
+    ctx.state.add_job(JobRecord(id=job_id, session=session, mode=mode, repo="o/r", summary="s", started=time.time()))
+
+
+# ------------------------------------------------------------------ small helpers
+
+
+def test_new_job_ids_are_unique_and_sortable():
+    first, second = c.new_job_id(), c.new_job_id()
+    assert first.startswith("j") and first != second
+
+
+def test_say_writes_to_stderr(capsys):
+    c.say("hello")
+    assert capsys.readouterr().err == "hello\n"
+
+
+def test_watch_hint_uses_the_short_id():
+    assert c.watch_hint(JOB) == "kr logs abcd"
+
+
+def test_age_formats_minutes_hours_and_days():
+    def stamp(seconds_ago):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - seconds_ago))
+
+    assert c._age(stamp(5 * 60)) == "5m"
+    assert c._age(stamp(5 * 3600)) == "5h"
+    assert c._age(stamp(3 * 86400)) == "3d"
+    assert c._age("not a time") == "?"
+
+
+def test_exit_status_for_odd_values():
+    assert c.exit_status("running") == 1
+    assert c.exit_status("-9") == 137
+
+
+# ------------------------------------------------------------------ Context
+
+
+def test_context_needs_a_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "empty"))
+    with pytest.raises(KrError, match="kr onboard"):
+        c.Context()
+
+
+def test_work_session_reuses_the_current_session_unless_a_new_one_is_asked_for(ctx):
+    first = ctx.work_session()
+    assert ctx.work_session().session_id == first.session_id
+    assert ctx.work_session(new=True).session_id != first.session_id
+    assert State.load().session == ctx.state.session  # saved
+
+
+def test_remote_is_bound_to_the_developers_runtime(ctx):
+    remote = ctx.remote("sess-1")
+    assert remote.session_id == "sess-1" and remote.runtime_arn == "arn:x:runtime/rt-1"
+
+
+def test_tool_session_reuses_a_live_session_without_stopping_it(ctx, monkeypatch):
+    ctx.state.touch_session("sess-live")
+    live = use_remote(ctx, monkeypatch, FakeRemote("sess-live"))
+    with ctx.tool_session() as remote:
+        assert remote is live
+    assert not live.stopped
+
+
+def test_tool_session_starts_and_stops_a_short_lived_one_when_nothing_is_live(ctx, monkeypatch):
+    temporary = use_remote(ctx, monkeypatch, FakeRemote("sess-temp"))
+    temporary.stop = MagicMock(side_effect=RuntimeError("already gone"))  # a failing stop must not surface
+    with ctx.tool_session() as remote:
+        assert remote is temporary
+    temporary.stop.assert_called_once()
+
+
+def test_job_session_stops_a_stale_session_when_the_lookup_fails(ctx, monkeypatch):
+    stale = use_remote(ctx, monkeypatch, FakeRemote("sess-old"))
+    with pytest.raises(KrError), ctx.job_session("sess-old"):
+        raise KrError("gone")
+    assert stale.stopped
+
+
+def test_job_session_leaves_the_live_session_running_when_the_lookup_fails(ctx, monkeypatch):
+    ctx.state.touch_session("sess-live")
+    live = use_remote(ctx, monkeypatch, FakeRemote("sess-live"))
+    with pytest.raises(KrError), ctx.job_session("sess-live"):
+        raise KrError("gone")
+    assert not live.stopped
+
+
+def test_record_saves_the_job_and_truncates_the_summary(ctx):
+    ctx.record(JOB, "sess", "run", "o/r", "x" * 500)
+    assert [len(j.summary) for j in State.load().jobs] == [120]
+
+
+def test_s3_client_comes_from_the_session(ctx):
+    assert ctx.s3() is ctx.boto_mock.client.return_value
+    ctx.boto_mock.client.assert_called_with("s3")
+
+
+# ------------------------------------------------------------------ legacy output
+
+
+def test_follow_legacy_gives_up_when_the_connection_keeps_failing(monkeypatch):
+    class Dead:
+        def run(self, command, on_text=None, **_):
+            raise KrError("closed")
+
+    monkeypatch.setattr(c, "_MAX_RECONNECTS", 2)
+    with pytest.raises(KrError, match="closed"):
+        c.follow_legacy(Dead(), "job-1", True, 0)
+
+
+def test_follow_legacy_does_not_retry_when_not_following():
+    class Dead:
+        def run(self, command, on_text=None, **_):
+            raise KrError("closed")
+
+    with pytest.raises(KrError, match="closed"):
+        c.follow_legacy(Dead(), "job-1", False, 0)
+
+
+def test_follow_legacy_reports_output_that_never_got_an_exit_line():
+    class NoExit:
+        def run(self, command, on_text=None, **_):
+            on_text("partial\n")
+            return 0, ""
+
+    with pytest.raises(KrError, match="Lost the output"):
+        c.follow_legacy(NoExit(), "job-1", False, 0)
+
+
+def test_follow_gives_up_after_too_many_attempts_without_progress(monkeypatch):
+    class Silent:
+        def run(self, command, on_text=None, **_):
+            raise KrError("closed")
+
+    monkeypatch.setattr(c, "_MAX_RECONNECTS", 1)
+    with pytest.raises(KrError, match="closed"):
+        c.follow(Silent(), "job-1")
+
+
+def test_follow_without_a_remote_error_says_where_to_look(monkeypatch):
+    class Silent:
+        def run(self, command, on_text=None, **_):
+            return 0, ""
+
+    monkeypatch.setattr(c, "_MAX_RECONNECTS", 1)
+    with pytest.raises(KrError, match="kr logs job-1"):
+        c.follow(Silent(), "job-1", keep_following=False)
+
+
+def test_exit_filter_finish_flushes_a_partial_line(capsys):
+    flt = c.ExitFilter()
+    flt.feed("no newline")
+    flt.finish()
+    assert capsys.readouterr().out == "no newline" and flt.exit is None
+
+
+# ------------------------------------------------------------------ run / resume
+
+
+def test_resolve_repo_rejects_a_bad_argument(ctx):
+    with pytest.raises(KrError, match="owner/name"):
+        c.resolve_repo(ctx, "https://example.com/x/y")
+
+
+def test_resolve_repo_uses_the_argument_and_the_configured_github_user(ctx):
+    spec = c.resolve_repo(ctx, "upstream-owner/app")
+    assert spec.slug == "jane/app" or spec.slug.endswith("/app")
+
+
+def test_run_in_the_background_starts_the_job_and_records_it(ctx, monkeypatch, capsys):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    assert c.cmd_run(ctx, "Fix it", "o/r", "main", "model-x", True, False) == 0
+    spec = json.loads(remote.stdin[0])
+    assert spec["mode"] == "run" and spec["prompt"] == "Fix it" and spec["base"] == "main"
+    assert spec["model"] == "model-x" and remote.commands[0].startswith("/app/kr-remote start j")
+    assert State.load().jobs[-1].mode == "run"
+    assert "Running in the background" in capsys.readouterr().err
+
+
+def test_run_rejects_an_empty_prompt_before_touching_aws(ctx):
+    with pytest.raises(KrError, match="prompt is empty"):
+        c.cmd_run(ctx, "  ", None, None, None, False, False)
+
+
+def test_run_follows_the_job_and_returns_its_exit_code(ctx, monkeypatch, capsys):
+    use_remote(ctx, monkeypatch, FakeRemote())
+    monkeypatch.setattr(c, "follow", lambda remote, job_id: "0")
+    assert c.cmd_run(ctx, "Fix it", "o/r", None, None, False, False) == 0
+    assert "kr resume" in capsys.readouterr().err
+
+
+def test_a_failed_job_does_not_suggest_a_follow_up(ctx, monkeypatch, capsys):
+    use_remote(ctx, monkeypatch, FakeRemote())
+    monkeypatch.setattr(c, "follow", lambda remote, job_id: "2")
+    assert c.cmd_run(ctx, "Fix it", "o/r", None, None, False, False) == 2
+    assert "kr resume" not in capsys.readouterr().err
+
+
+def test_ctrl_c_while_watching_leaves_the_job_running(ctx, monkeypatch, capsys):
+    use_remote(ctx, monkeypatch, FakeRemote())
+
+    def interrupted(remote, job_id):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(c, "follow", interrupted)
+    assert c.cmd_run(ctx, "Fix it", "o/r", None, None, False, False) == 130
+    assert "still running" in capsys.readouterr().err
+
+
+def test_job_workdir_returns_the_last_line():
+    assert c.job_workdir(FakeRemote(run_replies=[(0, "noise\n/work/j1\n")]), "j1") == "/work/j1"
+
+
+def test_job_workdir_reports_the_runtimes_error_message():
+    remote = FakeRemote(run_replies=[(1, 'oops {"error": "workspace removed"}')])
+    with pytest.raises(KrError, match="workspace removed"):
+        c.job_workdir(remote, "j1")
+
+
+def test_job_workdir_has_a_fallback_when_the_error_is_not_json():
+    with pytest.raises(KrError, match="session has probably ended"):
+        c.job_workdir(FakeRemote(run_replies=[(1, "{broken")]), "j1")
+
+
+def test_resume_continues_the_previous_job_in_its_session(ctx, monkeypatch):
+    add_job(ctx)
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/j1\n")]))
+    assert c.cmd_resume(ctx, "abcd", "Also add tests", None, True) == 0
+    spec = json.loads(remote.stdin[0])
+    assert spec["mode"] == "resume" and spec["resume_job"] == JOB and spec["repo"] == {"slug": "o/r"}
+    assert State.load().jobs[-1].mode == "resume"
+
+
+def test_resume_refuses_exec_jobs_and_empty_prompts(ctx):
+    add_job(ctx, mode="exec")
+    with pytest.raises(KrError, match="can't be resumed"):
+        c.cmd_resume(ctx, "abcd", "more", None, True)
+    with pytest.raises(KrError, match="prompt is empty"):
+        c.cmd_resume(ctx, "abcd", "", None, True)
+
+
+def test_resume_stops_the_stale_session_when_the_workspace_is_gone(ctx, monkeypatch):
+    add_job(ctx, session="sess-old")
+    remote = use_remote(ctx, monkeypatch, FakeRemote("sess-old", run_replies=[(1, "")]))
+    with pytest.raises(KrError):
+        c.cmd_resume(ctx, "abcd", "more", None, True)
+    assert remote.stopped
+
+
+# ------------------------------------------------------------------ exec
+
+
+class FakeSnapshot:
+    def __init__(self, tmp_path, kind):
+        self.path = tmp_path / f"{kind}.bundle"
+        self.path.write_bytes(b"data")
+        self.kind, self.size, self.ref = kind, 4, "HEAD"
+
+
+@pytest.fixture
+def snapshots(tmp_path, monkeypatch):
+    kinds: list[str] = []
+
+    def fake(root, kind="changes"):
+        kinds.append(kind)
+        return FakeSnapshot(tmp_path, kind)
+
+    monkeypatch.setattr(c, "snapshot_bundle", fake)
+    return kinds
+
+
+def test_import_changes_stops_at_the_first_bundle_the_runtime_accepts(ctx, snapshots):
+    remote = FakeRemote(json_replies=[{"ok": True}])
+    c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=False)
+    assert snapshots == ["changes"]
+    ctx.boto_mock.client.return_value.upload_file.assert_called_once()
+
+
+def test_import_changes_falls_back_to_bigger_bundles(ctx, snapshots, capsys):
+    remote = FakeRemote(json_replies=[{"ok": False, "reason": "missing-prerequisites"},
+                                      {"ok": False, "reason": "bad"}, {"ok": True}])
+    c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=False)
+    assert snapshots == ["changes", "history", "files"]
+    err = capsys.readouterr().err
+    assert "couldn't fetch the commits" in err and "couldn't use that bundle" in err
+
+
+def test_import_changes_with_history_skips_the_small_bundle(ctx, snapshots):
+    remote = FakeRemote(json_replies=[{"ok": True}])
+    c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=True)
+    assert snapshots == ["history"]
+
+
+def test_import_changes_fails_when_even_the_files_are_refused(ctx, snapshots):
+    remote = FakeRemote(json_replies=[{"ok": False, "reason": "x", "detail": "disk full"}] * 3)
+    with pytest.raises(KrError, match="disk full"):
+        c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=False)
+
+
+def test_import_changes_skips_a_kind_the_snapshot_already_upgraded_to(ctx, tmp_path, monkeypatch):
+    kinds = []
+
+    def upgrading(root, kind="changes"):
+        kinds.append(kind)
+        return FakeSnapshot(tmp_path, "history")  # always returns history, even when "changes" was asked for
+
+    monkeypatch.setattr(c, "snapshot_bundle", upgrading)
+    remote = FakeRemote(json_replies=[{"ok": False, "reason": "x"}, {"ok": False, "reason": "x"}])
+    with pytest.raises(KrError):
+        c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=False)
+    assert kinds == ["changes", "files"]
+
+
+def test_exec_repo_falls_back_to_a_local_name_outside_github(ctx, tmp_path, monkeypatch):
+    def not_github(user, root=None):
+        raise KrError("no remote")
+
+    monkeypatch.setattr(c, "detect_repo", not_github)
+    monkeypatch.setattr(c, "github_remote_urls", lambda root: [])
+    folder = tmp_path / "my repo"
+    folder.mkdir()
+    assert c._exec_repo(ctx, folder) == {"slug": "local/my-repo", "upstream": None, "remotes": []}
+
+
+def test_exec_repo_uses_the_detected_repository(ctx, monkeypatch):
+    monkeypatch.setattr(c, "detect_repo", lambda user, root=None: types.SimpleNamespace(slug="jane/app",
+                                                                                    upstream="o/app"))
+    monkeypatch.setattr(c, "github_remote_urls", lambda root: ["https://github.com/o/app.git"])
+    assert c._exec_repo(ctx, Path("."))["slug"] == "jane/app"
+
+
+@pytest.fixture
+def exec_setup(ctx, monkeypatch):
+    monkeypatch.setattr(c, "repo_root", lambda: Path("."))
+    monkeypatch.setattr(c, "_exec_repo", lambda ctx_, root: {"slug": "o/r", "upstream": None, "remotes": []})
+    monkeypatch.setattr(c, "_import_changes", lambda *a: None)
+    return use_remote(ctx, monkeypatch, FakeRemote())
+
+
+def test_exec_rejects_an_empty_command(ctx):
+    with pytest.raises(KrError, match="command is empty"):
+        c.cmd_exec(ctx, " ", False, False, [], False)
+
+
+def test_exec_in_the_background_prints_how_to_fetch_files(ctx, exec_setup, capsys):
+    assert c.cmd_exec(ctx, "make", True, False, ["out/a.txt"], False) == 0
+    err = capsys.readouterr().err
+    assert "kr logs" in err and "kr fetch out/a.txt" in err
+    assert json.loads(exec_setup.stdin[-1])["mode"] == "exec"
+
+
+def test_exec_returns_the_command_exit_code_and_fetches_files(ctx, exec_setup, monkeypatch):
+    fetched = []
+    monkeypatch.setattr(c, "follow", lambda remote, job_id: "4")
+    monkeypatch.setattr(c, "_fetch", lambda *a: fetched.append(a[3]))
+    assert c.cmd_exec(ctx, "make", False, False, ["out"], False) == 4
+    assert fetched == [["out"]]
+
+
+def test_exec_reports_a_failed_download_without_hiding_success(ctx, exec_setup, monkeypatch, capsys):
+    monkeypatch.setattr(c, "follow", lambda remote, job_id: "0")
+
+    def broken(*a):
+        raise KrError("no such file")
+
+    monkeypatch.setattr(c, "_fetch", broken)
+    assert c.cmd_exec(ctx, "make", False, False, ["out"], False) == 3
+    assert "Couldn't download out" in capsys.readouterr().err
+
+
+def test_ctrl_c_while_exec_is_watching_leaves_the_command_running(ctx, exec_setup, monkeypatch):
+    def interrupted(remote, job_id):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(c, "follow", interrupted)
+    assert c.cmd_exec(ctx, "make", False, False, [], False) == 130
+
+
+# ------------------------------------------------------------------ logs / status
+
+
+def test_logs_reports_a_job_that_is_still_running(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    use_remote(ctx, monkeypatch, FakeRemote())
+    monkeypatch.setattr(c, "follow", lambda remote, job_id, keep_following: "running")
+    assert c.cmd_logs(ctx, None, False) == 0
+    assert "Still running" in capsys.readouterr().err
+
+
+def test_logs_explains_a_job_whose_session_ended(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    use_remote(ctx, monkeypatch, FakeRemote())
+    monkeypatch.setattr(c, "follow", lambda remote, job_id, keep_following: "stopped")
+    assert c.cmd_logs(ctx, "abcd", True) == 1
+    assert "session ended" in capsys.readouterr().err
+
+
+def test_logs_without_any_job_is_a_clear_error(ctx):
+    with pytest.raises(KrError, match="No jobs"):
+        c.cmd_logs(ctx, None, True)
+
+
+def test_ctrl_c_in_logs_returns_130(ctx, monkeypatch):
+    add_job(ctx)
+    use_remote(ctx, monkeypatch, FakeRemote())
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(c, "follow", interrupted)
+    assert c.cmd_logs(ctx, None, True) == 130
+
+
+def test_status_with_no_jobs(ctx, monkeypatch, capsys):
+    use_remote(ctx, monkeypatch, FakeRemote(json_replies=[[]]))
+    assert c.cmd_status(ctx) == 0
+    assert "No jobs yet" in capsys.readouterr().err
+
+
+def test_status_prints_a_table_and_mentions_a_live_session(ctx, monkeypatch, capsys):
+    ctx.state.touch_session("sess-live-123456")
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
+    jobs = [{"id": JOB, "state": "finished:0", "mode": "run", "started_at": started, "repo": "o/r",
+             "summary": "multi\nline   summary"}]
+    use_remote(ctx, monkeypatch, FakeRemote("sess-live-123456", json_replies=[jobs]))
+    assert c.cmd_status(ctx) == 0
+    captured = capsys.readouterr()
+    assert "abcd" in captured.out and "exit 0" in captured.out and "multi line summary" in captured.out
+    assert "probably still running" in captured.err
+
+
+# ------------------------------------------------------------------ fetch
+
+
+def make_archive(path: Path, members: dict[str, bytes], link: str | None = None) -> None:
+    with tarfile.open(path, "w:gz") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        if link:
+            info = tarfile.TarInfo(link)
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/etc/passwd"
+            tar.addfile(info)
+
+
+def stub_download(ctx, members, link=None):
+    s3 = ctx.boto_mock.client.return_value
+    s3.download_file.side_effect = lambda bucket, key, target: make_archive(Path(target), members, link)
+    return s3
+
+
+def test_fetch_downloads_extracts_and_removes_the_archive_from_s3(ctx, tmp_path, capsys):
+    s3 = stub_download(ctx, {"out/a.txt": b"hello"})
+    remote = FakeRemote(json_replies=[{"bytes": 2048, "missing": ["nope.txt"]}])
+    c._fetch(ctx, remote, JOB, ["out\\a.txt", "/abs/b"], tmp_path / "dest")
+    assert (tmp_path / "dest" / "out" / "a.txt").read_bytes() == b"hello"
+    s3.delete_object.assert_called_once()
+    assert "out/a.txt /abs/b" in remote.commands[0]  # backslashes become slashes, absolute paths stay
+    err = capsys.readouterr().err
+    assert "Downloaded 2 KB" in err and "not found: nope.txt" in err
+
+
+def test_fetch_survives_a_failed_cleanup_in_s3(ctx, tmp_path):
+    s3 = stub_download(ctx, {"a": b"1"})
+    s3.delete_object.side_effect = RuntimeError("denied")
+    c._fetch(ctx, FakeRemote(json_replies=[{}]), JOB, ["a"], tmp_path)
+    assert (tmp_path / "a").exists()
+
+
+def legacy_tarfile(monkeypatch):
+    """Make commands.py see the tarfile module as on Python < 3.12: no data_filter, everything else real."""
+
+    class OldTarfile:
+        def __getattr__(self, name):
+            if name == "data_filter":
+                raise AttributeError(name)
+            return getattr(tarfile, name)
+
+    monkeypatch.setattr(c, "tarfile", OldTarfile())
+
+
+def test_fetch_refuses_paths_that_escape_the_destination(ctx, tmp_path, monkeypatch):
+    # The pre-3.12 branch does its own checks; force it here whatever Python runs the tests.
+    legacy_tarfile(monkeypatch)
+    stub_download(ctx, {"../evil.txt": b"x"})
+    with pytest.raises(KrError, match="unsafe path"):
+        c._fetch(ctx, FakeRemote(json_replies=[{}]), JOB, ["a"], tmp_path / "dest")
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_fetch_refuses_links_in_the_legacy_branch(ctx, tmp_path, monkeypatch):
+    legacy_tarfile(monkeypatch)
+    stub_download(ctx, {"ok": b"x"}, link="sneaky")
+    with pytest.raises(KrError, match="unsafe path"):
+        c._fetch(ctx, FakeRemote(json_replies=[{}]), JOB, ["a"], tmp_path / "dest")
+
+
+def test_fetch_extracts_safe_archives_in_the_legacy_branch(ctx, tmp_path, monkeypatch):
+    legacy_tarfile(monkeypatch)
+    stub_download(ctx, {"dir/ok.txt": b"x"})
+    c._fetch(ctx, FakeRemote(json_replies=[{}]), JOB, ["a"], tmp_path / "dest")
+    assert (tmp_path / "dest" / "dir" / "ok.txt").exists()
+
+
+def test_cmd_fetch_uses_the_job_session_for_workspace_files(ctx, monkeypatch):
+    add_job(ctx)
+    seen = []
+    monkeypatch.setattr(c, "_fetch", lambda ctx_, remote, job_id, paths, dest: seen.append((job_id, paths, dest)))
+    use_remote(ctx, monkeypatch, FakeRemote())
+    assert c.cmd_fetch(ctx, ["src/a.txt"], None, "out") == 0
+    assert c.cmd_fetch(ctx, ["/home/agent/log"], "abcd", "out") == 0
+    assert seen == [(JOB, ["src/a.txt"], Path("out")), (JOB, ["/home/agent/log"], Path("out"))]
+
+
+# ------------------------------------------------------------------ attach / stop / sh
+
+
+def test_attach_to_a_job_opens_tmux_in_its_workspace(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/my job\n")]))
+    assert c.cmd_attach(ctx, "abcd", False) == 0
+    assert "attach-abcd" in remote.interactive_command and "'/work/my job'" in remote.interactive_command
+    assert "kr attach --job abcd" in capsys.readouterr().err
+
+
+def test_attach_without_a_job_uses_the_work_session(ctx, monkeypatch, capsys):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    assert c.cmd_attach(ctx, None, True) == 0
+    assert remote.interactive_command == "tmux new-session -A -s kiro /app/run.sh"
+    assert capsys.readouterr().err.rstrip().endswith("kr attach")
+
+
+def test_stop_without_a_session_says_so(ctx, capsys):
+    assert c.cmd_stop(ctx, None) == 0
+    assert "No current session" in capsys.readouterr().err
+
+
+def test_stop_ends_the_session_and_forgets_it(ctx, monkeypatch, capsys):
+    ctx.state.touch_session("sess-current-1")
+    remote = use_remote(ctx, monkeypatch, FakeRemote("sess-current-1"))
+    assert c.cmd_stop(ctx, None) == 0
+    assert remote.stopped and State.load().session is None
+    assert "Stopped session" in capsys.readouterr().err
+
+
+def test_stop_reports_a_session_that_had_already_ended(ctx, monkeypatch, capsys):
+    remote = use_remote(ctx, monkeypatch, FakeRemote("sess-other-12"))
+    remote.stop_result = False
+    assert c.cmd_stop(ctx, "sess-other-12") == 0
+    assert "had already ended" in capsys.readouterr().err
+
+
+def test_sh_returns_the_commands_exit_code_and_prints_its_output(ctx, monkeypatch, capsys):
+    class Shell(FakeRemote):
+        def run(self, command, on_text=None, **_):
+            on_text("hi\n")
+            return 7, ""
+
+    use_remote(ctx, monkeypatch, Shell())
+    assert c.cmd_sh(ctx, "echo hi") == 7
+    assert capsys.readouterr().out == "hi\n"

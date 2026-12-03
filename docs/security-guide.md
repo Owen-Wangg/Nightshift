@@ -63,6 +63,66 @@ The `AwsAccess` parameter of `developer.yaml` (`kr onboard --aws-access`, `kr up
 - Keep `none` unless the work needs it.
 - `view` exposes resource names and configuration across the whole account, to the agent and to anything it reads. Use it only in accounts where that is acceptable.
 
+## Incident runbook
+
+For a lead with AWS admin access to the account. Names come from the code: developer `<name>` has the stack `<prefix>-dev-<name>`, the Token Vault API key providers `<prefix>-<name>-kiro` and `<prefix>-<name>-github`, and the workload identity `<prefix>-<name>`. The default prefix is `kr`. Add `--profile <PROFILE> --region <REGION>` to every `aws` command, and run `kr doctor` afterwards.
+
+Order of work: cut access first (revoke at the source, then in AWS), then rotate, then investigate.
+
+### Revoke a developer's keys
+
+1. **Revoke at the source.** Deleting the Token Vault copy leaves the key valid elsewhere. Revoke the GitHub token on github.com (Settings, Developer settings) and the Kiro API key wherever it was issued.
+2. **Remove the stored copies** so no session can fetch them:
+
+   ```bash
+   aws bedrock-agentcore-control delete-api-key-credential-provider --name <prefix>-<name>-github
+   aws bedrock-agentcore-control delete-api-key-credential-provider --name <prefix>-<name>-kiro
+   ```
+
+   A detached job whose Kiro key cannot be fetched fails with exit code 3. The developer stores new keys later with `kr keys`.
+3. **Cut their AWS login** (for example disable the user in IAM Identity Center). `kr` calls AWS with the developer's own login, so this stops them from starting jobs or reading output.
+4. **End the running session** (see [Stop all runtimes](#stop-all-runtimes)). Branches already pushed to GitHub are not affected, so review them.
+
+### Rotate Token Vault secrets
+
+Each developer has two secrets, the two API key providers above. The base stack stores none.
+
+- **The developer rotates:** create a new Kiro key and GitHub token, then run `kr keys`. It updates the providers in place. Revoke the old tokens at the source afterwards.
+- **A lead rotates the GitHub token:** `aws bedrock-agentcore-control update-api-key-credential-provider --name <prefix>-<name>-github --api-key <NEW_TOKEN>`. Read the value from a hidden prompt or a secrets manager, not from shell history. Do the same with `-kiro` for the Kiro key.
+
+Sessions fetch keys on demand, so the new value applies to the next fetch. Run `kr stop` to be certain. To rotate for everyone, repeat for every developer.
+
+### Stop all runtimes
+
+`kr stop` ends only the caller's current session. A lead has these options:
+
+1. **Ask each developer to run `kr stop`.** Sessions also end after the idle timeout (default 3600 seconds, `kr onboard --idle-timeout`) and after at most 8 hours.
+2. **End a session whose ID you know:** `aws bedrock-agentcore stop-runtime-session --agent-runtime-arn <RUNTIME_ARN> --runtime-session-id <SESSION_ID>`. Find runtimes with `aws bedrock-agentcore-control list-agent-runtimes`. This guide has no way to list every session ID, so you need it from the developer or the runtime logs.
+3. **Delete the runtimes** by offboarding every developer (below). It is the supported route to remove a runtime.
+
+Attaching a deny-all policy to each developer's runtime role (the `RoleArn` output of `<prefix>-dev-<name>`) should also block key and storage access, but this has not been tested here, and a stack update may remove it.
+
+### Offboard a developer
+
+1. If you distrust the machine or the keys, do [Revoke a developer's keys](#revoke-a-developers-keys) first.
+2. The developer runs `kr offboard`. `--delete-files` also removes `agents/users/<name>/` and `exchange/<name>/` in the shared bucket. It deletes the stack, both providers and the workload identities, and keeps local settings if any step fails, so you can run it again.
+3. If the developer is unavailable, a lead does the same by hand: `aws cloudformation delete-stack --stack-name <prefix>-dev-<name>`, the two `delete-api-key-credential-provider` calls above, and `aws bedrock-agentcore-control delete-workload-identity --name <prefix>-<name>` (and again for the runtime's ID). The bucket is versioned, so files stay until you delete their versions too.
+4. Remove their AWS login and their GitHub access to your repositories.
+5. Leftover resources are listed in [Cleanup and retained resources](deployment-guide.md#cleanup-and-retained-resources-kr).
+## Cost guardrails
+
+The `MonthlyBudgetUsd` and `BudgetAlertEmail` parameters of `developer.yaml` (`kr onboard --monthly-budget --budget-email`, `kr upgrade --monthly-budget --budget-email`) limit a developer's surprise spend.
+
+**Implemented**
+- Off by default (`MonthlyBudgetUsd` 0, no email). Existing stacks get no new resources until a developer opts in. Both values are needed; `kr` rejects one without the other.
+- `CostBudget` (`AWS::Budgets::Budget`) filters on the `Owner` cost allocation tag, with email alerts at 80% actual, 100% actual and 100% forecast.
+- `RuntimeActivityAlarm` (`AWS::CloudWatch::Alarm`) on `MemoryUsed-GBHours` of the developer's runtime, published to the SNS topic `CostAlertTopic`, which has one email subscription.
+- Both only notify. Neither stops a runtime or changes permissions, and the runtime role gets no new access.
+
+**Limits**
+- The budget sees no spend until the `Owner` tag is activated as a cost allocation tag. Budget data lags by up to a day, so it is not a hard cap.
+- The SNS topic has no customer KMS key: CloudWatch can't publish to a topic that uses the AWS managed key. It carries only the alarm name and the metric. The template skips Checkov `CKV_AWS_26` for it, with a comment.
+
 ## Recommended, not configured by kr
 
 - **Runtime log group retention.** AgentCore creates `/aws/bedrock-agentcore/runtimes/<runtime-id>-DEFAULT`
