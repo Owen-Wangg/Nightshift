@@ -467,6 +467,17 @@ def test_resume_accepts_options_between_positionals(monkeypatch):
     assert calls == [("ab12", "do more", None, True), (None, "do more", None, False)]
 
 
+def test_fan_passes_its_options_to_cmd_fan(monkeypatch):
+    from kiro_remote import cli, commands
+
+    calls = []
+    monkeypatch.setattr(commands, "Context", lambda *a: object())
+    monkeypatch.setattr(commands, "cmd_fan", lambda ctx, *rest: calls.append(rest) or 0)
+    assert cli.main(["fan", "p.txt", "--repo", "o/r", "--base", "dev", "--max-jobs", "12"]) == 0
+    assert cli.main(["fan", "p.txt"]) == 0
+    assert calls == [("p.txt", "o/r", "dev", None, False, 12), ("p.txt", None, None, None, False, 8)]
+
+
 def test_empty_prompts_are_rejected():
     from kiro_remote.commands import cmd_resume, cmd_run
 

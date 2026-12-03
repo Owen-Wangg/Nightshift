@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import shutil
-import sys
 import time
 from datetime import datetime, timezone
 
 from .aws import login_hint, make_session
-from .config import Config, KrError, State, config_dir
+from .config import Config, KrError, State, config_dir, progress_stream
 from .provisioning import describe_image, image_parameter, runtime_log_group
 
 _failures = 0
@@ -98,7 +97,8 @@ def run_doctor(quick: bool) -> int:
 
     from .commands import KR_REMOTE, Context
 
-    print("Checking the runtime itself (starts a short-lived session, about 10 seconds)...", file=sys.stderr, flush=True)
+    print("Checking the runtime itself (starts a short-lived session, about 10 seconds)...",
+          file=progress_stream(), flush=True)
     try:
         ctx = Context()
         with ctx.tool_session() as remote:

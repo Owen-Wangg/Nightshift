@@ -4,7 +4,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 
 ## Unreleased
 
+### Changed
+- Smaller agent image: `kiro/Dockerfile` clears the dnf cache, the npm cache (after the global installs) and the uv cache, and installs the system and `/opt/kr` Python packages in one layer. The `/opt/kr` virtual environment now takes its boto3 version from `SYSTEM_BOTO3_VERSION` instead of repeating `1.42.97`. No tool was removed.
+- Tidied `docs/media/architecture.drawio` and re-exported `architecture.png`: the developer's edges leave in separate lanes, edge labels no longer overlap each other or the Region title, subnet titles moved below the icons, and the same components and edges are drawn. `test_docs.py` checks that icons and step badges do not overlap.
+
 ### Added
+- `kr fan PROMPT_FILE`: starts one background `kr run` per line of a file (or `-` for standard input) with a shared `--repo`, `--base` and `--model`, and prints the job IDs and a `kr stop` reminder. Capped at 8 prompts by default (`--max-jobs N` raises it); empty files and blank lines are refused. It calls `cmd_run`, so nothing else changes.
+
+- `kr/tests/test_platform.py`: progress stream choice, UTF-8 output, bundles with CRLF files in a temp path with spaces, fetch path quoting and temp folder cleanup. Runs on Linux and Windows in CI.
 - Docs fixes found by checking the guides against the code: developer stack name `<prefix>-dev-<name>`, which commands take `--bg`, dangling references in the Deployment Guide; `test_docs.py` now also checks link anchors.
 - Tests for `kr doctor` and the `kr attach` console, using stubbed AWS clients and a fake terminal: each doctor check's success and failure paths and the messages it prints.
 - Tests for `kiro/kr-remote` (`kr/tests/test_runtime.py`): job lifecycle and state files, the `KR_JOB_TIMEOUT` limit, pruning of job folders older than 30 days, framed log blocks and checksums, and workspace locking.
@@ -46,6 +53,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - The `infra.config`, `kiro/agent.config` and `kiro/runtime_config.json` entries in `.gitignore`, the `job.sh` copy in the Dockerfile, and the legacy sections of the README and guides.
 
 ### Fixed
+- Windows: progress lines now go to stdout (`KR_PROGRESS=stdout|stderr` overrides), so PowerShell 5.1 no longer shows `NativeCommandError` for a successful `kr` run. Errors stay on stderr with exit code 2.
+- `kr exec` no longer leaves a partial bundle in the temp folder when `git bundle create` fails.
+- `.gitattributes` keeps `kiro/` and text files on LF when cloned on Windows with `core.autocrlf=true`, so the image scripts don't break.
 - `kr-remote`: the exit code file is written atomically, `kr resume` rejects workspaces in folders that merely share the work root as a name prefix, and two parallel starts with the same job ID return "already exists" instead of an internal error.
 - Docs matched against the code: the upload-access hint of `kr doctor` and the troubleshooting guide now name the permissions the check uses (`s3:PutObject`, `s3:DeleteObject`); the Architecture and Security guides no longer claim controls the templates don't enforce; the steering guide no longer shows a nonexistent Python SDK.
 - The health check exited at startup after the `nosec` annotation. It was fixed before it reached a running runtime.

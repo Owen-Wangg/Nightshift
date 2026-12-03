@@ -14,6 +14,7 @@ everyday:
   kr exec "npm test"                 run a command on your current changes (no AI, no Kiro credits)
   kr exec "npm ci && npm run build" --fetch dist
   kr run "Fix the flaky login test"  give Kiro a task; it pushes an agent/* branch to your fork
+  kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
   kr resume "Also add a test"        follow up on the last task
   kr status                          list your jobs
   kr logs [JOB]                      follow a job's output
@@ -45,6 +46,15 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
     p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
+    p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
+
+    p = sub.add_parser("fan", parents=[common], help="Start one background kr run per line of a prompt file")
+    p.add_argument("prompt_file", metavar="PROMPT_FILE", help="One prompt per line ('-' reads standard input)")
+    p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
+    p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
+    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--max-jobs", type=int, default=8, metavar="N",
+                   help="Refuse more than N prompts (default: 8; raise it on purpose)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
@@ -151,6 +161,8 @@ def _dispatch(args: argparse.Namespace) -> int:
     ctx = c.Context(args.profile, args.region)
     if args.command == "run":
         return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session)
+    if args.command == "fan":
+        return c.cmd_fan(ctx, args.prompt_file, args.repo, args.base, args.model, args.new_session, args.max_jobs)
     if args.command == "resume":
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')

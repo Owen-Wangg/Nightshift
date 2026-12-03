@@ -21,7 +21,7 @@ from pathlib import Path
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .aws import make_session
-from .config import Config, JobRecord, KrError, State
+from .config import Config, JobRecord, KrError, State, progress_stream
 from .gitlocal import (
     RepoSpec,
     detect_repo,
@@ -45,7 +45,7 @@ def new_job_id() -> str:
 
 
 def say(message: str = "") -> None:
-    print(message, file=sys.stderr, flush=True)
+    print(message, file=progress_stream(), flush=True)
 
 
 class Context:
@@ -315,6 +315,49 @@ def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, m
     remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
     ctx.record(job_id, remote.session_id, "run", repo.slug, prompt)
     return _after_start(ctx, remote, job_id, background, follow_up=True)
+
+
+DEFAULT_MAX_FAN_JOBS = 8
+
+
+def read_fan_prompts(prompt_file: str, max_jobs: int) -> list[str]:
+    """One prompt per line. Refuses an unreadable or empty file, a blank line, or more than max_jobs prompts."""
+    if max_jobs < 1:
+        raise KrError("--max-jobs must be at least 1.")
+    try:
+        text = sys.stdin.read() if prompt_file == "-" else Path(prompt_file).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise KrError(f"Can't read {prompt_file}: {error}") from error
+    lines = text.splitlines()
+    if not lines:
+        raise KrError(f"{prompt_file} has no prompts. Put one prompt per line.")
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            raise KrError(f"{prompt_file}, line {number}: the prompt is empty. Remove the blank line.")
+    if len(lines) > max_jobs:
+        raise KrError(f"{prompt_file} has {len(lines)} prompts, over the limit of {max_jobs}. "
+                      f"Each job uses the shared session's CPU and Kiro credits. Raise it with --max-jobs N.")
+    return [line.strip() for line in lines]
+
+
+def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | None, model: str | None,
+            new_session: bool, max_jobs: int = DEFAULT_MAX_FAN_JOBS) -> int:
+    """Start one background `kr run` per prompt line, all with the same repo and base."""
+    prompts = read_fan_prompts(prompt_file, max_jobs)
+    started: list[str] = []
+    try:
+        for index, prompt in enumerate(prompts):
+            # Only the first job may open a new session; the rest share it.
+            cmd_run(ctx, prompt, repo_arg, base, model, True, new_session and index == 0)
+            started.append(ctx.state.jobs[-1].id)
+    finally:
+        if started:
+            say(f"Started {len(started)} of {len(prompts)} jobs:")
+            for job_id in started:
+                say(f"  {job_id}")
+            say("Watch them with: kr status, kr logs JOB")
+            say("These jobs keep the session running (and billing). When they finish: kr stop")
+    return 0
 
 
 def job_workdir(remote: Remote, job_id: str) -> str:

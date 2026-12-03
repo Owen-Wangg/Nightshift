@@ -11,7 +11,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
@@ -24,7 +23,7 @@ from pathlib import Path
 import boto3
 
 from .aws import make_session
-from .config import Config, KrError, config_dir
+from .config import Config, KrError, config_dir, progress_stream
 from .gitlocal import _git
 
 _TERMINAL_OK = {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
@@ -42,7 +41,7 @@ _IMAGE_EXCLUDE = {"project.md", "project.example.md", "__pycache__",
 
 
 def say(message: str = "") -> None:
-    print(message, file=sys.stderr, flush=True)
+    print(message, file=progress_stream(), flush=True)
 
 
 # ------------------------------------------------------------------ names

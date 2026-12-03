@@ -152,6 +152,26 @@ def test_diagram_shows_every_template_service(resource_type: str, icon: str) -> 
     assert f"resIcon=mxgraph.aws4.{icon};" in DIAGRAM.read_text(encoding="utf-8")
 
 
+def test_diagram_icons_and_badges_do_not_overlap() -> None:
+    import xml.etree.ElementTree as ET
+
+    boxes: dict[str, list[tuple[str, float, float, float, float]]] = {}
+    for cell in ET.parse(DIAGRAM).getroot().iter("mxCell"):
+        style = cell.get("style", "")
+        geometry = cell.find("mxGeometry")
+        if cell.get("vertex") and geometry is not None and ("aspect=fixed" in style):
+            x, y, w, h = (float(geometry.get(k)) for k in ("x", "y", "width", "height"))
+            boxes.setdefault(cell.get("parent"), []).append((cell.get("id"), x, y, x + w, y + h))
+    clashes = [
+        (a[0], b[0])
+        for items in boxes.values()
+        for i, a in enumerate(items)
+        for b in items[i + 1:]
+        if a[1] < b[3] and b[1] < a[3] and a[2] < b[4] and b[2] < a[4]
+    ]
+    assert not clashes, f"architecture.drawio icons or badges overlap: {clashes}"
+
+
 def test_diagram_badges_match_walkthrough_steps() -> None:
     badges = {int(label) for label in (v for v in re.findall(r'value="(\d+)"', DIAGRAM.read_text(encoding="utf-8")))}
     steps = {int(n) for n in re.findall(r"^(\d+)\. \*\*", DEEP_DIVE.read_text(encoding="utf-8"), re.MULTILINE)}
@@ -257,3 +277,16 @@ def test_dockerfile_copies_the_whole_steering_directory() -> None:
 def test_steering_guide_does_not_describe_a_nonexistent_sdk() -> None:
     guide = (ROOT / "docs" / "steering-and-environment-guide.md").read_text(encoding="utf-8")
     assert "from agentcore import" not in guide
+
+
+def test_dockerfile_cleans_caches_and_uses_one_boto3_pin() -> None:
+    dockerfile = (ROOT / "kiro" / "Dockerfile").read_text(encoding="utf-8")
+    assert "rm -rf /var/cache/dnf" in dockerfile
+    assert dockerfile.count("npm cache clean --force") == 2
+    assert "uv cache clean" in dockerfile
+    installs = re.findall(r"pip3? install --quiet[^\n]*", dockerfile)
+    assert len(installs) == 2
+    assert all("--no-cache-dir" in line for line in installs)
+    # The kr virtual environment reuses the ARG instead of repeating the version number.
+    assert '"boto3==1.42' not in dockerfile
+    assert dockerfile.count("boto3==${SYSTEM_BOTO3_VERSION}") == 2

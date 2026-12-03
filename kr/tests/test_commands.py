@@ -668,3 +668,52 @@ def test_state_with_null_or_odd_fields_loads_instead_of_crashing(tmp_path, monke
     (tmp_path / "state.json").write_text('{"session": "s", "session_used": "x", "jobs": null, "stopped": null}')
     state = State.load()
     assert (state.session, state.session_used, state.jobs, state.stopped) == ("s", 0.0, [], [])
+
+
+def fan_file(tmp_path, text):
+    path = tmp_path / "prompts.txt"
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+def test_fan_starts_one_background_job_per_line_and_lists_ids(ctx, monkeypatch, capsys, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "Fix A\nFix B\n"), "o/r", "dev", None, False) == 0
+    assert [json.loads(s)["prompt"] for s in remote.stdin] == ["Fix A", "Fix B"]
+    assert all(json.loads(s)["base"] == "dev" for s in remote.stdin)
+    jobs = State.load().jobs
+    err = capsys.readouterr().err
+    assert len(jobs) == 2 and all(j.id in err for j in jobs) and "kr stop" in err
+
+
+def test_fan_refuses_an_empty_file_and_blank_lines_before_starting_anything(ctx, monkeypatch, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    with pytest.raises(KrError, match="no prompts"):
+        c.cmd_fan(ctx, fan_file(tmp_path, ""), "o/r", None, None, False)
+    with pytest.raises(KrError, match="line 2: the prompt is empty"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "Fix A\n  \nFix B\n"), "o/r", None, None, False)
+    assert remote.commands == []
+
+
+def test_fan_caps_the_job_count_and_the_flag_raises_it(ctx, monkeypatch, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    nine = fan_file(tmp_path, "\n".join(f"task {i}" for i in range(9)))
+    with pytest.raises(KrError, match="over the limit of 8"):
+        c.cmd_fan(ctx, nine, "o/r", None, None, False)
+    assert remote.commands == []
+    assert c.cmd_fan(ctx, nine, "o/r", None, None, False, max_jobs=9) == 0
+    assert len(remote.stdin) == 9
+
+
+def test_fan_reports_a_missing_file_and_a_bad_limit(ctx, tmp_path):
+    with pytest.raises(KrError, match="Can't read"):
+        c.cmd_fan(ctx, str(tmp_path / "nope.txt"), "o/r", None, None, False)
+    with pytest.raises(KrError, match="at least 1"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "x"), "o/r", None, None, False, max_jobs=0)
+
+
+def test_fan_lists_the_jobs_started_before_a_failure(ctx, monkeypatch, capsys, tmp_path):
+    use_remote(ctx, monkeypatch, FakeRemote(json_replies=[{}, KrError("boom")]))
+    with pytest.raises(KrError, match="boom"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\nc\n"), "o/r", None, None, False)
+    assert "Started 1 of 3 jobs" in capsys.readouterr().err

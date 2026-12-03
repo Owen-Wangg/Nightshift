@@ -33,6 +33,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr exec "npm test"` | Runs a command on your **current local changes**, uncommitted ones included, and streams the output. No AI, no Kiro credits. Its exit code is the command's. |
 | `kr exec "npm run build" --fetch dist` | Same, then downloads `dist/` into the current folder |
 | `kr run "Fix the flaky login test"` | Gives Kiro a task in a fresh copy of the repository. Kiro pushes an `agent/*` branch to your fork and prints a link for opening the PR. |
+| `kr fan prompts.txt` | Starts one background `kr run` per line of the file (`-` reads standard input), all with the same `--repo`, `--base` and `--model`, and prints the job IDs. Refuses an empty file, a blank line, or more than 8 prompts (`--max-jobs N` raises the limit). |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`) |
 | `kr status` | Lists your recent jobs and their state |
 | `kr logs [job]` | Follows a job's output (`--no-follow` to just print it) |
@@ -47,6 +48,13 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr admin deploy-base` / `kr admin build-image` | Account setup, done once by a lead (see the [Deployment Guide](deployment-guide.md)) |
 
 `kr run`, `kr resume` and `kr exec` also take `--bg` (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
+
+`kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed.
+## Windows and macOS notes
+
+- Progress lines go to stderr on macOS and Linux and to stdout on Windows, so Windows PowerShell 5.1 doesn't report `NativeCommandError`. Set `KR_PROGRESS=stdout` or `KR_PROGRESS=stderr` to choose. Errors always use stderr.
+- `kr` switches its output to UTF-8, so Windows code pages don't break job output.
+- Git bundles are binary, so line endings in your files reach the runtime unchanged. The repository's `.gitattributes` keeps `kiro/` files on LF when you clone on Windows with `core.autocrlf=true`.
 
 ## Browser testing
 

@@ -11,7 +11,8 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN dnf install -y --allowerasing git curl python3 python3-pip jq tar gzip xz unzip which findutils libatomic tmux zip gcc gcc-c++ make awscli-2 \
       nss atk at-spi2-atk cups-libs libdrm libxkbcommon libXcomposite libXdamage libXrandr libXfixes \
       mesa-libgbm pango alsa-lib libxshmfence \
-    && dnf clean all
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
 
 # Node.js 24 LTS (the version the UBC CIC standards use), pinned from nodejs.org and verified by SHA256.
 # https://nodejs.org/dist/
@@ -32,7 +33,8 @@ ARG TYPESCRIPT_VERSION=7.0.2
 ARG TS_NODE_VERSION=10.9.2
 # AWS CDK CLI for CDK v2 projects (cdk synth, cdk diff). Check the latest with: npm view aws-cdk version
 ARG AWS_CDK_VERSION=2.1149.0
-RUN npm install -g "typescript@${TYPESCRIPT_VERSION}" "ts-node@${TS_NODE_VERSION}" "aws-cdk@${AWS_CDK_VERSION}"
+RUN npm install -g "typescript@${TYPESCRIPT_VERSION}" "ts-node@${TS_NODE_VERSION}" "aws-cdk@${AWS_CDK_VERSION}" \
+    && npm cache clean --force
 
 # uv: per-project Python versions and virtual environments, without root and without
 # touching the system Python 3.9 that kr's own scripts use. https://docs.astral.sh/uv/
@@ -50,7 +52,8 @@ RUN set -eux; \
 # Playwright CLI for agent-driven browser checks (token-efficient alternative to Playwright MCP).
 # https://github.com/microsoft/playwright-cli
 ARG PLAYWRIGHT_CLI_VERSION=0.1.25
-RUN npm install -g "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}"
+RUN npm install -g "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
+    && npm cache clean --force
 
 # Non-root user
 RUN useradd -m -d /home/agent -u 1000 agent
@@ -66,19 +69,21 @@ RUN curl -fsSL https://cli.kiro.dev/install | bash -s -- --version "${KIRO_CLI_V
 RUN playwright-cli install-browser chromium
 # Python 3.12 (the version the UBC CIC standards use), in uv's default per-user folder, so the
 # first `uv run` doesn't download it. Other versions still download on demand.
-RUN uv python install 3.12
+RUN uv python install 3.12 && uv cache clean
 USER root
 
 # boto3 + awscurl for AgentCore Identity Token Vault and MCP tool calls
 ARG SYSTEM_BOTO3_VERSION=1.42.97
 ARG AWSCURL_VERSION=0.45
-RUN pip3 install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}" "awscurl==${AWSCURL_VERSION}"
 
 # kr's own tools (kr-remote, health check, key lookups) run from a dedicated virtual
 # environment. Unlike the system site-packages, it ignores ~/.local, so packages a project
 # installs with `pip install --user` can never replace the boto3 kr depends on.
-# boto3 is pinned to a release known to work on the system Python 3.9.
-RUN python3 -m venv /opt/kr && /opt/kr/bin/pip install --quiet --no-cache-dir "boto3==1.42.97"
+# boto3 is pinned to a release known to work on the system Python 3.9 (same pin as the system install).
+# One layer for both installs; --no-cache-dir keeps pip's download cache out of the image.
+RUN pip3 install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}" "awscurl==${AWSCURL_VERSION}" \
+    && python3 -m venv /opt/kr \
+    && /opt/kr/bin/pip install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}"
 
 COPY --chown=agent:agent healthcheck.py /app/healthcheck.py
 COPY run.sh /app/run.sh

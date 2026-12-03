@@ -49,6 +49,7 @@ Start with `kr doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL
 | `aws` or `cdk` calls inside a session fail with `UnauthorizedOperation` or `AccessDenied` | Expected with the default `--aws-access none`. See [AWS access in the session](user-guide.md#aws-access-in-the-session). |
 | `exec format error` during an image build | The image is arm64. Use `kr admin build-image`, which builds on an arm64 CodeBuild machine. For a local build on another architecture, run `docker run --rm --privileged multiarch/qemu-user-static --reset -p yes` first. |
 | `kr exec "..."` gets the command wrong on Windows | Windows PowerShell 5.1 mangles double quotes inside an argument to a native program. Use single quotes inside the command (`kr exec "echo 'a b'"`), or use PowerShell 7 or `cmd`. |
+| PowerShell shows `NativeCommandError` and `$?` is false although `kr` worked | PowerShell 5.1 treats any native stderr text as an error when stderr is redirected. On Windows, `kr` therefore prints progress lines (`Job ...`, `Uploaded ...`) to stdout. Errors still go to stderr with exit code 2. Set `KR_PROGRESS=stderr` to move progress back, for example to keep it out of `kr sh` output you pipe. |
 
 ## Still stuck
 

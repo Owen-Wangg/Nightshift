@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import time
 from collections.abc import Iterator
@@ -14,6 +15,19 @@ from pathlib import Path
 
 class KrError(Exception):
     """An error with a message meant for the user (no traceback)."""
+
+
+def progress_stream():
+    """Where progress lines go: stderr, except on Windows where they go to stdout.
+
+    Windows PowerShell 5.1 turns every native stderr line into a NativeCommandError record and
+    marks the command as failed, even when kr exits 0. Real errors still go to stderr.
+    KR_PROGRESS=stdout or KR_PROGRESS=stderr overrides the default.
+    """
+    choice = os.environ.get("KR_PROGRESS", "").lower()
+    if choice not in ("stdout", "stderr"):
+        choice = "stdout" if sys.platform == "win32" else "stderr"
+    return sys.stdout if choice == "stdout" else sys.stderr
 
 
 def config_dir() -> Path:

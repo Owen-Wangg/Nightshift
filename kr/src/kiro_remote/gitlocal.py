@@ -167,6 +167,9 @@ def snapshot_bundle(root: Path, kind: str = "changes") -> Snapshot:
         if kind == "changes":
             args += ["--not", "--remotes"]
         _git(*args, cwd=root)
+    except BaseException:
+        bundle.unlink(missing_ok=True)  # don't leave a partial bundle in the temp folder
+        raise
     finally:
         _git("update-ref", "-d", ref, cwd=root, check=False)
     return Snapshot(path=bundle, ref=ref, commit=commit, kind=kind, size=bundle.stat().st_size)
