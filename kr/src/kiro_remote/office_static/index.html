@@ -6,83 +6,150 @@
 <meta name="kr-token" content="__KR_TOKEN__">
 <title>kr office</title>
 <link rel="icon" href="data:,">
-<style>
+<style nonce="__KR_NONCE__">
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: #1b1620; color: #e8e0d0;
     font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   body { display: flex; flex-direction: column; }
-  header { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center;
+  header { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center;
     padding: 6px 12px; background: #2a2230; border-bottom: 2px solid #3d3247; }
   header h1 { font-size: 15px; margin: 0; color: #ffd58a; letter-spacing: 1px; }
-  .chip { display: inline-flex; align-items: center; gap: 4px; }
   .dot { width: 9px; height: 9px; display: inline-block; border: 1px solid #0006; }
   #age { margin-left: auto; color: #b9acc7; }
+  header > * { flex: none; }
+  #counts { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+  #counts button.cnt { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; background: #231c29; }
+  #counts button.cnt.zero { opacity: 0.55; }
+  #counts button.cnt[aria-pressed="true"] { outline: 2px solid #ffd58a; background: #3d3247; }
+  #counts .more-hidden { color: #b9acc7; align-self: center; }
+  #bHelp { border-radius: 50%; padding: 0 7px; font-weight: bold; }
+  #moreWrap { position: relative; }
+  #menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; min-width: 280px; display: flex; flex-direction: column; gap: 2px;
+    padding: 4px; background: #231c29; border: 1px solid #5a4a6b; box-shadow: 0 4px 12px #000a; }
+  #menu button { text-align: left; border-radius: 0; background: transparent; border-color: transparent; }
+  #menu button:hover, #menu button:focus-visible { background: #55426a; }
+  #legend { position: fixed; right: 12px; top: 40px; z-index: 30; width: min(460px, 92vw); max-height: calc(100vh - 70px); overflow-y: auto; padding: 10px 12px; background: #231c29;
+    border: 1px solid #5a4a6b; box-shadow: 0 4px 12px #000a; }
+  #legend[hidden] { display: none; }
+  #bLegendClose { float: right; margin: 0 0 4px 8px; padding: 0 7px; }
+  #legend ul { margin: 0; padding-left: 16px; } #legend li { margin: 3px 0; }
+  .sw.run { background: #3d8bd9; } .sw.blk { background: #e8a43a; } .sw.ok { background: #1fbf4a; } .sw.bad { background: #d94141; } .sw.stl { background: #8a909a; }
+  .sw { display: inline-block; width: 9px; height: 9px; margin: 0 2px 0 4px; border: 1px solid #0006; }
+  #attn { display: flex; flex-direction: column; padding: 2px 12px; background: #2d1a1f; border-bottom: 1px solid #7a3a3a; font-size: 12px; line-height: 1.25; }
+  #attn[hidden] { display: none; }
+  #attn button.arow { display: grid; grid-template-columns: 7ch 16ch minmax(0, 52ch) minmax(0, 1fr); gap: 0 10px; align-items: baseline; width: 100%;
+    text-align: left; border-radius: 0; background: transparent; border-color: transparent; padding: 0 4px; font: inherit; }
+  #attn button.arow:hover, #attn button.arow:focus-visible { background: #4a2a30; }
+  #attn .st { font-weight: bold; } #attn .st.failed { color: #ff8a8a; } #attn .st.blocked { color: #ffc86a; }
+  #attn .who { color: #b9acc7; }
+  #attn .task, #attn .why, #attn .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  #attn .why { color: #d8cfe2; }
+  #attn .more { align-self: flex-start; background: transparent; border-color: transparent; color: #ffd58a; text-decoration: underline; padding: 0 4px; font: inherit; }
   #banner { display: none; padding: 6px 12px; background: #8c2222; color: #fff; font-weight: bold; }
   main { flex: 1; display: flex; min-height: 0; position: relative; }
   #stage { flex: 1; min-width: 0; min-height: 0; display: flex;
     padding: 4px; background: #14101a; overflow: auto; }
-  #world { position: relative; flex: none; margin: auto; --u: 2px; }
+  #world { position: relative; flex: none; margin: auto; }
   canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edges;
     cursor: default; outline: none; }
   canvas:focus-visible { outline: 2px solid #ffd58a; }
-  #boards { position: absolute; inset: 0; pointer-events: none; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .board { position: absolute; pointer-events: auto; overflow: hidden; display: flex; flex-direction: column;
-    font-size: calc(var(--u) * 5); line-height: 1.2; }
-  .board h2 { margin: 0; font-size: calc(var(--u) * 6); letter-spacing: 1px; padding: calc(var(--u) * 1.5) calc(var(--u) * 4);
-    flex: none; white-space: nowrap; }
-  #wb { left: calc(var(--u) * 8); top: calc(var(--u) * 8); width: calc(var(--u) * 468); height: calc(var(--u) * 114);
-    background: #f4f6f8; color: #20242b; border: calc(var(--u) * 2) solid #7b6a58; box-shadow: 0 calc(var(--u) * 2) 0 #0005; }
-  #wb h2 { background: #e3e8ee; border-bottom: calc(var(--u) * 0.6) solid #c0c4c8; }
-  #cols { flex: 1; display: flex; min-height: 0; }
-  .col { flex: 1; min-width: 0; display: flex; flex-direction: column; border-left: calc(var(--u) * 0.6) solid #c0c4c8; }
-  .col:first-child { border-left: 0; }
-  .col h3 { margin: 0; font-size: calc(var(--u) * 5); padding: calc(var(--u) * 1.5) calc(var(--u) * 3); flex: none; display: flex; justify-content: space-between; }
-  .col.c-prog h3 { color: #1f5fa8; } .col.c-block h3 { color: #b3261e; } .col.c-done h3 { color: #1a7f3c; } .col.c-fail h3 { color: #7a4a00; }
-  .cards { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: min-content;
-    gap: calc(var(--u) * 2); padding: calc(var(--u) * 2); align-content: start; scrollbar-width: thin; }
-  .note { font: inherit; text-align: left; border: 0; border-radius: 0; margin: 0; padding: calc(var(--u) * 1.5) calc(var(--u) * 2);
-    min-width: 0; box-shadow: calc(var(--u) * 0.8) calc(var(--u) * 0.8) 0 #0003; cursor: pointer; overflow: hidden; }
-  .li { display: flex; min-width: 0; } .li > .note { flex: 1; }
-  .note b { display: block; font-size: calc(var(--u) * 5); }
-  .note span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word;
-    font-size: calc(var(--u) * 4.4); }
-  .note:hover, .note:focus-visible { outline: calc(var(--u) * 0.8) solid #ffd58a; background-blend-mode: normal; filter: brightness(1.12); }
-  .note.sel { outline: calc(var(--u) * 0.8) solid #111; }
-  .empty { grid-column: 1 / -1; color: #5c626c; font-size: calc(var(--u) * 4.4); padding: calc(var(--u) * 1); }
-  #pr { left: calc(var(--u) * 488); top: calc(var(--u) * 8); width: calc(var(--u) * 304); height: calc(var(--u) * 114);
-    background: #b98a55; color: #2a1a0c; border: calc(var(--u) * 2) solid #5a3a1c; box-shadow: 0 calc(var(--u) * 2) 0 #0005; }
-  #pr h2 { background: #8a5f33; color: #fff4dc; }
-  #prCards { grid-template-columns: 1fr 1fr 1fr; }
-  .pin { background: #fff8e6; padding: calc(var(--u) * 2); min-width: 0; display: flex; flex-direction: column; gap: calc(var(--u) * 1);
-    box-shadow: calc(var(--u) * 0.8) calc(var(--u) * 0.8) 0 #0004; position: relative; border-left: calc(var(--u) * 1.5) solid #888; }
-  .pin::before { content: ''; position: absolute; top: calc(var(--u) * -0.5); right: calc(var(--u) * 2); width: calc(var(--u) * 2.4);
-    height: calc(var(--u) * 2.4); border-radius: 50%; background: #d62839; }
-  .pin .br { font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(var(--u) * 4.4); }
-  .pin .meta { display: flex; gap: calc(var(--u) * 2); align-items: center; font-size: calc(var(--u) * 4.2); color: #4a3a2a; }
-  .pin .meta button { font-size: inherit; padding: 0 calc(var(--u) * 1.5); background: #ece2c8; color: #2a1a0c; border: 1px solid #8a6f4a; border-radius: 0; }
-  .pin .open { align-self: flex-start; font-size: calc(var(--u) * 4.4); font-weight: bold; text-decoration: none; background: #2a6f3a; color: #fff;
-    padding: calc(var(--u) * 0.8) calc(var(--u) * 3); border: 1px solid #144a22; }
-  .pin .open:hover, .pin .open:focus-visible { background: #2f7f42; outline: 2px solid #ffd58a; }
-  .pin.s-done { border-left-color: #1fbf4a; } .pin.s-fail { border-left-color: #d94141; } .pin.s-block { border-left-color: #e8a43a; } .pin.s-prog { border-left-color: #3d8bd9; }
   #panel { display: none; width: 340px; max-width: 48vw; flex-direction: column; background: #231c29;
     border-left: 2px solid #3d3247; padding: 10px; gap: 8px; min-height: 0; }
   #panel.open { display: flex; }
-  #panelHead { display: flex; align-items: center; gap: 8px; }
-  #pTitle { font-weight: bold; color: #ffd58a; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #panelHead { display: flex; align-items: flex-start; gap: 8px; }
+  #pTitle { font-weight: bold; color: #ffd58a; flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 14px; max-height: 6em; overflow-y: auto; }
+  #pSub { color: #9d8fb0; margin-top: -4px; }
+  #pState { padding: 6px 8px; border-left: 4px solid #888; background: #2a2230; }
+  #pState .k { font-weight: bold; } #pState.failed { border-left-color: #d94141; } #pState.blocked { border-left-color: #e8a43a; }
+  #pState.done { border-left-color: #1fbf4a; } #pState.running { border-left-color: #3d8bd9; } #pState.stale { border-left: 4px solid #8a909a; }
+  #pState .todo { display: block; color: #ffe9b0; margin-top: 2px; }
+  #pBranch { overflow-wrap: anywhere; } #pBranch a { color: #8fd0ff; margin-left: 6px; font-weight: bold; }
+  #pBranch .warn { color: #ffc86a; margin-left: 6px; }
+  #pDetails { color: #d8cfe2; } #pDetails summary { cursor: pointer; color: #b9acc7; }
+  #pDetails dl { margin-top: 4px; max-height: 30vh; overflow: auto; }
+  #pDetails .note-once { color: #9d8fb0; font-size: 11px; margin: 4px 0 0; }
+  #pBtns .lab { color: #9d8fb0; }
   button { font: inherit; background: #3d3247; color: #f2ead8; border: 1px solid #5a4a6b; padding: 3px 8px;
     cursor: pointer; border-radius: 3px; }
   button:hover, button:focus-visible { background: #55426a; outline: 1px solid #ffd58a; }
-  #pSummary { margin: 0; white-space: pre-wrap; word-break: break-word; color: #d8cfe2; max-height: 12em; overflow: auto; }
+  #pSummary { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; color: #d8cfe2; max-height: 12em; overflow: auto; }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 0; }
   dt { color: #9d8fb0; } dd { margin: 0; word-break: break-all; }
-  #pBtns { display: flex; gap: 6px; flex-wrap: wrap; }
-  #term { flex: 1; min-height: 120px; margin: 0; overflow: auto; background: #0b0d10; color: #b8f0b0;
+  #pBtns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  #term { flex: 1; min-height: 140px; margin: 0; overflow: auto; background: #0b0d10; color: #b8f0b0;
     border: 1px solid #3d3247; padding: 6px; white-space: pre-wrap; word-break: break-all;
     font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   #pTitle:focus-visible { outline: 2px solid #ffd58a; }
+  #filters { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; padding: 4px 12px; background: #231c29;
+    border-bottom: 1px solid #3d3247; color: #d8cfe2; }
+  #filters label { display: inline-flex; align-items: center; gap: 4px; color: #b9acc7; }
+  #filters select, #filters input { font: inherit; background: #14101a; color: #f2ead8; border: 1px solid #5a4a6b; border-radius: 3px; padding: 2px 4px; max-width: 14em; }
+  #filters select:focus-visible, #filters input:focus-visible { outline: 1px solid #ffd58a; }
+  #fInfo { color: #b8f0b0; min-height: 1.3em; }
+  #bNotify[aria-pressed="true"] { background: #2f7f42; border-color: #5fbf72; }
+  #logBar { display: flex; gap: 6px; flex-wrap: wrap; }
+  #logBar button { font-size: 11px; padding: 1px 6px; }
+  #logBar button[aria-pressed="true"] { background: #55426a; border-color: #ffd58a; }
+  [hidden] { display: none !important; }
+  #batches { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
+  #batches:empty { display: none; }
+  .bchip { --p: 0%; background: linear-gradient(90deg, #256b35 var(--p), #3d3247 var(--p)); border-color: #5a4a6b; font-size: 12px; padding: 1px 8px; }
+  .bchip.bad { border-color: #e8a43a; }
+  .bchip[aria-pressed="true"] { outline: 2px solid #ffd58a; }
+  #timeline { flex: 1; min-width: 0; min-height: 0; overflow: auto; background: #14101a; padding: 8px 12px; }
+  .tl-axis { position: relative; height: 18px; margin-left: 150px; border-bottom: 1px solid #3d3247; color: #b9acc7; font-size: 11px; }
+  .tl-axis span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+  .tl-axis span:first-child { transform: none; }
+  .tl-axis span:last-child { transform: translateX(-100%); }
+  .tl-row { display: flex; align-items: center; width: 100%; padding: 0; margin: 2px 0; border: 0; border-radius: 0; background: none; text-align: left; color: #e8e0d0; }
+  .tl-row.sel { background: #2a2230; outline: 1px solid #ffd58a; }
+  .tl-lab { flex: none; width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  .tl-track { position: relative; flex: 1; height: 14px; background: #1f1826; }
+  .tl-bar { position: absolute; top: 2px; bottom: 2px; min-width: 3px; background: #3d8bd9; }
+  .tl-bar.k-blocked { background: #e8a43a; } .tl-bar.k-done { background: #1fbf4a; } .tl-bar.k-failed { background: #d94141; } .tl-bar.k-stale { background: #8a909a; }
+  #emptyMsg { position: absolute; left: 50%; bottom: 7%; transform: translateX(-50%); z-index: 3; pointer-events: none; text-align: center;
+    background: #14101acc; color: #f2ead8; padding: 10px 16px; border: 1px solid #5a4a6b; max-width: 80%; }
+  body.api-stale #attn, body.api-stale #counts { opacity: 0.55; filter: grayscale(0.6); }
+  main.stale #world, main.stale #timeline { opacity: 0.55; filter: grayscale(0.6); }
+  .tl-note { color: #b9acc7; font-size: 12px; margin: 4px 0; }
+  #logSearch { display: flex; gap: 6px; align-items: center; }
+  #logSearch input { flex: 1; min-width: 0; font: inherit; font-size: 11px; background: #14101a; color: #f2ead8; border: 1px solid #5a4a6b; border-radius: 3px; padding: 1px 4px; }
+  #logSearch button { font-size: 11px; padding: 1px 6px; }
+  #lSearchInfo { color: #b9acc7; font-size: 11px; min-width: 6em; }
+  #term mark { background: #ffd58a; color: #14101a; }
+  #term mark.cur { background: #ff9f43; outline: 2px solid #fff; }
+  .tl-empty { color: #b9acc7; padding: 12px 0; }
   #copyInfo { color: #b8f0b0; font-size: 11px; min-height: 1.3em; }
   #termInfo { color: #9d8fb0; font-size: 11px; min-height: 1.3em; }
+  /* modules (window.krOffice): the camera, the clickable regions and the modal panel */
+  #world { transform-origin: 0 0; }
+  #stage.zoomed { overflow: hidden; }
+  .sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden;
+    clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+  #regions button { position: absolute; left: 0; top: 0; }
+  .kro-overlay { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; background: #000a; }
+  .kro-dialog { display: flex; flex-direction: column; gap: 8px; width: min(640px, 92vw); max-height: 86vh; padding: 10px;
+    background: #231c29; border: 2px solid #3d3247; color: #e8e0d0; }
+  .kro-dialog:focus-visible { outline: 2px solid #ffd58a; }
+  .kro-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #ffd58a; }
+  .kro-body { overflow: auto; min-height: 0; }
+  html.kr-contrast body, html.kr-contrast header, html.kr-contrast #stage, html.kr-contrast #filters, html.kr-contrast #panel { background: #000; color: #fff; }
+  html.kr-contrast header { border-bottom: 3px solid #ffeb3b; } html.kr-contrast header h1, html.kr-contrast #age { color: #ffeb3b; }
+  html.kr-contrast button { background: #000; color: #fff; border: 2px solid #ffeb3b; }
+  html.kr-contrast #world { filter: contrast(1.4) saturate(1.3); }
+  html.kr-contrast #attn, html.kr-contrast #menu, html.kr-contrast #legend, html.kr-contrast #banner, html.kr-contrast #kroHealth,
+  html.kr-contrast #counts button.cnt, html.kr-contrast #counts button.cnt[aria-pressed="true"] { background: #000; color: #fff; border: 2px solid #ffeb3b; }
+  html.kr-contrast #menu button, html.kr-contrast #attn button.arow { border-color: #ffeb3b; background: #000; }
+  html.kr-contrast #menu button:hover, html.kr-contrast #menu button:focus-visible, html.kr-contrast #attn button.arow:hover, html.kr-contrast #attn button.arow:focus-visible { background: #333; }
+  html.kr-contrast #attn .why, html.kr-contrast #attn .who, html.kr-contrast #attn .st { color: #fff; }
+  html.kr-contrast #attn .more { color: #ffeb3b; border-color: transparent; }
+  html.kr-contrast #counts button.cnt.zero { opacity: 1; }
+  html.kr-contrast body.api-stale #attn, html.kr-contrast body.api-stale #counts { opacity: 0.7; }
+  @media (max-width: 699px) {
+    #attn button.arow { grid-template-columns: 7ch minmax(0, 1fr); grid-template-areas: "st who" "task task"; }
+    #attn .st { grid-area: st; } #attn .who { grid-area: who; } #attn .task { grid-area: task; } #attn .why { display: none; }
+  }
   @media (max-width: 800px) { #panel { width: 100%; max-width: none; position: absolute; inset: 0; z-index: 5; } }
 </style>
 </head>
@@ -90,875 +157,69 @@
 <header>
   <h1>kr office</h1>
   <span id="dev">developer: -</span>
-  <span id="counts"></span>
+  <span id="counts" role="group" aria-label="Jobs by state: press one to filter by it"></span>
   <span id="age">waiting for data</span>
+  <button id="bHelp" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="legend" aria-label="What am I looking at?" title="What am I looking at?">?</button>
+  <div id="moreWrap">
+    <button id="bMenu" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">More</button>
+    <div id="menu" role="menu" aria-label="More" hidden>
+      <button id="bView" type="button" role="menuitem" title="Switch between the office and a timeline of when each job ran">Show timeline view</button>
+      <button id="bNotify" type="button" role="menuitemcheckbox" aria-checked="false" title="Show a notification when a job finishes, fails or is blocked while this tab is in the background">Notify me when a job ends (off)</button>
+      <button id="bContrast" type="button" role="menuitemcheckbox" aria-checked="false">High contrast (off)</button>
+      <button id="bMore" type="button" role="menuitem" hidden title="Ask the server for 30 more, older jobs (at most 100)">Load older jobs</button>
+    </div>
+  </div>
 </header>
+<div id="legend" role="region" aria-label="How to read the office" hidden>
+  <button id="bLegendClose" type="button" aria-label="Close the legend" title="Close (Esc)">&times;</button>
+  <ul>
+    <li><b>Where a job stands is its state.</b> <span class="sw run"></span>Running: a desk in the room of its role (plate letter: C ceo, B board, D dev, Q qa, R research, O ops); desks exist only for running jobs. <span class="sw ok"></span>Done: a box on the DONE shelf with its run time; a blue chain means a branch or pull request; the sign counts (DONE 9, +N more).</li>
+    <li><span class="sw bad"></span><b>Failed</b>: at the red HELP DESK with why (error, timeout, not pushed, cancelled). <span class="sw blk"></span><b>Blocked</b>: in line at the amber GUARD desk. Both show N waiting. <span class="sw stl"></span><b>Stale</b>: asleep (zZ) at a night desk under the STALE sign: probably stopped.</li>
+    <li><b>Red number on a room sign</b>: jobs of that role that need a look. <b>QA screen</b>: pass and fail of the newest job with tests. <b>Ops racks</b>: one lights per AgentCore session that is up. A job that changes state walks to its new place; nobody else moves, and nobody moves while a job panel is open.</li>
+    <li><b>Click a person</b> (or a row of the strip) to open the job: why, branch, log and commands.</li>
+    <li><b>Keys:</b> j/k next or previous job, / search, t timeline, r refresh, Esc close.</li>
+  </ul>
+</div>
+<div id="filters" role="search" aria-label="Filter jobs">
+  <label>role <select id="fRole"></select></label>
+  <label id="lRepo" hidden>repo <select id="fRepo"></select></label>
+  <input id="fText" type="search" placeholder="search id, task or branch" aria-label="Search jobs by id, task or branch" autocomplete="off">
+  <span id="fInfo" role="status" aria-live="polite"></span>
+  <button id="bClear" type="button" hidden>clear filters</button>
+  <span id="jobCount"></span>
+  <div id="batches" aria-label="Batches of jobs"></div>
+</div>
 <div id="banner" role="alert"></div>
+<section id="attn" aria-label="Jobs that need you" hidden></section>
 <main>
   <div id="stage"><div id="world">
-    <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job. Press 1 to 9 to open a job."></canvas>
-    <div id="boards">
-      <section class="board" id="wb" aria-label="Task whiteboard"><h2>TASKS</h2><div id="cols"></div></section>
-      <section class="board" id="pr" aria-label="Pull request board"><h2>PULL REQUESTS</h2><div class="cards" id="prCards"></div></section>
-    </div>
+    <div id="emptyMsg" role="status" hidden></div>
+    <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job. Press j and k for the next or previous job, / to search, t for the timeline."></canvas>
+    <div id="regions" class="sr" role="group" aria-label="Clickable areas of the office"></div>
   </div></div>
+  <div id="timeline" role="region" aria-label="Job timeline" hidden></div>
   <aside id="panel" aria-label="Job details">
     <div id="panelHead"><span id="pTitle" tabindex="-1"></span><button id="pClose" title="Close (Esc)">close</button></div>
-    <p id="pSummary"></p>
-    <dl id="pInfo"></dl>
-    <div id="pBtns"><button id="bAttach"></button><button id="bLogs"></button></div>
+    <div id="pSub"></div>
+    <div id="pState" role="group" aria-label="State of the job"></div>
+    <div id="pBranch"></div>
+    <div id="pRun"></div>
+    <div id="pBtns" role="group" aria-label="Copy a command or the summary"><span class="lab">copy:</span><button id="bLogs" title="Copy the kr logs command"></button><button id="bAttach" title="Copy the kr attach command"></button><button id="bResume" title="Copy the kr resume command"></button><button id="bCancel" title="Copy the kr cancel command"></button><button id="lCopy" type="button" title="Copy the log the page holds">copy log</button><button id="bSummary" title="Copy a short Markdown summary: the 120 character summary, state, run time, branch, link, changes and tests. Not the full prompt.">summary</button></div>
     <div id="copyInfo" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="termInfo" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="logBar" role="group" aria-label="Log view">
+      <button id="lTools" type="button" aria-pressed="false" title="Show only tool calls, guard blocks and kr lines">tools only</button>
+    </div>
+    <div id="logSearch" role="search" aria-label="Search the log">
+      <input id="lSearch" type="search" placeholder="search the log" aria-label="Search the loaded part of the log" autocomplete="off" maxlength="200">
+      <button id="lPrev" type="button" aria-label="Previous match">prev</button><button id="lNext" type="button" aria-label="Next match">next</button>
+      <span id="lSearchInfo" role="status" aria-live="polite" title="Searches the part of the log this page holds (the newest part of a long log)"></span>
+    </div>
     <pre id="term" tabindex="0" role="log" aria-label="Job log"></pre>
+    <details id="pDetails"><summary>details</summary><p id="pSummary"></p><dl id="pInfo"></dl><p id="pNote" class="note-once"></p></details>
   </aside>
 </main>
-<script nonce="__KR_NONCE__">
-'use strict';
-(function () {
-const W = 800, H = 480;   // logical size of the office; SC device pixels per logical pixel
-let SC = 2, DPR = 1;
-const params = new URLSearchParams(location.search);
-// The server writes the token into this meta tag when it serves "/", so a cookie-only reload works too.
-const metaToken = (document.querySelector('meta[name="kr-token"]') || {}).content || '';
-const TOKEN = metaToken.startsWith('__KR_') ? '' : metaToken;
-if (params.has('token')) {
-  params.delete('token');
-  const rest = params.toString();
-  history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + location.hash);
-}
-const DEMO = params.get('demo') === '1';
-if (DEMO) document.title = 'kr office (DEMO data)';
-const TTL = (DEMO && Number(params.get('ttl'))) || 600; // seconds a finished job stays
-const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
-let REDUCED = motionQuery.matches;
-if (motionQuery.addEventListener) motionQuery.addEventListener('change', e => { REDUCED = e.matches; });
-
-const JOBS_POLL_MS = 5000;   // the server caches /api/jobs for 5 s
-const ROLES = ['ceo', 'board', 'dev', 'qa', 'research', 'ops'];
-const ROLE_COL = { ceo: '#c0392b', board: '#8e6bbf', dev: '#3d8bd9', qa: '#3cb371', research: '#d9a441', ops: '#e67e22' };
-const $ = id => document.getElementById(id);
-const cv = $('cv');
-const ctx = cv.getContext('2d');
-
-/* ------------------------------------------------------------ API */
-function api(path) {
-  if (DEMO) return demoApi(path);
-  return fetch(path, { headers: { 'X-Kr-Token': TOKEN }, cache: 'no-store', signal: AbortSignal.timeout(20000) }).then(r => {
-    if (!r.ok) throw new Error('HTTP ' + r.status + ' for ' + path.split('?')[0].replace(/j\d{8}-\d{6}-[0-9a-f]{4,6}/, '<id>'));
-    return r.json();
-  });
-}
-
-/* ------------------------------------------------------------ demo data */
-const demoStart = Date.now() / 1000;
-const GH = ['https:', '', 'github.com'].join('/');   // keeps the page free of literal URLs
-const DEMO_JOBS = (function () {
-  // J(n, short, role, mode, repo, summary, state, exit, activity, tools, subagents, blocked, lines, extra)
-  // extra: { inferred: true, branch: 'agent/x', compare: true, pr: 12 }
-  const J = (n, h, role, mode, repo, summary, state, exit, activity, tools, subs, blocked, lines, extra) => {
-    const x = extra || {}, slug = repo || 'acme/shop';
-    const links = { compare: null, pr: null };
-    if (x.branch && x.compare) links.compare = GH + '/' + slug + '/compare/' + x.branch;
-    if (x.branch && x.pr) links.pr = GH + '/' + slug + '/pull/' + x.pr;
-    return { id: 'j20261203-2' + String(10 + n).padStart(2, '0') + '00-' + h, short: h, role, role_source: x.inferred ? 'inferred' : 'set',
-      mode, repo, summary, state, exit_code: exit, started_at: '2026-12-03T22:' + String(10 + n) + ':00Z', activity, tools, subagents: subs,
-      blocked, lines, branch: x.branch || null, links };
-  };
-  return [
-    J(1, '7fcd', 'dev', 'run', 'acme/shop', 'Fix the flaky checkout test and open a branch', 'running', null, 'tool', 14, 1, 0, 30, { branch: 'agent/fix-checkout-test' }),
-    J(2, 'a3e1', 'dev', 'run', 'acme/shop', 'Add pagination to the orders API', 'running', null, 'subagent', 22, 3, 0, 40, { branch: 'agent/orders-pagination', compare: 1 }),
-    J(3, '09bc', 'dev', 'run', 'acme/web', 'Migrate the settings page to the new form components', 'running', null, 'subagent', 31, 5, 0, 55, { inferred: true }),
-    J(4, 'd4f2', 'dev', 'resume', 'acme/web', 'Continue: dark mode colours for charts', 'running', null, 'thinking', 3, 0, 0, 12, { inferred: true }),
-    J(5, '5b6a', 'dev', 'run', 'acme/infra', 'Rotate the staging credentials and push the change', 'running', null, 'blocked', 9, 0, 2, 25, { branch: 'agent/rotate-staging-creds' }),
-    J(6, 'c8d0', 'ceo', 'run', 'acme/shop', 'Plan the release: split the work into 5 jobs and review them', 'running', null, 'thinking', 6, 0, 0, 20, { inferred: true }),
-    J(7, '11ee', 'board', 'run', 'acme/shop', 'Review branch agent/orders-pagination against the task', 'running', null, 'tool', 8, 0, 0, 22, { inferred: true }),
-    J(8, '22f0', 'board', 'run', 'acme/web', 'Judge the two competing form migrations', 'running', null, 'thinking', 2, 0, 0, 10),
-    J(9, '33a9', 'board', 'run', 'acme/infra', 'Review the credential rotation diff', 'running', null, 'tool', 11, 0, 0, 28, { inferred: true }),
-    J(10, '4410', 'qa', 'run', 'acme/shop', 'Run the full test suite and report failures', 'running', null, 'tool', 18, 0, 0, 33, { inferred: true }),
-    J(11, '55b7', 'research', 'run', null, 'Compare three queue libraries for the worker', 'running', null, 'thinking', 7, 0, 0, 24),
-    J(12, '66c3', 'ops', 'exec', null, 'kr-remote doctor --verbose', 'running', null, 'tool', 1, 0, 0, 9, { inferred: true }),
-    J(13, '77d5', 'dev', 'run', 'acme/shop', 'Update the README quick start', 'finished', 0, 'done', 12, 0, 0, 18, { branch: 'agent/readme-quickstart', pr: 41, compare: 1 }),
-    J(14, '88e8', 'dev', 'run', 'acme/web', 'Bump the lint config (tests failed)', 'finished', 1, 'failed', 10, 0, 1, 16, { branch: 'agent/bump-lint-config', compare: 1 }),
-    J(15, '99a0', 'ops', 'exec', null, 'df -h /workspace', 'finished', 0, 'done', 1, 0, 0, 5, { inferred: true }),
-    J(16, 'aab1', 'board', 'run', 'acme/web', 'Review the lint config change', 'finished', 0, 'done', 6, 0, 0, 14),
-    J(17, 'bb22', 'dev', 'run', 'acme/shop', 'Port the invoice export to the new PDF library', 'finished', 2, 'failed', 17, 0, 0, 20, { branch: 'agent/invoice-pdf', compare: 1 }),
-    J(18, 'cc33', 'qa', 'run', 'acme/web', 'Verify the settings page migration in a browser', 'finished', 1, 'failed', 13, 0, 0, 19, { inferred: true }),
-    J(19, 'dd44', 'dev', 'run', 'acme/infra', 'Add a CloudWatch alarm for the queue depth', 'finished', 0, 'done', 15, 0, 0, 21, { branch: 'agent/queue-alarm', pr: 17 }),
-    J(20, 'ee55', 'research', 'run', 'acme/shop', 'Investigate why checkout latency doubled', 'finished', 130, 'failed', 9, 0, 0, 15, { inferred: true }),
-    J(21, 'ff66', 'dev', 'run', 'acme/web', 'Remove the unused feature flags', 'running', null, 'tool', 5, 0, 0, 14, { branch: 'agent/remove-flags', pr: 52 }),
-  ];
-})();
-const FAKE_MSGS = ['Reading the task and the repository layout.', '[tool] Read src/app/orders.py', 'The handler loads every row. I will add a limit.',
-  '[tool] Edit src/app/orders.py', '[tool] Running: uv run pytest -q', '2 failed, 41 passed in 3.2s', 'The failing test expects the old page size.',
-  '[tool] Edit tests/test_orders.py', '[tool] Sub-agent: explore the pagination helpers', '[tool] Running: uvx ruff check .', 'All checks passed!',
-  '[tool] Read docs/changelog.md', 'Committing the change.', '[tool] Running: git commit -m "feat(api): Paginate orders"'];
-function demoLines(j, n) {
-  const out = ['kr: job ' + j.id + ' started'];
-  for (let k = 1; k < n; k++) {
-    let m = FAKE_MSGS[(k * 7 + j.short.charCodeAt(0)) % FAKE_MSGS.length];
-    if (j.activity === 'subagent' && k === n - 1) m = '[tool] Sub-agent: write the tests for ' + j.short;
-    else if (j.activity === 'blocked' && k === n - 2) m = 'kr-guard BLOCKED: git push to main is not allowed';
-    else if (j.activity === 'tool' && k === n - 1 && !m.startsWith('[tool]')) m = '[tool] Read src/' + j.short + '.py';
-    else if (j.activity === 'thinking' && k === n - 1 && m.startsWith('[tool]')) m = 'Thinking about the next step.';
-    out.push(m);
-  }
-  if (j.state === 'finished') out.push('kr: exit code ' + j.exit_code);
-  return out;
-}
-function demoCount(j) {
-  if (j.state === 'finished' || j.activity === 'blocked') return j.lines;
-  return j.lines + Math.floor((Date.now() / 1000 - demoStart) / 1.5);
-}
-function demoApi(path) {
-  return new Promise(resolve => {
-    const now = Date.now() / 1000;
-    if (path.startsWith('/api/jobs?') || path === '/api/jobs') {
-      const jobs = DEMO_JOBS.slice().reverse().map(j => {
-        const lines = demoLines(j, demoCount(j));
-        const o = Object.assign({}, j); delete o.lines;
-        o.last_line = lines[lines.length - 1].slice(0, 160);
-        return o;
-      });
-      return resolve({ generated_at: now, developer: 'demo-dev', jobs });
-    }
-    const m = path.match(/^\/api\/jobs\/([^/]+)\/log\?offset=(-?\d+)/);
-    const j = m && DEMO_JOBS.find(x => x.id === m[1]);
-    if (!j) throw new Error('HTTP 404');
-    const text = demoLines(j, demoCount(j)).join('\n') + '\n';
-    let off = Number(m[2]);
-    if (off < 0) off = Math.max(0, text.length - 16384);
-    resolve({ text: text.slice(off), offset: text.length, done: j.state === 'finished' });
-  });
-}
-
-/* ------------------------------------------------------------ helpers */
-function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
-const SKINS = ['#f6d3b3', '#e9b88f', '#c98e63', '#9a6542', '#6e4430'];
-const HAIRS = ['#2a1b12', '#5a3a22', '#a8672a', '#d8b45a', '#8a8a92', '#b83a2a', '#1e2a4a'];
-function look(id) {
-  const h = hashStr(id);
-  return { skin: SKINS[h % 5], hair: HAIRS[(h >>> 3) % 7], hue: (h >>> 6) % 360, hue2: (h >>> 15) % 360, l: 40 + ((h >>> 24) % 14), h };
-}
-const hsl = (h, s, l) => 'hsl(' + h + ',' + s + '%,' + l + '%)';
-let g = ctx; // drawing target: the main canvas, or the cached background while it is painted
-let gray = false;   // finished jobs are drawn with desaturated colours
-const grayCache = new Map();
-const probe = document.createElement('canvas'); probe.width = probe.height = 1;
-const pctx = probe.getContext('2d', { willReadFrequently: true });
-function toGray(c) {
-  let v = grayCache.get(c);
-  if (!v) {
-    pctx.clearRect(0, 0, 1, 1); pctx.fillStyle = c; pctx.fillRect(0, 0, 1, 1);
-    const d = pctx.getImageData(0, 0, 1, 1).data;
-    const l = Math.round(0.3 * d[0] + 0.59 * d[1] + 0.11 * d[2] * 1);
-    v = 'rgb(' + l + ',' + l + ',' + l + ')'; grayCache.set(c, v);
-  }
-  return v;
-}
-function R(x, y, w, h, c) {
-  g.fillStyle = gray ? toGray(c) : c;
-  const x0 = Math.round(x * SC) / SC, y0 = Math.round(y * SC) / SC;   // snap to device pixels: crisp at any scale
-  g.fillRect(x0, y0, Math.max(Math.round((x + w) * SC) / SC - x0, 1 / SC), Math.max(Math.round((y + h) * SC) / SC - y0, 1 / SC));
-}
-function T(str, x, y, c, size, align) {
-  g.font = 'bold ' + (size || 6) + 'px ui-monospace, Menlo, Consolas, monospace';
-  g.textAlign = align || 'center'; g.textBaseline = 'middle'; g.fillStyle = c; g.fillText(str, Math.round(x * SC) / SC, Math.round(y * SC) / SC);
-}
-function normRole(r) { return r === 'judge' ? 'board' : (ROLES.indexOf(r) >= 0 ? r : 'dev'); }
-
-/* ------------------------------------------------------------ slots */
-const SLOTS = [];
-function addSlot(pool, x, y, w, desk) { SLOTS.push({ pool, x, y, w, desk: desk !== false, occ: null }); }
-addSlot('ceo', 88, 208, 70);
-for (let i = 0; i < 7; i++) addSlot('board', 214 + i * 38, 196, 38);
-// Desk rows are 45 px apart. A desk overlay (label, status icon, interns) sits side by side in the band
-// DESK_OVERLAY.top..bottom below the slot's y, so it must stay shorter than that pitch.
-const DESK_ROWS = [312, 357, 402, 447], DESK_OVERLAY = { top: 10, bottom: 32 };
-DESK_ROWS.slice(0, 3).forEach(y => [58, 160, 262, 364, 466].forEach(x => addSlot('dev', x, y, 40)));
-[58, 160, 262, 364, 466].forEach(x => addSlot('hot', x, DESK_ROWS[3], 36));
-[546, 628, 710].forEach(x => addSlot('qa', x, 212, 54));
-addSlot('research', 650, 338, 46); addSlot('research', 744, 338, 46);
-addSlot('ops', 650, 452, 48); addSlot('ops', 744, 452, 48);
-for (let i = 0; i < 9; i++) addSlot('lobby', 548 + (i % 3) * 14, 372 + Math.floor(i / 3) * 24, 0, false);
-const DOOR = { x: 560, y: 478 };
-const LOBBY_SLOTS = SLOTS.filter(s => s.pool === 'lobby'), LOBBY_LABEL_X = 560, LOBBY_LABEL_TOP = 376, LOBBY_LABEL_PITCH = 10;
-function claimSlot(role) {
-  for (const pool of [role, 'hot', 'lobby']) {
-    const s = SLOTS.find(s => s.pool === pool && !s.occ);
-    if (s) return s;
-  }
-  return null;
-}
-
-/* ------------------------------------------------------------ state */
-const chars = new Map();     // id -> character
-const left = new Set();      // ids that already walked out
-let developer = '-', lastOk = 0, apiError = null, firstSync = true;
-let selected = null;
-const jobsById = new Map();   // every job from the last poll, with or without a character
-
-function sync(jobs) {
-  jobsById.clear(); jobs.forEach(j => jobsById.set(j.id, j));
-  const seen = new Set(jobs.map(j => j.id));
-  const now = performance.now();
-  jobs.slice().sort((a, b) => (a.id < b.id ? -1 : 1)).forEach(job => {
-    let c = chars.get(job.id);
-    if (!c) {
-      if (left.has(job.id)) return;
-      const slot = claimSlot(normRole(job.role));
-      if (!slot) return;
-      slot.occ = job.id;
-      const L = look(job.id);
-      c = { id: job.id, job, L, slot, x: firstSync || REDUCED ? slot.x : DOOR.x, y: firstSync || REDUCED ? slot.y : DOOR.y,
-            tx: slot.x, ty: slot.y, walking: false, leaving: false, fin: 0, ph: (L.h % 628) / 100 };
-      chars.set(job.id, c);
-    } else {
-      c.job = job;
-      if (c.leaving && job.state !== 'finished') {   // the job came back (a partial listing): bring it back to a desk
-        const slot = claimSlot(normRole(job.role));
-        if (slot) { slot.occ = job.id; c.slot = slot; c.leaving = false; c.tx = slot.x; c.ty = slot.y; }
-      }
-    }
-    if (job.state === 'finished' && !c.fin) c.fin = now;
-  });
-  chars.forEach(c => { if (!seen.has(c.id)) leave(c); });
-  firstSync = false;
-  order = jobs.map(j => j.id).filter(id => chars.has(id));
-}
-let order = [];
-function leave(c) {
-  if (c.leaving) return;
-  c.leaving = true;
-  if (c.slot) { c.slot.occ = null; c.slot = null; }
-  c.tx = DOOR.x; c.ty = DOOR.y + 6;
-  if (REDUCED) { chars.delete(c.id); left.add(c.id); }
-}
-function updateChars(dt) {
-  const now = performance.now();
-  chars.forEach(c => {
-    if (!c.leaving && c.fin && now - c.fin > TTL * 1000) leave(c);
-    const dx = c.tx - c.x, dy = c.ty - c.y, d = Math.hypot(dx, dy);
-    if (d > 1) {
-      const st = Math.min(d, 55 * dt);
-      c.x += dx / d * st; c.y += dy / d * st; c.walking = true;
-    } else { c.x = c.tx; c.y = c.ty; c.walking = false; if (c.leaving) { chars.delete(c.id); left.add(c.id); } }
-  });
-}
-
-/* ------------------------------------------------------------ background */
-const bg = document.createElement('canvas');
-function paintBackground() {
-  const b = bg.getContext('2d');
-  g = b; gray = false;
-  b.setTransform(SC, 0, 0, SC, 0, 0);
-  b.clearRect(0, 0, W, H);
-  const rc = (x, y, w, h, c) => R(x, y, w, h, c);
-  // wooden floor
-  for (let y = 130; y < H; y += 8) {
-    for (let x = -((y / 8 % 3) * 20); x < W; x += 60) {
-      const v = hashStr(x + ',' + y) % 5;
-      rc(x, y, 59, 7, ['#c68b52', '#bf834b', '#cb9358', '#b97c45', '#c48850'][v]);
-      rc(x, y + 7, 60, 1, '#8f5f33'); rc(x + 59, y, 1, 8, '#8f5f33');
-      rc(x + 6 + v * 7, y + 3, 9, 1, '#00000010');
-    }
-  }
-  // top wall (boards hang here)
-  rc(0, 0, W, 130, '#5b4a68');
-  for (let x = 0; x < W; x += 16) rc(x, 0, 1, 124, '#00000014');
-  rc(0, 124, W, 6, '#3a2c46'); rc(0, 123, W, 1, '#7a6a8a');
-  // CEO office carpet
-  rc(0, 130, 170, 140, '#7a2f3b'); for (let x = 0; x < 170; x += 4) rc(x, 130, 2, 140, '#00000012');
-  rc(24, 166, 128, 96, '#9a4150'); rc(27, 169, 122, 90, '#8a3646');
-  // boardroom floor
-  rc(172, 130, 308, 140, '#a9b4c2');
-  for (let y = 130; y < 270; y += 8) for (let x = 172 + ((y / 8) % 2) * 8; x < 480; x += 16) rc(x, y, 8, 8, '#b4bfcc');
-  rc(196, 176, 270, 5, '#00000018');
-  rc(194, 207, 268, 4, '#0000002a');
-  // QA lab floor
-  rc(480, 130, 320, 140, '#d5dde2');
-  for (let y = 130; y < 270; y += 8) for (let x = 480 + ((y / 8) % 2) * 8; x < 800; x += 16) rc(x, y, 8, 8, '#c4ced5');
-  // dev floor mats
-  DESK_ROWS.forEach(y => [58, 160, 262, 364, 466].forEach(x => rc(x - 46, y - 14, 92, 36, '#00000012')));
-  rc(0, 272, 530, 3, '#00000020');
-  // library carpet
-  rc(590, 270, 210, 106, '#2f5a45'); for (let y = 270; y < 376; y += 4) rc(590, y, 210, 1, '#00000014');
-  // ops floor
-  rc(590, 376, 210, 104, '#3c434d'); for (let y = 376; y < 480; y += 8) rc(590, y, 210, 1, '#2d333b'); for (let x = 590; x < 800; x += 8) rc(x, 376, 1, 104, '#2d333b');
-  // lobby rug and door
-  rc(536, 360, 50, 120, '#6a4a34'); rc(539, 363, 44, 114, '#7a5640');
-  rc(536, 476, 48, 4, '#2a2230'); rc(540, 478, 40, 2, '#5a3a2a');
-  // dividers (low walls with gaps)
-  rc(168, 130, 4, 90, '#3a2c46'); rc(168, 250, 4, 20, '#3a2c46');
-  rc(478, 130, 4, 60, '#3a2c46'); rc(478, 222, 4, 48, '#3a2c46');
-  rc(586, 270, 4, 70, '#3a2c46'); rc(586, 372, 4, 108, '#3a2c46');
-  rc(590, 372, 80, 4, '#3a2c46'); rc(700, 372, 100, 4, '#3a2c46');
-  rc(0, 0, 4, H, '#4a3b57'); rc(W - 4, 0, 4, H, '#4a3b57'); rc(0, H - 4, 536, 4, '#4a3b57'); rc(584, H - 4, W - 584, 4, '#4a3b57');
-  // CEO bookshelf + window
-  rc(8, 136, 44, 24, '#4b2e1a'); for (let i = 0; i < 2; i++) { rc(10, 138 + i * 11, 40, 9, '#2e1b0f'); for (let k = 0; k < 9; k++) rc(11 + k * 4.4, 139 + i * 11, 3, 7, hsl(hashStr('bk' + i + k) % 360, 55, 50)); }
-  rc(118, 136, 40, 24, '#9fd0f0'); rc(118, 136, 40, 2, '#fff8'); rc(137, 136, 2, 24, '#e8e0d0'); rc(118, 147, 40, 2, '#e8e0d0');
-  // projector screen in boardroom
-  rc(250, 134, 140, 26, '#eef0f2'); rc(250, 134, 140, 1, '#999'); for (let i = 0; i < 4; i++) rc(258, 139 + i * 4.8, 50 + (i % 2) * 40, 1.8, '#7a8fb0');
-  rc(340, 142, 36, 12, '#7bc4a0');
-  // coffee machine in QA
-  rc(486, 136, 30, 22, '#6b4a30'); rc(488, 134, 26, 16, '#2b2f36'); rc(492, 138, 8, 6, '#7ec8e3'); rc(504, 139, 6, 3, '#e74c3c');
-  rc(493, 150, 6, 6, '#fff'); rc(494, 151, 4, 3, '#6b3b1a');
-  // QA lab whiteboard / test rack
-  rc(560, 134, 100, 22, '#7b6a58'); rc(562, 136, 96, 18, '#f4f6f8');
-  rc(566, 141, 30, 2, '#3cb371'); rc(566, 146, 50, 2, '#e74c3c'); rc(620, 140, 30, 10, '#00000008');
-  // plants
-  const plants = [[176, 262], [8, 262], [474, 262], [792, 262], [584, 266], [584, 440], [530, 466], [794, 474], [160, 466]];
-  plants.forEach(p => {
-    rc(p[0] - 4, p[1] - 3, 8, 7, '#a0522d'); rc(p[0] - 5, p[1] - 4, 10, 2, '#b8693a');
-    rc(p[0] - 5, p[1] - 12, 4, 9, '#2e8b3a'); rc(p[0] + 1, p[1] - 12, 4, 9, '#3aa04a'); rc(p[0] - 2, p[1] - 15, 4, 10, '#46b857');
-  });
-  // library shelves
-  rc(598, 274, 196, 24, '#4b2e1a');
-  for (let sh = 0; sh < 2; sh++) { rc(600, 276 + sh * 11, 192, 9, '#2e1b0f'); for (let k = 0; k < 40; k++) { const hh = 5 + (hashStr('s' + sh + k) % 4); rc(601 + k * 4.75, 285 + sh * 11 - hh, 3.6, hh, hsl(hashStr('b' + sh + k) % 360, 50, 48)); } }
-  // server racks
-  for (let i = 0; i < 7; i++) {
-    const x = 604 + i * 27;
-    rc(x, 380, 22, 36, '#1d2127'); rc(x + 1, 381, 20, 34, '#2b3139');
-    for (let u = 0; u < 6; u++) { rc(x + 2, 383 + u * 5.2, 18, 4, '#3a424d'); rc(x + 3, 384 + u * 5.2, 2, 2, '#444'); }
-  }
-  // room signs
-  T('CEO CORNER OFFICE', 88, 168, '#ffd58a', 6);
-  T('BOARDROOM', 178, 141, '#4a3b57', 5.5, 'left');
-  T('QA LAB', 640, 168, '#4d6a78', 6);
-  T('DEV OPEN SPACE', 160, 281, '#6b4a30', 6);
-  T('HOT DESKS', 28, 431, '#6b4a30', 5);
-  T('RESEARCH LIBRARY', 596, 304, '#a8d8b8', 5, 'left');
-  T('OPS', 695, 423, '#9fb3c8', 6);
-  T('LOBBY', 561, 366, '#e8d8c0', 5);
-  b.setTransform(1, 0, 0, 1, 0, 0);
-  g = ctx;
-}
-/* ------------------------------------------------------------ sprites */
-function drawChair(x, y) { R(x - 7, y - 6, 14, 12, '#3a3040'); R(x - 6, y - 5, 12, 10, '#554660'); }
-
-function drawDesk(s, c, t) {
-  const x = s.x, y = s.y, w = s.w;
-  const role = s.pool;
-  if (!s.desk) return;
-  const act = c && c.job.activity;
-  const x0 = x - w / 2;
-  if (role === 'ceo') {
-    R(x0, y - 3, w, 15, '#5a3520'); R(x0, y - 3, w, 3, '#7a4a2c'); R(x0 + 2, y + 8, w - 4, 4, '#3f2414');
-    R(x0 + 4, y - 7, 12, 5, '#222'); R(x0 + 5, y - 6, 10, 3, act === 'tool' && !REDUCED && Math.floor(t * 4) % 2 ? '#8fd' : '#4a8');
-    R(x0 + w - 12, y - 8, 3, 6, '#ffd54a'); R(x0 + w - 14, y - 9, 7, 3, '#e8c22a');
-    R(x - 9, y + 1, 18, 3, '#d9a441'); T('CEO', x, y + 2.5, '#3a2410', 4);
-    R(x - 6, y + 5, 12, 2, '#00000030');
-  } else if (role === 'board') {
-    R(x0, y - 3, w + 1, 14, '#6a3f24'); R(x0, y - 3, w + 1, 3, '#8a5632'); R(x0, y + 8, w + 1, 3, '#4a2a16');
-    const id = c ? c.job.short : '';
-    R(x - 8, y + 1, 16, 6, '#e8c85a'); R(x - 7, y + 2, 14, 4, '#f6e08a'); T(String(id).slice(0, 4), x, y + 4.2, '#4a3410', 4.5);
-    if (c) { R(x + 8, y - 1, 6, 2, '#7a4a2c'); R(x + 11, y - 4, 3, 5, '#3a2410'); }
-  } else if (role === 'qa') {
-    R(x0, y - 3, w, 14, '#aeb8c0'); R(x0, y - 3, w, 3, '#d6dde2'); R(x0, y + 8, w, 3, '#7a858e');
-    R(x0 + 4, y - 11, 18, 10, '#222'); R(x0 + 5, y - 10, 16, 8, '#0f1a14');
-    const bars = c && act === 'failed' ? '#e74c3c' : '#4cd97b';
-    for (let i = 0; i < 5; i++) { const hh = 2 + ((Math.floor(t * 3) + i * 3) % 5) * (REDUCED ? 0 : 1) + (REDUCED ? i % 4 : 0); R(x0 + 6 + i * 3, y - 3 - hh, 2, hh, bars); }
-    R(x0 + w - 12, y - 8, 4, 7, '#a8d8f0'); R(x0 + w - 8, y - 6, 3, 5, '#f0a8d8');
-  } else if (role === 'research') {
-    R(x0, y - 3, w, 14, '#7a5a3a'); R(x0, y - 3, w, 3, '#9a7a52'); R(x0, y + 8, w, 3, '#5a4028');
-    const bh = hashStr(c ? c.id : 'x');
-    for (let i = 0; i < 4; i++) R(x0 + 3 + (i % 2), y - 5 - i * 3, 12 - (i % 3) * 2, 3, hsl((bh >>> (i * 4)) % 360, 55, 45));
-    R(x0 + w - 12, y - 8, 9, 6, '#222'); R(x0 + w - 11, y - 7, 7, 4, '#9ad');
-  } else if (role === 'ops') {
-    R(x0, y - 3, w, 14, '#4a525c'); R(x0, y - 3, w, 3, '#6a737e'); R(x0, y + 8, w, 3, '#2d333b');
-    R(x0 + 4, y - 10, 16, 8, '#111'); R(x0 + 5, y - 9, 14, 6, '#0b2a14');
-    for (let i = 0; i < 3; i++) R(x0 + 6, y - 8 + i * 2, 4 + ((Math.floor(t * 2) + i * 2) % 6) * (REDUCED ? 0 : 1) + (REDUCED ? 3 : 0), 1, '#5f5');
-    for (let i = 0; i < 4; i++) R(x0 + w - 14 + i * 3, y - 1, 2, 2, (REDUCED || Math.floor(t * 2 + i) % 2) ? '#4cd97b' : '#e8a43a');
-  } else {
-    R(x0, y - 3, w, 14, '#d9b27a'); R(x0, y - 3, w, 3, '#ecca94'); R(x0, y + 8, w, 3, '#a98750');
-    const on = act === 'tool' && !REDUCED && Math.floor(t * 5) % 2;
-    R(x + 7, y - 11, 11, 9, '#222'); R(x + 8, y - 10, 9, 7, c ? (on ? '#9ef' : '#5bd') : '#223');
-    if (c) R(x + 9, y - 8 + (on ? 1 : 0), 5, 1, '#fff');
-    R(x - 9, y + 2, 14, 3, '#e8e8e8'); R(x - 8, y + 3, 12, 1, '#999');
-    if (s.pool === 'hot') R(x - 6, y - 1, 5, 3, '#fff');
-  }
-}
-
-function drawHands(c, t) {
-  // hands on the desk, in front of the desk top edge
-  const s = c.slot, act = c.job.activity;
-  const sk = c.L.skin;
-  if (act === 'tool' && !c.job.state.startsWith('fin')) {
-    const a = REDUCED ? 0 : Math.floor(t * 8) % 2;
-    R(s.x - 5, s.y + 2 + a, 3, 2, sk); R(s.x + 2, s.y + 2 + (1 - a), 3, 2, sk);
-  } else R(s.x - 5, s.y + 2, 3, 2, sk), R(s.x + 2, s.y + 2, 3, 2, sk);
-}
-
-function drawPerson(c, t, seated) {
-  const L = c.L, x = Math.round(c.x), y = Math.round(c.y), role = normRole(c.job.role), act = c.job.activity;
-  const blinkP = (t * 0.7 + c.ph) % 4;
-  const blink = !REDUCED && blinkP > 3.85;
-  const dy = !REDUCED && Math.sin(t * 2.2 + c.ph) > 0.2 ? 1 : 0;       // breathing
-  const stretch = act === 'done' && !REDUCED && ((t + c.ph) % 7) < 1.6;
-  const walk = c.walking && !REDUCED ? Math.floor(t * 8) % 2 : 0;
-  const base = hsl(L.hue, 50, L.l);
-  let body = base, shirt = '#f5f5f5';
-  if (role === 'ceo') body = hsl(L.hue2 % 40 + 215, 40, 22 + L.l % 8);
-  else if (role === 'board') body = ['#2c2c34', '#3a2630', '#24323f', '#33302a'][L.h % 4];
-  else if (role === 'qa') body = '#f2f2ee';
-  else if (role === 'research') body = hsl(L.hue, 35, 38);
-  else if (role === 'ops') body = hsl(L.hue2, 35, 35);
-  // legs when standing
-  if (!seated) {
-    R(x - 4, y - 3, 4, 7 - walk, '#3b3b4a'); R(x, y - 3, 4, 7 - (1 - walk), '#3b3b4a');
-    R(x - 5, y + 3 - walk, 5, 2, '#222'); R(x, y + 3 - (1 - walk), 5, 2, '#222');
-  }
-  // torso
-  R(x - 5, y - 12 + dy, 10, 9 - dy, body);
-  // arms
-  if (stretch) { R(x - 8, y - 22, 3, 11, body); R(x + 5, y - 22, 3, 11, body); R(x - 8, y - 25, 3, 3, L.skin); R(x + 5, y - 25, 3, 3, L.skin); }
-  else { R(x - 7, y - 11 + dy, 2, 7, body); R(x + 5, y - 11 + dy, 2, 7, body); if (!seated) { R(x - 7, y - 4 + dy, 2, 2, L.skin); R(x + 5, y - 4 + dy, 2, 2, L.skin); } }
-  // role clothing
-  if (role === 'ceo') { R(x - 2, y - 12 + dy, 4, 4, shirt); R(x - 1, y - 10 + dy, 2, 7, '#d62839'); R(x - 4, y - 12 + dy, 2, 3, '#14203a'); R(x + 2, y - 12 + dy, 2, 3, '#14203a'); }
-  else if (role === 'board') { R(x - 2, y - 12 + dy, 4, 3, shirt); R(x - 1, y - 10 + dy, 2, 2, hsl(L.hue2, 60, 45)); }
-  else if (role === 'dev') { R(x - 6, y - 13 + dy, 12, 3, hsl(L.hue, 50, L.l + 10)); R(x - 3, y - 10 + dy, 1, 4, '#fff'); R(x + 2, y - 10 + dy, 1, 4, '#fff'); R(x - 3, y - 6 + dy, 6, 3, hsl(L.hue, 50, L.l - 8)); }
-  else if (role === 'qa') { R(x - 2, y - 12 + dy, 4, 9, hsl(L.hue, 45, 60)); R(x + 3, y - 9 + dy, 2, 2, '#9ad'); }
-  else if (role === 'research') { R(x - 2, y - 12 + dy, 4, 9, '#f0e8d8'); for (let i = 0; i < 3; i++) R(x - 1, y - 10 + i * 3 + dy, 1, 1, '#6a5a3a'); }
-  else if (role === 'ops') { R(x - 5, y - 12 + dy, 2, 9, '#ff8a1c'); R(x + 3, y - 12 + dy, 2, 9, '#ff8a1c'); R(x - 5, y - 8 + dy, 10, 1, '#e8e8a0'); }
-  // head
-  R(x - 4, y - 20 + dy, 8, 8, L.skin);
-  const hairOn = role !== 'ops';
-  if (hairOn) { R(x - 4, y - 21 + dy, 8, 3, L.hair); R(x - 5, y - 20 + dy, 1, 5, L.hair); R(x + 4, y - 20 + dy, 1, 5, L.hair); }
-  // eyes
-  if (blink) { R(x - 3, y - 16 + dy, 2, 1, '#222'); R(x + 1, y - 16 + dy, 2, 1, '#222'); }
-  else { R(x - 3, y - 17 + dy, 2, 2, '#111'); R(x + 1, y - 17 + dy, 2, 2, '#111'); }
-  R(x - 1, y - 13 + dy, 2, 1, '#a0524a');
-  // role head gear
-  if (role === 'dev') { R(x - 5, y - 23 + dy, 10, 2, '#222'); R(x - 6, y - 19 + dy, 2, 5, hsl(L.hue2, 70, 55)); R(x + 4, y - 19 + dy, 2, 5, hsl(L.hue2, 70, 55)); }
-  if (role === 'research') { R(x - 4, y - 18 + dy, 3, 3, '#222'); R(x + 1, y - 18 + dy, 3, 3, '#222'); R(x - 3, y - 17 + dy, 1, 1, '#cfe8ff'); R(x + 2, y - 17 + dy, 1, 1, '#cfe8ff'); R(x - 1, y - 17 + dy, 2, 1, '#222'); }
-  if (role === 'ops') { R(x - 5, y - 24 + dy, 10, 5, '#ffcc1a'); R(x - 6, y - 20 + dy, 12, 1, '#e0a800'); R(x - 1, y - 25 + dy, 2, 2, '#ffe066'); }
-  if (role === 'ceo') { R(x - 4, y - 21 + dy, 8, 2, L.hair); }
-  // held items
-  if (role === 'qa') {
-    R(x - 11, y - 10 + dy, 5, 7, '#9a6a3a'); R(x - 10, y - 9 + dy, 3, 5, '#fff'); R(x - 10, y - 8 + dy, 3, 1, '#9ad');
-    R(x + 8, y - 8 + dy, 4, 4, '#cfe8ff'); R(x + 8, y - 8 + dy, 4, 1, '#333'); R(x + 8, y - 5 + dy, 4, 1, '#333'); R(x + 8, y - 8 + dy, 1, 4, '#333'); R(x + 11, y - 8 + dy, 1, 4, '#333'); R(x + 11, y - 4 + dy, 2, 3, '#333');
-  }
-  if (role === 'research' && !seated) { R(x + 6, y - 7, 8, 3, '#c0392b'); R(x + 6, y - 10, 8, 3, '#2e86c1'); R(x + 6, y - 13, 7, 3, '#27ae60'); }
-  if (role === 'board' && !seated) { R(x + 7, y - 7, 6, 2, '#7a4a2c'); R(x + 10, y - 10, 3, 5, '#3a2410'); }
-}
-
-function drawIntern(x, y, col, t, ph) {
-  const b = !REDUCED && Math.sin(t * 3 + ph) > 0.4 ? 1 : 0;
-  R(x - 2, y - 4, 2, 4, '#333'); R(x, y - 4, 2, 4, '#333');
-  R(x - 3, y - 9 + b, 6, 5, col); R(x - 2, y - 14 + b, 5, 5, '#f0c9a0'); R(x - 2, y - 15 + b, 5, 2, '#5a3a22');
-  R(x - 1, y - 12 + b, 1, 1, '#111'); R(x + 1, y - 12 + b, 1, 1, '#111');
-  R(x - 4, y - 8 + b, 1, 3, col); R(x + 3, y - 8 + b, 1, 3, col);
-}
-
-function drawIndicators(c, t, dx, atTop) {   // dx and atTop move the icons beside a desk label
-  const job = c.job, act = job.activity, x = Math.round(c.x) + (dx || 0), y = Math.round(c.y);
-  const top = atTop === undefined ? y - 30 : atTop;
-  if (act === 'thinking' && job.state !== 'finished') {
-    R(x + 5, top - 4, 17, 8, '#fff'); R(x + 3, top + 4, 2, 2, '#fff');
-    const n = REDUCED ? 3 : (Math.floor(t * 2.5) % 4);
-    for (let i = 0; i < 3; i++) R(x + 8 + i * 5, top - 1 + (i === n - 1 && !REDUCED ? -1 : 0), 2, 2, i < n ? '#444' : '#ccc');
-  } else if (act === 'blocked') {
-    const p = !REDUCED && Math.floor(t * 3) % 2;
-    T('!', x - 9, top + (p ? -1 : 0), '#e02020', 11);
-    // tiny stop sign
-    const cx = x + 13, cy = top + 1;
-    ctx.fillStyle = '#d62020'; ctx.beginPath();
-    for (let i = 0; i < 8; i++) { const a = Math.PI / 8 + i * Math.PI / 4; ctx.lineTo(cx + Math.cos(a) * 6, cy + Math.sin(a) * 6); }
-    ctx.closePath(); ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 0.6; ctx.stroke();
-    R(cx - 3, cy - 1, 6, 2, '#fff');
-  } else if (act === 'done') {
-    ctx.strokeStyle = '#1fbf4a'; ctx.lineWidth = 2; ctx.lineCap = 'square'; ctx.beginPath();
-    ctx.moveTo(x + 6, top + 2); ctx.lineTo(x + 9, top + 5); ctx.lineTo(x + 15, top - 3); ctx.stroke();
-  } else if (act === 'failed') {
-    const cl = '#8a909a';
-    R(x - 8, top - 4, 16, 6, cl); R(x - 5, top - 7, 9, 4, cl); R(x + 2, top - 6, 7, 4, '#9aa0aa');
-    for (let i = 0; i < 4; i++) { const f = REDUCED ? i * 2 : (t * 14 + i * 5) % 9; R(x - 6 + i * 4, top + 3 + f, 1, 3, '#6aa8e0'); }
-  }
-  if (job.state === 'stale') T('zZ', x + 12, top + 2, '#e8c85a', 7);
-}
-
-function drawChar(c, t) {
-  const seated = !!(c.slot && c.slot.desk && !c.walking);
-  const fin = c.job.state === 'finished';
-  if (seated) drawChair(c.slot.x, c.slot.y);
-  ctx.save();
-  gray = fin || c.job.state === 'stale';
-  if (gray) ctx.globalAlpha = 0.85;
-  drawPerson(c, t, seated);
-  gray = false;
-  ctx.restore();
-  c.drawnSeated = seated;
-}
-
-function drawOverlay(c, t, idx) {
-  const x = Math.round(c.x), y = Math.round(c.y);
-  const charBase = c.slot && c.slot.desk ? c.slot.y + 13 : y + 8;
-  // Lobby characters stand 14 px apart but a label is ~28 px wide, so their labels would cover each other:
-  // stack them in one column instead (a 10 px pitch, one line each).
-  const lobby = !!(c.slot && c.slot.pool === 'lobby' && !c.walking);
-  const base = lobby ? LOBBY_LABEL_TOP + LOBBY_SLOTS.indexOf(c.slot) * LOBBY_LABEL_PITCH : charBase;
-  const num = idx < 9 ? (idx + 1) + ' ' : '';
-  const label = num + c.job.short + (c.job.role_source === 'inferred' ? '?' : '');
-  ctx.font = 'bold 5.5px ui-monospace, Menlo, Consolas, monospace';
-  const w = Math.ceil(ctx.measureText(label).width) + 6;
-  const lx = lobby ? LOBBY_LABEL_X : x;
-  R(lx - w / 2, base, w, 8, selected === c.id ? '#ffd58a' : '#1b1620cc');
-  R(lx - w / 2, base, 2, 8, ROLE_COL[normRole(c.job.role)]);
-  T(label, lx + 1, base + 4.3, selected === c.id ? '#1b1620' : '#f2ead8', 5.5);
-  const sideBySide = !!(c.slot && c.slot.desk && (c.slot.pool === 'dev' || c.slot.pool === 'hot'));
-  if (sideBySide) drawIndicators(c, t, Math.ceil(w / 2) + 9, base + 4);   // right of the label
-  else drawIndicators(c, t);
-  // interns
-  const n = c.job.subagents | 0;
-  if (n > 0 && !c.leaving) {
-    const shown = Math.min(n, 3), iy = charBase + (sideBySide ? 14 : 20);
-    const ox = sideBySide ? x - Math.ceil(w / 2) - 36 : x - 9;   // left of the label at a desk
-    for (let i = 0; i < shown; i++) drawIntern(ox + i * 9, iy, hsl((c.L.hue2 + i * 70) % 360, 55, 50), t, i * 1.7 + c.ph);
-    if (n > 3) T('+' + (n - 3), ox + 3 * 9 + 2, iy - 5, '#fff', 6);
-  }
-  if (selected === c.id) { ctx.strokeStyle = '#ffd58a'; ctx.lineWidth = 1; ctx.strokeRect(x - 10.5, y - 29.5, 21, 40); }
-}
-
-let bgReady = false;
-const VACANT = {
-  ceo: { x: 88, y: 246, lines: ['CEO: vacant', '(kr run --role ceo)'] },
-  board: { x: 338, y: 236, lines: ['Board: vacant', '(kr run --role board)'] },
-};
-function drawVacantSign(role) {
-  if (SLOTS.some(s => s.pool === role && s.occ)) return;
-  const v = VACANT[role], w = 74, h = 17;
-  R(v.x - w / 2 + 1, v.y - h / 2 + 1, w, h, '#0004');
-  R(v.x - w / 2, v.y - h / 2, w, h, '#f3ead2'); R(v.x - w / 2, v.y - h / 2, w, 1.5, '#8a6f4a'); R(v.x - w / 2, v.y + h / 2 - 1.5, w, 1.5, '#8a6f4a');
-  R(v.x - 1, v.y + h / 2, 2, 5, '#5a3a22');
-  T(v.lines[0], v.x, v.y - 3.6, '#7a2020', 5.5); T(v.lines[1], v.x, v.y + 3.6, '#4a3b57', 4.6);
-}
-function render(t) {
-  if (!bgReady) { paintBackground(); bgReady = true; }
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.clearRect(0, 0, cv.width, cv.height);
-  ctx.drawImage(bg, 0, 0);
-  ctx.setTransform(SC, 0, 0, SC, 0, 0);
-  g = ctx;
-  const items = [];
-  SLOTS.forEach(s => {
-    if (!s.desk) return;
-    items.push({ y: s.y - 3, f: () => { if (!s.occ) drawChair(s.x, s.y); } });
-    const c = s.occ && chars.get(s.occ);
-    items.push({ y: s.y + 2, f: () => { drawDesk(s, c, t); if (c && c.drawnSeated) drawHands(c, t); } });
-  });
-  const list = Array.from(chars.values());
-  list.forEach(c => items.push({ y: (c.slot && c.slot.desk && !c.walking) ? c.slot.y - 1 : c.y, f: () => drawChar(c, t) }));
-  items.sort((a, b) => a.y - b.y);
-  items.forEach(i => i.f());
-  drawVacantSign('ceo'); drawVacantSign('board');
-  // glass wall of the boardroom in front of the table
-  R(172, 266, 308, 3, '#9fd8ee66'); R(172, 130, 2, 139, '#9fd8ee88'); R(478, 130, 2, 139, '#9fd8ee88');
-  ctx.save(); ctx.globalAlpha = 0.12; ctx.fillStyle = '#9fd8ee'; ctx.fillRect(172, 130, 308, 138);
-  ctx.globalAlpha = 0.2; ctx.fillStyle = '#fff';
-  ctx.beginPath(); ctx.moveTo(190, 268); ctx.lineTo(210, 268); ctx.lineTo(260, 130); ctx.lineTo(240, 130); ctx.fill();
-  ctx.beginPath(); ctx.moveTo(280, 268); ctx.lineTo(290, 268); ctx.lineTo(330, 130); ctx.lineTo(320, 130); ctx.fill();
-  ctx.restore();
-  list.forEach(c => drawOverlay(c, t, Math.max(0, order.indexOf(c.id))));
-}
-
-/* ------------------------------------------------------------ header / panel */
-const chipText = {};
-const hiddenChip = document.createElement('span');
-(function () {
-  const box = $('counts');
-  ROLES.forEach(r => {
-    const sp = document.createElement('span'); sp.className = 'chip'; sp.style.marginRight = '10px';
-    const d = document.createElement('span'); d.className = 'dot'; d.style.background = ROLE_COL[r];
-    chipText[r] = document.createTextNode(r + ' 0');
-    sp.appendChild(d); sp.appendChild(chipText[r]); box.appendChild(sp);
-  });
-  hiddenChip.className = 'chip'; box.appendChild(hiddenChip);
-})();
-function updateHeader() {
-  $('dev').textContent = 'developer: ' + developer;
-  const counts = {}; ROLES.forEach(r => counts[r] = 0);
-  jobsById.forEach(j => { counts[normRole(j.role)]++; });   // every listed job, with or without a desk character
-  let hidden = 0;
-  jobsById.forEach((j, id) => { if (!chars.has(id) && !left.has(id)) hidden++; });
-  ROLES.forEach(r => { const t = chipText[r]; const v = r + ' ' + counts[r]; if (t.data !== v) t.data = v; });
-  const hv = hidden ? '+' + hidden + ' not shown (no free desk)' : '';
-  if (hiddenChip.textContent !== hv) hiddenChip.textContent = hv;
-  const a = $('age');
-  a.textContent = lastOk ? 'updated ' + Math.max(0, Math.floor((Date.now() - lastOk) / 1000)) + 's ago' : 'waiting for data';
-  const b = $('banner');
-  const msg = apiError ? 'API error: ' + apiError : '';   // rewriting a role=alert node makes screen readers repeat it
-  if (b.textContent !== msg) b.textContent = msg;
-  const shown = msg ? 'block' : 'none';
-  if (b.style.display !== shown) b.style.display = shown;
-}
-let jobsBusy = false;
-function pollJobs() {
-  if (document.hidden) return;   // no S3 reads for a background tab; it polls again when shown
-  if (jobsBusy) return;   // a slow reply must not be overtaken by a newer one
-  jobsBusy = true;
-  let p;
-  try { p = api('/api/jobs'); } catch (e) { p = Promise.reject(e); }
-  p.then(d => {
-    developer = String(d.developer || '-'); lastOk = Date.now(); apiError = null;
-    sync(Array.isArray(d.jobs) ? d.jobs : []);
-    renderBoards();
-    if (selected && !jobsById.has(selected)) closePanel();   // the job left the list; stop polling its log
-    else if (selected) fillPanel();
-  }).catch(e => { apiError = String(e && e.message || e); }).then(() => { jobsBusy = false; updateHeader(); });
-}
-
-const term = $('term'); let logNode = null, logLen = 0, logOff = -1, logTimer = 0, logBusy = null, logFor = null, stick = true, logGen = 0;
-term.addEventListener('scroll', () => { stick = term.scrollTop + term.clientHeight >= term.scrollHeight - 8; });
-function shortOf(job) { return /^[0-9a-f]{4}$/.test(job.short) ? job.short : job.id; }
-function row(dl, k, v) { const dt = document.createElement('dt'); dt.textContent = k; const dd = document.createElement('dd'); dd.textContent = v; dl.appendChild(dt); dl.appendChild(dd); }
-function fillPanel() {
-  const j = jobsById.get(selected); if (!j) return;
-  const role = normRole(j.role);
-  $('pTitle').textContent = role + ' ' + shortOf(j);
-  $('pSummary').textContent = j.prompt || j.summary || '';
-  const dl = $('pInfo'); dl.textContent = '';
-  row(dl, 'role', role + (j.role_source === 'inferred' ? ' (inferred from the ' + (j.mode === 'exec' ? 'command' : 'prompt') + ')' : ''));
-  row(dl, 'mode', String(j.mode)); row(dl, 'repo', j.repo || '-');
-  row(dl, 'state', String(j.state) + ' (' + String(j.activity) + ')');
-  row(dl, 'exit code', j.exit_code === null || j.exit_code === undefined ? '-' : String(j.exit_code));
-  row(dl, 'started', String(j.started_at || '-'));
-  if (j.error) row(dl, 'error', String(j.error));
-  if (j.branch) row(dl, 'branch', String(j.branch));
-  row(dl, 'tools', String(j.tools)); row(dl, 'sub-agents', String(j.subagents)); row(dl, 'blocked', String(j.blocked));
-  $('bAttach').textContent = 'copy: kr attach --job ' + shortOf(j);
-  $('bLogs').textContent = 'copy: kr logs ' + shortOf(j);
-}
-let opener = null;   // what had focus before the panel opened: a DOM node, or a data-focus-key
-function select(id) {
-  if (!jobsById.has(id)) return;
-  const wasOpen = $('panel').classList.contains('open');
-  const ae = document.activeElement;
-  if (!wasOpen && ae && !$('panel').contains(ae)) opener = ae.dataset && ae.dataset.focusKey ? ae.dataset.focusKey : ae;
-  selected = id; $('panel').classList.add('open');
-  fillPanel(); renderBoards(); layout();
-  if (!wasOpen || logFor !== id) $('pTitle').focus({ preventScroll: true });
-  if (logFor !== id) {
-    logFor = id; logOff = -1; resetLog(); stick = true; logGen++;
-    clearTimeout(logTimer); pollLog(logGen);
-  }
-}
-function closePanel() {
-  if (!selected && !logFor) return;
-  const panel = $('panel'), inside = panel.contains(document.activeElement);
-  selected = null; logFor = null; logGen++; clearTimeout(logTimer); panel.classList.remove('open'); renderBoards(); layout();
-  if (inside) {   // focus must not fall back to <body>
-    let back = typeof opener === 'string' ? Array.from(document.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === opener) : opener;
-    if (!back || !back.isConnected) back = cv;
-    back.focus({ preventScroll: true });
-  }
-  opener = null;
-}
-function resetLog() { term.textContent = ''; logNode = document.createTextNode(''); term.appendChild(logNode); logLen = 0; }
-function appendLog(text) {   // one text node and a running length: no textContent read per poll
-  if (!logNode) resetLog();
-  logNode.appendData(text); logLen += text.length;
-  if (logLen > 400000) { logNode.deleteData(0, logLen - 300000); logLen = 300000; }
-}
-function pollLog(gen) {
-  if (gen !== logGen || !logFor) return;
-  if (logBusy === gen) return;   // a request for this log is still in flight; its reply schedules the next poll
-  if (document.hidden) { logTimer = setTimeout(() => pollLog(gen), 2000); return; }
-  logBusy = gen;
-  let p;
-  try { p = api('/api/jobs/' + encodeURIComponent(logFor) + '/log?offset=' + logOff); } catch (e) { p = Promise.reject(e); }
-  p.then(d => {
-    if (logBusy === gen) logBusy = null;
-    if (gen !== logGen) return;
-    if (d.text) {
-      appendLog(String(d.text));
-      if (stick) term.scrollTop = term.scrollHeight;
-    }
-    if (typeof d.offset === 'number') logOff = d.offset;
-    $('termInfo').textContent = d.done ? 'log complete' : 'live, refreshing every 2 s';
-    if (!d.done) logTimer = setTimeout(() => pollLog(gen), 2000);
-  }).catch(e => {
-    if (logBusy === gen) logBusy = null;
-    if (gen !== logGen) return;
-    $('termInfo').textContent = 'log error: ' + String(e && e.message || e);
-    logTimer = setTimeout(() => pollLog(gen), 4000);
-  });
-}
-function copy(text) {
-  const done = () => { $('copyInfo').textContent = 'copied: ' + text; };
-  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
-  else fallbackCopy(text, done);
-}
-function fallbackCopy(text, done) {
-  const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-  document.body.appendChild(ta); ta.select();
-  let ok = false;
-  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-  if (ok) done(); else $('copyInfo').textContent = 'copy failed';
-  document.body.removeChild(ta);
-}
-$('bAttach').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr attach --job ' + shortOf(j)); });
-$('bLogs').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr logs ' + shortOf(j)); });
-$('pClose').addEventListener('click', closePanel);
-
-/* ------------------------------------------------------------ boards (DOM, textContent only) */
-const COLS = [
-  { key: 'prog', title: 'In progress', cls: 'c-prog' }, { key: 'block', title: 'Blocked', cls: 'c-block' },
-  { key: 'done', title: 'Done', cls: 'c-done' }, { key: 'fail', title: 'Failed', cls: 'c-fail' },
-];
-const NOTE_BG = { ceo: '#c0392b', board: '#7a55ad', dev: '#2a6fc0', qa: '#3cb371', research: '#d9a441', ops: '#e67e22' };   // note colours keep 4.5:1 with NOTE_TEXT
-const NOTE_TEXT = { ceo: '#fff', board: '#fff', dev: '#fff', qa: '#10241a', research: '#2a1c04', ops: '#2a1604' };
-function bucket(j) {
-  if (j.state === 'finished') return j.exit_code === 0 ? 'done' : 'fail';
-  return j.activity === 'blocked' ? 'block' : 'prog';
-}
-const colBoxes = {};
-(function () {
-  const box = $('cols');
-  COLS.forEach(c => {
-    const col = document.createElement('div'); col.className = 'col ' + c.cls;
-    const h = document.createElement('h3'); const t = document.createElement('span'); t.textContent = c.title;
-    const n = document.createElement('span'); h.appendChild(t); h.appendChild(n);
-    const cards = document.createElement('div'); cards.className = 'cards'; cards.setAttribute('role', 'list'); cards.setAttribute('aria-label', c.title + ' jobs');
-    col.appendChild(h); col.appendChild(cards); box.appendChild(col);
-    colBoxes[c.key] = { cards, n };
-  });
-})();
-function safeGithubUrl(u) {
-  if (typeof u !== 'string' || u.length > 300) return null;
-  let p;
-  try { p = new URL(u); } catch (e) { return null; }
-  if (p.protocol !== 'https:' || p.hostname !== 'github.com') return null;
-  return p.href;
-}
-function pinState(j) {
-  const b = bucket(j);
-  if (b === 'done') return ['done', 's-done'];
-  if (b === 'fail') return ['failed' + (j.exit_code === null || j.exit_code === undefined ? '' : ' (' + j.exit_code + ')'), 's-fail'];
-  if (b === 'block') return ['blocked', 's-block'];
-  return [j.state === 'stale' ? 'stale' : 'running', 's-prog'];
-}
-let boardsKey = '';
-function renderBoards() {
-  const key = selected + '|' + JSON.stringify(Array.from(jobsById.values()));
-  if (key === boardsKey) return;   // nothing changed: keep hover and focus state
-  boardsKey = key;
-  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
-  const jobs = Array.from(jobsById.values());
-  const by = { prog: [], block: [], done: [], fail: [] };
-  jobs.forEach(j => by[bucket(j)].push(j));
-  COLS.forEach(c => {
-    const { cards, n } = colBoxes[c.key], list = by[c.key];
-    n.textContent = String(list.length);
-    const keep = cards.scrollTop;
-    cards.textContent = '';
-    if (!list.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = 'nothing here'; cards.appendChild(e); }
-    list.forEach(j => {
-      const role = normRole(j.role);
-      const b = document.createElement('button'); b.type = 'button'; b.className = 'note' + (selected === j.id ? ' sel' : '');
-      b.style.background = NOTE_BG[role]; b.style.color = NOTE_TEXT[role];
-      const id = document.createElement('b'); id.textContent = shortOf(j) + (j.role_source === 'inferred' ? '?' : '') + (j.error ? ' !' : '');
-      const sm = document.createElement('span'); sm.textContent = String(j.summary || '').slice(0, 60);
-      b.title = role + ' ' + shortOf(j) + ': ' + String(j.summary || '') + (j.error ? ' (' + String(j.error) + ')' : '');
-      b.dataset.focusKey = 'note:' + j.id;
-      b.setAttribute('aria-pressed', selected === j.id ? 'true' : 'false');
-      b.appendChild(id); b.appendChild(sm);
-      b.addEventListener('click', () => select(j.id));
-      const li = document.createElement('div'); li.setAttribute('role', 'listitem'); li.className = 'li'; li.appendChild(b);
-      cards.appendChild(li);
-    });
-    cards.scrollTop = keep;
-  });
-  const pr = $('prCards'); const keep = pr.scrollTop; pr.textContent = '';
-  const withBranch = jobs.filter(j => typeof j.branch === 'string' && j.branch);
-  if (!withBranch.length) { const e = document.createElement('div'); e.className = 'empty'; e.style.color = '#2a1a0c'; e.textContent = 'no pushed branches yet'; pr.appendChild(e); }
-  withBranch.forEach(j => {
-    const [label, cls] = pinState(j);
-    const card = document.createElement('div'); card.className = 'pin ' + cls;
-    const br = document.createElement('div'); br.className = 'br'; br.textContent = j.branch; br.title = j.branch;
-    const meta = document.createElement('div'); meta.className = 'meta';
-    const idb = document.createElement('button'); idb.type = 'button'; idb.textContent = shortOf(j); idb.title = 'Open job panel';
-    idb.dataset.focusKey = 'pin:' + j.id;
-    idb.addEventListener('click', () => select(j.id));
-    const st = document.createElement('span'); st.textContent = label;
-    meta.appendChild(idb); meta.appendChild(st);
-    card.appendChild(br); card.appendChild(meta);
-    const links = j.links && typeof j.links === 'object' ? j.links : {};
-    const kind = safeGithubUrl(links.pr) ? 'pr' : (safeGithubUrl(links.compare) ? 'compare' : null);
-    if (kind) {
-      const a = document.createElement('a'); a.className = 'open'; a.textContent = 'Open'; a.href = safeGithubUrl(links[kind]);
-      a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = kind === 'pr' ? 'Open the pull request' : 'Open the compare page to start a pull request';
-      card.appendChild(a);
-    }
-    pr.appendChild(card);
-  });
-  pr.scrollTop = keep;
-  if (focused) {   // the buttons were rebuilt: give focus back to the same job's button
-    const again = Array.from(document.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === focused);
-    if (again && document.activeElement !== again) again.focus({ preventScroll: true });
-  }
-}
-
-/* ------------------------------------------------------------ layout: integer scale where possible */
-function layout() {
-  const st = $('stage');
-  const cs = getComputedStyle(st);
-  const availW = st.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
-  const availH = st.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
-  DPR = window.devicePixelRatio || 1;
-  const fit = Math.max(DPR, Math.min(availW * DPR / W, availH * DPR / H));   // never below 1 CSS px per logical px: the stage scrolls instead of clipping
-  const k = Math.floor(fit);
-  // keep an integer factor when it uses most of the room, else fill the window with a fractional one
-  let s = k >= 1 && (k / fit) * (k / fit) >= 0.8 ? k : fit;
-  const pw = Math.max(1, Math.floor(W * s));
-  s = pw / W;
-  const ph = Math.max(1, Math.round(H * s));
-  if (cv.width === pw && cv.height === ph && SC === s) return;
-  SC = s; cv.width = pw; cv.height = ph; bg.width = pw; bg.height = ph;
-  cv.style.width = pw / DPR + 'px'; cv.style.height = ph / DPR + 'px';
-  const w = $('world'); w.style.width = pw / DPR + 'px'; w.style.height = ph / DPR + 'px';
-  w.style.setProperty('--u', (s / DPR) + 'px');
-  grayCache.clear();
-  bgReady = false;
-}
-window.addEventListener('resize', layout);
-if (window.ResizeObserver) new ResizeObserver(layout).observe($('stage'));
-
-/* ------------------------------------------------------------ input */
-function toLogical(ev) {
-  const r = cv.getBoundingClientRect();
-  return { x: (ev.clientX - r.left) / r.width * W, y: (ev.clientY - r.top) / r.height * H };
-}
-function hit(p) {
-  let best = null;
-  chars.forEach(c => {
-    if (p.x >= c.x - 10 && p.x <= c.x + 10 && p.y >= c.y - 28 && p.y <= c.y + 22) { if (!best || c.y > best.y) best = c; }
-  });
-  return best;
-}
-cv.addEventListener('click', ev => { const c = hit(toLogical(ev)); if (c) select(c.id); });
-cv.addEventListener('mousemove', ev => {
-  const c = hit(toLogical(ev)); cv.style.cursor = c ? 'pointer' : 'default';
-  const j = c && jobsById.get(c.id);
-  cv.title = j ? String(j.prompt || j.summary || '').slice(0, 600) : '';   // native tooltip, text only
-});
-document.addEventListener('keydown', ev => {
-  if (ev.key === 'Escape') { closePanel(); return; }
-  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  if (/^[1-9]$/.test(ev.key) && !/^(INPUT|TEXTAREA)$/.test(document.activeElement && document.activeElement.tagName)) { const id = order[Number(ev.key) - 1]; if (id) select(id); }
-});
-
-/* ------------------------------------------------------------ main loop */
-let lastT = performance.now();
-function frame(now) {
-  const dt = Math.min(0.1, (now - lastT) / 1000); lastT = now;
-  updateChars(dt);
-  render(REDUCED ? 0 : now / 1000);
-  if (REDUCED) setTimeout(() => requestAnimationFrame(frame), 500); else requestAnimationFrame(frame);
-}
-layout(); pollJobs(); setInterval(pollJobs, JOBS_POLL_MS);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { pollJobs(); if (logFor) { clearTimeout(logTimer); pollLog(logGen); } } });
-setInterval(updateHeader, 1000);
-requestAnimationFrame(frame);
-})();
-</script>
+<script nonce="__KR_NONCE__" src="/static/office.js"></script>
+<!-- __KR_MODULES__ -->
 </body>
 </html>

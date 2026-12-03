@@ -120,6 +120,43 @@ def test_ticket_is_single_use_and_redirects_without_token(server):  # noqa: F811
     assert raw(server, "/open/nope")[0] == 403
 
 
+def test_a_ticket_expires_and_expiry_prunes_the_others(server):  # noqa: F811
+    clock = [1000.0]
+    server.ticket_clock = lambda: clock[0]
+    old, live = server.new_ticket(), None
+    clock[0] += office.TICKET_TTL_SECONDS - 1
+    live = server.new_ticket()
+    clock[0] += 2  # old is now past its time, live is not
+    assert server.use_ticket(live) is True
+    assert server._tickets == {}  # the expired one was pruned by the same call
+    assert server.use_ticket(old) is False
+    expired = server.new_ticket()
+    clock[0] += office.TICKET_TTL_SECONDS + 1
+    assert server.use_ticket(expired) is False
+
+
+def test_empty_and_undecodable_tickets_are_refused_without_a_cookie(server):  # noqa: F811
+    server.new_ticket()
+    for path in ("/open/", "/open/%ff%fe"):
+        status, headers = raw(server, path)
+        assert status == 403 and "Set-Cookie" not in headers
+
+
+def test_the_ticket_cookie_opens_the_page_but_is_no_api_credential(server):  # noqa: F811
+    cookie = None
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+    conn.request("GET", f"/open/{server.new_ticket()}")
+    reply = conn.getresponse()
+    reply.read()
+    cookie = reply.getheader("Set-Cookie").split(";")[0]
+    for path, expected in (("/", 200), ("/api/jobs", 403)):
+        conn.request("GET", path, headers={"Cookie": cookie})
+        reply = conn.getresponse()
+        reply.read()
+        assert reply.status == expected, path
+    conn.close()
+
+
 def test_run_office_hides_token_when_asked(s3, monkeypatch, capsys):  # noqa: F811
     opened = []
     monkeypatch.setattr(office.webbrowser, "open", opened.append)

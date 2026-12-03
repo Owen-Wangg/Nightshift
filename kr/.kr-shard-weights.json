@@ -1,0 +1,18 @@
+{
+ "tests/test_office_browser_colors.py": 49.98,
+ "tests/test_office_browser_input.py": 53.28,
+ "tests/test_office_browser_log.py": 46.84,
+ "tests/test_office_browser_m_blueprint.py": 50.97,
+ "tests/test_office_browser_m_boards.py": 141.84,
+ "tests/test_office_browser_m_bubble.py": 17.26,
+ "tests/test_office_browser_m_clutter.py": 18.16,
+ "tests/test_office_browser_m_events.py": 40.65,
+ "tests/test_office_browser_m_helpdesk.py": 35.33,
+ "tests/test_office_browser_m_hover.py": 33.68,
+ "tests/test_office_browser_m_phone.py": 38.57,
+ "tests/test_office_browser_modules.py": 51.99,
+ "tests/test_office_browser_moods.py": 19.73,
+ "tests/test_office_browser_page.py": 44.86,
+ "tests/test_office_browser_session.py": 41.91,
+ "tests/test_office_browser_zoom.py": 43.92
+}

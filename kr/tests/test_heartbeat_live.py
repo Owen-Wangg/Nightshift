@@ -158,3 +158,166 @@ def test_run_job_process_sweeps_setsid_daemon(tmp_path):
     except OSError:
         state = "gone"
     assert state in ("gone", "Z")
+
+
+# ------------------------------------------------------------------ log-tail-live
+
+
+def tail_job(mod, monkeypatch, tmp_path, fake, log=None):
+    monkeypatch.setenv("KR_DEVELOPER", "dev1")
+    monkeypatch.setenv("KR_BUCKET", "bkt")
+    monkeypatch.setattr(mod, "s3_client", lambda: fake)
+    monkeypatch.setattr(mod, "JOBS_DIR", tmp_path)
+    job = "j20261203-225737-7fcd"
+    (tmp_path / job).mkdir()
+    if log is not None:
+        (tmp_path / job / "output.log").write_bytes(log)
+    return job
+
+
+@linux_only
+def test_read_log_tail_returns_the_last_bytes_and_the_full_size(monkeypatch, tmp_path):
+    mod = load()
+    job = tail_job(mod, monkeypatch, tmp_path, FakeS3(), log=b"0123456789")
+    assert mod.read_log_tail(job, limit=4) == (b"6789", 10)
+    assert mod.read_log_tail(job, limit=100) == (b"0123456789", 10)
+
+
+@linux_only
+def test_read_log_tail_is_none_without_a_log_or_with_a_bad_job_id(monkeypatch, tmp_path):
+    mod = load()
+    job = tail_job(mod, monkeypatch, tmp_path, FakeS3())
+    assert mod.read_log_tail(job) is None and mod.read_log_tail("job1") is None
+
+
+@linux_only
+def test_live_tail_is_put_with_the_log_size_and_only_when_the_log_grew(monkeypatch, tmp_path):
+    mod = load()
+    fake = FakeS3()
+    job = tail_job(mod, monkeypatch, tmp_path, fake, log=b"x" * 10)
+    stop = threading.Event()
+    t = threading.Thread(target=mod.heartbeat_live, args=(job, stop, None, 0.01))
+    t.start()
+    time.sleep(0.3)
+    tails = [p for p in fake.puts if p["Key"].endswith("/log-tail-live")]
+    assert len(tails) == 1  # many rounds ran, the log did not change: one put
+    assert tails[0]["Key"] == f"agents/users/dev1/jobs/{job}/log-tail-live"
+    assert tails[0]["Body"] == b"x" * 10 and tails[0]["Metadata"] == {"log-size": "10"}
+    with open(tmp_path / job / "output.log", "ab") as f:
+        f.write(b"more")
+    time.sleep(0.3)
+    stop.set()
+    t.join(5)
+    tails = [p for p in fake.puts if p["Key"].endswith("/log-tail-live")]
+    assert tails[-1]["Metadata"] == {"log-size": "14"} and tails[-1]["Body"] == b"x" * 10 + b"more"
+    assert any(p["Key"].endswith("/heartbeat-live") for p in fake.puts)
+
+
+@linux_only
+def test_live_tail_gets_one_last_put_when_the_job_stops(monkeypatch, tmp_path):
+    mod = load()
+    fake = FakeS3()
+    job = tail_job(mod, monkeypatch, tmp_path, fake, log=b"first")
+    stop = threading.Event()
+    t = threading.Thread(target=mod.heartbeat_live, args=(job, stop, None, 30))  # no second round before stop
+    t.start()
+    time.sleep(0.2)
+    with open(tmp_path / job / "output.log", "ab") as f:
+        f.write(b" and the end")
+    stop.set()
+    t.join(5)
+    tails = [p for p in fake.puts if p["Key"].endswith("/log-tail-live")]
+    assert tails[-1]["Body"] == b"first and the end" and tails[-1]["Metadata"] == {"log-size": "17"}
+
+
+@linux_only
+def test_no_log_means_no_tail_put_and_no_message(monkeypatch, tmp_path):
+    mod = load()
+    fake = FakeS3()
+    job = tail_job(mod, monkeypatch, tmp_path, fake)
+    messages = []
+    stop = threading.Event()
+    t = threading.Thread(target=mod.heartbeat_live, args=(job, stop, messages.append, 0.01))
+    t.start()
+    time.sleep(0.2)
+    stop.set()
+    t.join(5)
+    assert messages == [] and not [p for p in fake.puts if p["Key"].endswith("/log-tail-live")]
+
+
+@linux_only
+def test_a_failed_tail_put_is_logged_once_on_its_own_and_the_heartbeat_goes_on(monkeypatch, tmp_path):
+    mod = load()
+
+    class TailFails(FakeS3):
+        def put_object(self, **kw):
+            if kw["Key"].endswith("/log-tail-live"):
+                raise RuntimeError("AccessDenied")
+            super().put_object(**kw)
+
+    fake = TailFails()
+    job = tail_job(mod, monkeypatch, tmp_path, fake, log=b"abc")
+    messages = []
+    stop = threading.Event()
+    t = threading.Thread(target=mod.heartbeat_live, args=(job, stop, messages.append, 0.01))
+    t.start()
+    time.sleep(0.3)
+    stop.set()
+    t.join(5)
+    assert len(messages) == 1 and messages[0].startswith("live log tail put failed")
+    assert len([p for p in fake.puts if p["Key"].endswith("/heartbeat-live")]) > 3
+
+
+def test_the_mount_never_writes_the_live_tail_name():
+    text = SCRIPT.read_text()
+    assert text.count('"/log-tail-live"') == 1 and "log-tail-live" not in text.split("def heartbeat(")[1].split("def heartbeat_live_key")[0]
+
+# ------------------------------------------------------------------ exit_code-live
+
+
+@linux_only
+def test_exit_code_live_is_put_beside_heartbeat_live(monkeypatch):
+    mod = load()
+    monkeypatch.setenv("KR_DEVELOPER", "dev1")
+    monkeypatch.setenv("KR_BUCKET", "bkt")
+    fake = FakeS3()
+    monkeypatch.setattr(mod, "s3_client", lambda: fake)
+    job = _unique("jobE")
+    assert mod.put_exit_code_live(job, 143) is True
+    assert fake.puts == [{"Bucket": "bkt", "Key": f"agents/users/dev1/jobs/{job}/exit_code-live", "Body": b"143"}]
+    assert mod.exit_code_live_key(job).rsplit("/", 1)[0] == mod.heartbeat_live_key(job).rsplit("/", 1)[0]
+
+
+@linux_only
+def test_failed_exit_code_put_is_logged_and_never_raises(monkeypatch):
+    mod = load()
+    monkeypatch.setenv("KR_DEVELOPER", "dev1")
+    monkeypatch.setenv("KR_BUCKET", "bkt")
+    monkeypatch.setattr(mod, "s3_client", lambda: FakeS3(fail_first=1))
+    messages = []
+    assert mod.put_exit_code_live(_unique("jobF"), 0, messages.append) is False
+    assert len(messages) == 1 and messages[0].startswith("live exit code put failed")
+
+
+@linux_only
+def test_exit_code_live_is_put_after_the_mount_write_and_never_by_the_heartbeat():
+    text = SCRIPT.read_text()
+    assert text.count('"/exit_code-live"') == 1
+    assert "exit_code-live" not in text.split("def heartbeat(")[1].split("def heartbeat_live_key")[0]
+    assert text.index("write_exit_code(d, job_id, code, log)\n") < text.index("put_exit_code_live(job_id, code, log)")
+
+
+def test_read_exit_code_prefers_live_and_falls_back():
+    from kiro_remote.aws import read_exit_code
+
+    store = {"p/exit_code-live": ("143\n", 5.0), "p/exit_code": ("0", 9.0)}
+
+    def get(key):
+        return store.get(key, (None, None))
+
+    assert read_exit_code(get, "p/") == ("143", 5.0)
+    del store["p/exit_code-live"]
+    assert read_exit_code(get, "p/") == ("0", 9.0)  # older runtime
+    store["p/exit_code-live"] = ("  ", 7.0)
+    assert read_exit_code(get, "p/") == ("0", 9.0)
+    assert read_exit_code(lambda key: (None, None), "p/") == ("", None)
