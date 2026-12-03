@@ -36,5 +36,5 @@ target-version = "py310"
 "src/kiro_remote/doctor.py" = ["BLE001"]
 
 [tool.coverage.report]
-# Floor, not a goal: doctor.py and console.py have no tests yet. Raise it as tests are added.
-fail_under = 50
+# Floor, not a goal. Raise it as tests are added.
+fail_under = 85

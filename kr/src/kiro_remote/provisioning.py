@@ -11,7 +11,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
@@ -24,10 +23,12 @@ from pathlib import Path
 import boto3
 
 from .aws import make_session
-from .config import Config, KrError, config_dir
+from .config import Config, KrError, config_dir, progress_stream
+from .gitlocal import _git
 
 _TERMINAL_OK = {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
 # Stack states from which kr can only tell you what to do; it never guesses.
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _STUCK = {"ROLLBACK_FAILED", "DELETE_FAILED", "UPDATE_ROLLBACK_FAILED"}
 # Tag that records who created a developer's stack, so two people whose names reduce to the
 # same short name (Jane.Doe and jane-doe) can't overwrite each other's runtime and keys.
@@ -40,7 +41,7 @@ _IMAGE_EXCLUDE = {"project.md", "project.example.md", "__pycache__",
 
 
 def say(message: str = "") -> None:
-    print(message, file=sys.stderr, flush=True)
+    print(message, file=progress_stream(), flush=True)
 
 
 # ------------------------------------------------------------------ names
@@ -80,12 +81,39 @@ def image_parameter(prefix: str) -> str:
     return f"/{prefix}/agent-image-uri"
 
 
+def git_image_tag(source: Path) -> str | None:
+    """`git-<12 hex of HEAD>` for the repository holding the image source, `-dirty` when it has
+    uncommitted changes. None when the source isn't in a git repository."""
+    try:
+        sha = _git("rev-parse", "--verify", "HEAD", cwd=source)
+        dirty = _git("status", "--porcelain", "--", ".", cwd=source)
+    except KrError:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        return None
+    return f"git-{sha[:12]}" + ("-dirty" if dirty else "")
+
+
+def describe_image(session: boto3.Session, uri: str) -> str:
+    """The image's tag, plus its git tag when the registry has one: `build-7 (git-1a2b3c4d5e6f)`.
+    Falls back to the plain tag when the registry can't be read or the image has no git tag."""
+    repo_uri, _, tag = uri.rpartition(":")
+    try:
+        repo = repo_uri.split("/", 1)[1]
+        details = session.client("ecr").describe_images(repositoryName=repo, imageIds=[{"imageTag": tag}])
+        tags = details["imageDetails"][0].get("imageTags", [])
+    except Exception:  # noqa: BLE001 - display only; fall back to the build tag
+        return tag
+    git_tags = sorted(t for t in tags if t.startswith("git-"))
+    return f"{tag} ({', '.join(git_tags)})" if git_tags else tag
+
+
 def sanitize_name(raw: str) -> str:
     if not re.search(r"[a-z0-9]", raw.lower()):
         raise KrError(f"Can't make a short name from {raw!r}: it needs at least one letter or digit "
                       "(a-z, 0-9). Pass --name.")
     name = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
-    if not name or not name[0].isalpha():
+    if len(name) < 2 or not name[0].isalpha():  # the template needs a letter first and 2 to 31 characters
         name = "dev-" + name
     return name[:30].rstrip("-")
 
@@ -138,8 +166,11 @@ def _check_stack_usable(stack: str, status: str | None) -> None:
 
 
 def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: dict[str, str | None],
-                 tags: dict[str, str], after_delete: Callable[[], None] | None = None) -> dict[str, str]:
+                 tags: dict[str, str], after_delete: Callable[[], None] | None = None,
+                 wait: bool = True) -> dict[str, str]:
     """Create or update a stack, print progress, and return its outputs.
+
+    With wait=False the change is only started and {} is returned (the outputs aren't final yet).
 
     A parameter value of None keeps the stack's current value. If the stack has no such
     parameter yet (a newer template added it), the template's default applies.
@@ -178,8 +209,21 @@ def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: 
                 say("  Already up to date.")
                 return stack_outputs(session, stack)
             raise
-    _wait(cf, stack, started)
+    if not wait:
+        return {}
+    try:
+        _wait(cf, stack, started)
+    except KeyboardInterrupt:
+        say(f"\nStopped waiting. The change to {stack} keeps running in CloudFormation. "
+            f"Check it with `{stack_progress_command(stack, session.region_name)}`, or run `kr doctor`.")
+        raise
     return stack_outputs(session, stack)
+
+
+def stack_progress_command(stack: str, region: str | None) -> str:
+    where = f" --region {region}" if region else ""
+    return (f"aws cloudformation describe-stacks --stack-name {stack}{where} "
+            "--query Stacks[0].StackStatus --output text")
 
 
 def _remove_empty_bucket(session: boto3.Session, bucket: str) -> None:
@@ -243,8 +287,20 @@ def _wait(cf, stack: str, since: float) -> None:
 # ------------------------------------------------------------------ admin
 
 
+def _admin_session(profile: str | None, region: str | None):
+    """Session for admin commands: --profile, else the saved profile like other commands.
+
+    Admin commands also work before `kr onboard`, so a missing or unreadable config is not an error.
+    """
+    try:
+        cfg = Config.load()
+    except KrError:
+        return make_session(profile, region)
+    return make_session(profile or cfg.profile, region or cfg.region)
+
+
 def admin_deploy_base(profile: str | None, region: str | None, prefix: str) -> int:
-    session = make_session(profile, region)
+    session = _admin_session(profile, region)
     say(f"Deploying the shared base ({base_stack(prefix)}) in {session.region_name}. This creates a VPC with a NAT "
         "gateway (about US$35/month), an S3 bucket, shared storage, an image registry and a CodeBuild project.")
     account = session.client("sts").get_caller_identity()["Account"]
@@ -284,7 +340,7 @@ def _zip_image_source(source: Path, target: Path) -> int:
 
 
 def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None) -> int:
-    session = make_session(profile, region)
+    session = _admin_session(profile, region)
     outputs = stack_outputs(session, base_stack(prefix))
     src = _find_image_source(source)
     steering = sorted(p.name for p in (src / "steering").glob("*.md") if p.name not in _IMAGE_EXCLUDE)
@@ -296,8 +352,16 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
     tmp.unlink()
     say(f"Uploaded {files} files. Building on CodeBuild (arm64), usually 2 to 3 minutes...")
 
+    git_tag = git_image_tag(src)
+    if git_tag is None:
+        say("Note: the image source isn't in a git repository, so the image gets no git tag.")
+    elif git_tag.endswith("-dirty"):
+        say("Note: the image source has uncommitted changes; the image is tagged " + git_tag + ".")
     codebuild = session.client("codebuild")
-    build_id = codebuild.start_build(projectName=outputs["ImageBuildProject"])["build"]["id"]
+    start = {"projectName": outputs["ImageBuildProject"]}
+    if git_tag:
+        start["environmentVariablesOverride"] = [{"name": "GIT_IMAGE_TAG", "value": git_tag, "type": "PLAINTEXT"}]
+    build_id = codebuild.start_build(**start)["build"]["id"]
     phase = ""
     while True:
         time.sleep(10)
@@ -319,6 +383,8 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
     session.client("ssm").put_parameter(Name=image_parameter(prefix), Value=uri, Type="String", Overwrite=True,
                                         Description="Latest kr agent image (kr admin build-image)")
     say(f"\nPublished {uri}.")
+    if git_tag:
+        say(f"Git tag: {outputs['ImageRepositoryUri']}:{git_tag}  (roll back by pinning a runtime to this tag)")
     say("Developers pick it up with `kr upgrade` (new developers get it automatically with `kr onboard`).")
     return 0
 
@@ -406,18 +472,53 @@ def _git_config(key: str) -> str | None:
     return value or None
 
 
-def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, str]) -> dict[str, str]:
+def cost_guardrail_params(monthly_budget: float | None, budget_email: str | None,
+                          current: dict[str, str] | None = None) -> dict[str, str]:
+    """Template parameters for the cost guardrails, or {} to keep the stack's values.
+
+    The guardrails are on only when the budget is above 0 and an email is set, so a budget without an
+    email (or an email without a budget) is an error instead of a silently disabled guardrail.
+    `current` holds the existing stack's values, used when only one of the two is given.
+    """
+    if monthly_budget is None and budget_email is None:
+        return {}
+    current = current or {}
+    if monthly_budget is not None and not 0 <= monthly_budget <= 1_000_000:  # also rejects NaN
+        raise KrError("--monthly-budget must be between 0 and 1000000 (USD). Use 0 to switch the guardrails off.")
+    if budget_email is not None and budget_email and not _EMAIL.match(budget_email):
+        raise KrError(f"'{budget_email}' doesn't look like an email address (--budget-email).")
+    amount = (f"{monthly_budget:.2f}".rstrip("0").rstrip(".")) if monthly_budget is not None else current.get("MonthlyBudgetUsd", "0")
+    email = budget_email if budget_email is not None else current.get("BudgetAlertEmail", "")
+    if monthly_budget == 0 and budget_email is None:
+        email = ""  # switching off clears the address too
+    if float(amount) > 0 and not email:
+        raise KrError("--monthly-budget needs an email address for the alerts: add --budget-email you@example.com.")
+    if float(amount) == 0 and email:
+        raise KrError("--budget-email needs a monthly amount: add --monthly-budget <USD>.")
+    return {"MonthlyBudgetUsd": amount, "BudgetAlertEmail": email}
+
+
+def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, str],
+                      wait: bool = True) -> dict[str, str]:
     keep = ["Prefix", "DeveloperName", "RuntimeName", "GitHubUsername", "GitUserName", "GitUserEmail", "ImageUri",
-            "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess"]
+            "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess", "MonthlyBudgetUsd",
+            "BudgetAlertEmail", "ActivityAlarmGbHours"]
     params: dict[str, str | None] = {k: None for k in keep}
     params.update(changes)
     # Stack updates replace all tags, so carry the existing ones (including who owns the stack).
     existing = _stack_tags(session, names.stack)
     tags = {"Project": names.prefix, "Owner": names.developer,
             IDENTITY_TAG: existing.get(IDENTITY_TAG) or identity_name(session)}
-    outputs = deploy_stack(session, names.stack, _template("developer.yaml"), params, tags)
-    ensure_log_retention(session, outputs["RuntimeArn"])
+    outputs = deploy_stack(session, names.stack, _template("developer.yaml"), params, tags,
+                           wait=wait)
+    if wait:  # without waiting there are no outputs yet
+        ensure_log_retention(session, outputs["RuntimeArn"])
     return outputs
+
+
+def _stack_parameters(session: boto3.Session, stack: str) -> dict[str, str]:
+    stacks = session.client("cloudformation").describe_stacks(StackName=stack)["Stacks"]
+    return {p["ParameterKey"]: p["ParameterValue"] for p in stacks[0].get("Parameters", [])}
 
 
 def _stack_tags(session: boto3.Session, stack: str) -> dict[str, str]:
@@ -450,7 +551,9 @@ def check_name_is_yours(session: boto3.Session, names: Names, takeover: bool) ->
 
 
 def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str | None, memory: int,
-                idle_timeout: int, smoke_test: bool, takeover: bool = False, aws_access: str = "none") -> int:
+                idle_timeout: int, smoke_test: bool, takeover: bool = False, aws_access: str = "none",
+                monthly_budget: float | None = None, budget_email: str | None = None) -> int:
+    guardrails = cost_guardrail_params(monthly_budget, budget_email)  # reject bad input before any AWS call
     session = make_session(profile, region)
     if not session.region_name:
         raise KrError("No AWS Region set. Pass --region (for example ca-central-1).")
@@ -480,6 +583,9 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
         "Prefix": prefix, "DeveloperName": developer, "RuntimeName": names.runtime, "GitHubUsername": login,
         "GitUserName": git_name, "GitUserEmail": git_email, "ImageUri": image, "MemoryMiB": str(memory),
         "IdleTimeoutSeconds": str(idle_timeout), "MaxLifetimeSeconds": "28800", "AwsAccess": aws_access,
+        # None keeps an existing stack's values; omitting them would reset a re-onboarded stack to the defaults.
+        "MonthlyBudgetUsd": None, "BudgetAlertEmail": None, "ActivityAlarmGbHours": None,
+        **guardrails,
     }, {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
     ensure_log_retention(session, outputs["RuntimeArn"])
 
@@ -500,15 +606,35 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
     return 0
 
 
-def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None = None) -> int:
+def pinned_image_uri(latest: str, tag: str) -> str:
+    """The image URI for `tag` (for example build-7 or git-1a2b3c4d5e6f) in the same repository as `latest`."""
+    if not re.fullmatch(r"(build-\d+|git-[0-9a-f]{12}(-dirty)?|latest)", tag):
+        raise KrError(f"'{tag}' isn't an image tag kr builds. Use build-<number> or git-<12 hex characters>.")
+    return f"{latest.rpartition(':')[0]}:{tag}"
+
+
+def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None = None,
+                monthly_budget: float | None = None, budget_email: str | None = None,
+                image_tag: str | None = None, wait: bool = True) -> int:
     cfg = Config.load()
     session = make_session(profile or cfg.profile, region or cfg.region)
+    names = Names(cfg.prefix, cfg.developer)
     image = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
-    say(f"Moving your runtime to {image}...")
+    if image_tag:  # roll back (or forward) to a specific build instead of the latest
+        image = pinned_image_uri(image, image_tag)
+    say(f"Moving your runtime to {image} [{describe_image(session, image)}]...")
     changes = {"ImageUri": image}
     if aws_access:
         changes["AwsAccess"] = aws_access
-    _deploy_developer(session, Names(cfg.prefix, cfg.developer), changes)
+    if monthly_budget is not None or budget_email is not None:
+        changes.update(cost_guardrail_params(monthly_budget, budget_email, _stack_parameters(session, names.stack)))
+    if not wait:
+        _deploy_developer(session, names, changes, wait=False)
+        say(f"Update started for stack {names.stack} (target image {image}). It takes about 4-5 minutes.")
+        say(f"Check progress with `kr doctor` or `{stack_progress_command(names.stack, session.region_name)}`.")
+        say("Log retention is set by the next `kr upgrade` without --no-wait.")
+        return 0
+    _deploy_developer(session, names, changes)
     say("Done. New sessions use the new image; stop the current one with `kr stop` to switch now.")
     return 0
 

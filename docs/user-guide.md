@@ -34,22 +34,32 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr exec "npm run build" --fetch dist` | Same, then downloads `dist/` into the current folder |
 | `kr run "Fix the flaky login test"` | Gives Kiro a task in a fresh copy of the repository. Kiro pushes an `agent/*` branch to your fork and prints a link for opening the PR. |
 | `kr fan prompts.txt` | Starts one background `kr run` per line of the file (`-` reads standard input), all with the same `--repo`, `--base` and `--model`, and prints the job IDs. Refuses an empty file, a blank line, or more than 8 prompts (`--max-jobs N` raises the limit). |
+| `kr run --protect-tests "..."` | Same as `kr run`, and also asks the guard to block edits to existing test files for this job. Also accepted by `kr resume` and `kr fan`. See [Protecting existing tests](#protecting-existing-tests). |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`) |
-| `kr status` | Lists your recent jobs and their state |
-| `kr logs [job]` | Follows a job's output (`--no-follow` to just print it) |
+| `kr status` | Lists your recent jobs and their state. With no current session that is probably still running, it reads the job folders synced to S3 and starts no microVM: a job with an `exit_code` file is finished, otherwise it is `running` if its `heartbeat` is under 90 seconds old and `stopped` if not. The S3 copy can lag the live state by a short time, so a job may briefly show an older state. If S3 can't be read (for example `AccessDenied`) or holds no job folders, kr says so in one line and uses a short-lived session as before. With a current session it asks that session. |
+| `kr logs [job]` | Follows a job's output (`--no-follow` to just print it). If the job has finished (its `exit_code` is in S3), kr prints `output.log` from S3 and starts no microVM; the copy can lag the live log by a short time. A job still running, or an S3 read that fails, goes through the session as before (a current session, else a short-lived one). |
 | `kr fetch <path> --job <job>` | Downloads files from a job's workspace, or from `/mnt/s3files/...` |
 | `kr attach` | Live Kiro session in tmux. Detach with Ctrl+B then D, and reattach with `kr attach`. |
 | `kr stop` | Ends the session now, so it stops billing |
 | `kr doctor` | Checks the AWS login, runtime, image, keys and token expiry, and says what to fix |
 | `kr keys` | Replaces your Kiro key and GitHub token (no redeploy) |
-| `kr upgrade` | Moves your runtime to the latest agent image (`--image build-7` rolls back to a specific build) |
+| `kr upgrade` | Moves your runtime to the latest agent image (`--image build-7` rolls back to a specific build). It waits about 4.5 minutes for the stack update; `--no-wait` starts it, prints the stack name, target image and how to check, and returns. Ctrl+C while waiting does not stop the update. Check it with `kr doctor`. |
 | `kr offboard` | Deletes your runtime and keys |
 | `kr sh "ls /mnt/s3files"` | Runs a raw shell command on the microVM (debugging) |
 | `kr admin deploy-base` / `kr admin build-image` | Account setup, done once by a lead (see the [Deployment Guide](deployment-guide.md)) |
 
 `kr run`, `kr resume` and `kr exec` also take `--bg` (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
 
-`kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed.
+`kr run --new-session` starts a separate microVM and makes it the current session, so later jobs, `kr stop` and `kr attach` use it. The session you left is no longer tracked by kr; it ends at its idle timeout, or stop it with `kr stop --session SESSION_ID`. The job is saved in the local job list as soon as it is started, so `kr logs` and `kr status` find it.
+
+`kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed. On a runtime image that has `kr-remote start-many`, `kr fan` wakes the session once and starts all jobs in one call; on an older image it starts them one by one.
+
+### Protecting existing tests
+
+By default an agent may edit existing test files, because many tasks need to extend them. Add `--protect-tests` to `kr run`, `kr resume` or `kr fan` when the job must not touch them. `kr` records `protect_tests: true` in the job spec, the runtime exports `KR_GUARD_PROTECT_TESTS=1` to the agent, and the kr-guard hook then refuses `fs_write`, `str_replace` and shell edits to files that already exist and look like tests. New test files are still allowed. Without the flag the hook still blocks pushes to `main`, `master` and `develop`, force pushes and edits to `.github/workflows`.
+
+The flag is a safety net. The guard is a heuristic check that a determined shell trick can get around, so it is not a permission boundary. The hard controls are file permissions and server-side branch protection on your repository. Run the tests and read the diff either way. The flag applies only to the job it is given on: pass it again on `kr resume`.
+
 ## Multi-agent workflows
 
 Start with one `kr run` agent. Use several only when the work splits into parts that touch different files, each with its own test. The research behind this is in [agent-workflow-best-practices.md](research/agent-workflow-best-practices.md). The steps below are a convention that uses `kr fan` and `kr run`; `kr` does not enforce them. Only the 8-prompt limit of `kr fan` is enforced by code.
@@ -143,5 +153,6 @@ Not in the image, on purpose: Docker and Podman (they cannot run in the microVM;
 | Open outbound internet | Traffic leaves through the shared NAT gateway to any destination. |
 | Kiro API key | Kiro signs in with a Kiro API key, which needs a plan that allows API keys. |
 | GitHub vs local files | `kr run` works on GitHub and sees only pushed code. `kr exec` sends your local changes. |
+| Push check | After a `kr run` or `kr resume` job, `kr` checks that every local `agent/*` branch with new commits exists on your fork. If one is missing, the log says so and the job exits with code 5, even if the agent claimed a push. Jobs without new commits are not affected. |
 | Time limits | A job stops after 8 hours. A session lasts at most 8 hours and ends after 1 hour idle by default (`kr onboard --idle-timeout`). |
 | AWS access | `none` by default; `view` is read-only. See [AWS access in the session](#aws-access-in-the-session). |

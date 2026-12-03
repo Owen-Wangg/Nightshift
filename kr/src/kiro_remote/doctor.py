@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import shutil
-import sys
 import time
 from datetime import datetime, timezone
 
 from .aws import login_hint, make_session
-from .config import Config, KrError, State, config_dir
-from .provisioning import image_parameter, runtime_log_group
+from .config import Config, KrError, State, config_dir, progress_stream
+from .provisioning import describe_image, image_parameter, runtime_log_group
 
 _failures = 0
 
@@ -31,6 +30,32 @@ def _days_until(expiry: str) -> int | None:
         except ValueError:
             continue
     return None
+
+
+def _check_stack(session, stack: str, runtime_image: str | None) -> None:
+    """Report the developer stack's state and the runtime's image against the stack's ImageUri parameter."""
+    try:
+        found = session.client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
+    except Exception as error:
+        _report("warn", f"Couldn't read stack {stack}: {error}")
+        return
+    status = found["StackStatus"]
+    target = next((p.get("ParameterValue") for p in found.get("Parameters", [])
+                   if p["ParameterKey"] == "ImageUri"), None)
+    label = f"Stack {stack}: {status} (runtime on {runtime_image or 'unknown'}, stack parameter {target or 'unknown'})"
+    if status.endswith("_IN_PROGRESS"):
+        _report("warn", label, "An update is still running, for example after `kr upgrade --no-wait`. "
+                               "Wait, then run `kr doctor` again.")
+    elif status == "UPDATE_ROLLBACK_COMPLETE":
+        _report("warn", label, "The last update failed and was rolled back. Read the stack events in "
+                               "CloudFormation, then run `kr upgrade` again.")
+    elif status.endswith("FAILED") or status in ("ROLLBACK_COMPLETE", "DELETE_COMPLETE"):
+        _report("FAIL", label, "Read the stack events in CloudFormation. Run `kr upgrade`, or `kr onboard` "
+                               "again if it keeps failing.")
+    elif runtime_image and target and runtime_image != target:
+        _report("warn", label, "The runtime isn't on the stack's image. Wait a minute, or run `kr upgrade`.")
+    else:
+        _report("ok", label)
 
 
 def run_doctor(quick: bool) -> int:
@@ -71,12 +96,15 @@ def run_doctor(quick: bool) -> int:
     except Exception as error:
         _report("FAIL", "Runtime", f"{error}. Run `kr onboard` again.")
 
+    _check_stack(session, cfg.stack, runtime_image)
+
     try:
         latest = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
         if runtime_image and runtime_image != latest:
-            _report("warn", f"Image: newer one available ({latest.rsplit(':', 1)[-1]})", "kr upgrade")
+            _report("warn", f"Image: {describe_image(session, runtime_image)}; newer one available "
+                            f"({describe_image(session, latest)})", "kr upgrade")
         elif runtime_image:
-            _report("ok", f"Image: {runtime_image.rsplit(':', 1)[-1]} (latest)")
+            _report("ok", f"Image: {describe_image(session, runtime_image)} (latest)")
     except Exception as error:
         _report("warn", f"Couldn't check for a newer image: {error}")
 
@@ -88,7 +116,7 @@ def run_doctor(quick: bool) -> int:
         _report("ok", f"Upload access to s3://{cfg.bucket}/exchange/{cfg.developer}/")
     except Exception as error:
         _report("FAIL", "Upload access for kr exec",
-                f"{error}. Your AWS role needs s3:PutObject and s3:GetObject on that prefix.")
+                f"{error}. Your AWS role needs s3:PutObject and s3:DeleteObject on that prefix.")
 
     _check_log_retention(session, cfg.runtime_arn)
 
@@ -97,7 +125,8 @@ def run_doctor(quick: bool) -> int:
 
     from .commands import KR_REMOTE, Context
 
-    print("Checking the runtime itself (starts a short-lived session, about 10 seconds)...", file=sys.stderr, flush=True)
+    print("Checking the runtime itself (starts a short-lived session, about 10 seconds)...",
+          file=progress_stream(), flush=True)
     try:
         ctx = Context()
         with ctx.tool_session() as remote:

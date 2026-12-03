@@ -13,6 +13,8 @@ Amazon Bedrock AgentCore provides the runtime environment where Kiro can execute
 
 Together, these components create a consistent, secure, and reliable development environment.
 
+> **How this repository (`kr`) does it.** The sections on environment variables are general background. In `kr`, you do not set `GITHUB_TOKEN`, `KIRO_API_KEY` or `AWS_PROFILE` in the runtime. `kr onboard` and `kr keys` store the Kiro key and the GitHub token in AgentCore Token Vault, and the runtime fetches them on demand with its IAM role. The runtime's AWS permissions come from that role (`--aws-access none|view`), not from a profile. The runtime's own settings (`AWS_REGION`, `GITHUB_USERNAME`, `KR_BUCKET` and similar) come from `developer.yaml`. See the [Security Guide](security-guide.md) and the [Architecture Deep Dive](architecture-deep-dive.md).
+
 ---
 
 # **1\. Understanding the Role of AgentCore and Kiro**
@@ -87,6 +89,21 @@ Without steering files, Kiro must infer project behavior from the codebase alone
 * Ignoring project-specific requirements
 
 With steering files, Kiro starts each session with a clear understanding of how the project should be developed.
+
+### **Inclusion modes and context cost**
+
+Every steering file with `inclusion: always` is sent on every turn. In this image `agent.md` uses it, and so should `ubc-cic-production-safety.md`. Keep domain guidance out of that mode.
+
+Measured with kiro-cli 3.8.1 in headless mode (`kiro-cli chat --no-interactive`, a throwaway `HOME`, a codeword in each file, one to three runs per row):
+
+| Front matter | Result |
+| --- | --- |
+| `inclusion: auto` with `name` and `description` | Codeword in context for an unrelated task (`2+2`) and for a CDK task. Not selective. |
+| `inclusion: fileMatch` (`**/*stack*.ts`, `cdk.json` present, `lib/my-stack.ts` read by the agent) | Codeword not in context, also after the agent read the matching file. |
+| `inclusion: manual` | Not loaded for an unrelated task. |
+| `inclusion: manual`, plus a line in an always file telling the agent to `fs_read` it | Not read for `2+2`. Read by the agent for a CDK task. |
+
+So headless, `auto` loads the file every turn and `fileMatch` did not fire. The image therefore uses `manual` files plus the "On-demand steering" list in `agent.md`. Organization files such as `ubc-cic-security-best-practices.md` are git-ignored and copied in by you (see the Modification Guide). The image build (`kiro/Dockerfile`) sets every `ubc-cic-*.md` file to `inclusion: manual` in the image, except `ubc-cic-production-safety.md` and `ubc-cic-security-best-practices.md`, which stay as written because they apply to every task. Your copies in `kiro/steering/` are not changed. With the 2026-12-03 set of files, the steering loaded every turn (`always` plus `auto` files, including `agent.md` and `project.md`) drops from about 89 KB to about 28 KB. To keep another file always-on, add a `! -name` line to that `RUN` step.
 
 ---
 
@@ -540,59 +557,41 @@ Recommended storage options:
 
 # **Python Connection Example**
 
-A simplified Python workflow:
+`kr` itself is the reference client. It uses `boto3` and the `bedrock-agentcore` package, and there is no `agentcore` package with an `AgentCoreClient`. A session is created implicitly the first time you invoke the runtime with a new `runtimeSessionId`:
 
-from agentcore import AgentCoreClient
+import uuid  
+import boto3
 
-client \= AgentCoreClient()
+client \= boto3.client("bedrock-agentcore", region\_name="ca-central-1")
 
-\# Start a new Kiro session  
-session \= client.create\_session(  
-    agent="kiro",  
-    timeout\_minutes=60  
+session\_id \= f"kr-example-{uuid.uuid4().hex}"  \# 33 characters or more
+
+\# Starts (or wakes) the session's microVM  
+client.invoke\_agent\_runtime(  
+    agentRuntimeArn="\<runtime ARN\>",  
+    runtimeSessionId=session\_id,  
+    payload=b"{}"  
+)\["response"\].read()
+
+\# Ends it; idle sessions also end after the configured idle timeout  
+client.stop\_runtime\_session(  
+    agentRuntimeArn="\<runtime ARN\>",  
+    runtimeSessionId=session\_id  
 )
 
-session\_id \= session.id
-
-print(f"Session started: {session\_id}")
-
-\# Send work to the existing session  
-response \= client.send\_message(  
-    session\_id=session\_id,  
-    message="""  
-    Review the authentication module.  
-    Explain the current implementation before making changes.  
-    """  
-)
-
-print(response)
-
-The important concept is that the session ID becomes the reference point for future interactions.
+Commands and Kiro tasks run through the runtime shell (a WebSocket opened with the `bedrock-agentcore` package, see `kr/src/kiro_remote/remote.py`). Reusing the same `runtimeSessionId` reaches the same microVM until it ends.
 
 ---
 
 # **Resuming Existing Sessions**
 
-Instead of creating a new session each time, developers can reconnect using the stored session ID.
-
-Example:
-
-session \= client.get\_session(  
-    session\_id="existing-session-id"  
-)
-
-response \= client.send\_message(  
-    session\_id=session.id,  
-    message="Continue from the previous implementation."  
-)
-
-This allows Kiro to maintain context without restarting the entire workflow.
+Reconnect with the stored session ID. While the session is alive, the same microVM answers. After it ends, the same ID starts a new, empty microVM, so work must be on shared storage (`/mnt/s3files`) or pushed to GitHub to survive. `kr` keeps the current session ID in its local state file.
 
 ---
 
 # **Configuring Session Duration**
 
-AgentCore sessions can be configured based on the expected workload.
+AgentCore sessions end after an idle timeout (`kr onboard --idle-timeout`, default 1 hour) and after a maximum lifetime (8 hours in `kr`). Plan work around those limits.
 
 Short tasks:
 

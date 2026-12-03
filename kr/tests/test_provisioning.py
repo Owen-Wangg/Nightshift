@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -13,6 +14,7 @@ from kiro_remote import provisioning as p
 from kiro_remote.config import Config, KrError
 
 TEMPLATES = Path(p.__file__).parent / "templates"
+REAL_STACK_OUTPUTS, REAL_WAIT = p.stack_outputs, p._wait
 
 
 class FakeCloudFormation:
@@ -318,3 +320,837 @@ def test_onboard_and_upgrade_accept_aws_access():
 
 def test_runtime_env_no_longer_lists_the_removed_gateway():
     assert "GATEWAY_URL" not in (TEMPLATES / "developer.yaml").read_text()
+
+
+# ------------------------------------------------------------------ stack outputs and waiting
+
+
+def test_stack_outputs_maps_keys_to_values():
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    cf.describe_stacks = lambda StackName: {"Stacks": [{"StackStatus": "UPDATE_ROLLBACK_COMPLETE",
+                                                         "Outputs": [{"OutputKey": "A", "OutputValue": "1"}]}]}
+    assert REAL_STACK_OUTPUTS(session_with(cloudformation=cf), "s") == {"A": "1"}
+
+
+def test_stack_outputs_explains_a_missing_or_unfinished_stack():
+    with pytest.raises(KrError, match="doesn't exist in ca-central-1"):
+        REAL_STACK_OUTPUTS(session_with(cloudformation=FakeCloudFormation(None)), "s")
+    with pytest.raises(KrError, match="is CREATE_IN_PROGRESS"):
+        REAL_STACK_OUTPUTS(session_with(cloudformation=FakeCloudFormation("CREATE_IN_PROGRESS")), "s")
+
+
+def test_other_cloudformation_errors_are_not_hidden():
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    cf.describe_stacks = MagicMock(side_effect=ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "x"))
+    with pytest.raises(ClientError):
+        REAL_STACK_OUTPUTS(session_with(cloudformation=cf), "s")
+    with pytest.raises(ClientError):
+        p._stack_status(cf, "s")
+
+
+def test_update_with_no_changes_returns_the_current_outputs(capsys):
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    cf.update_stack = MagicMock(side_effect=ClientError(
+        {"Error": {"Code": "ValidationError", "Message": "No updates are to be performed."}}, "UpdateStack"))
+    assert p.deploy_stack(session_with(cloudformation=cf), "s", "{}", {}, {}) == {"RuntimeArn": "arn:x/rt-1"}
+    assert "Already up to date" in capsys.readouterr().err
+
+
+def test_update_errors_other_than_no_changes_are_raised():
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    cf.update_stack = MagicMock(side_effect=ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "x"))
+    with pytest.raises(ClientError):
+        p.deploy_stack(session_with(cloudformation=cf), "s", "{}", {}, {})
+
+
+def test_a_new_stack_is_created_with_tags_and_rollback_on_failure():
+    cf = FakeCloudFormation(None)
+    p.deploy_stack(session_with(cloudformation=cf), "s", "{}", {}, {"Project": "kr"})
+    args = call(cf, "create_stack")
+    assert args["OnFailure"] == "ROLLBACK" and args["Tags"] == [{"Key": "Project", "Value": "kr"}]
+
+
+class WaitingCloudFormation:
+    def __init__(self, statuses, events):
+        self.statuses, self.events = list(statuses), events
+
+    exceptions = types.SimpleNamespace(ClientError=ClientError)
+
+    def describe_stack_events(self, StackName):
+        return {"StackEvents": self.events}
+
+    def describe_stacks(self, StackName):
+        return {"Stacks": [{"StackStatus": self.statuses.pop(0)}]}
+
+
+def stack_event(event_id, resource, status, reason=None, age=0):
+    import datetime
+
+    return {"EventId": event_id, "LogicalResourceId": resource, "ResourceStatus": status,
+            "ResourceStatusReason": reason, "Timestamp": datetime.datetime.now() - datetime.timedelta(seconds=age)}
+
+
+def test_wait_prints_progress_and_finishes_on_a_complete_stack(monkeypatch, capsys):
+    monkeypatch.setattr(p.time, "sleep", lambda s: None)
+    cf = WaitingCloudFormation(["CREATE_IN_PROGRESS", "CREATE_COMPLETE"], [
+        stack_event("2", "Role", "CREATE_COMPLETE"), stack_event("1", "Old", "CREATE_COMPLETE", age=3600),
+        stack_event("3", "Other", "CREATE_IN_PROGRESS")])
+    REAL_WAIT(cf, "s", time.time())
+    err = capsys.readouterr().err
+    assert "Role CREATE_COMPLETE" in err and "Old" not in err and "Other" not in err and "Done in" in err
+
+
+def test_wait_reports_failed_resources_and_a_failed_stack(monkeypatch, capsys):
+    monkeypatch.setattr(p.time, "sleep", lambda s: None)
+    cf = WaitingCloudFormation(["ROLLBACK_COMPLETE"], [stack_event("1", "Runtime", "CREATE_FAILED", "bad image")])
+    with pytest.raises(KrError, match="ended in ROLLBACK_COMPLETE"):
+        REAL_WAIT(cf, "s", time.time())
+    assert "Runtime CREATE_FAILED: bad image" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ leftover bucket and log group errors
+
+
+def test_a_leftover_bucket_that_cannot_be_inspected_is_left_alone():
+    s3 = MagicMock()
+    s3.exceptions.ClientError = ClientError
+    s3.list_object_versions.side_effect = ClientError({"Error": {"Code": "NoSuchBucket", "Message": "x"}}, "x")
+    p._remove_empty_bucket(session_with(s3=s3), "bkt")
+    s3.delete_bucket.assert_not_called()
+
+
+def test_log_retention_problems_are_reported_not_raised(capsys):
+    logs = MagicMock()
+    logs.exceptions.ClientError = ClientError
+    logs.describe_log_groups.side_effect = ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "x")
+    assert not p.ensure_log_retention(session_with(logs=logs), "arn:x:runtime/rt-1")
+    assert "Couldn't set log retention" in capsys.readouterr().err
+
+
+def test_developer_name_comes_from_the_aws_identity():
+    assert p.identity_name(session_with(sts=sts_as("Jane.Doe@ubc.ca"))) == "Jane.Doe@ubc.ca"
+    assert p.default_developer_name(session_with(sts=sts_as("Jane.Doe@ubc.ca"))) == "jane-doe"
+    assert p.sanitize_name("9lives") == "dev-9lives"
+
+
+# ------------------------------------------------------------------ admin build-image
+
+
+def test_image_source_must_have_a_dockerfile(tmp_path, monkeypatch):
+    with pytest.raises(KrError, match="No Dockerfile"):
+        p._find_image_source(str(tmp_path))
+    (tmp_path / "Dockerfile").write_text("FROM x")
+    assert p._find_image_source(str(tmp_path)) == tmp_path
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(KrError, match="Couldn't find the image source"):
+        p._find_image_source(None)
+
+
+def test_image_source_is_found_from_a_subfolder_of_the_repo(tmp_path, monkeypatch):
+    (tmp_path / "kiro").mkdir()
+    (tmp_path / "kiro" / "Dockerfile").write_text("FROM x")
+    (tmp_path / "docs").mkdir()
+    monkeypatch.chdir(tmp_path / "docs")
+    assert p._find_image_source(None) == tmp_path.resolve() / "kiro"
+
+
+def test_image_zip_leaves_out_personal_and_generated_files(tmp_path):
+    import zipfile
+
+    src = tmp_path / "src"
+    (src / "steering").mkdir(parents=True)
+    for name in ("Dockerfile", "steering/a.md", "steering/project.md", "x.pyc"):
+        (src / name).write_text("x")
+    (src / "__pycache__").mkdir()
+    (src / "__pycache__" / "m.py").write_text("x")
+    target = tmp_path / "out.zip"
+    assert p._zip_image_source(src, target) == 2
+    assert sorted(zipfile.ZipFile(target).namelist()) == ["Dockerfile", "steering/a.md"]
+
+
+def build_session(builds, log_events=()):
+    codebuild, s3, ssm, logs = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    codebuild.start_build.return_value = {"build": {"id": "b1"}}
+    codebuild.batch_get_builds.side_effect = [{"builds": [b]} for b in builds]
+    logs.get_log_events.return_value = {"events": [{"message": m} for m in log_events]}
+    return session_with(codebuild=codebuild, s3=s3, ssm=ssm, logs=logs)
+
+
+@pytest.fixture
+def image_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(p.time, "sleep", lambda s: None)
+    monkeypatch.setattr(p, "stack_outputs", lambda *a: {"BucketName": "bkt", "ImageBuildProject": "proj",
+                                                         "ImageRepositoryUri": "1.dkr.ecr/kr"})
+    src = tmp_path / "kiro"
+    (src / "steering").mkdir(parents=True)
+    (src / "Dockerfile").write_text("FROM x")
+    (src / "steering" / "a.md").write_text("x")
+    return src
+
+
+def test_build_image_publishes_the_new_image_uri(image_source, monkeypatch, capsys):
+    session = build_session([{"currentPhase": "BUILD", "buildStatus": "IN_PROGRESS"},
+                             {"currentPhase": "COMPLETED", "buildStatus": "SUCCEEDED", "buildNumber": 7}])
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    assert p.admin_build_image(None, None, "kr", str(image_source)) == 0
+    session.client("s3").upload_file.assert_called_once()
+    assert not (Path(p.config_dir()) / "agent-image.zip").exists()
+    put = session.client("ssm").put_parameter.call_args.kwargs
+    assert put["Name"] == "/kr/agent-image-uri" and put["Value"] == "1.dkr.ecr/kr:build-7"
+    assert "Published 1.dkr.ecr/kr:build-7" in capsys.readouterr().err
+
+
+def test_build_image_shows_the_log_tail_when_the_build_fails(image_source, monkeypatch, capsys):
+    session = build_session([{"currentPhase": "BUILD", "buildStatus": "FAILED",
+                              "logs": {"groupName": "g", "streamName": "s"}}], ["npm ERR!\n"])
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    with pytest.raises(KrError, match="Image build FAILED"):
+        p.admin_build_image(None, None, "kr", str(image_source))
+    assert "| npm ERR!" in capsys.readouterr().err
+    session.client("ssm").put_parameter.assert_not_called()
+
+
+def test_build_image_without_logs_still_fails_clearly(image_source, monkeypatch):
+    session = build_session([{"currentPhase": "BUILD", "buildStatus": "STOPPED"}])
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    with pytest.raises(KrError, match="STOPPED"):
+        p.admin_build_image(None, None, "kr", str(image_source))
+
+
+# ------------------------------------------------------------------ keys
+
+
+class FakeResponse:
+    def __init__(self, body, headers=None):
+        self.body, self.headers = body, headers or {}
+
+    def read(self, *a):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_github_token_check_returns_login_and_expiry(monkeypatch):
+    seen = {}
+
+    def opener(request, timeout):
+        seen["auth"] = request.get_header("Authorization")
+        return FakeResponse(b'{"login": "jane"}', {"github-authentication-token-expiration": "2030-01-01"})
+
+    monkeypatch.setattr(p.urllib.request, "urlopen", opener)
+    assert p.check_github_token("tok") == ("jane", "2030-01-01")
+    assert seen["auth"] == "Bearer tok"
+
+
+def test_github_token_rejection_is_a_clear_error(monkeypatch):
+    def opener(request, timeout):
+        raise p.urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(p.urllib.request, "urlopen", opener)
+    with pytest.raises(KrError, match="HTTP 401"):
+        p.check_github_token("bad")
+
+
+def test_secret_prompt_rejects_empty_input(monkeypatch):
+    monkeypatch.setattr(p.getpass, "getpass", lambda prompt: "  ")
+    with pytest.raises(KrError, match="Nothing entered"):
+        p._ask_secret("Key")
+    monkeypatch.setattr(p.getpass, "getpass", lambda prompt: " secret ")
+    assert p._ask_secret("Key") == "secret"
+
+
+def control_client():
+    control = MagicMock()
+    control.exceptions.ConflictException = type("Conflict", (Exception,), {})
+    control.exceptions.ValidationException = type("Validation", (Exception,), {})
+    control.exceptions.ResourceNotFoundException = type("NotFound", (Exception,), {})
+    return control
+
+
+def test_store_keys_creates_missing_providers_and_updates_existing_ones(capsys):
+    control = control_client()
+    control.get_api_key_credential_provider.side_effect = [None, control.exceptions.ResourceNotFoundException()]
+    p.store_keys(session_with(**{"bedrock-agentcore-control": control}), NAMES, "kiro-key", "gh-token")
+    control.update_api_key_credential_provider.assert_called_once_with(name="kr-jane-doe-kiro", apiKey="kiro-key")
+    assert control.create_api_key_credential_provider.call_args.kwargs["name"] == "kr-jane-doe-github"
+    err = capsys.readouterr().err
+    assert "Updated kr-jane-doe-kiro" in err and "Stored kr-jane-doe-github" in err
+
+
+def test_store_keys_skips_keys_that_were_not_given():
+    control = control_client()
+    p.store_keys(session_with(**{"bedrock-agentcore-control": control}), NAMES, None, None)
+    control.get_api_key_credential_provider.assert_not_called()
+
+
+def test_store_keys_tolerates_an_existing_identity_but_not_other_validation_errors():
+    control = control_client()
+    control.create_workload_identity.side_effect = control.exceptions.ConflictException()
+    p.store_keys(session_with(**{"bedrock-agentcore-control": control}), NAMES, None, None)
+    control.create_workload_identity.side_effect = control.exceptions.ValidationException("Name already exists")
+    p.store_keys(session_with(**{"bedrock-agentcore-control": control}), NAMES, None, None)
+    control.create_workload_identity.side_effect = control.exceptions.ValidationException("bad name")
+    with pytest.raises(control.exceptions.ValidationException):
+        p.store_keys(session_with(**{"bedrock-agentcore-control": control}), NAMES, None, None)
+
+
+def test_prompt_keys_reads_the_environment_without_asking(monkeypatch, capsys):
+    monkeypatch.setenv("KR_KIRO_API_KEY", "kiro")
+    monkeypatch.setenv("KR_GITHUB_TOKEN", "gh")
+    monkeypatch.setattr(p, "check_github_token", lambda token: ("Jane", "2030-01-01"))
+    assert p._prompt_keys("someone-else") == ("kiro", "gh", "Jane", "2030-01-01")
+    err = capsys.readouterr().err
+    assert "expires 2030-01-01" in err and "configured as GitHub user someone-else" in err
+
+
+def test_prompt_keys_asks_when_the_environment_is_empty(monkeypatch):
+    monkeypatch.delenv("KR_KIRO_API_KEY", raising=False)
+    monkeypatch.delenv("KR_GITHUB_TOKEN", raising=False)
+    answers = iter(["kiro", "gh"])
+    monkeypatch.setattr(p.getpass, "getpass", lambda prompt: next(answers))
+    monkeypatch.setattr(p, "check_github_token", lambda token: ("jane", None))
+    assert p._prompt_keys("jane") == ("kiro", "gh", "jane", None)
+
+
+def saved_config(**overrides):
+    values = {"profile": None, "region": "ca-central-1", "prefix": "kr", "developer": "jane-doe",
+              "github_user": "jane", "bucket": "bkt", "runtime_arn": "arn:x:runtime/kr_jane_doe-AbC",
+              "stack": "kr-dev-jane-doe"}
+    return Config(**{**values, **overrides})
+
+
+def test_keys_keeps_the_runtime_when_the_github_user_is_unchanged(monkeypatch, tmp_path):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    saved_config().save()
+    stored, deployed = [], []
+    monkeypatch.setattr(p, "make_session", lambda *a: session_with())
+    monkeypatch.setattr(p, "_prompt_keys", lambda hint: ("k", "t", "Jane", None))
+    monkeypatch.setattr(p, "store_keys", lambda *a: stored.append(a[2:]))
+    monkeypatch.setattr(p, "_deploy_developer", lambda *a: deployed.append(a))
+    assert p.cmd_keys(None, None) == 0
+    assert stored == [("k", "t")] and deployed == []
+
+
+def test_keys_updates_the_runtime_when_the_github_user_changed(monkeypatch, tmp_path):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    saved_config().save()
+    deployed = []
+    monkeypatch.setattr(p, "make_session", lambda *a: session_with())
+    monkeypatch.setattr(p, "_prompt_keys", lambda hint: ("k", "t", "new-login", None))
+    monkeypatch.setattr(p, "store_keys", lambda *a: None)
+    monkeypatch.setattr(p, "_deploy_developer", lambda session, names, changes: deployed.append(changes))
+    assert p.cmd_keys(None, None) == 0
+    assert deployed == [{"GitHubUsername": "new-login"}] and Config.load().github_user == "new-login"
+
+
+# ------------------------------------------------------------------ onboard
+
+
+def test_git_config_reads_the_global_value_and_survives_a_missing_git(monkeypatch):
+    monkeypatch.setattr(p.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="Jane Doe\n"))
+    assert p._git_config("user.name") == "Jane Doe"
+    monkeypatch.setattr(p.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="\n"))
+    assert p._git_config("user.name") is None
+
+    def no_git(*a, **k):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(p.subprocess, "run", no_git)
+    assert p._git_config("user.name") is None
+
+
+@pytest.fixture
+def onboarding(monkeypatch, tmp_path):
+    """Everything cmd_onboard touches, faked. Returns the dict of what it did."""
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    done = {"deploys": [], "stored": [], "retention": 0}
+    ssm = MagicMock()
+    ssm.exceptions.ParameterNotFound = type("NotFound", (Exception,), {})
+    ssm.get_parameter.return_value = {"Parameter": {"Value": "img:build-3"}}
+    sts = sts_as("jane-doe")
+    sts.get_caller_identity.return_value["Account"] = "123456789012"
+    session = session_with(sts=sts, ssm=ssm, cloudformation=FakeCloudFormation(None))
+    done["session"], done["ssm"] = session, ssm
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    monkeypatch.setattr(p, "stack_outputs", lambda *a: {"BucketName": "bkt"})
+    monkeypatch.setattr(p, "_prompt_keys", lambda hint: ("kiro", "gh", "jane", None))
+    monkeypatch.setattr(p, "store_keys", lambda *a: done["stored"].append(a[2:]))
+    monkeypatch.setattr(p, "_git_config", lambda key: None)
+    monkeypatch.setattr(p, "ensure_log_retention", lambda *a: done.__setitem__("retention", done["retention"] + 1))
+    monkeypatch.setattr(p, "deploy_stack", lambda session, stack, template, params, tags, **kw:
+                        done["deploys"].append((stack, params, tags)) or {"RuntimeArn": "arn:x:runtime/rt-9"})
+    return done
+
+
+def test_onboard_deploys_the_runtime_and_saves_the_settings(onboarding):
+    assert p.cmd_onboard("work", None, "kr", None, 2048, 900, False, aws_access="view") == 0
+    stack, params, tags = onboarding["deploys"][0]
+    assert stack == "kr-dev-jane-doe" and params["ImageUri"] == "img:build-3" and params["AwsAccess"] == "view"
+    assert params["GitUserName"] == "jane" and params["GitUserEmail"] == "jane@users.noreply.github.com"
+    assert params["MemoryMiB"] == "2048" and params["IdleTimeoutSeconds"] == "900"
+    assert tags == {"Project": "kr", "Owner": "jane-doe", p.IDENTITY_TAG: "jane-doe"}
+    assert onboarding["stored"] == [("kiro", "gh")] and onboarding["retention"] == 1
+    cfg = Config.load()
+    assert (cfg.profile, cfg.bucket, cfg.runtime_arn, cfg.idle_timeout) == ("work", "bkt", "arn:x:runtime/rt-9", 900)
+
+
+def test_onboard_uses_the_local_git_identity_and_an_explicit_name(onboarding, monkeypatch):
+    monkeypatch.setattr(p, "_git_config", lambda key: {"user.name": "Jane D", "user.email": "j@ubc.ca"}[key])
+    p.cmd_onboard(None, None, "kr", "Team Bot", 1024, 600, False)
+    params = onboarding["deploys"][0][1]
+    assert params["DeveloperName"] == "team-bot" and params["GitUserName"] == "Jane D"
+    assert params["GitUserEmail"] == "j@ubc.ca"
+
+
+def test_onboard_runs_the_health_check_and_sets_retention_again(onboarding, monkeypatch):
+    from kiro_remote import doctor
+
+    ran = []
+    monkeypatch.setattr(doctor, "run_doctor", lambda quick: ran.append(quick))
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, True)
+    assert ran == [False] and onboarding["retention"] == 2
+
+
+def test_onboard_needs_a_region(onboarding):
+    onboarding["session"].region_name = None
+    with pytest.raises(KrError, match="No AWS Region"):
+        p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+
+
+def test_onboard_needs_a_published_image_and_stores_nothing_without_one(onboarding):
+    onboarding["ssm"].get_parameter.side_effect = onboarding["ssm"].exceptions.ParameterNotFound()
+    with pytest.raises(KrError, match="kr admin build-image"):
+        p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    assert onboarding["stored"] == [] and onboarding["deploys"] == []
+
+
+def test_onboard_without_a_base_stack_stops_before_asking_for_keys(onboarding, monkeypatch):
+    def no_base(*a):
+        raise KrError("Stack kr-base doesn't exist in ca-central-1.")
+
+    monkeypatch.setattr(p, "stack_outputs", no_base)
+    with pytest.raises(KrError, match="kr-base"):
+        p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    assert onboarding["stored"] == []
+
+
+def test_onboard_refuses_a_name_that_belongs_to_someone_else(onboarding):
+    onboarding["session"].client.side_effect = None
+    cf = FakeCloudFormation("CREATE_COMPLETE", tags={p.IDENTITY_TAG: "other-person"})
+    clients = {"sts": sts_as("jane-doe"), "ssm": onboarding["ssm"], "cloudformation": cf}
+    clients["sts"].get_caller_identity.return_value["Account"] = "1"
+    onboarding["session"].client.side_effect = lambda name, **kw: clients[name]
+    with pytest.raises(KrError, match="belongs to another person"):
+        p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    assert onboarding["stored"] == []
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False, takeover=True)
+    assert len(onboarding["deploys"]) == 1
+
+
+# ------------------------------------------------------------------ upgrade
+
+
+def upgrade_setup(monkeypatch, tmp_path):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    saved_config(profile="work").save()
+    ssm = MagicMock()
+    ssm.get_parameter.return_value = {"Parameter": {"Value": "img:build-4"}}
+    seen = {}
+    monkeypatch.setattr(p, "make_session", lambda profile, region: seen.update(args=(profile, region)) or
+                        session_with(ssm=ssm))
+    monkeypatch.setattr(p, "_deploy_developer", lambda session, names, changes: seen.update(changes=changes, names=names))
+    return seen, ssm
+
+
+def test_upgrade_moves_the_runtime_to_the_latest_image_and_keeps_other_settings(monkeypatch, tmp_path):
+    seen, ssm = upgrade_setup(monkeypatch, tmp_path)
+    assert p.cmd_upgrade(None, None) == 0
+    assert seen["changes"] == {"ImageUri": "img:build-4"} and seen["args"] == ("work", "ca-central-1")
+    ssm.get_parameter.assert_called_once_with(Name="/kr/agent-image-uri")
+    assert seen["names"] == NAMES
+
+
+def test_upgrade_can_change_aws_access_and_prefers_command_line_profile(monkeypatch, tmp_path):
+    seen, _ = upgrade_setup(monkeypatch, tmp_path)
+    p.cmd_upgrade("other", "us-east-1", "view")
+    assert seen["changes"] == {"ImageUri": "img:build-4", "AwsAccess": "view"}
+    assert seen["args"] == ("other", "us-east-1")
+
+
+def test_upgrade_needs_a_configured_machine(monkeypatch, tmp_path):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "none"))
+    with pytest.raises(KrError, match="kr onboard"):
+        p.cmd_upgrade(None, None)
+
+
+def test_upgrade_passes_the_new_image_and_current_parameters_to_the_stack(monkeypatch, tmp_path):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    saved_config().save()
+    ssm = MagicMock()
+    ssm.get_parameter.return_value = {"Parameter": {"Value": "img:build-5"}}
+    cf = FakeCloudFormation("CREATE_COMPLETE", parameters=["Prefix", "ImageUri", "AwsAccess"],
+                            tags={p.IDENTITY_TAG: "jane-doe"})
+    session = session_with(ssm=ssm, cloudformation=cf, sts=sts_as("jane-doe"))
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    monkeypatch.setattr(p, "ensure_log_retention", lambda *a: True)
+    assert p.cmd_upgrade(None, None) == 0
+    params = {x["ParameterKey"]: x for x in call(cf, "update_stack")["Parameters"]}
+    assert params["ImageUri"]["ParameterValue"] == "img:build-5"
+    assert params["Prefix"] == {"ParameterKey": "Prefix", "UsePreviousValue": True}
+    assert "MemoryMiB" not in params  # a parameter the stack never had keeps the template default
+
+
+def test_upgrade_no_wait_starts_the_update_and_says_how_to_check(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    saved_config().save()
+    ssm = MagicMock()
+    ssm.get_parameter.return_value = {"Parameter": {"Value": "img:build-5"}}
+    cf = FakeCloudFormation("CREATE_COMPLETE", parameters=["ImageUri"], tags={p.IDENTITY_TAG: "jane-doe"})
+    monkeypatch.setattr(p, "make_session", lambda *a: session_with(ssm=ssm, cloudformation=cf, sts=sts_as("jane-doe")))
+    monkeypatch.setattr(p, "_wait", lambda *a: pytest.fail("must not wait"))
+    monkeypatch.setattr(p, "ensure_log_retention", lambda *a: pytest.fail("no outputs yet"))
+    assert p.cmd_upgrade(None, None, wait=False) == 0
+    assert call(cf, "update_stack")["Parameters"][0]["ParameterValue"] == "img:build-5"
+    err = capsys.readouterr().err
+    assert "kr-dev-jane-doe" in err and "img:build-5" in err and "kr doctor" in err
+    assert "aws cloudformation describe-stacks --stack-name kr-dev-jane-doe" in err
+
+
+def test_upgrade_waits_by_default(monkeypatch, tmp_path):
+    seen, _ = upgrade_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(p, "_deploy_developer", lambda s, n, c, wait=True: seen.update(wait=wait))
+    p.cmd_upgrade(None, None)
+    assert seen["wait"] is True
+
+
+def test_no_wait_flag_reaches_cmd_upgrade(monkeypatch):
+    from kiro_remote import cli
+
+    got = {}
+    monkeypatch.setattr(p, "cmd_upgrade", lambda *a: got.update(args=a) or 0)
+    assert cli.main(["upgrade", "--no-wait"]) == 0
+    assert got["args"][-1] is False
+    cli.main(["upgrade"])
+    assert got["args"][-1] is True
+
+
+def test_interrupting_the_wait_says_the_update_keeps_running(monkeypatch, capsys):
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(p, "_wait", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        p.deploy_stack(session_with(cloudformation=cf), "kr-dev-x", "{}", {}, {})
+    err = capsys.readouterr().err
+    assert "keeps running in CloudFormation" in err and "describe-stacks --stack-name kr-dev-x" in err
+
+
+# ------------------------------------------------------------------ offboard
+
+
+def test_delete_prefix_deletes_versions_and_markers_in_batches_of_1000():
+    s3 = MagicMock()
+    versions = [{"Key": f"k{i}", "VersionId": "1"} for i in range(1500)]
+    s3.get_paginator.return_value.paginate.return_value = [
+        {"Versions": versions, "DeleteMarkers": [{"Key": "m", "VersionId": "2"}]}, {}]
+    s3.delete_objects.side_effect = [{}, {"Errors": [{"Key": "m", "Code": "Denied"}]}]
+    deleted, errors = p._delete_prefix(s3, "bkt", "agents/users/jane/")
+    assert (deleted, errors) == (1500, ["m: Denied"])
+    assert [len(c.kwargs["Delete"]["Objects"]) for c in s3.delete_objects.call_args_list] == [1000, 501]
+
+
+def offboard_setup(monkeypatch, tmp_path, cf):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    saved_config().save()
+    control = control_client()
+    s3 = MagicMock()
+    monkeypatch.setattr(p, "make_session", lambda *a: session_with(
+        cloudformation=cf, s3=s3, **{"bedrock-agentcore-control": control}))
+    return control, s3
+
+
+def test_offboard_asks_for_confirmation_and_deletes_nothing_otherwise(monkeypatch, tmp_path):
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    control, _ = offboard_setup(monkeypatch, tmp_path, cf)
+    monkeypatch.setattr("builtins.input", lambda prompt: "wrong")
+    with pytest.raises(KrError, match="Not confirmed"):
+        p.cmd_offboard(None, None, False, False)
+    assert cf.calls == [] and (tmp_path / "config.json").exists()
+    control.delete_api_key_credential_provider.assert_not_called()
+
+
+def test_offboard_deletes_the_stack_keys_and_files_then_the_local_settings(monkeypatch, tmp_path):
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    control, s3 = offboard_setup(monkeypatch, tmp_path, cf)
+    s3.get_paginator.return_value.paginate.return_value = [{"Versions": [{"Key": "a", "VersionId": "1"}]}]
+    s3.delete_objects.return_value = {}
+    monkeypatch.setattr("builtins.input", lambda prompt: "jane-doe")
+    assert p.cmd_offboard(None, None, True, False) == 0
+    assert [name for name, _ in cf.calls] == ["delete_stack", "wait"]
+    providers = [c.kwargs["name"] for c in control.delete_api_key_credential_provider.call_args_list]
+    assert providers == ["kr-jane-doe-kiro", "kr-jane-doe-github"]
+    prefixes = [c.kwargs["Prefix"] for c in s3.get_paginator.return_value.paginate.call_args_list]
+    assert prefixes == ["agents/users/jane-doe/", "exchange/jane-doe/"]
+    assert not (tmp_path / "config.json").exists()
+
+
+def test_offboard_ignores_things_that_are_already_gone(monkeypatch, tmp_path):
+    control, s3 = offboard_setup(monkeypatch, tmp_path, FakeCloudFormation(None))
+    gone = control.exceptions.ResourceNotFoundException
+    control.delete_api_key_credential_provider.side_effect = gone()
+    control.delete_workload_identity.side_effect = gone()
+    assert p.cmd_offboard(None, None, False, True) == 0
+    s3.get_paginator.assert_not_called()  # files are kept unless asked for
+
+
+def test_offboard_reports_a_stack_that_cannot_be_deleted_and_keeps_the_settings(monkeypatch, tmp_path, capsys):
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    cf.get_waiter = lambda name: types.SimpleNamespace(wait=MagicMock(side_effect=RuntimeError("DELETE_FAILED")))
+    offboard_setup(monkeypatch, tmp_path, cf)
+    assert p.cmd_offboard(None, None, False, True) == 1
+    assert (tmp_path / "config.json").exists()
+    assert "FAILED stack kr-dev-jane-doe: DELETE_FAILED" in capsys.readouterr().err
+def test_cost_guardrails_are_off_by_default_and_need_budget_and_email():
+    text = (TEMPLATES / "developer.yaml").read_text()
+    params = text.split("Conditions:")[0]
+    assert "MonthlyBudgetUsd:" in params and "BudgetAlertEmail:" in params
+    assert params.split("MonthlyBudgetUsd:")[1].split("Description")[0].count("Default: 0") == 1
+    assert params.split("BudgetAlertEmail:")[1].split("Description")[0].count('Default: ""') == 1
+    conditions = text.split("Conditions:")[1].split("Resources:")[0]
+    assert "CostGuardrails: !And" in conditions
+    # Every guardrail resource is conditional, so existing stacks get nothing new.
+    for resource in ("CostBudget", "CostAlertTopic", "RuntimeActivityAlarm"):
+        block = text.split(f"  {resource}:\n")[1].split("\n\n")[0]
+        assert "Condition: CostGuardrails" in block, resource
+    assert "AWS::Budgets::Budget" in text and "ComparisonOperator: GreaterThanThreshold" in text
+    assert "MemoryUsed-GBHours" in text and "AWS/Bedrock-AgentCore" in text
+
+
+def test_cost_guardrail_params():
+    from kiro_remote.provisioning import cost_guardrail_params
+
+    assert cost_guardrail_params(None, None) == {}  # keep the stack's values
+    assert cost_guardrail_params(50, "a@example.com") == {"MonthlyBudgetUsd": "50", "BudgetAlertEmail": "a@example.com"}
+    assert cost_guardrail_params(12.5, "a@example.com")["MonthlyBudgetUsd"] == "12.5"
+    assert cost_guardrail_params(1_000_000, "a@example.com")["MonthlyBudgetUsd"] == "1000000"
+    # One of the two alone is fine when the stack already has the other.
+    current = {"MonthlyBudgetUsd": "20", "BudgetAlertEmail": "old@example.com"}
+    assert cost_guardrail_params(None, "new@example.com", current) == {"MonthlyBudgetUsd": "20",
+                                                                        "BudgetAlertEmail": "new@example.com"}
+    assert cost_guardrail_params(30, None, current)["BudgetAlertEmail"] == "old@example.com"
+    # 0 switches off and clears the address.
+    assert cost_guardrail_params(0, None, current) == {"MonthlyBudgetUsd": "0", "BudgetAlertEmail": ""}
+
+
+@pytest.mark.parametrize("budget,email", [(50, None), (None, "a@example.com"), (0, "a@example.com"),
+                                          (-1, "a@example.com"), (2_000_000, "a@example.com"), (50, "not-an-email")])
+def test_cost_guardrail_params_reject_incomplete_or_bad_input(budget, email):
+    from kiro_remote.config import KrError
+    from kiro_remote.provisioning import cost_guardrail_params
+
+    with pytest.raises(KrError):
+        cost_guardrail_params(budget, email)
+
+
+def test_onboard_and_upgrade_accept_cost_guardrail_flags():
+    from kiro_remote.cli import _parser
+
+    parser = _parser()
+    args = parser.parse_args(["onboard"])
+    assert args.monthly_budget is None and args.budget_email is None
+    args = parser.parse_args(["onboard", "--monthly-budget", "75", "--budget-email", "a@example.com"])
+    assert args.monthly_budget == 75 and args.budget_email == "a@example.com"
+    assert parser.parse_args(["upgrade"]).monthly_budget is None  # keep the stack's current setting
+    assert parser.parse_args(["upgrade", "--monthly-budget", "0"]).monthly_budget == 0
+    with pytest.raises(SystemExit):
+        parser.parse_args(["upgrade", "--monthly-budget", "lots"])
+
+
+def test_upgrade_passes_guardrail_values_to_the_stack(monkeypatch):
+    from kiro_remote import provisioning as p
+
+    seen = {}
+    monkeypatch.setattr(p.Config, "load", lambda: p.Config(profile=None, region="ca-central-1", prefix="kr",
+                                                            developer="bob", github_user="bob", bucket="b",
+                                                            runtime_arn="arn", stack="kr-dev-bob"))
+    monkeypatch.setattr(p, "make_session", lambda *a: type("S", (), {"client": lambda self, n: type(
+        "C", (), {"get_parameter": lambda self, Name: {"Parameter": {"Value": "img"}}})()})())
+    monkeypatch.setattr(p, "_stack_parameters", lambda *a: {})
+    monkeypatch.setattr(p, "_deploy_developer", lambda session, names, changes: seen.update(changes))
+    assert p.cmd_upgrade(None, None, None, 40, "a@example.com") == 0
+    assert seen == {"ImageUri": "img", "MonthlyBudgetUsd": "40", "BudgetAlertEmail": "a@example.com"}
+def test_image_build_also_tags_the_git_commit_and_keeps_the_existing_tags():
+    text = (TEMPLATES / "base.yaml").read_text()
+    assert "docker push $IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER" in text
+    assert "docker push $IMAGE_REPO:latest" in text
+    assert "docker tag $IMAGE_REPO:latest $IMAGE_REPO:$GIT_IMAGE_TAG" in text
+    assert "docker push $IMAGE_REPO:$GIT_IMAGE_TAG" in text
+
+
+def _git_repo(path, dirty=False):
+    import subprocess
+
+    def run(*args):
+        subprocess.run(["git", *args], cwd=path, check=True, capture_output=True)
+
+    run("init", "-q")
+    (path / "Dockerfile").write_text("FROM scratch\n")
+    run("add", ".")
+    run("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x")
+    if dirty:
+        (path / "Dockerfile").write_text("FROM scratch\n# changed\n")
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_git_image_tag_is_the_short_commit_sha(tmp_path):
+    from kiro_remote.provisioning import git_image_tag
+
+    sha = _git_repo(tmp_path)
+    assert git_image_tag(tmp_path) == f"git-{sha[:12]}"
+
+
+def test_git_image_tag_marks_uncommitted_changes(tmp_path):
+    from kiro_remote.provisioning import git_image_tag
+
+    sha = _git_repo(tmp_path, dirty=True)
+    assert git_image_tag(tmp_path) == f"git-{sha[:12]}-dirty"
+
+
+def test_git_image_tag_is_none_outside_a_repository(tmp_path):
+    from kiro_remote.provisioning import git_image_tag
+
+    assert git_image_tag(tmp_path) is None
+
+
+class _FakeEcr:
+    def __init__(self, tags=None, error=None):
+        self.tags, self.error, self.calls = tags, error, []
+
+    def describe_images(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error:
+            raise self.error
+        return {"imageDetails": [{"imageTags": self.tags}]}
+
+
+class _FakeSession:
+    def __init__(self, ecr):
+        self.ecr = ecr
+
+    def client(self, name):
+        assert name == "ecr"
+        return self.ecr
+
+
+def test_describe_image_shows_the_git_tag_of_a_build():
+    from kiro_remote.provisioning import describe_image
+
+    ecr = _FakeEcr(["latest", "build-7", "git-1a2b3c4d5e6f"])
+    uri = "123456789012.dkr.ecr.ca-central-1.amazonaws.com/kr-agent:build-7"
+    assert describe_image(_FakeSession(ecr), uri) == "build-7 (git-1a2b3c4d5e6f)"
+    assert ecr.calls == [{"repositoryName": "kr-agent", "imageIds": [{"imageTag": "build-7"}]}]
+
+
+def test_describe_image_falls_back_to_the_build_tag():
+    from kiro_remote.provisioning import describe_image
+
+    uri = "123456789012.dkr.ecr.ca-central-1.amazonaws.com/kr-agent:build-7"
+    assert describe_image(_FakeSession(_FakeEcr(["build-7"])), uri) == "build-7"  # built before git tags
+    assert describe_image(_FakeSession(_FakeEcr(error=RuntimeError("AccessDenied"))), uri) == "build-7"
+
+
+def test_upgrade_can_pin_an_older_image():
+    from kiro_remote.provisioning import pinned_image_uri
+
+    latest = "123456789012.dkr.ecr.ca-central-1.amazonaws.com/kr-agent:build-9"
+    assert pinned_image_uri(latest, "build-7").endswith("/kr-agent:build-7")
+    assert pinned_image_uri(latest, "git-1a2b3c4d5e6f").endswith("/kr-agent:git-1a2b3c4d5e6f")
+    for bad in ("../x", "build-", "other-repo:build-1", "git-xyz"):
+        with pytest.raises(KrError):
+            pinned_image_uri(latest, bad)
+
+
+def test_upgrade_accepts_an_image_option():
+    from kiro_remote.cli import _parser
+
+    parser = _parser()
+    assert parser.parse_args(["upgrade"]).image is None
+    assert parser.parse_args(["upgrade", "--image", "build-7"]).image == "build-7"
+
+
+# ------------------------------------------------------------------ bug-hunt regressions
+
+
+@pytest.mark.parametrize("raw, expected", [("a", "dev-a"), ("7", "dev-7"), ("ab", "ab")])
+def test_short_names_still_satisfy_the_template_pattern(raw, expected):
+    assert p.sanitize_name(raw) == expected
+
+
+def test_reonboarding_keeps_the_cost_guardrails_of_the_existing_stack(onboarding):
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    params = onboarding["deploys"][0][1]
+    assert params["MonthlyBudgetUsd"] is None and params["BudgetAlertEmail"] is None
+    assert params["ActivityAlarmGbHours"] is None
+
+
+def test_reonboarding_can_still_set_the_cost_guardrails(onboarding):
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False, monthly_budget=50, budget_email="a@b.ca")
+    params = onboarding["deploys"][0][1]
+    assert (params["MonthlyBudgetUsd"], params["BudgetAlertEmail"]) == ("50", "a@b.ca")
+
+
+def test_a_nan_budget_is_rejected():
+    with pytest.raises(KrError, match="between 0 and 1000000"):
+        p.cost_guardrail_params(float("nan"), "a@b.ca")
+
+
+# ------------------------------------------------------------------ admin profile
+
+
+def _seen_session_args(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(p, "make_session", lambda profile, region: seen.update(args=(profile, region)) or MagicMock())
+    return seen
+
+
+def test_admin_session_uses_the_saved_profile(monkeypatch):
+    seen = _seen_session_args(monkeypatch)
+    monkeypatch.setattr(p.Config, "load", classmethod(lambda cls: MagicMock(profile="dev", region="ca-central-1")))
+    p._admin_session(None, None)
+    assert seen["args"] == ("dev", "ca-central-1")
+    p._admin_session("other", "us-east-1")
+    assert seen["args"] == ("other", "us-east-1")
+
+
+def test_admin_session_works_without_a_saved_config(monkeypatch):
+    seen = _seen_session_args(monkeypatch)
+
+    def missing(cls):
+        raise p.KrError("not set up")
+
+    monkeypatch.setattr(p.Config, "load", classmethod(missing))
+    p._admin_session(None, None)
+    assert seen["args"] == (None, None)
+
+
+def test_expired_login_prints_the_profile_instead_of_a_traceback(monkeypatch, capsys):
+    import botocore.exceptions as be
+
+    from kiro_remote import cli
+
+    def boom(args):
+        raise be.LoginRefreshRequired()
+
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setattr(cli, "_dispatch", boom)
+    monkeypatch.setattr(cli.Config, "load", classmethod(lambda cls: MagicMock(profile="dev")))
+    assert cli.main(["admin", "build-image"]) == 2
+    err = capsys.readouterr().err
+    assert "profile 'dev'" in err and "aws sso login --profile dev" in err
