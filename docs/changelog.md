@@ -5,6 +5,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 ## Unreleased
 
 ### Added
+- CI image job (native arm64 runner): ShellCheck, Hadolint (kiro/.hadolint.yaml), a full image build and a Trivy scan that fails on fixable CRITICAL findings.
+- docs/steering-and-environment-guide.md (moved from the repository root and linked from the Modification Guide).
 - Image tools: AWS CLI v2, AWS CDK CLI, Python 3.12 preinstalled with uv, gcc, g++, make, zip and jq.
 - `kr onboard --aws-access none|view` and `kr upgrade --aws-access` (`AwsAccess` parameter in `developer.yaml`): `view` attaches the AWS managed `ViewOnlyAccess` policy. The default is `none`.
 - A health-check test that runs the process.
@@ -24,6 +26,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - Pinned versions of TypeScript, ts-node, Kiro CLI, boto3 and awscurl in the image.
 
 ### Changed
+- The image's base layer is pinned by digest, and Dockerfile RUN steps use pipefail.
 - Node.js in the image is 24 LTS (24.23.0), not 26.
 - `developer.yaml`: the shared S3 Files file system can be mounted only through the developer's own access point, and Token Vault secret patterns end in `-????????-??????`.
 - `base.yaml`: the ECR repository keeps 100 images and expires untagged ones after 14 days.

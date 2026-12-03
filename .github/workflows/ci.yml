@@ -95,3 +95,28 @@ jobs:
           docker run --rm -v "$PWD:/repo"
           ghcr.io/gitleaks/gitleaks:v8.24.2@sha256:b5918eb91b8d2473cec722f066abb4352e4ffdc4ec9f4283ec143aba9ec9ebc4
           detect --source /repo --redact --no-banner --verbose
+
+  image:
+    name: agent image (lint, build, scan)
+    # The image is arm64 only (AgentCore Runtime), so build it natively instead of under QEMU.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: ShellCheck
+        run: shellcheck kiro/run.sh kiro/git-credential-tokenvault
+      - name: Hadolint
+        run: >
+          docker run --rm -v "$PWD/kiro:/work" -w /work
+          ghcr.io/hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+          hadolint --failure-threshold warning Dockerfile
+      - name: Build image
+        run: docker build -t kr-agent:ci kiro
+      # Fails on CRITICAL findings that have a fix available (the same bar as the standards' ECR rule).
+      - name: Trivy
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
+          ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          image --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress kr-agent:ci

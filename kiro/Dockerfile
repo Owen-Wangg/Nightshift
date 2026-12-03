@@ -1,7 +1,11 @@
-FROM public.ecr.aws/amazonlinux/amazonlinux:2023
+# Pinned by digest; Dependabot (docker ecosystem) proposes updates. Tag: 2023.
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:47a249649c57ca32b2d4bd5f46149383d5852610eb2c6230e33ce9c3ab8c8459
 LABEL org.opencontainers.image.title="kr agent" \
       org.opencontainers.image.description="Kiro CLI, Node, uv, AWS CLI, AWS CDK and Playwright for AgentCore Runtime (kr)" \
       org.opencontainers.image.source="https://github.com/UBC-CIC/Kiro-AgentCore"
+
+# Fail a RUN step when any command in a pipe fails (hadolint DL4006).
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Base tooling plus the shared libraries headless Chromium needs (Playwright).
 RUN dnf install -y --allowerasing git curl python3 python3-pip jq tar gzip xz unzip which findutils libatomic tmux zip gcc gcc-c++ make awscli-2 \
