@@ -22,3 +22,16 @@ def test_page_never_assigns_to_inner_html():
 
 def test_page_sends_token_header():
     assert "X-Kr-Token" in PAGE.read_text(encoding="utf-8")
+
+
+def test_page_has_boards_and_vacant_signs():
+    text = PAGE.read_text(encoding="utf-8")
+    for needle in ("vacant", "kr run --role ceo", "kr run --role board", "In progress", "Blocked", "Done", "Failed",
+                   "role_source", "inferred", "links", "branch"):
+        assert needle in text
+
+
+def test_page_validates_github_links_by_parsing():
+    text = PAGE.read_text(encoding="utf-8")
+    assert "new URL(" in text and "protocol !== 'https:'" in text and "'github.com'" in text
+    assert "noopener noreferrer" in text

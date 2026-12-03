@@ -186,8 +186,15 @@ install_guard() {
   done
   mkdir -p "$HOME/.kiro/agents"
   for src in "$KR_GUARD_DIR/kr-guard.json" "$KR_GUARD_DIR"/agents/*.json; do
-    cp -f "$src" "$HOME/.kiro/agents/$(basename "$src")" \
-      || { echo "[guard] ERROR: could not install $src into ~/.kiro/agents." >&2; exit 6; }
+    # Jobs started together (kr fan) install at the same moment, and two "cp -f" onto one file
+    # can fail with "File exists". A copy to a private temp file plus a rename is atomic.
+    local tmp=""
+    if ! { tmp="$(mktemp "$HOME/.kiro/agents/.install.XXXXXX")" && cp "$src" "$tmp" \
+           && mv -f "$tmp" "$HOME/.kiro/agents/$(basename "$src")"; }; then
+      rm -f "$tmp"
+      echo "[guard] ERROR: could not install $src into ~/.kiro/agents." >&2
+      exit 6
+    fi
   done
   echo "[guard] kr-guard agent installed"
 }

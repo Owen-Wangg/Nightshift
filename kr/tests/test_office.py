@@ -163,10 +163,12 @@ def test_jobs_fields_order_and_limit(server, s3):
     assert data["developer"] == DEV and isinstance(data["generated_at"], float)
     assert [j["id"] for j in data["jobs"]] == [J2, J1]
     running, done = data["jobs"]
-    assert running == {"id": J2, "short": "0a1b", "role": "ops", "mode": "exec", "repo": None,
+    assert running == {"id": J2, "short": "0a1b", "role": "ops", "role_source": "inferred",
+                       "mode": "exec", "repo": None,
                        "summary": "npm test " + "x" * 111, "state": "running", "exit_code": None,
                        "started_at": "2026-12-03T23:00:00Z", "activity": "tool", "last_line": "[tool] Read a",
-                       "tools": 1, "subagents": 0, "blocked": 0}
+                       "tools": 1, "subagents": 0, "blocked": 0,
+                       "branch": None, "links": {"compare": None, "pr": None}}
     assert done["state"] == "finished" and done["exit_code"] == 0 and done["activity"] == "done"
     assert done["role"] == "dev" and done["repo"] == "o/r" and (done["tools"], done["subagents"]) == (1, 1)
 
@@ -368,3 +370,92 @@ def test_cli_roles_match_the_commands_module():
     from kiro_remote import commands as c
 
     assert cli.ROLE_CHOICES == c.ROLE_CHOICES
+
+
+# ------------------------------------------------------------------ roles, branches and links
+
+
+@pytest.mark.parametrize("role,words", [
+    ("board", ["review", "Reviewer", "judge", "council", "audit", "critique"]),
+    ("ceo", ["plan", "Planner", "orchestrate", "coordinate", "integrate"]),
+    ("qa", ["smoke test", "verify", "Verification", "QA", "test suite"]),
+    ("research", ["research", "probe", "investigate", "assess", "survey"]),
+])
+def test_infer_role_keyword_groups(role, words):
+    for word in words:
+        assert office.infer_role(f"Please {word} the thing", "run") == role, word
+
+
+def test_infer_role_default_order_and_exec():
+    assert office.infer_role("Fix the bug", "run") == "dev"
+    assert office.infer_role("Fix the bug", None) == "dev"
+    assert office.infer_role("review the plan", "run") == "board"  # first match wins
+    assert office.infer_role("plan then verify", "resume") == "ceo"
+    assert office.infer_role("verify and research", "run") == "qa"
+    assert office.infer_role("review the plan", "exec") == "ops"  # exec is always ops
+    assert office.infer_role("a faqade", "run") == "dev"  # qa is a word, not a substring
+
+
+def test_role_source_set_versus_inferred(server, s3):
+    s3.put(J1, "spec.json", json.dumps({"mode": "run", "prompt": "review it", "role": "dev"}))
+    s3.put(J2, "spec.json", json.dumps({"mode": "run", "prompt": "review it"}))
+    s3.put(J3, "spec.json", json.dumps({"mode": "run", "prompt": "review it", "role": "wizard"}))
+    jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
+    assert (jobs[J1]["role"], jobs[J1]["role_source"]) == ("dev", "set")
+    assert (jobs[J2]["role"], jobs[J2]["role_source"]) == ("board", "inferred")
+    assert (jobs[J3]["role"], jobs[J3]["role_source"]) == ("board", "inferred")
+
+
+def test_branch_and_links_in_the_job_object(server, s3):
+    finished_job(s3, J1, "0", log="x\nTo github.com:o/r\n * [new branch] a -> agent/one\n"
+                 "abc\trefs/heads/agent/one\nhttps://github.com/o/r/pull/7\n")
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["branch"] == "agent/one"
+    assert job["links"] == {"compare": None, "pr": "https://github.com/o/r/pull/7"}
+
+
+def test_branch_from_ls_remote_uses_the_last_match():
+    text = "1\trefs/heads/agent/old\nnoise\n2f3a\trefs/heads/agent/office-roles.v2\n"
+    assert office.parse_branch(text) == "agent/office-roles.v2"
+    assert office.parse_branch("refs/heads/main\n") is None
+    assert office.parse_branch("") is None
+
+
+def test_branch_from_compare_and_pull_new_links():
+    assert office.parse_branch("https://github.com/o/r/compare/main...agent/x-1?expand=1") == "agent/x-1"
+    assert office.parse_branch("https://github.com/o/r/compare/agent/y") == "agent/y"
+    assert office.parse_branch("see https://github.com/o/r/pull/new/agent/z.") == "agent/z"
+    assert office.parse_branch("https://github.com/o/r/compare/main...feature") is None
+    # refs/heads wins over a link, even an earlier one
+    assert office.parse_branch("refs/heads/agent/a\nhttps://github.com/o/r/pull/new/agent/b") == "agent/a"
+
+
+def test_links_compare_and_pr_take_the_last_of_each():
+    text = ("https://github.com/o/r/compare/main...agent/a\nhttps://github.com/o/r/pull/new/agent/b\n"
+            "https://github.com/o/r/pull/3 and https://github.com/o/r/pull/12")
+    assert office.parse_links(text) == {"compare": "https://github.com/o/r/pull/new/agent/b",
+                                        "pr": "https://github.com/o/r/pull/12"}
+    assert office.parse_links("nothing") == {"compare": None, "pr": None}
+
+
+def test_links_trim_trailing_punctuation_and_markdown():
+    for wrapped in ("(%s)", "[%s]", "<%s>", "`%s`", "**%s**", "%s,", "%s.", "%s;", "'%s'", '"%s".', "[x](%s)."):
+        got = office.parse_links("PR: " + wrapped % "https://github.com/o/r/pull/9")
+        assert got["pr"] == "https://github.com/o/r/pull/9", wrapped
+    assert office.parse_links("<https://github.com/o/r/compare/main...agent/a>.")["compare"] == \
+        "https://github.com/o/r/compare/main...agent/a"
+
+
+def test_links_ignore_other_hosts_and_schemes():
+    text = ("http://github.com/o/r/pull/1 https://gitlab.com/o/r/pull/2 https://example.com/o/r/pull/3 "
+            "https://github.com.evil.io/o/r/pull/4 https://github.com/o/r/issues/5")
+    assert office.parse_links(text) == {"compare": None, "pr": None}
+
+
+def test_links_are_capped_at_300_characters():
+    base = "https://github.com/o/r/compare/main...agent/"
+    ok = base + "a" * (300 - len(base))
+    too_long = base + "a" * (301 - len(base))
+    assert len(ok) == 300 and office.parse_links(ok)["compare"] == ok
+    assert office.parse_links(too_long)["compare"] is None
+    assert office.parse_links(f"{ok}\n{too_long}")["compare"] == ok

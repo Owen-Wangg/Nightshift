@@ -79,7 +79,12 @@ def launcher(tmp_path: Path) -> dict:
             ["bash", str(script)], cwd=work, env=env, capture_output=True, text=True, check=False
         )
 
-    return {"run": run, "home": home, "work": work, "hook": hook}
+    def popen() -> subprocess.Popen:
+        env = {"PATH": os.environ["PATH"], "HOME": str(home)}
+        return subprocess.Popen(["bash", str(script)], cwd=work, env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    return {"run": run, "popen": popen, "home": home, "work": work, "hook": hook}
 
 
 def test_install_guard_copies_and_overwrites(launcher: dict) -> None:
@@ -118,3 +123,14 @@ def test_dockerfile_makes_org_standards_manual_except_safety_and_security() -> N
     assert "! -name 'ubc-cic-production-safety.md'" in text
     assert "! -name 'ubc-cic-security-best-practices.md'" in text
     assert "agent.md" not in text  # agent.md stays always-on
+
+
+def test_install_guard_survives_parallel_launches(launcher: dict) -> None:
+    """kr fan starts jobs together; every concurrent install must succeed and leave valid files."""
+    procs = [launcher["popen"]() for _ in range(12)]
+    results = [p.wait(timeout=60) for p in procs]
+    assert results == [0] * 12
+    agents = launcher["home"] / ".kiro" / "agents"
+    for src in AGENT_FILES:
+        assert json.loads((agents / src.name).read_text(encoding="utf-8"))["name"] == src.stem
+    assert not list(agents.glob(".install.*")), "temp files were left behind"

@@ -99,13 +99,69 @@ def classify(lines: list[str]) -> dict:
             "tools": tools, "subagents": subagents, "blocked": blocked}
 
 
-def _role(spec: dict) -> str:
+# Role inference for jobs without a valid role in spec.json. First matching row wins; exec jobs are ops first.
+ROLE_KEYWORDS: tuple[tuple[str, re.Pattern], ...] = tuple(
+    (role, re.compile(pattern, re.IGNORECASE)) for role, pattern in (
+        ("board", r"review|judge|council|audit|critique"),
+        ("ceo", r"plan|orchestrat|coordinate|integrat"),
+        ("qa", r"smoke test|verif|\bqa\b|test suite"),
+        ("research", r"research|probe|investigat|assess|survey"),
+    ))
+LINK_MAX_CHARS = 300
+LINK_TRAILING = ")]>`*,.;\"'"
+GITHUB_URL = re.compile(r"https://github\.com/[^\s\"'<>`)\]]+")
+COMPARE_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:compare|pull/new)/\S+")
+PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+PUSHED_REF = re.compile(r"refs/heads/(agent/[A-Za-z0-9._/-]+)")
+LINK_BRANCH = re.compile(r"/(?:compare/(?:[^\s?#]*\.\.\.)?|pull/new/)(agent/[A-Za-z0-9._/-]+)")
+
+
+def infer_role(text: str, mode: str | None) -> str:
+    """The role of a job with no role of its own, from its prompt or command text."""
+    if mode == "exec":
+        return "ops"
+    for role, pattern in ROLE_KEYWORDS:
+        if pattern.search(text):
+            return role
+    return "dev"
+
+
+def _role(spec: dict) -> tuple[str, str]:
+    """(role, role_source): source is "set" for a valid role in the spec, else "inferred"."""
     role = spec.get("role")
     if role == "judge":
         role = "board"
     if role in ROLES:
-        return role
-    return "ops" if spec.get("mode") == "exec" else "dev"
+        return role, "set"
+    return infer_role(str(spec.get("command") or spec.get("prompt") or ""), spec.get("mode")), "inferred"
+
+
+def _github_urls(text: str) -> list[str]:
+    """https://github.com URLs in text, trimmed of trailing punctuation and markdown, at most 300 characters."""
+    urls = []
+    for found in GITHUB_URL.findall(text):
+        url = found.rstrip(LINK_TRAILING)
+        if len(url) <= LINK_MAX_CHARS:
+            urls.append(url)
+    return urls
+
+
+def parse_links(text: str) -> dict:
+    """{"compare": last compare or pull/new URL or None, "pr": last pull/<number> URL or None}."""
+    urls = _github_urls(text)
+    compare = [u for u in urls if COMPARE_URL.fullmatch(u)]
+    pulls = [u for u in urls if PR_URL.fullmatch(u)]
+    return {"compare": compare[-1] if compare else None, "pr": pulls[-1] if pulls else None}
+
+
+def parse_branch(text: str) -> str | None:
+    """The agent/* branch pushed: the last refs/heads/ match, else the last compare or pull/new link's branch."""
+    pushed = [m.rstrip("./") for m in PUSHED_REF.findall(text)]
+    if pushed:
+        return pushed[-1]
+    found = [m.group(1).rstrip("./") for url in _github_urls(text) if (m := LINK_BRANCH.search(url))
+             and COMPARE_URL.fullmatch(url)]
+    return found[-1] if found else None
 
 
 def read_meta(s3, bucket: str, prefix: str) -> dict:
@@ -138,15 +194,19 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
             beat = 0
         state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
     data, start, _ = _ranged(s3, bucket, prefix + "output.log", f"bytes=-{TAIL_BYTES}")
-    info = classify(_tail_lines(data, start))
+    tail = _tail_lines(data, start)
+    info = classify(tail)
+    text = "\n".join(tail)
     if state == "finished":
         info["activity"] = "done" if exit_code == 0 else "failed"
     repo = spec.get("repo")
     mode = spec.get("mode")
-    return {"id": job_id, "short": job_id[-4:], "role": _role(spec), "mode": mode if mode in ("run", "resume", "exec")
+    role, role_source = _role(spec)
+    return {"id": job_id, "short": job_id[-4:], "role": role, "role_source": role_source, "mode": mode if mode in ("run", "resume", "exec")
             else "run", "repo": repo.get("slug") if isinstance(repo, dict) else None,
             "summary": str(spec.get("command") or spec.get("prompt") or "")[:SUMMARY_CHARS],
-            "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info}
+            "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info,
+            "branch": parse_branch(text), "links": parse_links(text)}
 
 
 class OfficeData:
