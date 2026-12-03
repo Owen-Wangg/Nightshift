@@ -52,6 +52,10 @@ def test_run_sh_passes_agent_on_chat_and_resume() -> None:
 @pytest.fixture
 def launcher(tmp_path: Path) -> dict:
     """Extract install_guard from run.sh and run it against a fake guard directory."""
+    if os.name == "nt":
+        # run.sh only runs in the Linux image. On Windows runners `bash` is the WSL stub, which
+        # fails without a Linux distribution installed.
+        pytest.skip("run.sh is Linux-only")
     guard = tmp_path / "guard"
     (guard / "hooks").mkdir(parents=True)
     (guard / "agents").mkdir()
