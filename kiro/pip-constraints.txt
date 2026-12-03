@@ -1,0 +1,22 @@
+# Pins every Python package of the /opt/kr venv install in the Dockerfile (Python 3.9, arm64). The system
+# pip3 install does not use it, because awscli-2's RPM owns some of these packages.
+# Regenerate after changing SYSTEM_BOTO3_VERSION or AWSCURL_VERSION in the Dockerfile:
+#   printf 'boto3==<SYSTEM_BOTO3_VERSION>\nawscurl==<AWSCURL_VERSION>\n' > requirements.in
+#   uv pip compile requirements.in --python-version 3.9 --python-platform aarch64-unknown-linux-gnu \
+#     --no-annotate --no-header -o kiro/pip-constraints.txt
+# A test checks that the boto3 and awscurl pins here match the Dockerfile.
+awscrt==0.38.2
+awscurl==0.45
+boto3==1.42.97
+botocore==1.42.97
+certifi==2026.11.20
+charset-normalizer==3.5.3
+configargparse==1.10.2
+configparser==7.2.0
+idna==3.20
+jmespath==1.1.0
+python-dateutil==2.9.0.post0
+requests==2.32.5
+s3transfer==0.16.1
+six==1.17.0
+urllib3==1.26.20

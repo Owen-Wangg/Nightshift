@@ -3,38 +3,120 @@
 from __future__ import annotations
 
 import argparse
+import difflib
+import math
+import os
+import re
+import shlex
 import sys
+
+from botocore.exceptions import BotoCoreError, ClientError
 
 from . import __version__
 from .aws import login_hint
-from .config import Config, KrError
+from .config import IDLE_TIMEOUT_RANGE, Config, KrError
+
+ROLE_CHOICES = ("ceo", "board", "dev", "qa", "research", "ops", "judge")  # same as commands.ROLE_CHOICES
+
+def _port(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid port: {text!r}") from None
+    if not 0 <= value <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be 0-65535, got {value}")
+    return value
+
+
+def _minutes(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {text!r}")
+    return value
+
+
+def _idle_timeout(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number of seconds: {text!r}") from None
+    low, high = IDLE_TIMEOUT_RANGE
+    if not low <= value <= high:
+        raise argparse.ArgumentTypeError(f"must be between {low} and {high} seconds, got {value}")
+    return value
+
+
+def _budget(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid amount: {text!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite amount of 0 or more, got {text!r}")
+    return value
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
 
 EXAMPLES = """\
 everyday:
   kr exec "npm test"                 run a command on your current changes (no AI, no Kiro credits)
   kr exec "npm ci && npm run build" --fetch dist
   kr run "Fix the flaky login test"  give Kiro a task; it pushes an agent/* branch to your fork
+  kr shard --jobs 4 -- pytest -q tests   split a pytest run by file across 4 microVMs, one table, one exit code
   kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
+  kr merge 'agent/office-*' --test "npm test"   merge many branches deterministically, test, push one branch
+  kr flow flow.yaml --dry-run        check a plan-work-test-review-integrate manifest and print its plan
   kr resume "Also add a test"        follow up on the last task
-  kr status                          list your jobs
+  kr status                          list your jobs (--running, --failed to narrow)
+  kr cancel [JOB]                    stop one job and leave the session and other jobs running
+  kr office                          watch your jobs as characters in a local pixel-art office
   kr logs [JOB]                      follow a job's output
   kr attach                          live Kiro session (Ctrl+B then D to detach)
-  kr stop                            end the session so it stops billing
+  kr fan prompts.txt --stop-when-done   ... and stop the session once every job has finished
+  kr sessions                        list the sessions kr started and which are probably alive
+  kr stop                            end the session so it stops billing (--all: every tracked session)
 
 setup:
   kr onboard                         set up your own runtime (once per developer)
   kr doctor                          check everything and say what to fix
+  kr whoami                          show the profile, region, stack and session kr will use
   kr keys | kr upgrade | kr offboard
+  kr completion bash                 tab completion: kr completion bash >> ~/.bashrc  (zsh works too)
   kr admin deploy-base | kr admin build-image   (once per account, by a lead)
 """
 
 
+class _KrParser(argparse.ArgumentParser):
+    """argparse that adds "Did you mean ...?" to a mistyped command (Python before 3.14 does not)."""
+
+    def error(self, message: str):
+        found = re.search(r"invalid choice: '([^']*)' \(choose from (.*)\)$", message)
+        if found:
+            options = [part.strip().strip("'") for part in found.group(2).split(",")]
+            close = difflib.get_close_matches(found.group(1), options, n=1)
+            if close:
+                message += f". Did you mean '{close[0]}'?"
+        super().error(message)
+
+
 def _parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--profile", help="AWS profile (default: the one saved by kr onboard, or $AWS_PROFILE)")
+    common.add_argument("--profile", help="AWS profile (default: the one saved by kr onboard; $AWS_PROFILE overrides both)")
     common.add_argument("--region", help="AWS Region (default: the one saved by kr onboard)")
 
-    parser = argparse.ArgumentParser(prog="kr", description="Run Kiro tasks and ordinary commands on Amazon "
+    parser = _KrParser(prog="kr", description="Run Kiro tasks and ordinary commands on Amazon "
                                      "Bedrock AgentCore instead of your laptop.", epilog=EXAMPLES,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"kr {__version__}")
@@ -49,24 +131,64 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
+    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research, ops or judge "
+                   "(judge is stored as board). Shown by kr office")
 
     p = sub.add_parser("fan", parents=[common], help="Start one background kr run per line of a prompt file")
     p.add_argument("prompt_file", metavar="PROMPT_FILE", help="One prompt per line ('-' reads standard input)")
     p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
     p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
     p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
-    p.add_argument("--max-jobs", type=int, default=8, metavar="N",
+    p.add_argument("--max-jobs", type=_positive_int, default=8, metavar="N",
                    help="Refuse more than N prompts (default: 8; raise it on purpose)")
+    p.add_argument("--stop-when-done", action="store_true",
+                   help="Wait until every job has finished (reads S3, Ctrl+C stops waiting), then stop the session")
+    p.add_argument("--timeout", type=_minutes, metavar="MINUTES",
+                   help="With --stop-when-done: stop waiting after this long and leave the session running "
+                   "(default: 480, a little over the 7 h 30 min job limit)")
+    p.add_argument("--allow-overlap", action="store_true",
+                   help="Start even when lines declare overlapping [files: ...] (default: refuse)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
+    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research, ops or judge "
+                   "(judge is stored as board). Shown by kr office")
+
+    p = sub.add_parser("flow", parents=[common], help="Run plan, work, test, review, fix and integrate from a manifest")
+    p.add_argument("manifest", metavar="MANIFEST", help="YAML (or JSON) manifest file")
+    p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
+    p.add_argument("--max-jobs", type=int, default=None, metavar="N",
+                   help="Refuse a flow that needs more than N jobs, and stop it at N (default: 8; raise it on purpose)")
+    p.add_argument("--dry-run", action="store_true", help="Check the manifest and print the plan; start nothing")
+    p.add_argument("--resolve", action="store_true",
+                   help="Integrate with an agent job that may resolve conflicts (default: the deterministic kr merge script)")
+
+    p = sub.add_parser("merge", parents=[common], help="Merge many agent/* branches into one tested integration branch")
+    p.add_argument("branches", nargs="+", metavar="BRANCH_OR_GLOB", help="Branches of your fork; globs like 'agent/office-*' work")
+    p.add_argument("--base", default="main", help="Branch to start the integration branch from (default: main)")
+    p.add_argument("--into", help="Integration branch: agent/integration-NAME or integration/NAME (default: a timestamped name)")
+    p.add_argument("--test", metavar="CMD", help="Command to run on the merged branch; the push happens only if it passes")
+    p.add_argument("--resolve", action="store_true", help="If conflicts remain, start one kr run agent to resolve them")
+    p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
+    p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
+
+    p = sub.add_parser("ship", parents=[common], help="kr merge, then PR, merge, update main and delete merged branches")
+    p.add_argument("branches", nargs="+", metavar="BRANCH_OR_GLOB", help="Branches of your fork; globs like 'agent/office-*' work")
+    p.add_argument("--into", required=True, metavar="integration/NAME", help="Integration branch: agent/integration-NAME or integration/NAME")
+    p.add_argument("--test", metavar="CMD", help="Command to run on the merged branch; nothing ships if it fails")
+    p.add_argument("--title", metavar="T", help="Title of the pull request (default: Merge <integration branch>)")
+    p.add_argument("--upstream", metavar="OWNER/NAME", help="Upstream repository (default: the parent of the fork, from gh)")
+    p.add_argument("--dry-run", action="store_true", help="Print the steps; change nothing")
+    p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
-    p.add_argument("--model")
-    p.add_argument("--bg", action="store_true")
+    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
+    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research, ops or judge "
+                   "(judge is stored as board). Shown by kr office")
 
     p = sub.add_parser("exec", parents=[common], help="Run a shell command on your current local changes")
     p.add_argument("shell_command", metavar="COMMAND")
@@ -76,11 +198,43 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--bg", action="store_true")
     p.add_argument("--new-session", action="store_true")
 
+    p = sub.add_parser("shard", parents=[common], help="Split a pytest command by test file across several microVMs")
+    p.add_argument("--jobs", type=_positive_int, required=True, metavar="N", help="Number of microVMs (1-32)")
+    p.add_argument("--full", action="store_true", help="Send the whole git history up front (as kr exec --full)")
+    p.add_argument("--weights", metavar="FILE", help="JSON file of seconds per test file (default: .kr-shard-weights.json)")
+    p.add_argument("--write-weights", nargs="?", const="", metavar="FILE",
+                   help="Measure test times in this run and write them (default file: .kr-shard-weights.json)")
+    p.add_argument("--timeout", type=float, default=60.0, metavar="MINUTES", help="Give up on a shard after this long (default 60)")
+    p.add_argument("--keep-sessions", action="store_true", help="Don't stop the sessions afterwards (they keep billing)")
+    p.add_argument("shard_command", nargs="+", metavar="COMMAND", help="After --: the pytest command (or one quoted string)")
+
     p = sub.add_parser("logs", parents=[common], help="Follow a job's output (default: the latest job)")
     p.add_argument("job", nargs="?")
     p.add_argument("--no-follow", action="store_true", help="Print what's there and return")
 
-    sub.add_parser("status", parents=[common], help="List your recent jobs")
+    p = sub.add_parser("status", parents=[common], help="List your recent jobs")
+    p.add_argument("--running", action="store_true", help="Only jobs that are running")
+    p.add_argument("--failed", action="store_true", help="Only jobs that failed or were stopped")
+    p.add_argument("--json", action="store_true", help="Print a JSON array on stdout")
+
+    p = sub.add_parser("wait", parents=[common], help="Wait until jobs end; exit 0 only if all exited 0")
+    p.add_argument("jobs", nargs="*", metavar="JOB", help="Job IDs or their last 4 characters")
+    p.add_argument("--all-running", action="store_true", help="Also wait for every job that is running now")
+    p.add_argument("--any", action="store_true", help="Return as soon as one job has ended")
+    p.add_argument("--timeout", type=_minutes, metavar="MIN", help="Stop waiting after this many minutes (exit 124)")
+
+    p = sub.add_parser("cancel", parents=[common], help="Stop one job (default: the latest); other jobs keep running")
+    p.add_argument("job", nargs="?", help="Job ID or its last 4 characters")
+
+    sub.add_parser("whoami", parents=[common], help="Show the profile, region, stack and session kr uses")
+
+    p = sub.add_parser("completion", help="Print a shell completion script (bash or zsh)")
+    p.add_argument("shell", choices=["bash", "zsh"])
+
+    p = sub.add_parser("office", parents=[common], help="Open a local pixel-art office that shows your jobs")
+    p.add_argument("--port", type=_port, default=0, metavar="N", help="Port on 127.0.0.1 (default: a random free port)")
+    p.add_argument("--no-browser", action="store_true", help="Print the URL and don't open the browser")
+    p.add_argument("--limit", type=int, default=30, metavar="N", help="Show the newest N jobs (1-100, default 30)")
 
     p = sub.add_parser("fetch", parents=[common], help="Download files from a job's workspace")
     p.add_argument("paths", nargs="+", metavar="PATH",
@@ -94,6 +248,14 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("stop", parents=[common], help="End the current session now")
     p.add_argument("--session", help="A specific session ID")
+    p.add_argument("--all", action="store_true", help="End every session kr has recorded (see kr sessions)")
+
+    p = sub.add_parser("sessions", parents=[common], help="List the sessions kr started and which are probably alive")
+    p.add_argument("--json", action="store_true", help="Print a JSON array on stdout")
+
+    p = sub.add_parser("pool", parents=[common], help="Keep warm sessions ready (start N, status, stop)")
+    p.add_argument("action", choices=["start", "status", "stop"])
+    p.add_argument("count", nargs="?", type=int, help="start: how many sessions to warm")
 
     p = sub.add_parser("sh", parents=[common], help="Run a raw shell command on the microVM (debugging)")
     p.add_argument("shell_command", metavar="COMMAND")
@@ -106,13 +268,14 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--name", help="Your short name (default: from your AWS identity)")
     p.add_argument("--memory", type=int, default=8192, choices=[1024, 2048, 4096, 8192],
                    help="Baseline MiB; sessions burst to 4x (default 8192: up to 8 vCPU / 32 GB)")
-    p.add_argument("--idle-timeout", type=int, default=3600, help="Seconds before an idle session ends")
+    p.add_argument("--idle-timeout", type=_idle_timeout, default=3600, metavar="SECONDS",
+                   help=f"Seconds before an idle session ends ({IDLE_TIMEOUT_RANGE[0]}-{IDLE_TIMEOUT_RANGE[1]}, default 3600)")
     p.add_argument("--aws-access", choices=["none", "view"], default="none",
                    help="AWS permissions inside the session: none (default) or view (read-only list and describe)")
-    p.add_argument("--monthly-budget", type=float, metavar="USD",
+    p.add_argument("--monthly-budget", type=_budget, metavar="USD",
                    help="Turn on cost guardrails: a monthly budget in USD with email alerts (needs --budget-email)")
     p.add_argument("--budget-email", metavar="EMAIL", help="Where the budget and activity alerts are sent")
-    p.add_argument("--no-smoke-test", action="store_true")
+    p.add_argument("--no-smoke-test", action="store_true", help="Skip the `kr doctor` health check after the deploy")
     p.add_argument("--takeover", action="store_true",
                    help="Use a name even though another login created it (for example after your login name changed)")
 
@@ -120,17 +283,17 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("upgrade", parents=[common], help="Move your runtime to the latest agent image")
     p.add_argument("--aws-access", choices=["none", "view"], default=None,
                    help="Change the AWS permissions inside the session (default: keep the current setting)")
-    p.add_argument("--monthly-budget", type=float, metavar="USD",
+    p.add_argument("--monthly-budget", type=_budget, metavar="USD",
                    help="Set the monthly budget in USD; 0 switches the cost guardrails off (default: keep)")
     p.add_argument("--budget-email", metavar="EMAIL", help="Change where the budget and activity alerts are sent")
     p.add_argument("--image", metavar="TAG", default=None,
-                   help="Move to a specific build, such as build-7 or git-1a2b3c4d5e6f, instead of the latest (roll back)")
+                   help="Move to a specific build, such as build-7 or git-1a2b3c4d5e6f-s0a1b2c3d, instead of the latest (roll back). latest is refused")
     p.add_argument("--no-wait", action="store_true",
                    help="Start the stack update and return at once; check progress with kr doctor")
 
     p = sub.add_parser("offboard", parents=[common], help="Delete your runtime and keys")
     p.add_argument("--delete-files", action="store_true", help="Also delete your files on the shared storage")
-    p.add_argument("--yes", action="store_true")
+    p.add_argument("--yes", action="store_true", help="Don't ask for confirmation")
 
     admin = sub.add_parser("admin", help="Account setup, done once by a lead")
     admin_sub = admin.add_subparsers(dest="admin_command", required=True, metavar="<command>")
@@ -139,10 +302,61 @@ def _parser() -> argparse.ArgumentParser:
     p = admin_sub.add_parser("build-image", parents=[common], help="Build and publish the agent image on CodeBuild")
     p.add_argument("--prefix", default="kr")
     p.add_argument("--source", help="Image source folder (default: kiro/ in this repository)")
+    p.add_argument("--allow-dirty", action="store_true",
+                   help="Build even though the image source has uncommitted changes")
+    parser.commands = sub.choices  # name -> subparser, for kr completion
     return parser
 
 
+def _completion_tables(parser: argparse.ArgumentParser) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Walk the argparse tree. Returns (words, values): words maps a command path ("run", "admin",
+    "admin deploy-base"; "" is the top level) to the options and fixed words that complete there, and
+    values maps "path --flag" to that flag's choices."""
+    words: dict[str, list[str]] = {}
+    values: dict[str, list[str]] = {}
+
+    def walk(path: str, p: argparse.ArgumentParser) -> None:
+        found = [o for o in p._option_string_actions if o.startswith("--")]
+        for action in p._actions:
+            choices = [str(c) for c in action.choices] if action.choices is not None else []
+            if isinstance(action, argparse._SubParsersAction):
+                for name, subparser in action.choices.items():
+                    found.append(name)
+                    walk(f"{path} {name}".strip(), subparser)
+            elif action.option_strings:
+                if choices:
+                    for option in action.option_strings:
+                        values[f"{path} {option}".strip()] = choices
+            else:
+                found += choices
+        words[path] = sorted(set(found))
+
+    walk("", parser)
+    return words, values
+
+
+def _role(args: argparse.Namespace) -> dict:
+    """--role as a keyword argument, left out when not given."""
+    return {"role": args.role} if args.role else {}
+
+
+def _wait_options(args: argparse.Namespace) -> dict:
+    """--stop-when-done, --timeout and --allow-overlap as keyword arguments, left out when not given."""
+    options: dict = {}
+    if args.stop_when_done:
+        options["stop_when_done"] = True
+    if args.timeout is not None:
+        options["timeout_minutes"] = args.timeout
+    if getattr(args, "allow_overlap", False):
+        options["allow_overlap"] = True
+    return options
+
+
 def _dispatch(args: argparse.Namespace) -> int:
+    if getattr(args, "json", False):
+        # stdout carries only the JSON. Progress normally goes to stdout on Windows (see
+        # progress_stream), which would mix notes into the JSON there.
+        os.environ["KR_PROGRESS"] = "stderr"
     from . import commands as c
     from . import provisioning as p
 
@@ -160,49 +374,135 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "admin":
         if args.admin_command == "deploy-base":
             return p.admin_deploy_base(args.profile, args.region, args.prefix)
-        return p.admin_build_image(args.profile, args.region, args.prefix, args.source)
+        return p.admin_build_image(args.profile, args.region, args.prefix, args.source, args.allow_dirty)
     if args.command == "doctor":
         from .doctor import run_doctor
 
-        return run_doctor(args.quick)
+        return run_doctor(args.quick, args.profile, args.region)
+
+    if args.command == "flow":
+        from .flow import cmd_flow
+
+        return cmd_flow(args.profile, args.region, args.manifest, args.repo, args.max_jobs, args.dry_run,
+                        **({"resolve": True} if args.resolve else {}))
+
+    if args.command == "completion":
+        from .extras import completion_script
+
+        words, values = _completion_tables(_parser())
+        # The script goes into a shell startup file: on Windows text mode would turn each LF into CRLF,
+        # and bash then fails on every line ("$'\\r': command not found").
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(newline="\n")
+        print(completion_script(args.shell, words, values), end="")
+        return 0
+    if args.command == "fan" and args.timeout is not None:
+        if not args.stop_when_done:
+            raise KrError("--timeout only applies together with --stop-when-done.")
+        if args.timeout <= 0:
+            raise KrError("--timeout must be more than 0 minutes.")
 
     ctx = c.Context(args.profile, args.region)
+    if args.command in ("run", "fan"):
+        from .extras import warn_local_changes
+
+        warn_local_changes(args.repo)
+    if args.command == "whoami":
+        from .extras import cmd_whoami
+
+        return cmd_whoami(ctx)
+    if args.command == "cancel":
+        from .extras import cmd_cancel
+
+        return cmd_cancel(ctx, args.job)
     if args.command == "run":
         return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session,
-                         args.protect_tests)
+                         args.protect_tests, **_role(args))
     if args.command == "fan":
         return c.cmd_fan(ctx, args.prompt_file, args.repo, args.base, args.model, args.new_session, args.max_jobs,
-                         args.protect_tests)
+                         args.protect_tests, **_role(args), **_wait_options(args))
     if args.command == "resume":
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')
         job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
-        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests)
+        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args))
     if args.command == "exec":
         return c.cmd_exec(ctx, args.shell_command, args.bg, args.full, args.fetch, args.new_session)
+    if args.command == "shard":
+        from .shard import cmd_shard
+
+        words = args.shard_command
+        return cmd_shard(ctx, args.jobs, words[0] if len(words) == 1 else shlex.join(words), args.full, args.weights,
+                         args.write_weights, args.timeout, args.keep_sessions)
+    if args.command == "merge":
+        from .merge import cmd_merge
+
+        return cmd_merge(ctx, args.branches, args.base, args.into, args.test, args.resolve, args.repo, args.new_session)
+    if args.command == "ship":
+        from .ship import cmd_ship
+
+        return cmd_ship(ctx, args.branches, args.into, args.test, args.title, args.upstream, args.dry_run, args.new_session)
     if args.command == "logs":
         return c.cmd_logs(ctx, args.job, not args.no_follow)
     if args.command == "status":
-        return c.cmd_status(ctx)
+        from .extras import cmd_status
+
+        return cmd_status(ctx, args.running, args.failed, **({"as_json": True} if args.json else {}))
+    if args.command == "wait":
+        from .wait import cmd_wait
+
+        return cmd_wait(ctx, args.jobs, args.timeout, args.any, args.all_running)
+    if args.command == "office":
+        return c.cmd_office(ctx, args.port, not args.no_browser, args.limit)
     if args.command == "fetch":
         return c.cmd_fetch(ctx, args.paths, args.job, args.to)
     if args.command == "attach":
         return c.cmd_attach(ctx, args.job, args.new_session)
     if args.command == "stop":
-        return c.cmd_stop(ctx, args.session)
+        return c.cmd_stop(ctx, args.session, args.all)
+    if args.command == "sessions":
+        from .sessions import cmd_sessions
+
+        return cmd_sessions(ctx, **({"as_json": True} if args.json else {}))
+    if args.command == "pool":
+        from . import pool
+
+        if args.action == "start":
+            if args.count is None:
+                raise KrError("Usage: kr pool start N")
+            return pool.cmd_pool_start(ctx, args.count)
+        if args.count is not None:
+            raise KrError(f"kr pool {args.action} takes no number.")
+        return pool.cmd_pool_status(ctx) if args.action == "status" else pool.cmd_pool_stop(ctx)
     return c.cmd_sh(ctx, args.shell_command)
+
+
+def _aws_message(error: BaseException) -> str:
+    """One line for an AWS error: the code once, then the service's message and a next step."""
+    if not isinstance(error, ClientError):
+        return f"AWS error: {error}"
+    info = error.response.get("Error", {})
+    code, message = info.get("Code", "AWS error"), info.get("Message") or str(error)
+    hints = {"ResourceNotFoundException": "The runtime or resource was not found. Run `kr doctor`.",
+             "ThrottlingException": "AWS is throttling requests. Wait a minute and retry.",
+             "AccessDenied": "Your AWS role lacks permission for this operation.",
+             "AccessDeniedException": "Your AWS role lacks permission for this operation."}
+    return f"{code}: {message}" + (f" {hints[code]}" if code in hints else "")
 
 
 def main(argv: list[str] | None = None) -> int:
     # Windows consoles default to a legacy code page; job output (progress bars, emoji) would crash print().
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace")  # no-op for non-text streams
     parser = _parser()
     args, extra = parser.parse_known_args(argv)
     if extra:
         # `kr resume JOB --bg "prompt"`: argparse stops collecting positionals at the first option.
-        if args.command == "resume" and not any(item.startswith("-") for item in extra):
+        # A prompt that starts with "-" must follow `--`: `kr resume JOB --bg -- "- fix it"`.
+        if args.command == "resume" and extra[0] == "--":
+            args.args += extra[1:]
+        elif args.command == "resume" and not any(item.startswith("-") for item in extra):
             args.args += extra
         else:
             parser.error(f"unrecognized arguments: {' '.join(extra)}")
@@ -214,16 +514,38 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130
+    except EOFError:
+        print("kr: this command needs to ask you something, but input is closed. Run it from a terminal"
+              + (" or pass --yes." if getattr(args, "command", "") == "offboard" else "."), file=sys.stderr)
+        return 2
+    except BrokenPipeError:
+        # The reader (`| head`) went away. Point stdout at devnull so exit doesn't flush into the dead pipe.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError, AttributeError):  # stdout closed, or has no file descriptor
+            pass
+        return 0
     except Exception as error:
         profile = getattr(args, "profile", None)
         if profile is None:
             try:
                 profile = Config.load().profile
-            except KrError:
+            except Exception:  # noqa: BLE001, S110 - only a hint; an unreadable config must not hide the real error
                 pass
         hint = login_hint(error, profile)
+        if hint is None and isinstance(error, (ClientError, BotoCoreError)):
+            if os.environ.get("KR_DEBUG"):
+                raise
+            print(f"kr: {_aws_message(error)}", file=sys.stderr)
+            return 2
         if hint is None:
-            raise
+            if os.environ.get("KR_DEBUG"):
+                raise
+            print(f"kr: unexpected error: {type(error).__name__}: {error} (set KR_DEBUG=1 for the traceback)",
+                  file=sys.stderr)
+            print("kr: if this looks like a bug, report it at https://github.com/UBC-CIC/Kiro-AgentCore/issues "
+                  "with the KR_DEBUG=1 output.", file=sys.stderr)
+            return 2
         print(f"kr: {hint}", file=sys.stderr)
         return 2
 

@@ -6,6 +6,7 @@ You use this repository through `kr`, an installable command-line tool. Every de
 
 | Index | Description |
 | :---- | :---------- |
+| [First 15 minutes](#first-15-minutes) | Install, onboard and run a first job |
 | [High-Level Architecture](#high-level-architecture) | How kr, the runtime, storage and keys fit together |
 | [Deployment Guide](#deployment-guide) | Account setup for leads, developer onboarding, cleanup |
 | [User Guide](#user-guide) | Everyday `kr` commands |
@@ -19,9 +20,25 @@ You use this repository through `kr`, an installable command-line tool. Every de
 | [Credits](#credits) | The team |
 | [License](#license) | License details |
 
+## First 15 minutes
+
+For a developer whose lead has already set up the account:
+
+```bash
+uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"   # from a fork: use the fork's owner
+aws sso login --profile <PROFILE>
+kr onboard --profile <PROFILE> --region <REGION>   # asks for a Kiro API key and a GitHub token
+cd path/to/your-git-repo                           # kr exec and kr run work from inside a git repository
+kr exec "echo hi"                                  # runs on your local files, no Kiro credits
+kr run "Explain what this repository does"         # sees only what is pushed to GitHub; code changes end as an agent/* branch
+kr stop                                            # end the session so it stops billing
+```
+
+Run `kr doctor` if anything fails. The [User Guide](docs/user-guide.md#first-15-minutes) explains each step.
+
 ## High-Level Architecture
 
-The following architecture diagram illustrates the AWS components used to deliver the solution. For an in-depth explanation of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md).
+The following architecture diagram illustrates the AWS components used to deliver the solution. For an in-depth explanation of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md). The numbered badges in the diagram match the numbered steps of its walkthrough. Optional components (AWS Budgets, Amazon SNS and the CloudWatch activity alarm) exist only when `kr onboard --monthly-budget` is used.
 
 ![Architecture Diagram](./docs/media/architecture.png)
 
@@ -33,25 +50,29 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. The guide also lists what works on AgentCore and its limits.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. (If you install from a fork, replace `UBC-CIC` with the fork's owner, or you get the upstream code.) `kr status --json` and `kr sessions --json` print a JSON array on stdout for scripts. `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. The guide also lists what works on AgentCore and its limits.
 
 ## Directories
 
 ```text
-├── .github/                      # CI workflow (ruff, pytest, pip-audit, gitleaks), version-drift check and Dependabot
+├── .github/                      # CI workflow (ruff, pytest, pip-audit, cfn-lint, Checkov, Bandit, Semgrep, gitleaks, image build and scan), version-drift check and Dependabot
 ├── CONTRIBUTING.md               # How to set up, test and submit changes
 ├── LICENSE                       # MIT
 ├── docs/                         # Guides
-│   └── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
+│   ├── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
+│   └── research/                 # Background notes on agent workflows and the guard
 ├── kiro/                         # The agent image (Python, shell)
 │   ├── Dockerfile                # Amazon Linux image: Node, AWS CLI, CDK, uv, kiro-cli, Playwright CLI, tmux
 │   ├── kr-remote                 # Job runner inside the microVM, driven by kr (Python 3.9)
 │   ├── run.sh                    # Starts kiro-cli with the Kiro key from Token Vault
 │   ├── healthcheck.py            # /ping endpoint (HealthyBusy while a job runs)
 │   ├── git-credential-tokenvault # git credential helper: GitHub token from Token Vault on demand
-│   ├── steering/                 # agent.md and project.example.md (plus organization standards)
+│   ├── .hadolint.yaml            # Hadolint rules the image build ignores on purpose
+│   ├── ruff.toml                 # Lint settings for the Python 3.9 files in kiro/
+│   ├── guard/                    # kr-guard agent, hook (guard.py, run-guard.sh) and test-guard.sh
+│   ├── steering/                 # agent.md, agent-tools.md and project.example.md (plus organization standards)
 └── kr/                           # The kr CLI (Python 3.10+, uv)
-    ├── src/kiro_remote/          # cli, commands, remote (runtime shell), gitlocal, config, provisioning, doctor, console
+    ├── src/kiro_remote/          # cli, commands, remote (runtime shell), sessions, aws, gitlocal, config, provisioning, doctor, console, extras, output, flow, office
     │   └── templates/            # base.yaml (shared stack) and developer.yaml (per-developer stack)
     └── tests/                    # pytest: client, provisioning and templates, runtime scripts
 ```

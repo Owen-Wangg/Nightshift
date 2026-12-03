@@ -6,7 +6,7 @@
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 err="$(mktemp 2>/dev/null)" || { echo "guard: mktemp failed, blocking" >&2; exit 2; }
 trap 'rm -f "$err"' EXIT
-timeout 8 python3 "${KR_GUARD_PY:-$dir/guard.py}" 2>"$err"
+timeout 8 python3 -I -S "${KR_GUARD_PY:-$dir/guard.py}" 2>"$err"
 rc=$?
 if [ "$rc" -eq 0 ]; then exit 0; fi
 if [ "$rc" -eq 2 ]; then cat "$err" >&2; exit 2; fi

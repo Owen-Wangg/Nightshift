@@ -13,7 +13,11 @@ Parameters:
   VpcCidr:
     Type: String
     Default: "10.40.0.0/16"
-    Description: CIDR block for the agent VPC (four /24 subnets are carved from it).
+    AllowedPattern: '^(\d{1,3}\.){2}0\.0/16$'
+    ConstraintDescription: Must be a /16 such as 10.40.0.0/16.
+    Description: >-
+      CIDR block for the agent VPC. Must be a /16: four /24 subnets are carved from it. Do not change it
+      once developer stacks exist, because the subnets are replaced and their exports are in use.
   LogRetentionDays:
     Type: Number
     Default: 30
@@ -32,6 +36,9 @@ Mappings:
 Resources:
   # ------------------------------------------------------------------ storage
 
+  # The bucket is retained when this stack is deleted and its name is fixed. Redeploying the base stack with
+  # the same prefix, account and Region then fails with AlreadyExists: import the retained bucket into the
+  # stack, or empty and delete it by hand first.
   Bucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain
@@ -61,12 +68,36 @@ Resources:
             ExpirationInDays: 7
             NoncurrentVersionExpiration:
               NoncurrentDays: 1
+          # One source zip per image build (build/<uuid>.zip).
+          - Id: expire-build-sources
+            Status: Enabled
+            Prefix: build/
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          # Job folders live at agents/users/<developer>/jobs/<job-id>/. S3 prefix rules match only the start
+          # of a key, so one rule covers everything under agents/users/. kr-remote prunes job folders after
+          # JOB_KEEP_DAYS = 30 on each `start`; this rule is the backstop for developers who stop using kr
+          # (nothing prunes then), and keeps 5 more days than kr-remote so kr-remote normally deletes first.
+          # It also expires other files saved under /mnt/s3files after 35 days.
+          - Id: expire-job-folders
+            Status: Enabled
+            Prefix: agents/users/
+            ExpirationInDays: 35
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 2
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
           - Id: expire-old-versions
             Status: Enabled
             NoncurrentVersionExpiration:
               NoncurrentDays: 30
             AbortIncompleteMultipartUpload:
               DaysAfterInitiation: 7
+          # Expiring current versions leaves delete markers; remove them once no versions remain.
+          - Id: remove-expired-delete-markers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
       Tags:
         - { Key: Project, Value: !Ref Prefix }
 
@@ -87,6 +118,17 @@ Resources:
             Condition:
               Bool:
                 aws:SecureTransport: "false"
+          # TLS 1.0 and 1.1 are deprecated; deny them too.
+          - Sid: RequireTls12
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt Bucket.Arn
+              - !Sub "${Bucket.Arn}/*"
+            Condition:
+              NumericLessThan:
+                s3:TlsVersion: 1.2
 
   # ------------------------------------------------------------------ network
 
@@ -179,6 +221,7 @@ Resources:
   # One NAT gateway is shared by every developer's runtime: the main fixed cost.
   NatEIP:
     Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
     Properties:
       Domain: vpc
       Tags:
@@ -186,6 +229,7 @@ Resources:
 
   NatGateway:
     Type: AWS::EC2::NatGateway
+    DependsOn: VPCGatewayAttachment
     Properties:
       AllocationId: !GetAtt NatEIP.AllocationId
       SubnetId: !Ref PublicSubnet1
@@ -207,6 +251,15 @@ Resources:
       DestinationCidrBlock: "0.0.0.0/0"
       NatGatewayId: !Ref NatGateway
 
+  # S3 traffic (exec bundles, fetch archives) stays off the NAT gateway, which bills per GB.
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds: [!Ref PrivateRouteTable]
+
   PrivateSubnet1RouteTable:
     Type: AWS::EC2::SubnetRouteTableAssociation
     Properties:
@@ -224,12 +277,6 @@ Resources:
     Properties:
       GroupDescription: kr agent runtimes and S3 Files mount targets
       VpcId: !Ref VPC
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 2049
-          ToPort: 2049
-          CidrIp: !Ref VpcCidr
-          Description: NFS for the S3 Files mount
       SecurityGroupEgress:
         - IpProtocol: "-1"
           CidrIp: "0.0.0.0/0"
@@ -237,6 +284,18 @@ Resources:
       Tags:
         - { Key: Name, Value: !Sub "${Prefix}-agents" }
         - { Key: Project, Value: !Ref Prefix }
+
+  # NFS only from members of this group (runtimes and mount targets), not from the whole VPC.
+  # A separate resource, because a rule that references its own group cannot be inline.
+  SecurityGroupNfsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SecurityGroup
+      SourceSecurityGroupId: !Ref SecurityGroup
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      Description: NFS for the S3 Files mount
 
   FlowLogGroup:
     Type: AWS::Logs::LogGroup
@@ -255,6 +314,7 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-flow-log/*" }
       Policies:
         - PolicyName: write-flow-logs
           PolicyDocument:
@@ -262,7 +322,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
-                Resource: !Sub "${FlowLogGroup.Arn}:*"
+                Resource: !GetAtt FlowLogGroup.Arn
 
   FlowLog:
     Type: AWS::EC2::FlowLog
@@ -287,24 +347,40 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              # As in the S3 Files prerequisites: https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-files-prereq-policies.html
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:s3files:${AWS::Region}:${AWS::AccountId}:file-system/*" }
       Policies:
         - PolicyName: s3files-bucket-access
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: BucketData
+              # The file system mounts only the agents/ prefix (FileSystem.Prefix), so object access stops
+              # there: exchange/ and build/ are not reachable through this role. Listing stays on the bucket
+              # because the documented S3 Files policy lists without a prefix condition (names only).
+              # Object actions use the wildcards of the documented S3 Files policy (s3:GetObject*, s3:PutObject*,
+              # s3:DeleteObject*): S3 Files also calls s3:GetObjectVersionTagging and other version-specific
+              # actions on this versioned bucket, so a shorter explicit list can fail with AccessDenied. The
+              # aws:ResourceAccount condition is from the same policy.
+              - Sid: BucketList
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketVersions
+                  - s3:GetBucketLocation
+                Resource: !GetAtt Bucket.Arn
+                Condition:
+                  StringEquals: { "aws:ResourceAccount": !Ref "AWS::AccountId" }
+              - Sid: AgentsObjects
                 Effect: Allow
                 Action:
                   - s3:GetObject*
                   - s3:PutObject*
                   - s3:DeleteObject*
                   - s3:AbortMultipartUpload
-                  - s3:ListBucket
-                  - s3:ListBucketVersions
-                  - s3:GetBucketLocation
-                Resource:
-                  - !GetAtt Bucket.Arn
-                  - !Sub "${Bucket.Arn}/*"
+                  - s3:ListMultipartUploadParts
+                Resource: !Sub "${Bucket.Arn}/agents/*"
+                Condition:
+                  StringEquals: { "aws:ResourceAccount": !Ref "AWS::AccountId" }
               - Sid: EventBridgeManage
                 Effect: Allow
                 Action:
@@ -317,7 +393,7 @@ Resources:
                 Condition:
                   StringEquals:
                     events:ManagedBy: elasticfilesystem.amazonaws.com
-                Resource: "arn:aws:events:*:*:rule/DO-NOT-DELETE-S3-Files*"
+                Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/DO-NOT-DELETE-S3-Files*"
               - Sid: EventBridgeRead
                 Effect: Allow
                 Action:
@@ -325,11 +401,10 @@ Resources:
                   - events:ListRuleNamesByTarget
                   - events:ListRules
                   - events:ListTargetsByRule
-                Resource: "arn:aws:events:*:*:rule/*"
+                Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/*"
 
   FileSystem:
     Type: AWS::S3Files::FileSystem
-    DependsOn: S3FilesRole
     Properties:
       Bucket: !GetAtt Bucket.Arn
       Prefix: agents/
@@ -355,11 +430,20 @@ Resources:
     Type: AWS::ECR::Repository
     Properties:
       RepositoryName: !Sub "${Prefix}-agent"
+      # build-<n> tags never move. `latest` is excluded because every build moves it, and so are
+      # git-*-dirty tags (uncommitted builds). A clean git-<sha> tag is only pushed when it doesn't exist yet.
+      ImageTagMutability: IMMUTABLE_WITH_EXCLUSION
+      ImageTagMutabilityExclusionFilters:
+        - ImageTagMutabilityExclusionFilterType: WILDCARD
+          ImageTagMutabilityExclusionFilterValue: latest
+        - ImageTagMutabilityExclusionFilterType: WILDCARD
+          ImageTagMutabilityExclusionFilterValue: "git-*-dirty"
       ImageScanningConfiguration:
         ScanOnPush: true
       EncryptionConfiguration:
         EncryptionType: AES256
-      # Images are rebuilt from source; nothing here is irreplaceable.
+      # Images are rebuilt from source, but deleting this stack deletes every image, including the ones
+      # developer runtimes are pinned to (the exports block deletion while developer stacks exist).
       EmptyOnDelete: true
       LifecyclePolicy:
         LifecyclePolicyText: |
@@ -391,6 +475,8 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              # The project name is spelled out (not !Ref ImageBuild) because the project needs this role first.
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/${Prefix}-agent-image" }
       Policies:
         - PolicyName: build-agent-image
           PolicyDocument:
@@ -418,7 +504,13 @@ Resources:
                   - ecr:UploadLayerPart
                   - ecr:CompleteLayerUpload
                   - ecr:PutImage
+                  - ecr:DescribeImages
                 Resource: !GetAtt ImageRepository.Arn
+              # The build records the image it published, after every push has succeeded. One parameter only.
+              - Sid: PublishImagePointer
+                Effect: Allow
+                Action: [ssm:GetParameter, ssm:PutParameter]
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/agent-image-uri"
 
   ImageBuild:
     Type: AWS::CodeBuild::Project
@@ -427,6 +519,8 @@ Resources:
       Description: Builds the shared arm64 agent image (kr admin build-image)
       ServiceRole: !GetAtt ImageBuildRole.Arn
       TimeoutInMinutes: 30
+      # One build at a time, so the image pointer is written in build order (get, compare, put is not atomic).
+      ConcurrentBuildLimit: 1
       Source:
         Type: S3
         Location: !Sub "${Bucket}/build/agent-image.zip"
@@ -445,7 +539,28 @@ Resources:
                 - test "$CODEBUILD_BUILD_SUCCEEDING" = "1"
                 - docker push $IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER
                 - docker push $IMAGE_REPO:latest
-                - if [ -n "$GIT_IMAGE_TAG" ]; then docker push $IMAGE_REPO:$GIT_IMAGE_TAG; fi
+                - |
+                  if [ -n "$GIT_IMAGE_TAG" ]; then
+                    case "$GIT_IMAGE_TAG" in
+                      *-dirty) docker push $IMAGE_REPO:$GIT_IMAGE_TAG ;;
+                      *) if aws ecr describe-images --repository-name "${IMAGE_REPO#*/}" --image-ids imageTag=$GIT_IMAGE_TAG > /dev/null 2>&1; then
+                           echo "$GIT_IMAGE_TAG already exists and tags are immutable: left unchanged. This image is build-$CODEBUILD_BUILD_NUMBER."
+                         else docker push $IMAGE_REPO:$GIT_IMAGE_TAG; fi ;;
+                    esac
+                  fi
+                # Last step: only now does the new build become the one kr upgrade and kr onboard use,
+                # and never one older than what is published.
+                - |
+                  published=$(aws ssm get-parameter --name "$IMAGE_PARAMETER" --query Parameter.Value --output text 2> /dev/null || true)
+                  number=${published##*:build-}
+                  case "$number" in
+                    ''|*[!0-9]*) number=0 ;;
+                  esac
+                  if [ "$number" -lt "$CODEBUILD_BUILD_NUMBER" ]; then
+                    aws ssm put-parameter --name "$IMAGE_PARAMETER" --type String --overwrite --value "$IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER"
+                  else
+                    echo "$IMAGE_PARAMETER already points at build-$number; left unchanged."
+                  fi
       Artifacts:
         Type: NO_ARTIFACTS
       Environment:
@@ -456,6 +571,8 @@ Resources:
         EnvironmentVariables:
           - Name: IMAGE_REPO
             Value: !GetAtt ImageRepository.RepositoryUri
+          - Name: IMAGE_PARAMETER
+            Value: !Sub "/${Prefix}/agent-image-uri"
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED

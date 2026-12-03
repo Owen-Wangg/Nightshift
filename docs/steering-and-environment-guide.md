@@ -92,7 +92,7 @@ With steering files, Kiro starts each session with a clear understanding of how 
 
 ### **Inclusion modes and context cost**
 
-Every steering file with `inclusion: always` is sent on every turn. In this image `agent.md` uses it, and so should `ubc-cic-production-safety.md`. Keep domain guidance out of that mode.
+Every steering file with `inclusion: always` is sent on every turn. In this image `agent.md` uses it, and so do `ubc-cic-production-safety.md` and `ubc-cic-security-best-practices.md`, which the Dockerfile leaves as written. The Dockerfile sets every other `ubc-cic-*.md` file to `inclusion: manual`, so those are not loaded unless the agent opens them. Keep domain guidance out of the always-on mode.
 
 Measured with kiro-cli 3.8.1 in headless mode (`kiro-cli chat --no-interactive`, a throwaway `HOME`, a codeword in each file, one to three runs per row):
 

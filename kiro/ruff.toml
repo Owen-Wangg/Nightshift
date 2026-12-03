@@ -1,0 +1,8 @@
+# kiro/ runs on the system Python 3.9 of Amazon Linux 2023, so lint it for that target.
+# The kr/ settings in kr/pyproject.toml do not apply here.
+line-length = 120
+target-version = "py39"
+
+# Correctness rules only, so the files are not reformatted. FA102 catches 3.10-only annotation syntax.
+[lint]
+select = ["E4", "E7", "E9", "F", "FA102"]

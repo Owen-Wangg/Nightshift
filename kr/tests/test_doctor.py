@@ -12,8 +12,8 @@ from kiro_remote import doctor
 from kiro_remote.config import Config, State
 
 RUNTIME_ARN = "arn:aws:bedrock-agentcore:ca-central-1:123456789012:runtime/kr_runtime-abc123"
-IMAGE_OLD = "123.dkr.ecr.ca-central-1.amazonaws.com/kr:old"
-IMAGE_NEW = "123.dkr.ecr.ca-central-1.amazonaws.com/kr:new"
+IMAGE_OLD = "123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-4"
+IMAGE_NEW = "123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-5"
 LOG_GROUP = "/aws/bedrock-agentcore/runtimes/kr_runtime-abc123-DEFAULT"
 
 
@@ -125,7 +125,7 @@ def test_quick_run_passes_when_everything_is_fine(env, capsys):
     assert "[ok  ] AWS login: arn:aws:sts::1:assumed-role/dev/me" in out
     assert "[ok  ] git installed" in out
     assert "[ok  ] Runtime kr_runtime: READY, 2048 MiB" in out
-    assert "[ok  ] Image: new (latest)" in out
+    assert "[ok  ] Image: build-5 (latest)" in out
     assert "[ok  ] Upload access to s3://kr-bucket/exchange/alice/" in out
     assert "Quick checks passed." in out
     assert "problem(s)" not in out
@@ -266,7 +266,7 @@ def remote(env, monkeypatch):
     box = {"report": {}, "remote": None, "error": None}
 
     class FakeContext:
-        def __init__(self):
+        def __init__(self, profile=None, region=None):
             if box["error"]:
                 raise box["error"]
 
@@ -420,6 +420,13 @@ def test_failed_stack_fails(env, status, capsys):
     assert f"[FAIL] Stack kr-alice: {status}" in capsys.readouterr().out
 
 
+def test_first_deploy_failure_points_to_onboard_not_upgrade(env, capsys):
+    env["clients"]["cloudformation"] = Stub(describe_stacks=stack_reply("ROLLBACK_COMPLETE"))
+    assert run() == 1
+    out = capsys.readouterr().out
+    assert "kr onboard" in out and "`kr upgrade` can't fix this" in out
+
+
 def test_rolled_back_update_warns(env, capsys):
     env["clients"]["cloudformation"] = Stub(describe_stacks=stack_reply("UPDATE_ROLLBACK_COMPLETE"))
     assert run() == 0
@@ -436,3 +443,51 @@ def test_unreadable_stack_is_a_warning(env, capsys):
     env["clients"]["cloudformation"] = Stub(describe_stacks=RuntimeError("denied"))
     assert run() == 0
     assert "[warn] Couldn't read stack kr-alice: denied" in capsys.readouterr().out
+
+
+def test_a_higher_published_build_number_is_newer_even_when_the_string_sorts_lower(env, capsys):
+    env["clients"]["bedrock-agentcore-control"] = Stub(get_agent_runtime=runtime_reply(
+        image="123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-9"))
+    env["clients"]["ssm"] = Stub(get_parameter={"Parameter": {
+        "Value": "123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-10"}})
+    assert run() == 0
+    out = capsys.readouterr().out
+    assert "[warn] Image: " in out and "; newer one available (" in out and "fix: kr upgrade" in out
+
+
+def test_a_runtime_on_a_higher_build_than_the_published_one_is_ahead_not_outdated(env, capsys):
+    env["clients"]["bedrock-agentcore-control"] = Stub(get_agent_runtime=runtime_reply(
+        image="123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-19"))
+    env["clients"]["ssm"] = Stub(get_parameter={"Parameter": {
+        "Value": "123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-18"}})
+    assert run() == 0
+    out = capsys.readouterr().out
+    assert "[info] Image: " in out and "; ahead of the published image (" in out
+    assert "newer one available" not in out and "[warn] Image" not in out
+
+
+def test_a_runtime_pinned_to_a_git_tag_is_reported_as_pinned(env, capsys):
+    env["clients"]["bedrock-agentcore-control"] = Stub(get_agent_runtime=runtime_reply(
+        image="123.dkr.ecr.ca-central-1.amazonaws.com/kr:git-1a2b3c4d5e6f"))
+    assert run() == 0
+    out = capsys.readouterr().out
+    assert "; pinned (published image: " in out and "newer one available" not in out
+
+
+def test_same_build_number_in_another_repository_is_not_latest(env, capsys):
+    other = "123.dkr.ecr.ca-central-1.amazonaws.com/someone-else:build-5"
+    env["clients"]["bedrock-agentcore-control"] = Stub(get_agent_runtime=runtime_reply(image=other))
+    env["clients"]["ecr"] = Stub(describe_images=RuntimeError("no"))
+    assert run() == 0
+    out = capsys.readouterr().out
+    assert "pinned" in out
+    assert "(latest)" not in out
+
+
+def test_expired_github_token_fails(env, remote, capsys):
+    gone = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    remote["report"] = healthy_report(github_token_expires=gone)
+    assert run(quick=False) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] GitHub token (alice) expired" in out
+    assert "kr keys" in out
