@@ -47,6 +47,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
+    p.add_argument("--protect-tests", action="store_true",
+                   help="Also block edits to existing test files (safety net, not a permission boundary)")
 
     p = sub.add_parser("fan", parents=[common], help="Start one background kr run per line of a prompt file")
     p.add_argument("prompt_file", metavar="PROMPT_FILE", help="One prompt per line ('-' reads standard input)")
@@ -56,11 +58,15 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--max-jobs", type=int, default=8, metavar="N",
                    help="Refuse more than N prompts (default: 8; raise it on purpose)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
+    p.add_argument("--protect-tests", action="store_true",
+                   help="Also block edits to existing test files (safety net, not a permission boundary)")
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
     p.add_argument("--model")
     p.add_argument("--bg", action="store_true")
+    p.add_argument("--protect-tests", action="store_true",
+                   help="Also block edits to existing test files (safety net, not a permission boundary)")
 
     p = sub.add_parser("exec", parents=[common], help="Run a shell command on your current local changes")
     p.add_argument("shell_command", metavar="COMMAND")
@@ -160,14 +166,16 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     ctx = c.Context(args.profile, args.region)
     if args.command == "run":
-        return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session)
+        return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session,
+                         args.protect_tests)
     if args.command == "fan":
-        return c.cmd_fan(ctx, args.prompt_file, args.repo, args.base, args.model, args.new_session, args.max_jobs)
+        return c.cmd_fan(ctx, args.prompt_file, args.repo, args.base, args.model, args.new_session, args.max_jobs,
+                         args.protect_tests)
     if args.command == "resume":
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')
         job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
-        return c.cmd_resume(ctx, job, prompt, args.model, args.bg)
+        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests)
     if args.command == "exec":
         return c.cmd_exec(ctx, args.shell_command, args.bg, args.full, args.fetch, args.new_session)
     if args.command == "logs":

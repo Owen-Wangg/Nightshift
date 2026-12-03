@@ -1,0 +1,17 @@
+{
+  "name": "kr-guard",
+  "description": "kr run guard layer: blocks edits to existing test files, pushes to main/master/develop, force pushes and edits to .github/workflows.",
+  "tools": ["*"],
+  "hooks": [
+    {
+      "name": "kr-guard-pretool",
+      "trigger": "preToolUse",
+      "matcher": "*",
+      "action": {
+        "type": "command",
+        "command": "bash /opt/kr/guard/hooks/run-guard.sh"
+      },
+      "timeout": 10
+    }
+  ]
+}

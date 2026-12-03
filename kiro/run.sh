@@ -19,7 +19,8 @@
 #
 # Usage (inside the runtime):
 #   /app/run.sh                         # interactive kiro-cli
-#   /app/run.sh chat "fix the bug"      # non-interactive command
+#   /app/run.sh chat "fix the bug"      # non-interactive command, runs as --agent kr-guard
+#   /app/run.sh resume "go on"          # same, continues the last conversation
 #   /app/run.sh login                   # force re-login via device-flow
 # ============================================================
 set -euo pipefail
@@ -162,17 +163,48 @@ else
 fi
 unset GH_TOKEN_CHECK
 
+# ── Guard layer (chat and resume only) ───────────────────────
+# The guard files are root-owned under /opt/kr/guard. The agent JSON files are copied into
+# ~/.kiro/agents at every launch, so a copy a previous job tampered with never survives.
+# This is defense in depth (a heuristic hook), not a hard control; see docs/security-guide.md.
+KR_GUARD_DIR="/opt/kr/guard"
+install_guard() {
+  if [ ! -x "$KR_GUARD_DIR/hooks/run-guard.sh" ]; then
+    # Without this check kiro-cli would run the missing hook as "allow".
+    echo "[guard] ERROR: $KR_GUARD_DIR/hooks/run-guard.sh is missing or not executable. Rebuild the image: kr admin build-image, then kr upgrade." >&2
+    exit 6
+  fi
+  local src name
+  for src in "$KR_GUARD_DIR/kr-guard.json" "$KR_GUARD_DIR"/agents/*.json; do
+    [ -f "$src" ] || { echo "[guard] ERROR: $src is missing." >&2; exit 6; }
+    name="$(basename "$src")"
+    # A project-level agent file with the same name overrides the global one.
+    if [ -e ".kiro/agents/$name" ] || [ -L ".kiro/agents/$name" ]; then
+      echo "[guard] ERROR: the repository contains .kiro/agents/$name, which would replace the guard agent. Remove it from the branch and start the job again." >&2
+      exit 6
+    fi
+  done
+  mkdir -p "$HOME/.kiro/agents"
+  for src in "$KR_GUARD_DIR/kr-guard.json" "$KR_GUARD_DIR"/agents/*.json; do
+    cp -f "$src" "$HOME/.kiro/agents/$(basename "$src")" \
+      || { echo "[guard] ERROR: could not install $src into ~/.kiro/agents." >&2; exit 6; }
+  done
+  echo "[guard] kr-guard agent installed"
+}
+
 # ── Launch kiro-cli ──────────────────────────────────────────
 case "$ACTION" in
   interactive)
     exec kiro-cli
     ;;
   chat)
-    exec kiro-cli chat "${MODEL_ARGS[@]}" --no-interactive --trust-all-tools -- "$PROMPT"
+    install_guard
+    exec kiro-cli chat "${MODEL_ARGS[@]}" --agent kr-guard --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
   resume)
     # Continue the most recent conversation in $HOME on this microVM.
-    exec kiro-cli chat "${MODEL_ARGS[@]}" --resume --no-interactive --trust-all-tools -- "$PROMPT"
+    install_guard
+    exec kiro-cli chat "${MODEL_ARGS[@]}" --agent kr-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
   *)
     exec kiro-cli "$ACTION" "$PROMPT"

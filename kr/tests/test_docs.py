@@ -290,3 +290,15 @@ def test_dockerfile_cleans_caches_and_uses_one_boto3_pin() -> None:
     # The kr virtual environment reuses the ARG instead of repeating the version number.
     assert '"boto3==1.42' not in dockerfile
     assert dockerfile.count("boto3==${SYSTEM_BOTO3_VERSION}") == 2
+
+
+def test_guard_docs_state_limits_and_exit_codes() -> None:
+    security = (ROOT / "docs" / "security-guide.md").read_text(encoding="utf-8")
+    section = security.split("## Guard layer for jobs", 1)[1].split("\n## ", 1)[0]
+    assert "not a hard control" in section
+    assert "branch protection" in section
+    trouble = (ROOT / "docs" / "troubleshooting.md").read_text(encoding="utf-8")
+    assert "exit code 4" in trouble
+    assert "exit code 6" in trouble
+    steering = (ROOT / "kiro" / "steering" / "agent.md").read_text(encoding="utf-8")
+    assert "safety net, not a permission" in steering

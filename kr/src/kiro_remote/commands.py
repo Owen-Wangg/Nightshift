@@ -305,12 +305,13 @@ def require_prompt(prompt: str) -> None:
 
 
 def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
-            background: bool, new_session: bool) -> int:
+            background: bool, new_session: bool, protect_tests: bool = False) -> int:
     require_prompt(prompt)
     repo = resolve_repo(ctx, repo_arg)
     remote = ctx.work_session(new_session)
     job_id = new_job_id()
-    spec = {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base, "model": model}
+    spec = {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base, "model": model,
+            "protect_tests": protect_tests}
     say(f"Starting job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
     remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
     ctx.record(job_id, remote.session_id, "run", repo.slug, prompt)
@@ -341,14 +342,15 @@ def read_fan_prompts(prompt_file: str, max_jobs: int) -> list[str]:
 
 
 def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | None, model: str | None,
-            new_session: bool, max_jobs: int = DEFAULT_MAX_FAN_JOBS) -> int:
+            new_session: bool, max_jobs: int = DEFAULT_MAX_FAN_JOBS,
+            protect_tests: bool = False) -> int:
     """Start one background `kr run` per prompt line, all with the same repo and base."""
     prompts = read_fan_prompts(prompt_file, max_jobs)
     started: list[str] = []
     try:
         for index, prompt in enumerate(prompts):
             # Only the first job may open a new session; the rest share it.
-            cmd_run(ctx, prompt, repo_arg, base, model, True, new_session and index == 0)
+            cmd_run(ctx, prompt, repo_arg, base, model, True, new_session and index == 0, protect_tests)
             started.append(ctx.state.jobs[-1].id)
     finally:
         if started:
@@ -373,12 +375,13 @@ def job_workdir(remote: Remote, job_id: str) -> str:
     return text.splitlines()[-1]
 
 
-def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None, background: bool) -> int:
+def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None, background: bool,
+               protect_tests: bool = False) -> int:
     require_prompt(prompt)
     previous = ctx.state.find_job(job_ref, modes=("run", "resume"))
     job_id = new_job_id()
     spec = {"mode": "resume", "prompt": prompt, "resume_job": previous.id, "model": model,
-            "repo": {"slug": previous.repo}}
+            "repo": {"slug": previous.repo}, "protect_tests": protect_tests}
     say(f"Continuing job {previous.id} as {job_id}")
     with ctx.job_session(previous.session) as remote:
         job_workdir(remote, previous.id)

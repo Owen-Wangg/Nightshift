@@ -48,6 +48,19 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 - ECR scans on push. Node.js, AWS CDK, TypeScript, ts-node, uv, Kiro CLI, boto3 and awscurl are pinned in
   `kiro/Dockerfile`; the Kiro CLI installer verifies the package checksum.
 
+## Guard layer for jobs
+
+`kr run` and `kr resume` start the agent as `kiro-cli chat --agent kr-guard`. The `kr-guard` agent has one `preToolUse` hook (`/opt/kr/guard/hooks/run-guard.sh`) that checks every tool call and blocks: `git push` to `main`, `master` or `develop`, force pushes, and edits to `.github/workflows`. A fourth rule, no edits to existing test files, is off by default and on only for jobs started with `kr run --protect-tests`, because many tasks legitimately extend existing tests.
+
+How it is set up (`kiro/Dockerfile`, `kiro/run.sh`, `kiro/guard/`):
+- The guard files are copied to `/opt/kr/guard` in the image, owned by root and not writable by the `agent` user, so a job cannot edit the hook.
+- `run.sh` copies the agent JSON files into `~/.kiro/agents` at every launch, so a tampered copy does not survive to the next job.
+- `--agent kr-guard` is explicit. If the agent is missing, `kiro-cli` exits 4 instead of running unguarded.
+- `run.sh` exits 6 if the hook script is missing or not executable (`kiro-cli` would otherwise treat a missing hook as "allow"), or if the repository contains `.kiro/agents/kr-guard.json` (or another shipped agent name), which would replace the guard.
+- An agent named `general-task-execution` with the same hook is installed too, because the built-in one is not found under `--agent kr-guard`. Tested: with it, a sub-agent write to a protected file was blocked by the hook; without it, `invoke_sub_agent` returned "not found in registry".
+
+**Limits.** The guard is defense in depth, not a hard control. It is a heuristic parser of tool calls and shell text, and a determined agent (or a prompt-injected one) can get around it: a script written and then run, obfuscated shell, `git checkout .` and other bulk operations, a push through a different tool or the GitHub API, or an `--agent`-less `kiro-cli` started from `kr attach`. The guard does not apply to interactive sessions. The controls that hold are file permissions (the root-owned guard files) and server-side branch protection on the fork and upstream. Turn on branch protection for `main`, `master` and `develop`, and scope GitHub tokens to the forks the agent pushes to. Details and test results: `kiro/guard/README.md` and `docs/research/guard-redteam.md`.
+
 ## AWS access in the session
 
 The `AwsAccess` parameter of `developer.yaml` (`kr onboard --aws-access`, `kr upgrade --aws-access`) sets what the runtime role may do with AWS.

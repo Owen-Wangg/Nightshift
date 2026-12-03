@@ -763,3 +763,58 @@ def test_a_pushed_agent_branch_keeps_exit_code_0(kr_remote, tmp_path, monkeypatc
 def test_jobs_without_agent_commits_are_not_checked(kr_remote, tmp_path, monkeypatch, branch, commit):
     code, log = _push_check_job(kr_remote, tmp_path, monkeypatch, "job-p3", branch, commit=commit, push=False)
     assert code == "0" and "not on origin" not in log
+
+
+def _run_job_and_capture_env(kr_remote, tmp_path, monkeypatch, name, spec, inherited=None):
+    job = tmp_path / "jobs" / name
+    job.mkdir()
+    (job / "spec.json").write_text(json.dumps(spec))
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["env"] = kwargs["env"]
+        return types.SimpleNamespace(returncode=0)
+
+    if inherited is not None:
+        monkeypatch.setenv("KR_GUARD_PROTECT_TESTS", inherited)
+    else:
+        monkeypatch.delenv("KR_GUARD_PROTECT_TESTS", raising=False)
+    monkeypatch.setattr(kr_remote, "prepare", lambda *a: (tmp_path, None))
+    monkeypatch.setattr(kr_remote.subprocess, "run", fake_run)
+    monkeypatch.setattr(kr_remote.signal, "signal", lambda *a: None)
+    kr_remote.MARKER_DIR.mkdir(exist_ok=True)
+    kr_remote.cmd_run(name)
+    return seen["env"]
+
+
+def test_protect_tests_true_exports_the_guard_variable(kr_remote, tmp_path, monkeypatch):
+    spec = {"mode": "exec", "command": "true", "repo": {"slug": "a/b"}, "protect_tests": True}
+    env = _run_job_and_capture_env(kr_remote, tmp_path, monkeypatch, "pt1", spec)
+    assert env["KR_GUARD_PROTECT_TESTS"] == "1"
+
+
+@pytest.mark.parametrize("extra", [{}, {"protect_tests": False}])
+def test_guard_variable_is_absent_unless_protect_tests_is_true(kr_remote, tmp_path, monkeypatch, extra):
+    spec = {"mode": "exec", "command": "true", "repo": {"slug": "a/b"}, **extra}
+    # Even a value left in the runtime's own environment must not leak into the job.
+    env = _run_job_and_capture_env(kr_remote, tmp_path, monkeypatch, "pt2", spec, inherited="1")
+    assert "KR_GUARD_PROTECT_TESTS" not in env
+
+
+@pytest.mark.parametrize("value", ["true", "1", 1, 0, None, "", [True], {"a": 1}])
+def test_start_rejects_a_non_boolean_protect_tests(kr_remote, tmp_path, monkeypatch, value):
+    spec = {"mode": "run", "prompt": "x", "repo": {"slug": "a/b"}, "protect_tests": value}
+    monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO(json.dumps(spec)))
+    with pytest.raises(kr_remote.JobError, match="protect_tests"):
+        kr_remote.cmd_start("pt3")
+    assert not (tmp_path / "jobs" / "pt3").exists()
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_start_accepts_a_boolean_protect_tests(kr_remote, tmp_path, monkeypatch, value):
+    spec = {"mode": "exec", "command": "true", "protect_tests": value}
+    monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO(json.dumps(spec)))
+    monkeypatch.setattr(kr_remote.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
+        returncode=0, stderr="", stdout=""))
+    kr_remote.cmd_start("pt4")
+    assert json.loads((tmp_path / "jobs" / "pt4" / "spec.json").read_text())["protect_tests"] is value

@@ -464,7 +464,7 @@ def test_resume_accepts_options_between_positionals(monkeypatch):
     monkeypatch.setattr(commands, "cmd_resume", lambda ctx, *rest: calls.append(rest) or 0)
     assert cli.main(["resume", "ab12", "--bg", "do more"]) == 0
     assert cli.main(["resume", "do more"]) == 0
-    assert calls == [("ab12", "do more", None, True), (None, "do more", None, False)]
+    assert calls == [("ab12", "do more", None, True, False), (None, "do more", None, False, False)]
 
 
 def test_fan_passes_its_options_to_cmd_fan(monkeypatch):
@@ -475,7 +475,7 @@ def test_fan_passes_its_options_to_cmd_fan(monkeypatch):
     monkeypatch.setattr(commands, "cmd_fan", lambda ctx, *rest: calls.append(rest) or 0)
     assert cli.main(["fan", "p.txt", "--repo", "o/r", "--base", "dev", "--max-jobs", "12"]) == 0
     assert cli.main(["fan", "p.txt"]) == 0
-    assert calls == [("p.txt", "o/r", "dev", None, False, 12), ("p.txt", None, None, None, False, 8)]
+    assert calls == [("p.txt", "o/r", "dev", None, False, 12, False), ("p.txt", None, None, None, False, 8, False)]
 
 
 def test_empty_prompts_are_rejected():
@@ -642,3 +642,27 @@ def test_framed_reader_shows_a_character_cut_off_at_the_end_of_the_output(capsys
     reader = FramedReader()
     reader.feed(_frame(0, data) + f"__KR_END__ {len(data)} 0\n")
     assert capsys.readouterr().out == "ab\ufffd"
+
+
+def test_protect_tests_flag_reaches_run_resume_and_fan(monkeypatch):
+    from kiro_remote import cli, commands
+
+    calls = {}
+    monkeypatch.setattr(commands, "Context", lambda *a: object())
+    monkeypatch.setattr(commands, "cmd_run", lambda ctx, *rest: calls.setdefault("run", []).append(rest) or 0)
+    monkeypatch.setattr(commands, "cmd_resume", lambda ctx, *rest: calls.setdefault("resume", []).append(rest) or 0)
+    monkeypatch.setattr(commands, "cmd_fan", lambda ctx, *rest: calls.setdefault("fan", []).append(rest) or 0)
+    assert cli.main(["run", "x", "--protect-tests"]) == 0
+    assert cli.main(["run", "x"]) == 0
+    assert cli.main(["resume", "ab12", "--protect-tests", "more"]) == 0
+    assert cli.main(["fan", "p.txt", "--protect-tests"]) == 0
+    assert [call[-1] for call in calls["run"]] == [True, False]
+    assert calls["resume"][0][-1] is True
+    assert calls["fan"][0][-1] is True
+
+
+def test_protect_tests_takes_no_value():
+    from kiro_remote import cli
+
+    with pytest.raises(SystemExit):
+        cli.main(["run", "x", "--protect-tests=maybe"])

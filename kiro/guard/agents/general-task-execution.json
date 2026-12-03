@@ -1,0 +1,19 @@
+{
+  "name": "general-task-execution",
+  "description": "Stand-in for the built-in general-task-execution sub-agent, which is not found under --agent kr-guard. Same tools, same guard hook.",
+  "tools": [
+    "*"
+  ],
+  "hooks": [
+    {
+      "name": "kr-guard-pretool",
+      "trigger": "preToolUse",
+      "matcher": "*",
+      "action": {
+        "type": "command",
+        "command": "bash /opt/kr/guard/hooks/run-guard.sh"
+      },
+      "timeout": 10
+    }
+  ]
+}

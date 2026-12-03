@@ -34,6 +34,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr exec "npm run build" --fetch dist` | Same, then downloads `dist/` into the current folder |
 | `kr run "Fix the flaky login test"` | Gives Kiro a task in a fresh copy of the repository. Kiro pushes an `agent/*` branch to your fork and prints a link for opening the PR. |
 | `kr fan prompts.txt` | Starts one background `kr run` per line of the file (`-` reads standard input), all with the same `--repo`, `--base` and `--model`, and prints the job IDs. Refuses an empty file, a blank line, or more than 8 prompts (`--max-jobs N` raises the limit). |
+| `kr run --protect-tests "..."` | Same as `kr run`, and also asks the guard to block edits to existing test files for this job. Also accepted by `kr resume` and `kr fan`. See [Protecting existing tests](#protecting-existing-tests). |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`) |
 | `kr status` | Lists your recent jobs and their state |
 | `kr logs [job]` | Follows a job's output (`--no-follow` to just print it) |
@@ -50,6 +51,13 @@ kr onboard --profile <PROFILE> --region <REGION>
 `kr run`, `kr resume` and `kr exec` also take `--bg` (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
 
 `kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed.
+
+### Protecting existing tests
+
+By default an agent may edit existing test files, because many tasks need to extend them. Add `--protect-tests` to `kr run`, `kr resume` or `kr fan` when the job must not touch them. `kr` records `protect_tests: true` in the job spec, the runtime exports `KR_GUARD_PROTECT_TESTS=1` to the agent, and the kr-guard hook then refuses `fs_write`, `str_replace` and shell edits to files that already exist and look like tests. New test files are still allowed. Without the flag the hook still blocks pushes to `main`, `master` and `develop`, force pushes and edits to `.github/workflows`.
+
+The flag is a safety net. The guard is a heuristic check that a determined shell trick can get around, so it is not a permission boundary. The hard controls are file permissions and server-side branch protection on your repository. Run the tests and read the diff either way. The flag applies only to the job it is given on: pass it again on `kr resume`.
+
 ## Multi-agent workflows
 
 Start with one `kr run` agent. Use several only when the work splits into parts that touch different files, each with its own test. The research behind this is in [agent-workflow-best-practices.md](research/agent-workflow-best-practices.md). The steps below are a convention that uses `kr fan` and `kr run`; `kr` does not enforce them. Only the 8-prompt limit of `kr fan` is enforced by code.

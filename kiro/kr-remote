@@ -282,6 +282,8 @@ def cmd_start(job_id: str) -> int:
     prune_old_jobs()
     if spec.get("mode") not in ("run", "resume", "exec"):
         raise JobError(f"unknown mode: {spec.get('mode')!r}")
+    if not isinstance(spec.get("protect_tests", False), bool):
+        raise JobError(f"protect_tests must be true or false, got {spec['protect_tests']!r}")
     d = job_dir(job_id)
     d.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -477,6 +479,10 @@ def cmd_run(job_id: str) -> int:
                 else:
                     log(f"folder {subdir!r} isn't in the workspace; running at its root")
             env = dict(os.environ, KIRO_WORKDIR=str(start_dir))
+            # Only an explicit boolean true from the spec turns the guard's test-file rule on.
+            env.pop("KR_GUARD_PROTECT_TESTS", None)
+            if spec.get("protect_tests") is True:
+                env["KR_GUARD_PROTECT_TESTS"] = "1"
             model = ["--model", spec["model"]] if spec.get("model") else []
             if spec["mode"] == "exec":
                 log(f"$ {spec['command']}")

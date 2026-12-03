@@ -251,6 +251,13 @@ def test_run_in_the_background_starts_the_job_and_records_it(ctx, monkeypatch, c
     assert "Running in the background" in capsys.readouterr().err
 
 
+def test_run_records_protect_tests_in_the_spec_only_when_asked(ctx, monkeypatch):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    assert c.cmd_run(ctx, "Fix it", "o/r", None, None, True, False) == 0
+    assert c.cmd_run(ctx, "Fix it", "o/r", None, None, True, False, True) == 0
+    assert [json.loads(raw)["protect_tests"] for raw in remote.stdin] == [False, True]
+
+
 def test_run_rejects_an_empty_prompt_before_touching_aws(ctx):
     with pytest.raises(KrError, match="prompt is empty"):
         c.cmd_run(ctx, "  ", None, None, None, False, False)
@@ -303,6 +310,14 @@ def test_resume_continues_the_previous_job_in_its_session(ctx, monkeypatch):
     spec = json.loads(remote.stdin[0])
     assert spec["mode"] == "resume" and spec["resume_job"] == JOB and spec["repo"] == {"slug": "o/r"}
     assert State.load().jobs[-1].mode == "resume"
+
+
+def test_resume_records_protect_tests_in_the_spec(ctx, monkeypatch):
+    add_job(ctx)
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/j1\n"), (0, "/work/j1\n")]))
+    assert c.cmd_resume(ctx, "abcd", "more", None, True) == 0
+    assert c.cmd_resume(ctx, "abcd", "more", None, True, True) == 0
+    assert [json.loads(raw)["protect_tests"] for raw in remote.stdin] == [False, True]
 
 
 def test_resume_refuses_exec_jobs_and_empty_prompts(ctx):
@@ -717,3 +732,9 @@ def test_fan_lists_the_jobs_started_before_a_failure(ctx, monkeypatch, capsys, t
     with pytest.raises(KrError, match="boom"):
         c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\nc\n"), "o/r", None, None, False)
     assert "Started 1 of 3 jobs" in capsys.readouterr().err
+
+
+def test_fan_passes_protect_tests_to_every_job(ctx, monkeypatch, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "Fix A\nFix B\n"), "o/r", None, None, False, protect_tests=True) == 0
+    assert [json.loads(raw)["protect_tests"] for raw in remote.stdin] == [True, True]

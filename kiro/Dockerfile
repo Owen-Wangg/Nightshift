@@ -93,6 +93,16 @@ RUN chmod +x /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
     && sed -i 's/\r$//' /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
     && git config --system credential.helper /app/git-credential-tokenvault
 
+# Guard layer for `kr run` jobs (see guard/README.md). Root-owned and not writable by the agent
+# user, so a job cannot edit its own hook. run.sh copies the agent JSON files into ~/.kiro/agents at
+# every launch. The guard is a heuristic safety net, not a hard control.
+COPY --chown=root:root guard/ /opt/kr/guard/
+RUN find /opt/kr/guard -type f -exec sed -i 's/\r$//' {} + \
+    && chown -R root:root /opt/kr/guard \
+    && chmod -R go-w,a+rX /opt/kr/guard \
+    && chmod 0755 /opt/kr/guard/hooks/run-guard.sh /opt/kr/guard/hooks/guard.py /opt/kr/guard/test-guard.sh \
+    && test -x /opt/kr/guard/hooks/run-guard.sh
+
 # Steering files (global instructions for kiro-cli): agent.md plus the UBC-CIC standards.
 RUN mkdir -p /home/agent/.kiro/steering && chown -R agent:agent /home/agent/.kiro
 COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/

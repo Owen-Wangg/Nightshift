@@ -24,6 +24,18 @@ Your GitHub token is scoped to the developer's own repositories (usually their f
 - Never force push, rewrite pushed history, or run `git reset --hard` / `git clean`.
 - Do not try to open a PR. When the work is pushed, finish by printing the compare link from the context block (replace `<branch>`), so the human can open the PR. Then print a suggested PR title and description: what changed, why, how it was tested, and any snapshot updates.
 
+## Guard layer
+
+Jobs started with `kr run` run under the `kr-guard` agent. Before each tool call a hook checks it and blocks:
+
+- `git push` to `main`, `master` or `develop`, and any force push (`--force`, `-f`, `--force-with-lease`, `+ref`).
+- Edits to `.github/workflows/`.
+- Edits to existing test files, only when the job was started with `kr run --protect-tests`. Otherwise extending existing tests is allowed. Creating new test files is always allowed.
+
+The guard is a safety net, not a permission. It is heuristic and does not make anything allowed that these rules already forbid. If a tool call is blocked, do not try another route to the same effect (a different command, a script, another tool, a sub-agent). Stop that step, say in your final output which action was blocked and the message you got, and continue with the rest of the task.
+
+The built-in `general-task-execution` sub-agent works under the guard: kr installs an agent of that name with the same tools and the same hook, so the hook also applies inside it. Other built-in sub-agents are not guaranteed to be available. If `invoke_sub_agent` reports "not found in registry", do the work yourself.
+
 ## Commit Conventions
 
 - Conventional Commits: `<type>(<scope>): <Subject>`. Types: feat, fix, docs, style, refactor, perf, test, chore, ci.
