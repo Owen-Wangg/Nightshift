@@ -106,7 +106,7 @@ The steering file at `kiro/steering/agent.md` is the agent's permanent instructi
 4. If the issue references a specific file, read that file first.
 5. Run the linter (`npm run lint`) before committing.
 6. Include the issue number in the commit message.
-7. Open a PR with a summary of what was changed and why.
+7. Print a suggested PR title and description (what changed and why). The agent cannot open PRs on the upstream repository.
 ```
 
 After editing the steering file, rebuild and push the image:
@@ -127,13 +127,7 @@ kiro/steering/
 └── infrastructure.md     # Rules for infra/CDK changes
 ```
 
-Update the Dockerfile to copy them all:
-
-```dockerfile
-COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/
-```
-
-Kiro reads all `.md` files in the steering directory, so each file adds to the agent's knowledge without replacing the others.
+No Dockerfile change is needed: it already copies the whole `kiro/steering/` directory into the image (`COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/`). Rebuild the image after adding a file. Kiro reads all `.md` files in the steering directory, so each file adds to the agent's knowledge without replacing the others.
 
 ### 5. Pass context at invocation time (no rebuild needed)
 

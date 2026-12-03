@@ -46,7 +46,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr sh "ls /mnt/s3files"` | Runs a raw shell command on the microVM (debugging) |
 | `kr admin deploy-base` / `kr admin build-image` | Account setup, done once by a lead (see the [Deployment Guide](deployment-guide.md)) |
 
-Every command also takes `--bg` where it makes sense (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
+`kr run`, `kr resume` and `kr exec` also take `--bg` (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
 
 ## Browser testing
 

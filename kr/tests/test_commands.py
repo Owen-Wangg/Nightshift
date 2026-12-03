@@ -635,3 +635,36 @@ def test_sh_returns_the_commands_exit_code_and_prints_its_output(ctx, monkeypatc
     use_remote(ctx, monkeypatch, Shell())
     assert c.cmd_sh(ctx, "echo hi") == 7
     assert capsys.readouterr().out == "hi\n"
+
+
+def test_fetch_turns_s3_and_archive_errors_into_kr_errors(ctx, tmp_path):
+    from botocore.exceptions import ClientError
+
+    s3 = ctx.boto_mock.client.return_value
+    s3.download_file.side_effect = ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "GetObject")
+    with pytest.raises(KrError, match="Couldn't download or unpack"):
+        c._fetch(ctx, FakeRemote(json_replies=[{}]), JOB, ["a"], tmp_path)
+    s3.download_file.side_effect = lambda bucket, key, target: Path(target).write_bytes(b"not a tar")
+    with pytest.raises(KrError, match="Couldn't download or unpack"):
+        c._fetch(ctx, FakeRemote(json_replies=[{}]), JOB, ["a"], tmp_path)
+
+
+# ------------------------------------------------------------------ bug-hunt regressions (config and state)
+
+
+def test_a_config_missing_required_settings_is_a_user_error_not_a_traceback(tmp_path, monkeypatch):
+    from kiro_remote.config import Config, KrError
+
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.json").write_text('{"region": "ca-central-1"}')
+    with pytest.raises(KrError, match="missing .*prefix.*kr onboard"):
+        Config.load()
+
+
+def test_state_with_null_or_odd_fields_loads_instead_of_crashing(tmp_path, monkeypatch):
+    from kiro_remote.config import State
+
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "state.json").write_text('{"session": "s", "session_used": "x", "jobs": null, "stopped": null}')
+    state = State.load()
+    assert (state.session, state.session_used, state.jobs, state.stopped) == ("s", 0.0, [], [])

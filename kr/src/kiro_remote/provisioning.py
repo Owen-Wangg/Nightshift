@@ -114,7 +114,7 @@ def sanitize_name(raw: str) -> str:
         raise KrError(f"Can't make a short name from {raw!r}: it needs at least one letter or digit "
                       "(a-z, 0-9). Pass --name.")
     name = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
-    if not name or not name[0].isalpha():
+    if len(name) < 2 or not name[0].isalpha():  # the template needs a letter first and 2 to 31 characters
         name = "dev-" + name
     return name[:30].rstrip("-")
 
@@ -456,7 +456,7 @@ def cost_guardrail_params(monthly_budget: float | None, budget_email: str | None
     if monthly_budget is None and budget_email is None:
         return {}
     current = current or {}
-    if monthly_budget is not None and (monthly_budget < 0 or monthly_budget > 1_000_000):
+    if monthly_budget is not None and not 0 <= monthly_budget <= 1_000_000:  # also rejects NaN
         raise KrError("--monthly-budget must be between 0 and 1000000 (USD). Use 0 to switch the guardrails off.")
     if budget_email is not None and budget_email and not _EMAIL.match(budget_email):
         raise KrError(f"'{budget_email}' doesn't look like an email address (--budget-email).")
@@ -553,6 +553,8 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
         "Prefix": prefix, "DeveloperName": developer, "RuntimeName": names.runtime, "GitHubUsername": login,
         "GitUserName": git_name, "GitUserEmail": git_email, "ImageUri": image, "MemoryMiB": str(memory),
         "IdleTimeoutSeconds": str(idle_timeout), "MaxLifetimeSeconds": "28800", "AwsAccess": aws_access,
+        # None keeps an existing stack's values; omitting them would reset a re-onboarded stack to the defaults.
+        "MonthlyBudgetUsd": None, "BudgetAlertEmail": None, "ActivityAlarmGbHours": None,
         **guardrails,
     }, {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
     ensure_log_retention(session, outputs["RuntimeArn"])

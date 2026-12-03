@@ -82,3 +82,178 @@ def test_readme_directory_tree_paths_exist() -> None:
                 missing.append(str((parent / name).relative_to(ROOT)))
         stack.append((depth, entry.rstrip("/")))
     assert not missing, f"README Directories tree lists missing paths: {missing}"
+
+
+# ------------------------------------------------------------------ architecture diagram
+
+DIAGRAM = ROOT / "docs" / "media" / "architecture.drawio"
+DEEP_DIVE = ROOT / "docs" / "architecture-deep-dive.md"
+TEMPLATES = ROOT / "kr" / "src" / "kiro_remote" / "templates"
+
+
+def _diagram() -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+    """Cell id -> style for vertices, and (source, target, label) for every edge."""
+    import xml.etree.ElementTree as ET
+
+    cells = ET.parse(DIAGRAM).getroot().iter("mxCell")
+    vertices: dict[str, str] = {}
+    edges: list[tuple[str, str, str]] = []
+    for cell in cells:
+        if cell.get("vertex"):
+            vertices[cell.get("id")] = cell.get("style", "")
+        elif cell.get("edge"):
+            edges.append((cell.get("source"), cell.get("target"), cell.get("value", "")))
+    return vertices, edges
+
+
+def _edge(source: str, target: str) -> str | None:
+    return next((label for s, t, label in _diagram()[1] if (s, t) == (source, target)), None)
+
+
+def test_diagram_edges_connect_existing_cells() -> None:
+    vertices, edges = _diagram()
+    dangling = [(s, t) for s, t, _ in edges if s not in vertices or t not in vertices]
+    assert not dangling, f"architecture.drawio edges with a missing end: {dangling}"
+
+
+def test_diagram_image_uri_is_published_by_kr_not_the_pipeline() -> None:
+    # provisioning.build_image() writes the SSM parameter after the build; CodeBuild and ECR never do.
+    assert _edge("u1", "i24") is not None, "no edge from the developer's kr to the SSM parameter"
+    assert _edge("b11", "i24") is None and _edge("i13", "i24") is None
+
+
+def test_diagram_runtime_reaches_s3_files_over_the_mount() -> None:
+    label = _edge("i16", "i10")  # runtime -> S3 Files (FileSystem + MountTarget in the private subnets)
+    assert label and "NFS" in label
+
+
+def test_diagram_fetch_archive_is_downloaded_by_the_developer() -> None:
+    assert _edge("b8", "u1") is not None  # commands._fetch() downloads from S3 with the developer's credentials
+
+
+def test_diagram_onboard_stores_keys_in_token_vault() -> None:
+    assert _edge("u1", "i7") is not None  # provisioning creates the API key credential providers
+
+
+def test_diagram_codebuild_logs_reach_cloudwatch() -> None:
+    assert _edge("b11", "i23") is not None  # base.yaml ImageBuildLogGroup
+
+
+@pytest.mark.parametrize(("resource_type", "icon"), [
+    ("AWS::S3::Bucket", "s3"), ("AWS::S3Files::FileSystem", "s3_files"), ("AWS::S3Files::MountTarget", "s3_files"),
+    ("AWS::EC2::NatGateway", "nat_gateway"), ("AWS::EC2::InternetGateway", "internet_gateway"),
+    ("AWS::ECR::Repository", "ecr"), ("AWS::CodeBuild::Project", "codebuild"),
+    ("AWS::BedrockAgentCore::Runtime", "bedrock_agentcore"), ("AWS::Budgets::Budget", "budgets"),
+    ("AWS::SNS::Topic", "sns"), ("AWS::CloudWatch::Alarm", "cloudwatch"), ("AWS::Logs::LogGroup", "cloudwatch"),
+])
+def test_diagram_shows_every_template_service(resource_type: str, icon: str) -> None:
+    templates = "".join(p.read_text(encoding="utf-8") for p in TEMPLATES.glob("*.yaml"))
+    assert f"Type: {resource_type}" in templates, f"{resource_type} is no longer in the templates; update this test"
+    assert f"resIcon=mxgraph.aws4.{icon};" in DIAGRAM.read_text(encoding="utf-8")
+
+
+def test_diagram_badges_match_walkthrough_steps() -> None:
+    badges = {int(label) for label in (v for v in re.findall(r'value="(\d+)"', DIAGRAM.read_text(encoding="utf-8")))}
+    steps = {int(n) for n in re.findall(r"^(\d+)\. \*\*", DEEP_DIVE.read_text(encoding="utf-8"), re.MULTILINE)}
+    assert badges == steps
+
+
+def test_deep_dive_says_kr_publishes_the_image_uri() -> None:
+    step = re.search(r"^9\. .*$", DEEP_DIVE.read_text(encoding="utf-8"), re.MULTILINE)
+    assert step and "kr admin build-image" in step.group(0) and "/<prefix>/agent-image-uri" in step.group(0)
+
+
+def _diagram_labels() -> str:
+    import html
+    import xml.etree.ElementTree as ET
+
+    tree = ET.parse(ROOT / "docs" / "media" / "network-diagram.drawio")
+    return html.unescape("\n".join(c.get("value") or "" for c in tree.iter("mxCell")))
+
+
+def test_network_diagram_matches_base_template() -> None:
+    base = (ROOT / "kr" / "src" / "kiro_remote" / "templates" / "base.yaml").read_text(encoding="utf-8")
+    labels = _diagram_labels()
+    # Subnets are the first four /24 blocks of VpcCidr, in template order.
+    assert re.search(r'VpcCidr:\s+Type: String\s+Default: "10\.40\.0\.0/16"', base)
+    for name, cidr in [("PublicSubnet1", 0), ("PublicSubnet2", 1), ("PrivateSubnet1", 2), ("PrivateSubnet2", 3)]:
+        assert f"{name}:" in base and f"!Select [{cidr}, !Cidr [!Ref VpcCidr, 4, 8]]" in base
+    for kind, cidr in [("Public", "0"), ("Public", "1"), ("Private", "2"), ("Private", "3")]:
+        assert f"{kind} subnet 10.40.{cidr}.0/24" in labels
+    assert "2049" in labels and "FromPort: 2049" in base
+    assert "TrafficType: REJECT" in base and "Rejected traffic" in labels
+    # One security group in the template, so the diagram must not suggest one per subnet.
+    assert len(re.findall(r"Type: AWS::EC2::SecurityGroup\b", base)) == 1
+    assert "shared by both subnets" in labels
+    # Retention is a parameter (default 30), so the diagram must not claim a fixed 30 days.
+    assert "30-day retention" not in labels
+    assert re.search(r"LogRetentionDays:\s+Type: Number\s+Default: 30", base)
+    assert len(re.findall(r"Type: AWS::EC2::NatGateway\b", base)) == 1
+
+
+def test_deep_dive_log_retention_matches_template() -> None:
+    text = (ROOT / "docs" / "architecture-deep-dive.md").read_text(encoding="utf-8")
+    step = next(line for line in text.splitlines() if line.startswith("10. "))
+    assert "`LogRetentionDays`" in step, "flow and build log retention comes from LogRetentionDays"
+    assert "runtime logs, which" not in step
+
+
+def _anchors(path: Path) -> set[str]:
+    """GitHub-style heading anchors of a markdown file (fenced code excluded)."""
+    text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.DOTALL)
+    anchors = set()
+    for heading in re.findall(r"^#{1,6}\s+(.*?)\s*$", text, re.MULTILINE):
+        slug = re.sub(r"[^\w\- ]", "", heading.lower().replace("`", "")).replace(" ", "-")
+        anchors.add(slug)
+    return anchors
+
+
+@pytest.mark.parametrize("doc", DOCS + [ROOT / "CONTRIBUTING.md"], ids=lambda p: p.name)
+def test_link_anchors_resolve(doc: Path) -> None:
+    text = re.sub(r"```.*?```", "", doc.read_text(encoding="utf-8"), flags=re.DOTALL)
+    broken = []
+    for target in re.findall(r"\]\(([^)\s]*#[^)\s]+)", text):
+        if re.match(r"[a-z][a-z0-9+.-]*:", target, re.IGNORECASE):
+            continue
+        file, anchor = target.split("#", 1)
+        page = doc.parent / file if file else doc
+        if page.suffix == ".md" and anchor not in _anchors(page):
+            broken.append(target)
+    assert not broken, f"{doc.name}: anchors that match no heading {broken}"
+
+
+def test_bg_flag_is_documented_only_for_commands_that_take_it() -> None:
+    """The user guide names the commands that accept --bg; the CLI must agree."""
+    text = USER_GUIDE.read_text(encoding="utf-8")
+    sentence = re.search(r"([^.\n]*`--bg`[^.\n]*)\.", text)
+    assert sentence, "user-guide.md does not mention --bg"
+    documented = set(re.findall(r"`kr ([a-z]+)`", sentence.group(1)))
+    accepted = {c for c in _commands(_help()) if "--bg" in _help(c)}
+    assert documented == accepted
+
+
+def test_developer_stack_name_in_docs_matches_code() -> None:
+    from kiro_remote.provisioning import Names
+
+    stack = Names("<prefix>", "<name>").stack
+    deployment = (ROOT / "docs" / "deployment-guide.md").read_text(encoding="utf-8")
+    assert f"`{stack}`" in deployment
+    assert "`<prefix>-<name>`" not in deployment
+
+
+def test_deployment_guide_has_no_dangling_references() -> None:
+    text = (ROOT / "docs" / "deployment-guide.md").read_text(encoding="utf-8")
+    assert "Copy the steering docs first" not in text
+    assert "git URL above" not in text
+
+
+def test_dockerfile_copies_the_whole_steering_directory() -> None:
+    """modification-guide.md says no Dockerfile change is needed for extra steering files."""
+    dockerfile = (ROOT / "kiro" / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r"^COPY .*\bsteering/ /home/agent/\.kiro/steering/", dockerfile, re.MULTILINE)
+    assert "No Dockerfile change is needed" in (ROOT / "docs" / "modification-guide.md").read_text(encoding="utf-8")
+
+
+def test_steering_guide_does_not_describe_a_nonexistent_sdk() -> None:
+    guide = (ROOT / "docs" / "steering-and-environment-guide.md").read_text(encoding="utf-8")
+    assert "from agentcore import" not in guide

@@ -215,7 +215,7 @@ def test_upload_failure_fails_with_permissions_hint(env, capsys):
     assert run() == 1
     out = capsys.readouterr().out
     assert "[FAIL] Upload access for kr exec" in out
-    assert "AccessDenied. Your AWS role needs s3:PutObject and s3:GetObject" in out
+    assert "AccessDenied. Your AWS role needs s3:PutObject and s3:DeleteObject" in out
 
 
 def test_log_group_without_retention_warns(env, capsys):

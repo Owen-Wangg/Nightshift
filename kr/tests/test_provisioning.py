@@ -1036,3 +1036,29 @@ def test_upgrade_accepts_an_image_option():
     parser = _parser()
     assert parser.parse_args(["upgrade"]).image is None
     assert parser.parse_args(["upgrade", "--image", "build-7"]).image == "build-7"
+
+
+# ------------------------------------------------------------------ bug-hunt regressions
+
+
+@pytest.mark.parametrize("raw, expected", [("a", "dev-a"), ("7", "dev-7"), ("ab", "ab")])
+def test_short_names_still_satisfy_the_template_pattern(raw, expected):
+    assert p.sanitize_name(raw) == expected
+
+
+def test_reonboarding_keeps_the_cost_guardrails_of_the_existing_stack(onboarding):
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    params = onboarding["deploys"][0][1]
+    assert params["MonthlyBudgetUsd"] is None and params["BudgetAlertEmail"] is None
+    assert params["ActivityAlarmGbHours"] is None
+
+
+def test_reonboarding_can_still_set_the_cost_guardrails(onboarding):
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False, monthly_budget=50, budget_email="a@b.ca")
+    params = onboarding["deploys"][0][1]
+    assert (params["MonthlyBudgetUsd"], params["BudgetAlertEmail"]) == ("50", "a@b.ca")
+
+
+def test_a_nan_budget_is_rejected():
+    with pytest.raises(KrError, match="between 0 and 1000000"):
+        p.cost_guardrail_params(float("nan"), "a@b.ca")

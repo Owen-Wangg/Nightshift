@@ -21,7 +21,7 @@ You use this repository through `kr`, an installable command-line tool. Every de
 
 ## High-Level Architecture
 
-The following architecture diagram illustrates the AWS components used to deliver the solution. For an in-depth explanation of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md).
+The following architecture diagram illustrates the AWS components used to deliver the solution. For an in-depth explanation of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md). The numbered badges in the diagram match the numbered steps of its walkthrough. Optional components (AWS Budgets, Amazon SNS and the CloudWatch activity alarm) exist only when `kr onboard --monthly-budget` is used.
 
 ![Architecture Diagram](./docs/media/architecture.png)
 

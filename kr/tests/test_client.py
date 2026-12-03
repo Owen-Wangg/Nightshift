@@ -623,3 +623,11 @@ def test_waking_does_not_retry_other_errors_and_gives_up_eventually(monkeypatch)
     monkeypatch.setattr(r.time, "monotonic", lambda: next(clock))
     with pytest.raises(ClientError, match="RetryableConflict"):
         r.Remote(failing("RetryableConflictException"), "arn:x", "sess").wake()
+
+def test_framed_reader_shows_a_character_cut_off_at_the_end_of_the_output(capsys):
+    from kiro_remote.commands import FramedReader
+
+    data = b"ab" + "é".encode()[:1]
+    reader = FramedReader()
+    reader.feed(_frame(0, data) + f"__KR_END__ {len(data)} 0\n")
+    assert capsys.readouterr().out == "ab\ufffd"

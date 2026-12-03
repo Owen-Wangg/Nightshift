@@ -5,6 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 ## Unreleased
 
 ### Added
+- Docs fixes found by checking the guides against the code: developer stack name `<prefix>-dev-<name>`, which commands take `--bg`, dangling references in the Deployment Guide; `test_docs.py` now also checks link anchors.
 - Tests for `kr doctor` and the `kr attach` console, using stubbed AWS clients and a fake terminal: each doctor check's success and failure paths and the messages it prints.
 - Tests for `kiro/kr-remote` (`kr/tests/test_runtime.py`): job lifecycle and state files, the `KR_JOB_TIMEOUT` limit, pruning of job folders older than 30 days, framed log blocks and checksums, and workspace locking.
 - Tests for `commands.py` (43% to 99%) and `provisioning.py` (53% to 99%): onboard, upgrade, offboard, keys, build-image, stack waiting and the error paths, all with faked boto3 clients. The coverage floor in `kr/pyproject.toml` is now 85% (total 93%).
@@ -18,7 +19,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - `kr onboard --aws-access none|view` and `kr upgrade --aws-access` (`AwsAccess` parameter in `developer.yaml`): `view` attaches the AWS managed `ViewOnlyAccess` policy. The default is `none`.
 - A health-check test that runs the process.
 - Guides: what works on AgentCore, limitations, AWS access, and adding tools to the image.
-- CI: Windows test job, coverage floor (50%), cfn-lint and Checkov on the templates, Bandit and Semgrep. Accepted findings are listed in the Security Guide.
+- CI: Windows test job, coverage floor (now 85%), cfn-lint and Checkov on the templates, Bandit and Semgrep. Accepted findings are listed in the Security Guide.
 - `kr/tests/test_docs.py`: fails when relative markdown links, `kr` commands in the user guide, or the README Directories tree drift from the repository.
 - CI actions and the gitleaks image are pinned to commit SHAs and an image digest.
 - GitHub Actions workflow (`.github/workflows/ci.yml`): ruff, pytest and `pip-audit` for `kr`, plus a gitleaks scan. Dependabot checks `kr`, the workflow actions and the image.
@@ -45,6 +46,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - The `infra.config`, `kiro/agent.config` and `kiro/runtime_config.json` entries in `.gitignore`, the `job.sh` copy in the Dockerfile, and the legacy sections of the README and guides.
 
 ### Fixed
+- `kr-remote`: the exit code file is written atomically, `kr resume` rejects workspaces in folders that merely share the work root as a name prefix, and two parallel starts with the same job ID return "already exists" instead of an internal error.
+- Docs matched against the code: the upload-access hint of `kr doctor` and the troubleshooting guide now name the permissions the check uses (`s3:PutObject`, `s3:DeleteObject`); the Architecture and Security guides no longer claim controls the templates don't enforce; the steering guide no longer shows a nonexistent Python SDK.
 - The health check exited at startup after the `nosec` annotation. It was fixed before it reached a running runtime.
 - User guide now lists `kr offboard`, `kr sh` and `kr admin`.
 - Concurrent `kr` commands no longer lose job records; parallel `kr exec` runs in one repository no longer collide.

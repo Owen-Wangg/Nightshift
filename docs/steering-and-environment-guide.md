@@ -13,6 +13,8 @@ Amazon Bedrock AgentCore provides the runtime environment where Kiro can execute
 
 Together, these components create a consistent, secure, and reliable development environment.
 
+> **How this repository (`kr`) does it.** The sections on environment variables are general background. In `kr`, you do not set `GITHUB_TOKEN`, `KIRO_API_KEY` or `AWS_PROFILE` in the runtime. `kr onboard` and `kr keys` store the Kiro key and the GitHub token in AgentCore Token Vault, and the runtime fetches them on demand with its IAM role. The runtime's AWS permissions come from that role (`--aws-access none|view`), not from a profile. The runtime's own settings (`AWS_REGION`, `GITHUB_USERNAME`, `KR_BUCKET` and similar) come from `developer.yaml`. See the [Security Guide](security-guide.md) and the [Architecture Deep Dive](architecture-deep-dive.md).
+
 ---
 
 # **1\. Understanding the Role of AgentCore and Kiro**
@@ -540,59 +542,41 @@ Recommended storage options:
 
 # **Python Connection Example**
 
-A simplified Python workflow:
+`kr` itself is the reference client. It uses `boto3` and the `bedrock-agentcore` package, and there is no `agentcore` package with an `AgentCoreClient`. A session is created implicitly the first time you invoke the runtime with a new `runtimeSessionId`:
 
-from agentcore import AgentCoreClient
+import uuid  
+import boto3
 
-client \= AgentCoreClient()
+client \= boto3.client("bedrock-agentcore", region\_name="ca-central-1")
 
-\# Start a new Kiro session  
-session \= client.create\_session(  
-    agent="kiro",  
-    timeout\_minutes=60  
+session\_id \= f"kr-example-{uuid.uuid4().hex}"  \# 33 characters or more
+
+\# Starts (or wakes) the session's microVM  
+client.invoke\_agent\_runtime(  
+    agentRuntimeArn="\<runtime ARN\>",  
+    runtimeSessionId=session\_id,  
+    payload=b"{}"  
+)\["response"\].read()
+
+\# Ends it; idle sessions also end after the configured idle timeout  
+client.stop\_runtime\_session(  
+    agentRuntimeArn="\<runtime ARN\>",  
+    runtimeSessionId=session\_id  
 )
 
-session\_id \= session.id
-
-print(f"Session started: {session\_id}")
-
-\# Send work to the existing session  
-response \= client.send\_message(  
-    session\_id=session\_id,  
-    message="""  
-    Review the authentication module.  
-    Explain the current implementation before making changes.  
-    """  
-)
-
-print(response)
-
-The important concept is that the session ID becomes the reference point for future interactions.
+Commands and Kiro tasks run through the runtime shell (a WebSocket opened with the `bedrock-agentcore` package, see `kr/src/kiro_remote/remote.py`). Reusing the same `runtimeSessionId` reaches the same microVM until it ends.
 
 ---
 
 # **Resuming Existing Sessions**
 
-Instead of creating a new session each time, developers can reconnect using the stored session ID.
-
-Example:
-
-session \= client.get\_session(  
-    session\_id="existing-session-id"  
-)
-
-response \= client.send\_message(  
-    session\_id=session.id,  
-    message="Continue from the previous implementation."  
-)
-
-This allows Kiro to maintain context without restarting the entire workflow.
+Reconnect with the stored session ID. While the session is alive, the same microVM answers. After it ends, the same ID starts a new, empty microVM, so work must be on shared storage (`/mnt/s3files`) or pushed to GitHub to survive. `kr` keeps the current session ID in its local state file.
 
 ---
 
 # **Configuring Session Duration**
 
-AgentCore sessions can be configured based on the expected workload.
+AgentCore sessions end after an idle timeout (`kr onboard --idle-timeout`, default 1 hour) and after a maximum lifetime (8 hours in `kr`). Plan work around those limits.
 
 Short tasks:
 

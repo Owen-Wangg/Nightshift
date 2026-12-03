@@ -681,3 +681,35 @@ def test_resume_reuses_the_earlier_workspace_only_when_it_is_under_the_work_root
     with pytest.raises(kr_remote.JobError, match="workspace is gone") as raised:
         kr_remote.prepare("job-new", spec, lambda m: None)
     assert raised.value.code == 4 and raised.value.reason == "workspace-gone"
+
+
+def test_resume_rejects_a_sibling_folder_that_only_shares_the_work_root_prefix(kr_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(kr_remote, "WORK_ROOT", tmp_path / "work")
+    sibling = tmp_path / "work-other" / "job-old"  # starts with ".../work" but is not inside it
+    sibling.mkdir(parents=True)
+    old_job = tmp_path / "jobs" / "job-old"
+    old_job.mkdir()
+    (old_job / "workdir").write_text(str(sibling))
+    with pytest.raises(kr_remote.JobError, match="workspace is gone"):
+        kr_remote.prepare("job-new", {"mode": "resume", "resume_job": "job-old"}, lambda m: None)
+
+
+def test_the_exit_code_is_written_atomically(kr_remote, tmp_path, monkeypatch):
+    replaced = []
+    real_replace = os.replace
+    monkeypatch.setattr(kr_remote.os, "replace", lambda src, dst: (replaced.append(Path(dst).name),
+                                                                    real_replace(src, dst)))
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-atomic", lambda *a, **k: types.SimpleNamespace(
+        returncode=124))
+    assert "exit_code" in replaced
+    assert (job / "exit_code").read_text() == "124"
+    assert not list(job.glob("*.tmp"))
+
+
+def test_start_with_an_existing_job_id_is_decided_by_mkdir_not_a_prior_check(kr_remote, tmp_path, monkeypatch):
+    _start_job(kr_remote, monkeypatch, "job-race")
+    # Another start created the folder after this one's existence check: the answer must still be a clean error.
+    monkeypatch.setattr(kr_remote.Path, "exists", lambda self: False)
+    with pytest.raises(kr_remote.JobError, match="already exists"):
+        _start_job(kr_remote, monkeypatch, "job-race")
+    assert (tmp_path / "jobs" / "job-race" / "spec.json").read_text()  # the first job is untouched

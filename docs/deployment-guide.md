@@ -12,9 +12,9 @@
 Once per AWS account and Region, from a clone of this repository (still no Docker or Node.js needed):
 
 ```bash
-uv tool install ./kr                                         # from the repository root (or use the git URL above)
+uv tool install ./kr                                         # from the repository root (or use the git URL in the User Guide)
 kr admin deploy-base --profile <PROFILE> --region <REGION>   # about 6 minutes
-# Copy organization steering docs into kiro/steering/ first (see "Copy the steering docs first" below)
+# Optional: copy organization steering docs into kiro/steering/ first (see the Modification Guide)
 kr admin build-image --profile <PROFILE> --region <REGION>   # about 3 minutes, on an arm64 CodeBuild machine
 ```
 
@@ -63,7 +63,7 @@ When either timeout fires, the microVM terminates but the filesystem persists. R
 
 ### Configure with kr
 
-`kr onboard --idle-timeout <seconds>` sets the idle timeout (default 3600). The maximum lifetime is the `MaxLifetimeSeconds` parameter of your developer stack (`<prefix>-<name>`); change it with a CloudFormation stack update.
+`kr onboard --idle-timeout <seconds>` sets the idle timeout (default 3600). The maximum lifetime is the `MaxLifetimeSeconds` parameter of your developer stack (`<prefix>-dev-<name>`); change it with a CloudFormation stack update.
 
 ### Change on an existing runtime
 
@@ -80,7 +80,7 @@ CloudFormation owns the runtime, so the next stack update resets such a change. 
 
 | Use case | Idle timeout | Max lifetime |
 |----------|--------------|--------------|
-| Interactive coding | 15 min (default) | 4–8 hours |
+| Interactive coding | 15 min | 4–8 hours |
 | Long refactors / migrations | 30 min | 8 hours (max) |
 | Quick one-shot tasks | 5 min | 30 min |
 | Cost-conscious dev/test | 2–5 min | 15–30 min |
@@ -113,7 +113,7 @@ This guide gives no prices. They change and differ by Region, and this repositor
 - One AgentCore runtime with `MemoryMiB` of 1024, 2048, 4096 or 8192 (default 8192), 1 vCPU per 4 GB. The parameter description says sessions can burst to 4 times the baseline.
 - A session ends after `IdleTimeoutSeconds` idle (default 3600) or `MaxLifetimeSeconds` (at most 8 hours). `kr doctor` warns of a session "billed while idle"; `kr stop` ends it.
 - A runtime log group created by AgentCore. `kr onboard` and `kr upgrade` set 30-day retention. Until then it is kept forever.
-- Two Token Vault API key providers and workload identities. This repository does not say what they cost.
+- Two Token Vault API key providers and one workload identity. This repository does not say what they cost.
 
 **Per image build** (`kr admin build-image`): one CodeBuild run on `BUILD_GENERAL1_SMALL` with `aws/codebuild/amazonlinux-aarch64-standard:3.0`, with a 30-minute timeout. The Dockerfile downloads Node.js, uv, the Playwright CLI and the Kiro CLI, and installs system packages, so builds use outbound traffic.
 

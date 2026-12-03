@@ -282,9 +282,11 @@ def cmd_start(job_id: str) -> int:
     if spec.get("mode") not in ("run", "resume", "exec"):
         raise JobError(f"unknown mode: {spec.get('mode')!r}")
     d = job_dir(job_id)
-    if d.exists():
-        raise JobError(f"job {job_id} already exists")
-    d.mkdir(parents=True)
+    d.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        d.mkdir()  # the one step that decides which of two parallel starts with the same id wins
+    except FileExistsError:
+        raise JobError(f"job {job_id} already exists") from None
     marker = MARKER_DIR / job_id
     try:
         (d / "spec.json").write_text(json.dumps(spec))
@@ -335,7 +337,9 @@ def prepare(job_id: str, spec: dict, log):
     if mode == "resume":
         previous = check_job_id(spec["resume_job"])
         workdir = Path(read_text(JOBS_DIR / previous / "workdir"))
-        if not workdir.is_dir() or not str(workdir).startswith(str(WORK_ROOT)):
+        # Compare path components: a plain string prefix would also accept /home/agent/work-other.
+        inside = workdir.is_absolute() and WORK_ROOT.resolve() in workdir.resolve().parents
+        if not workdir.is_dir() or not inside:
             raise JobError(f"job {previous}'s workspace is gone: its session ended. Start a new "
                            "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
         return workdir, None
@@ -476,7 +480,8 @@ def cmd_run(job_id: str) -> int:
             if lock is not None:
                 lock.close()
             log(f"finished with exit code {code}")
-            (d / "exit_code").write_text(str(code))
+            # Atomic: a reader that saw "1" of "124" would report the job as finished with the wrong code.
+            write_atomic(d / "exit_code", str(code))
             try:
                 (MARKER_DIR / job_id).unlink()
             except FileNotFoundError:

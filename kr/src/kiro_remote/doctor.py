@@ -89,7 +89,7 @@ def run_doctor(quick: bool) -> int:
         _report("ok", f"Upload access to s3://{cfg.bucket}/exchange/{cfg.developer}/")
     except Exception as error:
         _report("FAIL", "Upload access for kr exec",
-                f"{error}. Your AWS role needs s3:PutObject and s3:GetObject on that prefix.")
+                f"{error}. Your AWS role needs s3:PutObject and s3:DeleteObject on that prefix.")
 
     _check_log_retention(session, cfg.runtime_arn)
 

@@ -20,7 +20,7 @@ Start with `kr doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL
 | `[FAIL] Runtime` followed by an error | `kr` could not read the runtime, for example because it was deleted or your role lacks access. | Run `kr onboard` again. |
 | `[warn] Image: newer one available (...)` | A lead published a newer agent image. | `kr upgrade`. |
 | `[warn] Couldn't check for a newer image` | Reading the `/<prefix>/agent-image-uri` SSM parameter failed. `kr admin build-image` creates it. | Ask a lead whether the image was built, and check that your role can read that parameter. |
-| `[FAIL] Upload access for kr exec` | `kr exec` stages files under `exchange/<name>/` in the shared bucket, and your AWS role cannot write there. | Your AWS role needs `s3:PutObject` and `s3:GetObject` on that prefix. Ask a lead to grant it. |
+| `[FAIL] Upload access for kr exec` | `kr exec` stages files under `exchange/<name>/` in the shared bucket, and your AWS role cannot write there. | Your AWS role needs `s3:PutObject` and `s3:DeleteObject` on that prefix (the check writes a test object and deletes it; `kr fetch` also needs `s3:GetObject`). Ask a lead to grant it. |
 | `[info] Couldn't look at the runtime log group` | Your role cannot describe log groups, or the group does not exist yet. | Informational. AgentCore creates the group with the first session. |
 | `[warn] Runtime logs are kept forever (and billed)` | The AgentCore-created log group has no retention. | `kr upgrade` sets 30-day retention. |
 | `[FAIL] Runtime session` | The short-lived check session could not start or run `kr-remote doctor`. | Read the message. For a login problem, see `AWS login` above. Otherwise try `kr sh "echo hi"` and see [Still stuck](#still-stuck). |

@@ -42,7 +42,7 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 **Jobs**
 - Jobs stop after 8 hours. A detached job whose Kiro key can't be fetched fails with exit code 3 instead
   of waiting for a device-flow login that nobody can answer.
-- Output markers are random per run, so job output cannot fake a job's exit status.
+- The markers that frame a command's output in the runtime shell carry a random per-run token. Job logs are read as checksummed blocks, and the `__KR_EXIT__` line is a job's exit status only when it ends the stream, so job output cannot fake an exit status.
 
 **Image**
 - ECR scans on push. Node.js, AWS CDK, TypeScript, ts-node, uv, Kiro CLI, boto3 and awscurl are pinned in

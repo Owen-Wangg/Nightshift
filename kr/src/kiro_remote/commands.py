@@ -18,6 +18,8 @@ import uuid
 import zlib
 from pathlib import Path
 
+from botocore.exceptions import BotoCoreError, ClientError
+
 from .aws import make_session
 from .config import Config, JobRecord, KrError, State
 from .gitlocal import (
@@ -219,6 +221,8 @@ class FramedReader:
             parts = line.split()
             if len(parts) != 3 or parts[1] != str(self.position):
                 raise Desync("output ended before all of it arrived")
+            sys.stdout.write(self._decoder.decode(b"", final=True))  # a cut-off character at the very end
+            sys.stdout.flush()
             self.exit = parts[2]
         elif len(self.noise) < 2000:
             self.noise += line + "\n"
@@ -501,11 +505,7 @@ def cmd_status(ctx: Context) -> int:
     return 0
 
 
-def _fetch(ctx: Context, remote: Remote, job_id: str, paths: list[str], dest: Path) -> None:
-    normalized = [p if p.startswith("/") else p.replace("\\", "/") for p in paths]
-    key = f"exchange/{ctx.cfg.developer}/{job_id}/fetch-{uuid.uuid4().hex[:8]}.tar.gz"
-    quoted = " ".join(shlex.quote(p) for p in normalized)
-    result = remote.run_json(f"{KR_REMOTE} fetch {job_id} {key} {quoted}")
+def _download_and_extract(ctx: Context, key: str, dest: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / "fetch.tar.gz"
         s3 = ctx.s3()
@@ -523,6 +523,17 @@ def _fetch(ctx: Context, remote: Remote, job_id: str, paths: list[str], dest: Pa
                     if (target != root and root not in target.parents) or member.issym() or member.islnk():
                         raise KrError(f"Refusing unsafe path in archive: {member.name}")
                 tar.extractall(dest)  # nosec B202 - every member was checked above
+
+
+def _fetch(ctx: Context, remote: Remote, job_id: str, paths: list[str], dest: Path) -> None:
+    normalized = [p if p.startswith("/") else p.replace("\\", "/") for p in paths]
+    key = f"exchange/{ctx.cfg.developer}/{job_id}/fetch-{uuid.uuid4().hex[:8]}.tar.gz"
+    quoted = " ".join(shlex.quote(p) for p in normalized)
+    result = remote.run_json(f"{KR_REMOTE} fetch {job_id} {key} {quoted}")
+    try:
+        _download_and_extract(ctx, key, dest)
+    except (BotoCoreError, ClientError, tarfile.TarError, OSError, EOFError, zlib.error) as error:
+        raise KrError(f"Couldn't download or unpack the files: {error}") from error
     say(f"Downloaded {result.get('bytes', 0) / 1024:.0f} KB into {dest}")
     for missing in result.get("missing") or []:
         say(f"  not found: {missing}")

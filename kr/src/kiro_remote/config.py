@@ -8,7 +8,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
 
 
@@ -44,6 +44,9 @@ class Config:
         if not isinstance(data, dict):
             raise KrError(f"{path} is corrupt. Delete it and run `kr onboard` again.")
         known = {f.name for f in fields(cls)}
+        missing = [f.name for f in fields(cls) if f.default is MISSING and f.name not in data]
+        if missing:
+            raise KrError(f"{path} is missing {', '.join(missing)}. Delete it and run `kr onboard` again.")
         return cls(**{k: v for k, v in data.items() if k in known})
 
     def save(self) -> Path:
@@ -139,14 +142,14 @@ class State:
             return cls()
         known = {f.name for f in fields(JobRecord)}
         jobs = []
-        for job in data.get("jobs", []):
+        for job in data.get("jobs") or []:
             if isinstance(job, dict) and known <= job.keys():
                 jobs.append(JobRecord(**{k: job[k] for k in known}))
         return cls(
             session=data.get("session"),
-            session_used=data.get("session_used", 0.0),
+            session_used=used if isinstance(used := data.get("session_used"), (int, float)) else 0.0,
             jobs=jobs,
-            stopped=[s for s in data.get("stopped", []) if isinstance(s, str)],
+            stopped=[s for s in data.get("stopped") or [] if isinstance(s, str)],
         )
 
     def save(self) -> None:
