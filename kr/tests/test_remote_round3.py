@@ -1,0 +1,211 @@
+"""kr-remote round 3: resume lock, doctor timeout, atomic files, prune order, logs offsets, broken pipe."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import time
+import types
+
+import pytest
+import test_runtime
+
+kr_remote = test_runtime.kr_remote  # the fixture that loads the script
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="kr-remote runs only on the Linux microVM (fcntl)")
+
+
+def _resumable(kr_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(kr_remote, "WORK_ROOT", tmp_path / "work")
+    earlier = tmp_path / "work" / "job-old"
+    earlier.mkdir(parents=True)
+    old = tmp_path / "jobs" / "job-old"
+    old.mkdir()
+    (old / "workdir").write_text(str(earlier))
+    return {"mode": "resume", "resume_job": "job-old"}
+
+
+def test_two_resumes_of_the_same_job_cannot_run_together(kr_remote, tmp_path, monkeypatch):
+    spec = _resumable(kr_remote, tmp_path, monkeypatch)
+    _, lock = kr_remote.prepare("job-a", spec, lambda m: None)
+    with pytest.raises(kr_remote.JobError, match="already resuming") as raised:
+        kr_remote.prepare("job-b", spec, lambda m: None)
+    assert raised.value.reason == "job-running"
+    lock.close()  # the first job ended: the next resume may go
+    _, again = kr_remote.prepare("job-c", spec, lambda m: None)
+    again.close()
+
+
+def test_a_failed_restore_releases_the_resume_lock(kr_remote, tmp_path, monkeypatch):
+    spec = _resumable(kr_remote, tmp_path, monkeypatch)
+    (tmp_path / "work" / "job-old").rmdir()
+
+    def boom(*args, **kwargs):
+        raise kr_remote.JobError("no repo")
+
+    monkeypatch.setattr(kr_remote, "restore_workspace", boom)
+    with pytest.raises(kr_remote.JobError, match="no repo"):
+        kr_remote.prepare("job-a", spec, lambda m: None)
+    monkeypatch.setattr(kr_remote, "restore_workspace", lambda *a, **k: None)
+    _, lock = kr_remote.prepare("job-b", spec, lambda m: None)
+    lock.close()
+
+
+def test_doctor_survives_a_hung_credential_helper(kr_remote, monkeypatch, capsys):
+    seen = {}
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "/app/git-credential-tokenvault":
+            seen["timeout"] = kwargs.get("timeout")
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+        return subprocess.CompletedProcess(cmd, 0, "v1\n", "")
+
+    monkeypatch.setattr(kr_remote.subprocess, "run", run)
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda *a, **k: 1 / 0))
+    assert kr_remote.cmd_doctor() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert seen["timeout"] == kr_remote.DOCTOR_HELPER_TIMEOUT_SECONDS
+    assert report["github_token"] is False and "TimeoutExpired" in report["github_token_error"]
+    assert report["kiro_key_error"] == "ZeroDivisionError"  # the type only, not the message
+
+
+def test_write_atomic_leaves_no_temp_file_when_it_fails(kr_remote, tmp_path, monkeypatch):
+    def fail(src, dst):
+        raise OSError("disk")
+
+    monkeypatch.setattr(kr_remote.os, "replace", fail)
+    with pytest.raises(OSError):
+        kr_remote.write_atomic(tmp_path / "heartbeat", "1")
+    assert list(tmp_path.glob("heartbeat*")) == []
+
+
+def test_write_atomic_temp_names_differ_between_threads(kr_remote, tmp_path, monkeypatch):
+    names = []
+    real = kr_remote.os.replace
+    monkeypatch.setattr(kr_remote.os, "replace", lambda a, b: (names.append(a), real(a, b)))
+    kr_remote.write_atomic(tmp_path / "x", "1")
+    thread = kr_remote.threading.Thread(target=kr_remote.write_atomic, args=(tmp_path / "x", "2"))
+    thread.start()
+    thread.join()
+    assert len(set(map(str, names))) == 2 and all(str(n).endswith(".tmp") for n in names)
+
+
+def _half_copy(src, dst):
+    dst.write_text("{")
+    raise OSError("storage")
+
+
+def test_restore_removes_a_half_copied_file(kr_remote, tmp_path, monkeypatch):
+    monkeypatch.setenv("KR_KIRO_DIR", str(tmp_path / "kiro"))
+    saved = tmp_path / "jobs" / "job-old" / "kiro-state" / "sessions"
+    saved.mkdir(parents=True)
+    (saved / "a.json").write_text("{}")
+    monkeypatch.setattr(kr_remote, "copy_with_mtime", _half_copy)
+    messages = []
+    assert kr_remote.restore_kiro_state("job-old", messages.append) == 0
+    assert not list((tmp_path / "kiro").rglob("*.tmp")) and any("could not restore" in m for m in messages)
+
+
+def test_save_removes_a_half_copied_file(kr_remote, tmp_path, monkeypatch):
+    kiro = tmp_path / "kiro"
+    (kiro / "sessions").mkdir(parents=True)
+    (kiro / "sessions" / "a.json").write_text("{}")
+    monkeypatch.setenv("KR_KIRO_DIR", str(kiro))
+    monkeypatch.setattr(kr_remote, "copy_with_mtime", _half_copy)
+    job = tmp_path / "out"
+    job.mkdir()
+    assert kr_remote.save_kiro_state(job, time.time() - 10, lambda m: None) == 0
+    assert not list(job.rglob("*.tmp"))
+
+
+def test_prune_removes_the_exit_fallback_of_a_pruned_job(kr_remote, tmp_path):
+    old = tmp_path / "jobs" / "job-old"
+    old.mkdir()
+    (old / "exit_code").write_text("0")
+    fallback = kr_remote.exit_fallback_file("job-old")
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    fallback.write_text("0")
+    kr_remote.prune_old_jobs(days=-1)
+    assert not old.exists() and not fallback.exists()
+
+
+def test_start_prunes_after_the_job_is_placed(kr_remote, monkeypatch):
+    order = []
+    monkeypatch.setattr(kr_remote, "start_job", lambda job, spec: order.append("start"))
+    monkeypatch.setattr(kr_remote, "prune_old_jobs", lambda *a: order.append("prune"))
+    monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO("{}"))
+    kr_remote.cmd_start("job-a")
+    monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO("[]"))
+    kr_remote.cmd_start_many()
+    assert order == ["start", "prune", "prune"]
+
+
+def test_framed_logs_do_not_echo_an_offset_past_the_end(kr_remote, tmp_path, monkeypatch):
+    d = tmp_path / "jobs" / "job-l"
+    d.mkdir()
+    (d / "output.log").write_bytes(b"abc")
+    (d / "exit_code").write_text("0")
+    out = io.BytesIO()
+    monkeypatch.setattr(kr_remote.sys, "stdout", types.SimpleNamespace(buffer=out))
+    assert kr_remote.cmd_logs_framed("job-l", False, 999) == 0
+    assert out.getvalue().decode().strip() == f"{kr_remote.END_MARKER} 3 0"
+
+
+def test_a_closed_client_pipe_is_not_a_traceback(kr_remote, monkeypatch):
+    def broken(*args):
+        raise BrokenPipeError()
+
+    monkeypatch.setattr(kr_remote, "cmd_logs", broken)
+    monkeypatch.setattr(kr_remote.sys, "argv", ["kr-remote", "logs", "job-a"])
+    monkeypatch.setattr(kr_remote.os, "dup2", lambda *a: None)
+    monkeypatch.setattr(kr_remote.sys, "stdout", types.SimpleNamespace(fileno=lambda: 1))
+    assert kr_remote.main() == 1  # no JSON printed to the dead pipe, no exception
+
+
+def test_a_run_job_records_its_workdir_before_the_worktree_exists(kr_remote, tmp_path, monkeypatch):
+    d = tmp_path / "jobs" / "job-w"
+    d.mkdir()
+    (d / "spec.json").write_text(json.dumps({"mode": "run", "prompt": "p", "repo": {"slug": "a/b"}}))
+    seen = {}
+
+    def prepare(job_id, spec, log):
+        seen["workdir"] = (d / "workdir").read_text()
+        raise kr_remote.JobError("stop here")
+
+    monkeypatch.setattr(kr_remote, "prepare", prepare)
+    assert kr_remote.cmd_run("job-w") == 0
+    assert seen["workdir"] == str(kr_remote.WORK_ROOT / "job-w")
+
+
+def test_a_fork_that_cannot_be_reached_says_why(kr_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(kr_remote, "ensure_cache", lambda *a: tmp_path)
+    monkeypatch.setattr(kr_remote, "fetch", lambda *a, **k: True)
+    monkeypatch.setattr(kr_remote, "git",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 128, "", "fatal: repository not found"))
+    spec = {"mode": "run", "prompt": "p", "repo": {"slug": "a/b", "upstream": "u", "fork": "f"}}
+    with pytest.raises(kr_remote.JobError, match="repository not found") as raised:
+        kr_remote.prepare("job-f", spec, lambda m: None)
+    assert raised.value.reason == "fork-unreachable"
+
+
+def test_a_broken_shared_exec_workspace_is_rebuilt(kr_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(kr_remote, "WORK_ROOT", tmp_path / "work")
+    shared = tmp_path / "work" / "exec-a__b"
+    (shared / ".git").mkdir(parents=True)
+    (shared / "junk").write_text("x")
+    added = []
+
+    def git(*args, **kwargs):
+        if args[0] == "checkout":
+            raise kr_remote.JobError("git checkout failed: broken")
+        return subprocess.CompletedProcess(args, 0, "c" * 40 + "\n", "")
+
+    monkeypatch.setattr(kr_remote, "git", git)
+    monkeypatch.setattr(kr_remote, "add_worktree", lambda cache, path, commit: added.append(path))
+    messages = []
+    _, lock = kr_remote.prepare("job-x", {"mode": "exec", "command": "true", "repo": {"slug": "a/b"}},
+                                messages.append)
+    lock.close()
+    assert added == [shared] and not (shared / "junk").exists() and any("rebuilding" in m for m in messages)

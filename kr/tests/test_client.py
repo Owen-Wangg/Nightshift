@@ -36,7 +36,8 @@ def test_network_errors_get_a_plain_hint():
     hint = login_hint(be.ConnectTimeoutError(endpoint_url="https://example"), None)
     assert hint and "internet connection" in hint
     assert "internet connection" in login_hint(be.ProxyConnectionError(proxy_url="http://p", error="x"), None)
-    assert "internet connection" in login_hint(be.ReadTimeoutError(endpoint_url="https://example"), None)
+    read_hint = login_hint(be.ReadTimeoutError(endpoint_url="https://example"), None)
+    assert "internet connection" not in read_hint and "kr doctor" in read_hint
     assert login_hint(ValueError("other"), None) is None
 
 
@@ -666,3 +667,110 @@ def test_protect_tests_takes_no_value():
 
     with pytest.raises(SystemExit):
         cli.main(["run", "x", "--protect-tests=maybe"])
+
+
+@pytest.mark.parametrize("text", ["owner/name.git", "https://github.com/owner/name.git", "owner/name"])
+def test_parse_github_strips_dot_git(text):
+    assert parse_github(text) == ("owner", "name")
+
+
+@pytest.mark.parametrize("text", ["owner/.git", "owner/.", "owner/..", "owner/...", "./name", "../name"])
+def test_parse_github_rejects_dot_only_names(text):
+    assert parse_github(text) is None
+
+
+def test_state_load_retries_a_permission_error_and_keeps_the_file(tmp_path, monkeypatch):
+    from kiro_remote import config
+
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "state.json").write_text('{"session": "s", "jobs": []}', encoding="utf-8")
+    real = Path.read_text
+    calls = []
+
+    def flaky(self, *a, **k):
+        if self.name == "state.json" and len(calls) < 2:
+            calls.append(1)
+            raise PermissionError("locked")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", flaky)
+    monkeypatch.setattr(config.time, "sleep", lambda s: None)
+    assert config.State.load().session == "s" and len(calls) == 2
+
+
+def test_state_load_does_not_move_the_file_aside_on_a_persistent_permission_error(tmp_path, monkeypatch):
+    from kiro_remote import config
+
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "state.json").write_text('{"session": "s", "jobs": []}', encoding="utf-8")
+
+    def locked(self, *a, **k):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(Path, "read_text", locked)
+    monkeypatch.setattr(config.time, "sleep", lambda s: None)
+    assert config.State.load().session is None
+    assert (tmp_path / "state.json").exists() and not (tmp_path / "state.json.bad").exists()
+
+
+def test_file_lock_writes_a_token_and_leaves_a_lock_that_another_process_took_over(tmp_path):
+    from kiro_remote.config import file_lock
+
+    lock = tmp_path / "x.lock"
+    with file_lock(lock):
+        assert lock.read_text()
+        lock.write_text("another-process")  # a stale-lock breaker handed the lock to someone else
+    assert lock.read_text() == "another-process"  # we must not delete their live lock
+
+
+def test_file_lock_breaks_a_stale_lock_but_not_one_whose_token_changed(tmp_path, monkeypatch):
+    import os
+    import time
+
+    from kiro_remote import config
+
+    lock = tmp_path / "x.lock"
+    lock.write_text("dead")
+    old = time.time() - 100
+    os.utime(lock, (old, old))
+    with config.file_lock(lock, stale=30):
+        assert lock.read_text() != "dead"
+    assert not lock.exists()
+    # The holder changed between the two reads: the new live lock survives.
+    lock.write_text("dead")
+    os.utime(lock, (old, old))
+    reads = iter(["dead"])
+    real = config._lock_token
+
+    def swapped(path):
+        value = real(path)
+        if next(reads, None) == "dead":
+            path.write_text("live")  # another process re-created the lock right after we read it
+        return value
+
+    monkeypatch.setattr(config, "_lock_token", swapped)
+    with pytest.raises(KrError), config.file_lock(lock, stale=30, timeout=0.2):
+        pass
+    assert lock.read_text() == "live"
+
+
+def test_discard_job_removes_it_from_the_saved_state(tmp_path, monkeypatch):
+    from kiro_remote.config import JobRecord, State
+
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    state = State()
+    for n in (1, 2):
+        state.add_job(JobRecord(id=f"j{n}", session="s", mode="run", repo=None, summary="", started=n))
+    state.save()
+    state.discard_job("j1")
+    assert [j.id for j in State.load().jobs] == ["j2"]
+
+
+def test_login_hint_covers_rejected_credentials():
+    import botocore.exceptions as be
+
+    from kiro_remote.aws import login_hint
+
+    rejected = be.ClientError({"Error": {"Code": "UnrecognizedClientException", "Message": "bad"}}, "Op")
+    assert "rejected your credentials" in login_hint(rejected, "p")
+    assert "rejected your credentials" in login_hint(be.PartialCredentialsError(provider="env", cred_var="x"), "p")

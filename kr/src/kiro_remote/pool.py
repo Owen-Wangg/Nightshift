@@ -1,0 +1,342 @@
+"""Warm session pool: `kr pool start N`, `kr pool status`, `kr pool stop`.
+
+A pool session is a microVM that already booted and holds the exec workspace of this repository with its
+kr/.venv synced. kr shard and every new work session (kr exec, run, merge) take an idle one before starting a cold one.
+
+Pool membership lives in pool.json next to state.json (the ids only; ages and idle times come from the
+session records in state.json). A session is busy while it runs a job kr started (a recorded job without an
+exit code in S3). Idle pool sessions bill until the idle timeout or `kr pool stop`.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
+
+from .config import KrError, State, atomic_write, config_dir, file_lock
+from .output import say
+from .remote import new_session_id
+from .sessions import _refuse_unreadable, duration, probably_alive, rejected_session_id
+
+if TYPE_CHECKING:
+    from .commands import Context
+
+MAX_POOL = 16
+CLAIM_SECONDS = 120  # a claimed session counts as taken until its job is recorded
+WARM_COMMAND = ("if [ -f kr/pyproject.toml ]; then (cd kr && uv sync); else echo warm; fi")
+
+
+def _path():
+    return config_dir() / "pool.json"
+
+
+def _read() -> tuple[dict[str, float], dict[str, str]]:
+    """(session id -> time of the last claim (0 when free), session id -> slug of the warmed repository)."""
+    try:
+        data = json.loads(_path().read_text(encoding="utf-8-sig"))
+        sessions = {str(k): float(v) for k, v in data["sessions"].items()}
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return {}, {}
+    repos = data.get("repos")
+    repos = {str(k): str(v) for k, v in repos.items() if v} if isinstance(repos, dict) else {}
+    return sessions, repos
+
+
+def _load() -> dict[str, float]:
+    return _read()[0]
+
+
+def _write(sessions: dict[str, float], repos: dict[str, str]) -> None:
+    data = {"sessions": sessions, "repos": {k: v for k, v in repos.items() if k in sessions}}
+    atomic_write(_path(), json.dumps(data, indent=2) + "\n")
+
+
+def _update(change) -> dict[str, float]:
+    """Run change(sessions, repos) under the pool lock and save when it changed anything."""
+    with file_lock(_path().with_suffix(".lock")):
+        sessions, repos = _read()
+        before = (dict(sessions), dict(repos))
+        change(sessions, repos)
+        if (sessions, repos) != before:  # nothing to record: don't create pool.json
+            _write(sessions, repos)
+        return sessions
+
+
+def pool_ids() -> set[str]:
+    return set(_load())
+
+
+def add(session_id: str, repo: str | None = None) -> None:
+    """Put a warm session in the pool, free to claim. repo is the slug of the repository it was warmed for."""
+    def put(sessions, repos):
+        sessions[session_id] = 0.0
+        if repo:
+            repos[session_id] = repo
+    _update(put)
+
+
+def release(session_id: str) -> None:
+    """Make a claimed pool session claimable again (a healthy session a run is done with)."""
+    def free(sessions, _repos):
+        if session_id in sessions:
+            sessions[session_id] = 0.0
+    if _path().exists():
+        _update(free)
+
+
+def refresh(session_id: str) -> None:
+    """Restart the claim window of a pool session (its job was just recorded, so it counts as taken)."""
+    def stamp(sessions, _repos):
+        if session_id in sessions:
+            sessions[session_id] = time.time()
+    if _path().exists():
+        _update(stamp)
+
+
+def forget(session_ids) -> None:
+    session_ids = list(session_ids)
+    if not session_ids or not _path().exists():
+        return
+
+    def drop(sessions, repos):
+        for session_id in session_ids:
+            sessions.pop(session_id, None)
+            repos.pop(session_id, None)
+    _update(drop)
+
+
+def is_busy(ctx: Context, session_id: str, jobs=None) -> bool:
+    """True while a job kr recorded on this session has no exit code (and a heartbeat is not stale).
+    jobs is the job list to look at; the default is the one saved on disk right now, not the list this
+    process loaded at start (another kr process may have recorded a job since).
+    Errors reading S3 count as busy: taking a busy session would slow two jobs down."""
+    from . import commands as c
+
+    if jobs is None:
+        jobs = State.load().jobs
+    states = None
+    for job in jobs:
+        if job.session != session_id:
+            continue
+        try:
+            if c._exit_code(ctx, job.id) is None:
+                if states is None:  # ask the live session at most once, and only when S3 is silent
+                    states = c.SessionStates(ctx.remote(session_id))
+                if not c.looks_dead(ctx, states, job.id, job.started):
+                    return True
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
+def claim(ctx: Context, mode: str = "exec", repo: str | None = None) -> str | None:
+    """Take an idle, probably alive pool session, or None. Never raises: a pool problem means a cold start.
+    With repo (a slug), sessions warmed for that repository come first, then ones with no recorded
+    repository, then ones warmed for another repository."""
+    try:
+        members, repos = _read()
+        if not members:
+            return None
+        now = time.time()
+        state = State.load()
+        records = {r.id: r for r in state.sessions if r.id not in state.stopped}
+        def rank(item):
+            warmed = repos.get(item[0])
+            return (0 if not repo or warmed == repo else 1 if warmed is None else 2, item[1])
+
+        for session_id, claimed in sorted(members.items(), key=rank):
+            record = records.get(session_id)
+            if record is None or not probably_alive(record, ctx.cfg.idle_timeout, now):
+                continue
+            if now - claimed < CLAIM_SECONDS or is_busy(ctx, session_id, state.jobs):
+                continue
+            taken: list[bool] = []
+
+            def take(sessions, _repos, session_id=session_id, taken=taken):
+                if time.time() - sessions.get(session_id, 0.0) >= CLAIM_SECONDS:
+                    sessions[session_id] = time.time()
+                    taken.append(True)
+            _update(take)
+            if taken:
+                ctx.state.track_session(session_id, mode)
+                return session_id
+    except Exception as error:  # noqa: BLE001
+        say(f"Couldn't use the warm pool ({error}); starting a cold session.")
+    return None
+
+
+def is_pooled(session_id: str) -> bool:
+    return session_id in pool_ids()
+
+
+# ------------------------------------------------------------------ commands
+
+
+def _warm(ctx: Context, session_id: str, root, repo: dict, subdir) -> None:
+    """Run a trivial job that creates the exec workspace and syncs kr/.venv, and wait for it."""
+    from . import commands as c
+
+    remote = ctx.remote(session_id)
+    job_id = c.new_job_id()
+    c._import_changes(ctx, remote, root, job_id, repo, False)
+    spec = {"mode": "exec", "command": WARM_COMMAND, "repo": repo, "subdir": None}
+    c._start_recorded(ctx, remote, job_id, "exec", repo["slug"], "kr pool warm-up", spec)
+    state = c.follow(remote, job_id)
+    if c.exit_status(state) != 0:
+        raise KrError(f"the warm-up job ended with {state}; see: kr logs {job_id[-4:]}")
+
+
+def _live_members(ctx: Context) -> list[str]:
+    """Pool sessions that are still running. Entries for stopped or ended sessions are dropped from pool.json."""
+    state = State.load()
+    _refuse_unreadable(state)
+    records = {r.id: r for r in state.sessions if r.id not in state.stopped}
+    now = time.time()
+    members = pool_ids()
+    live = [i for i in members if i in records and probably_alive(records[i], ctx.cfg.idle_timeout, now)]
+    forget(members - set(live))
+    return live
+
+
+def cmd_pool_start(ctx: Context, count: int) -> int:
+    from . import commands as c
+    from .gitlocal import repo_root
+
+    if not 1 <= count <= MAX_POOL:
+        raise KrError(f"N must be between 1 and {MAX_POOL}.")
+    live = _live_members(ctx)
+    if len(live) + count > MAX_POOL:
+        raise KrError(f"The pool has {len(live)} session(s) and the limit is {MAX_POOL}; "
+                      f"start at most {max(MAX_POOL - len(live), 0)} more or run: kr pool stop")
+    root = repo_root()
+    repo = c._exec_repo(ctx, root)
+    ids = [new_session_id(ctx.cfg.developer) for _ in range(count)]
+    for session_id in ids:
+        ctx.state.track_session(session_id, "exec")
+    ctx.state.save()
+    ctx.s3()  # create the client before the threads share the AWS session
+    say(f"Starting and warming {count} session(s) in parallel (about 25 s each, longer for the first uv sync).")
+
+    lock = threading.Lock()
+    interrupted = threading.Event()
+    added: set[str] = set()
+
+    def one(session_id: str):
+        """(warm-up error, stop error): both None when the session is in the pool."""
+        try:
+            _warm(ctx, session_id, root, repo, None)
+            with lock:
+                if interrupted.is_set():
+                    raise KrError("interrupted")
+                add(session_id, repo["slug"])
+                added.add(session_id)
+            return None, None
+        except Exception as error:  # noqa: BLE001 - one failure must not stop the others
+            try:  # the warm-up error is what gets reported; a failed stop is reported next to it
+                ctx.remote(session_id).stop()
+            except Exception as stop_error:  # noqa: BLE001
+                return error, stop_error
+            return error, None
+
+    workers = ThreadPoolExecutor(max_workers=count)
+    try:
+        outcomes = [future.result() for future in [workers.submit(one, session_id) for session_id in ids]]
+    except KeyboardInterrupt:
+        with lock:
+            interrupted.set()
+            keep = set(added)
+        workers.shutdown(wait=False, cancel_futures=True)
+        say("\nInterrupted: stopping the sessions that are not in the pool yet.")
+        for session_id in ids:
+            if session_id not in keep:
+                _stop_unlisted(ctx, session_id)
+        ctx.state.save()
+        return 130
+    workers.shutdown()
+    failed = 0
+    for session_id, (error, stop_error) in zip(ids, outcomes, strict=True):
+        if error is None:
+            say(f"...{session_id[-6:]}: ready")
+            continue
+        failed += 1
+        say(f"...{session_id[-6:]}: FAILED: {error}")
+        if stop_error is None or rejected_session_id(stop_error, session_id):
+            ctx.state.forget_session(session_id)
+        else:  # still running and billing: keep the record so kr sessions and kr stop --all find it
+            say(f"Couldn't stop ...{session_id[-6:]}: {stop_error}\nRun: kr stop --session {session_id}")
+    ctx.state.save()
+    say(f"{count - failed} warm session(s) in the pool. Idle pool sessions bill until the idle timeout "
+        f"({duration(ctx.cfg.idle_timeout)}) or `kr pool stop`.")
+    return 1 if failed else 0
+
+
+def _stop_unlisted(ctx: Context, session_id: str) -> None:
+    """Stop a session that never made it into the pool. A failed stop keeps its record and says how to retry."""
+    label = f"...{session_id[-6:]}"
+    try:
+        ctx.remote(session_id).stop()
+    except Exception as error:  # noqa: BLE001 - report it and go on
+        if not rejected_session_id(error, session_id):
+            say(f"{label}: couldn't stop: {error}\nRun: kr stop --session {session_id}")
+            return
+    ctx.state.forget_session(session_id)
+    say(f"{label}: stopped")
+
+
+def _members(ctx: Context) -> list:
+    state = State.load()
+    _refuse_unreadable(state)
+    ids = pool_ids()
+    return [r for r in sorted(state.sessions, key=lambda r: r.started) if r.id in ids and r.id not in state.stopped]
+
+
+def cmd_pool_status(ctx: Context) -> int:
+    records = _members(ctx)
+    if not records:
+        say("The pool is empty. Start it with: kr pool start N")
+        return 0
+    now = time.time()
+    jobs = State.load().jobs
+    print(f"{'SESSION':<40} {'AGE':>6} {'IDLE':>6}  STATE")
+    for record in records:
+        if not probably_alive(record, ctx.cfg.idle_timeout, now):
+            label = "probably ended"
+        else:
+            label = "busy" if is_busy(ctx, record.id, jobs) else "idle"
+        print(f"{record.id:<40} {duration(now - record.started):>6} {duration(now - record.last_used):>6}  {label}")
+    return 0
+
+
+def cmd_pool_stop(ctx: Context) -> int:
+    """Stop every session listed in pool.json, busy ones included (a running job ends with its session).
+    The list is pool.json, not state.json: a damaged or trimmed state file must not leave sessions billing.
+    An id is forgotten only after it was stopped, was rejected as malformed, or state.json says it ended."""
+    ids = sorted(pool_ids())
+    if not ids:
+        say("The pool is empty.")
+        return 0
+    state = State.load()
+    readable = not state._unreadable
+    failed = 0
+    for session_id in ids:
+        label = f"...{session_id[-6:]}"
+        if readable and session_id in state.stopped:
+            say(f"{label}: already stopped")
+        else:
+            try:
+                ctx.remote(session_id).stop()
+            except Exception as error:  # noqa: BLE001 - report it and go on
+                if not rejected_session_id(error, session_id):
+                    failed += 1
+                    say(f"{label}: FAILED to stop: {error}\nRun: kr stop --session {session_id}")
+                    continue
+            say(f"{label}: stopped")
+        if readable:
+            ctx.state.forget_session(session_id)
+        forget([session_id])
+    if readable:
+        ctx.state.save()
+    return 1 if failed else 0

@@ -4,8 +4,9 @@ inclusion: always
 
 <!--
 Copy this file to project.md in the same folder and fill in the placeholders.
-project.md is git-ignored, but it IS copied into the image at build time, so
-rebuild and redeploy after editing it.
+project.md is git-ignored and is NOT copied into the image (.dockerignore and
+the image file list exclude it), so the agent never sees it. Put these values
+in the task prompt instead; kr already adds a context block with them.
 -->
 
 # Project Settings
@@ -21,4 +22,4 @@ rebuild and redeploy after editing it.
 - Install: `<INSTALL_COMMAND>` (for example `npm ci`).
 - Tests: `<TEST_COMMAND>` (for example `npm test`).
 - Build: `<BUILD_COMMAND>` (for example `npm run build`).
-- Browser tests (optional): Playwright with Chromium. Install the browser with `npx playwright install chromium`. The system libraries are already in the image, so do not use `--with-deps`.
+- Browser tests (optional): `@playwright/test` specs need their own matching browser (`playwright-cli` already has one). Install it with `npx playwright install chromium`. The system libraries are already in the image, so do not use `--with-deps`.

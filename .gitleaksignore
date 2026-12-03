@@ -1,0 +1,6 @@
+# Fake test fixtures in a commit already pushed; the file now builds them at runtime.
+a141b4cf43eca7616cf26459fcd5b335be0b4ed3:kr/tests/test_imp_gitlocal_office.py:aws-access-token:41
+a141b4cf43eca7616cf26459fcd5b335be0b4ed3:kr/tests/test_imp_gitlocal_office.py:aws-access-token:42
+a141b4cf43eca7616cf26459fcd5b335be0b4ed3:kr/tests/test_imp_gitlocal_office.py:aws-access-token:49
+a141b4cf43eca7616cf26459fcd5b335be0b4ed3:kr/tests/test_imp_gitlocal_office.py:aws-access-token:50
+a141b4cf43eca7616cf26459fcd5b335be0b4ed3:kr/tests/test_imp_gitlocal_office.py:private-key:41

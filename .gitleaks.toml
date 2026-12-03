@@ -1,0 +1,18 @@
+# gitleaks configuration: the default rules plus narrow allowlists for fake secrets in kr's tests.
+# kr's secret filter and guard are tested with fake keys, and gitleaks scans the whole history, so
+# rewriting a test does not clear an old commit. Real secrets anywhere else still fail CI.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake AWS key ids and GitHub token used as test fixtures"
+regexTarget = "match"
+regexes = [
+  '''(?:AKIA|ASIA)ABCDEFGHIJKLMNOP''',
+  '''ghp_abcdefghijklmnopqrstuvwxyz0123456789''',
+]
+
+[[allowlists]]
+description = "Private-key headers in the secret-filter tests (no real key material)"
+targetRules = ["private-key"]
+paths = ['''^kr/tests/test_[A-Za-z0-9_]+\.py$''']

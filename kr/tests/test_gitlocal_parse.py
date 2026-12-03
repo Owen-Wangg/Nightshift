@@ -214,3 +214,23 @@ def test_snapshot_sweeps_stale_snapshot_refs_only(repo):
     refs = subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/kr"], cwd=repo,
                           capture_output=True, text=True, check=True).stdout.split()
     assert refs == ["refs/kr/exec-fresh"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX file modes")
+def test_snapshot_bundle_is_never_created_readable_by_others(repo, monkeypatch):
+    """The bundle must be private from the moment git creates it, not after a later chmod."""
+    from kiro_remote import gitlocal
+    seen = []
+    real = gitlocal._git
+
+    def spy(*args, **kwargs):
+        if args and args[0] == "bundle":
+            current = os.umask(0)
+            os.umask(current)
+            seen.append(current)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gitlocal, "_git", spy)
+    snap = snapshot_bundle(repo, "history")
+    snap.path.unlink()
+    assert seen and seen[0] & 0o077 == 0o077

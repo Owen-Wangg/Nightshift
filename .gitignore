@@ -17,3 +17,6 @@ __pycache__/
 kiro/steering/project.md
 kiro/steering/ubc-cic-*.md
 .coverage
+
+# Local Kiro workspace context (per-machine, not shared)
+.kiro/steering/session-context.md

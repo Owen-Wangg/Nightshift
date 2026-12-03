@@ -27,6 +27,28 @@ def make_session(profile: str | None, region: str | None) -> boto3.Session:
 HEARTBEAT_STALE_SECONDS = 90  # same threshold as job_state() in kiro/kr-remote
 
 
+HEARTBEAT_LIVE_NAME = "heartbeat-live"  # put to S3 by kr-remote every 60 s; the mount's "heartbeat" file arrives late
+
+
+def parse_beat(text: str | None) -> int | None:
+    """A heartbeat object's unix time, or None when it is missing or not a number."""
+    try:
+        return int((text or "").strip())
+    except ValueError:
+        return None
+
+
+def read_beat(get, prefix: str) -> int | None:
+    """Last heartbeat of the job at prefix, from heartbeat-live and, when that is missing or unreadable, the
+    mount's heartbeat file (older runtimes, and the file that arrives after the job). get(key) returns the
+    object's text or None. None when neither holds a time."""
+    for name in (HEARTBEAT_LIVE_NAME, "heartbeat"):
+        beat = parse_beat(get(prefix + name))
+        if beat is not None:
+            return beat
+    return None
+
+
 def job_prefix(developer: str, job_id: str | None = None) -> str:
     """Where the runtime syncs job folders in the bucket: agents/users/<developer>/jobs/[<job_id>/]."""
     base = f"agents/users/{developer}/jobs/"
@@ -44,11 +66,21 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
     profile = os.environ.get("AWS_PROFILE") or profile or "default"
     if isinstance(error, be.ProfileNotFound):
         return f"AWS profile '{profile}' not found. Set it with `kr onboard --profile` or $AWS_PROFILE."
+    if isinstance(error, be.NoRegionError):
+        return "No AWS region is set. Set it with `kr onboard --region` or $AWS_DEFAULT_REGION."
     login_errors = (be.TokenRetrievalError, be.SSOTokenLoadError, be.UnauthorizedSSOTokenError,
                     be.SSOError, be.NoCredentialsError, be.LoginError)
     text = str(error).lower()
+    code = ((getattr(error, "response", None) or {}).get("Error") or {}).get("Code", "")
+    if code in ("UnrecognizedClientException", "InvalidClientTokenId", "RequestExpired") or isinstance(
+            error, (be.PartialCredentialsError, be.CredentialRetrievalError)):
+        return (f"AWS rejected your credentials (profile '{profile}'). Sign in again "
+                f"(`aws sso login --profile {profile}` or `aws login`) or refresh your access keys.")
     if isinstance(error, login_errors) or "token has expired" in text or "expiredtoken" in text:
         return f"Your AWS login has expired or is missing (profile '{profile}'). Run: aws sso login --profile {profile}"
+    if isinstance(error, be.ReadTimeoutError):
+        return (f"AWS answered slowly or the runtime is still starting: {error}. "
+                "Retry in a minute, then run `kr doctor`.")
     # Base classes of every timeout, refused connection, proxy and DNS failure.
     network_errors = (be.ConnectionError, be.HTTPClientError)
     if isinstance(error, network_errors):

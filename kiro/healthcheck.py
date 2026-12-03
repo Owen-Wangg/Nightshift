@@ -14,10 +14,12 @@ import json
 import os
 import threading
 import time
+from urllib.parse import urlsplit
 
 MARKER_DIR = "/tmp/agent-jobs"  # nosec B108 - microVM-local job markers
 PROC_DIR = "/proc"
 REAP_INTERVAL_SECONDS = 5
+MARKER_GRACE_SECONDS = 30  # a job marker is written before its _run process exists
 
 _lock = threading.Lock()
 _state = {"status": "Healthy", "changed_at": int(time.time())}
@@ -48,12 +50,31 @@ def _running_job_ids() -> set:
 
 
 def _job_running() -> bool:
-    """True if any job marker belongs to a live job (stale markers are ignored)."""
+    """True if any job marker belongs to a live job or is younger than the grace period.
+
+    Markers of dead jobs (a SIGKILLed _run never removes its own) are deleted here.
+    """
     try:
-        job_ids = set(os.listdir(MARKER_DIR))
+        job_ids = os.listdir(MARKER_DIR)
     except FileNotFoundError:
         return False
-    return bool(job_ids and job_ids & _running_job_ids())
+    if not job_ids:
+        return False
+    running = _running_job_ids()
+    busy = False
+    for job_id in job_ids:
+        if job_id in running:
+            busy = True
+            continue
+        path = os.path.join(MARKER_DIR, job_id)
+        try:
+            if time.time() - os.stat(path).st_mtime < MARKER_GRACE_SECONDS:
+                busy = True
+            else:
+                os.unlink(path)
+        except OSError:
+            pass  # removed meanwhile, or not deletable
+    return busy
 
 
 def _reap_zombies() -> None:
@@ -64,13 +85,15 @@ def _reap_zombies() -> None:
         try:
             while os.waitpid(-1, os.WNOHANG)[0] != 0:
                 pass
-        except ChildProcessError:
-            pass  # no children right now
+        except OSError:
+            pass  # no children right now (ChildProcessError), or an error that must not end this thread
 
 
 def current_status() -> dict:
-    status = "HealthyBusy" if _job_running() else "Healthy"
+    # Decide inside the lock: pings run in parallel threads, and a slow older scan
+    # must not overwrite a newer result.
     with _lock:
+        status = "HealthyBusy" if _job_running() else "Healthy"
         if status != _state["status"]:
             _state["status"] = status
             _state["changed_at"] = int(time.time())
@@ -78,6 +101,8 @@ def current_status() -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10  # a client that sends half a request must not hold a thread forever
+
     def _send_json(self, body: dict):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -85,14 +110,18 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(body).encode())
 
     def do_GET(self):
-        if self.path == "/ping":
+        if urlsplit(self.path).path == "/ping":
             self._send_json(current_status())
         else:
             self.send_response(404)
             self.end_headers()
 
+    def do_HEAD(self):
+        self.send_response(200 if urlsplit(self.path).path == "/ping" else 404)
+        self.end_headers()
+
     def do_POST(self):
-        if self.path == "/invocations":
+        if urlsplit(self.path).path == "/invocations":
             self._send_json({"message": "Use WebSocket PTY or InvokeAgentRuntimeCommand to interact with Kiro"})
         else:
             self.send_response(404)
@@ -103,9 +132,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print("Health check server on :8080 - interact via WebSocket PTY or InvokeAgentRuntimeCommand")
+    # AgentCore sends health checks to 0.0.0.0:8080. KR_HEALTH_PORT exists only so tests can pick a free port.
+    try:
+        port = int(os.environ.get("KR_HEALTH_PORT", "8080"))
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)  # nosec B104 - must listen on all interfaces
+    except (ValueError, OSError) as error:
+        raise SystemExit(f"Health check server cannot start: {error}")
+    print(f"Health check server on :{port} - interact via WebSocket PTY or InvokeAgentRuntimeCommand")
     if os.getpid() == 1:
         threading.Thread(target=_reap_zombies, daemon=True).start()
-    # AgentCore sends health checks to 0.0.0.0:8080. KR_HEALTH_PORT exists only so tests can pick a free port.
-    port = int(os.environ.get("KR_HEALTH_PORT", "8080"))
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()  # nosec B104 - must listen on all interfaces
+    server.serve_forever()
