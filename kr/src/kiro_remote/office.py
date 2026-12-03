@@ -1,0 +1,364 @@
+"""kr office: a read-only local web server that shows your jobs, read from the S3 copy of the job folders.
+
+Standard library only. It binds 127.0.0.1, needs a random token, checks the Host header (DNS rebinding)
+and never starts an AgentCore session: every byte comes from s3://<bucket>/agents/users/<developer>/jobs/.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hmac
+import json
+import mimetypes
+import re
+import secrets
+import threading
+import time
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
+from urllib.parse import parse_qs, urlsplit
+
+from botocore.exceptions import BotoCoreError, ClientError
+
+from .aws import HEARTBEAT_STALE_SECONDS, job_prefix
+from .commands import ROLES, _s3_text, say
+from .config import KrError
+
+MAX_JOBS = 30
+TAIL_BYTES = 16 * 1024
+MAX_LOG_BYTES = 64 * 1024
+JOBS_CACHE_SECONDS = 3.0
+FINISHED_CACHE_SECONDS = 60.0
+JOB_ID = re.compile(r"^j\d{8}-\d{6}-[0-9a-f]{4}$")
+STATIC_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+SUMMARY_CHARS = 120
+LAST_LINE_CHARS = 160
+BLOCKED_MARK = "kr-guard BLOCKED"
+
+
+# ------------------------------------------------------------------ reading S3
+
+
+def _ranged(s3, bucket: str, key: str, byte_range: str, empty_total: int = 0) -> tuple[bytes, int, int]:
+    """(bytes, start offset, object size) for a ranged GET. A missing or empty object gives (b"", 0, 0)."""
+    try:
+        reply = s3.get_object(Bucket=bucket, Key=key, Range=byte_range)
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code in ("NoSuchKey", "404", "NotFound"):
+            return b"", 0, 0
+        if code == "InvalidRange":  # the start is at or past the end (or the object is empty)
+            start = int(byte_range.removeprefix("bytes=").split("-")[0] or 0)
+            return b"", start, empty_total or start
+        raise
+    data = reply["Body"].read()
+    match = CONTENT_RANGE.fullmatch(reply.get("ContentRange") or "")
+    if match:
+        return data, int(match.group(1)), int(match.group(3))
+    return data, 0, len(data)  # the whole object came back
+
+
+def _tail_lines(data: bytes, start: int) -> list[str]:
+    """Non-empty lines of a log tail. The first line is dropped when the read began in the middle of the file."""
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    return [line.rstrip() for line in lines if line.strip()]
+
+
+def classify(lines: list[str]) -> dict:
+    """activity-related fields from log lines: last_line, tools, subagents, blocked and the log-based activity."""
+    tools = subagents = blocked = 0
+    last_tool: str | None = None  # the last [tool] line that is not [tool] status
+    any_tool = False
+    for line in lines:
+        if BLOCKED_MARK in line:
+            blocked += 1
+        elif line.startswith("[tool]"):
+            any_tool = True
+            if line.startswith("[tool] status"):
+                continue
+            last_tool = line
+            if line.startswith("[tool] Sub-agent"):
+                subagents += 1
+            else:
+                tools += 1
+    if any(BLOCKED_MARK in line for line in lines[-5:]):
+        activity = "blocked"
+    elif last_tool is not None and last_tool.startswith("[tool] Sub-agent"):
+        activity = "subagent"
+    elif any_tool:
+        activity = "tool"
+    else:
+        activity = "thinking"
+    return {"activity": activity, "last_line": lines[-1][:LAST_LINE_CHARS] if lines else "",
+            "tools": tools, "subagents": subagents, "blocked": blocked}
+
+
+def _role(spec: dict) -> str:
+    role = spec.get("role")
+    if role == "judge":
+        role = "board"
+    if role in ROLES:
+        return role
+    return "ops" if spec.get("mode") == "exec" else "dev"
+
+
+def read_meta(s3, bucket: str, prefix: str) -> dict:
+    """The parts of a job that never change once written: its spec and started_at."""
+    try:
+        spec = json.loads(_s3_text(s3, bucket, prefix + "spec.json") or "{}")
+    except ValueError:
+        spec = {}
+    return {"spec": spec if isinstance(spec, dict) else {},
+            "started_at": (_s3_text(s3, bucket, prefix + "started_at") or "").strip()}
+
+
+def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None) -> dict:
+    """One JOB object. meta, when given, is the result of read_meta from an earlier read."""
+    job_id = prefix.rstrip("/").rsplit("/", 1)[-1]
+    meta = meta or read_meta(s3, bucket, prefix)
+    spec = meta["spec"]
+    code_text = (_s3_text(s3, bucket, prefix + "exit_code") or "").strip()
+    exit_code: int | None = None
+    if code_text:
+        state = "finished"
+        try:
+            exit_code = int(code_text)
+        except ValueError:
+            exit_code = None
+    else:
+        try:
+            beat = int((_s3_text(s3, bucket, prefix + "heartbeat") or "0").strip())
+        except ValueError:
+            beat = 0
+        state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
+    data, start, _ = _ranged(s3, bucket, prefix + "output.log", f"bytes=-{TAIL_BYTES}")
+    info = classify(_tail_lines(data, start))
+    if state == "finished":
+        info["activity"] = "done" if exit_code == 0 else "failed"
+    repo = spec.get("repo")
+    mode = spec.get("mode")
+    return {"id": job_id, "short": job_id[-4:], "role": _role(spec), "mode": mode if mode in ("run", "resume", "exec")
+            else "run", "repo": repo.get("slug") if isinstance(repo, dict) else None,
+            "summary": str(spec.get("command") or spec.get("prompt") or "")[:SUMMARY_CHARS],
+            "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info}
+
+
+class OfficeData:
+    """Reads jobs and logs from S3. /api/jobs is cached for a few seconds so several tabs share one read."""
+
+    def __init__(self, s3, bucket: str, developer: str, clock=time.monotonic):
+        self.s3, self.bucket, self.developer, self.clock = s3, bucket, developer, clock
+        self._lock = threading.Lock()
+        self._cache: tuple[float, dict] | None = None
+        self._meta: dict[str, dict] = {}  # job id -> spec and started_at, which never change
+        self._finished: dict[str, tuple[float, dict]] = {}
+
+    def jobs(self) -> dict:
+        with self._lock:
+            if self._cache and self.clock() - self._cache[0] < JOBS_CACHE_SECONDS:
+                return self._cache[1]
+            result = self._load_jobs()
+            self._cache = (self.clock(), result)
+            return result
+
+    def _load_jobs(self) -> dict:
+        base = job_prefix(self.developer)
+        prefixes: list[str] = []
+        for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=base, Delimiter="/"):
+            prefixes += [entry["Prefix"] for entry in page.get("CommonPrefixes", [])]
+        newest = sorted(prefixes, reverse=True)[:MAX_JOBS]  # job IDs start with a UTC timestamp
+        now, tick = time.time(), self.clock()
+
+        def one(prefix: str) -> dict:
+            job_id = prefix.rstrip("/").rsplit("/", 1)[-1]
+            cached = self._finished.get(job_id)
+            if cached and tick - cached[0] < FINISHED_CACHE_SECONDS:
+                return cached[1]
+            meta = self._meta.get(job_id) or read_meta(self.s3, self.bucket, prefix)
+            if meta["spec"]:  # an empty spec may just not be synced yet; read it again next time
+                self._meta[job_id] = meta
+            job = read_job(self.s3, self.bucket, prefix, now, meta)
+            if job["state"] == "finished":
+                self._finished[job_id] = (tick, job)
+            return job
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            jobs = list(pool.map(one, newest))
+        keep = {prefix.rstrip("/").rsplit("/", 1)[-1] for prefix in newest}
+        for table in (self._meta, self._finished):
+            for stale in set(table) - keep:
+                del table[stale]
+        return {"generated_at": time.time(), "developer": self.developer, "jobs": jobs}
+
+    def log(self, job_id: str, offset: int) -> dict:
+        prefix = job_prefix(self.developer, job_id)
+        key = prefix + "output.log"
+        if offset == -1:
+            data, start, total = _ranged(self.s3, self.bucket, key, f"bytes=-{TAIL_BYTES}")
+            skip = 0
+            while skip < min(len(data), 3) and data[skip] & 0xC0 == 0x80:  # started inside a UTF-8 character
+                skip += 1
+            data, start = data[skip:], start + skip
+        else:
+            data, start, total = _ranged(self.s3, self.bucket, key, f"bytes={offset}-{offset + MAX_LOG_BYTES - 1}",
+                                         empty_total=offset)
+        end = start + len(data)
+        finished = bool((_s3_text(self.s3, self.bucket, prefix + "exit_code") or "").strip())
+        at_end = end >= total
+        if not (at_end and finished):
+            data = _complete_utf8(data)  # keep a split character for the next read
+        end = start + len(data)
+        return {"text": data.decode("utf-8", errors="replace"), "offset": end,
+                "done": finished and at_end and end >= total}
+
+
+def _complete_utf8(data: bytes) -> bytes:
+    """data without an incomplete UTF-8 sequence at its end."""
+    for back in range(1, min(4, len(data)) + 1):
+        byte = data[-back]
+        if byte & 0xC0 == 0x80:
+            continue
+        need = 1 if byte < 0x80 else 2 if byte >> 5 == 0b110 else 3 if byte >> 4 == 0b1110 else 4
+        return data if back >= need else data[:-back]
+    return data
+
+
+# ------------------------------------------------------------------ HTTP
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: OfficeServer
+    server_version = "kr-office"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args) -> None:  # request lines hold the token; keep the terminal quiet
+        pass
+
+    def _send(self, status: int, body: bytes, content_type: str, no_store: bool = False) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status: int, payload: dict) -> None:
+        self._send(status, json.dumps(payload).encode(), "application/json", no_store=True)
+
+    def _error(self, status: int, message: str) -> None:
+        self._json(status, {"error": message})
+
+    def _host_ok(self) -> bool:
+        port = self.server.server_address[1]
+        return (self.headers.get("Host") or "") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def _token_ok(self, supplied: str | None) -> bool:
+        return supplied is not None and hmac.compare_digest(supplied.encode(), self.server.token.encode())
+
+    def do_GET(self) -> None:
+        try:
+            self._route()
+        except (BotoCoreError, ClientError) as error:
+            code = error.response.get("Error", {}).get("Code") if isinstance(error, ClientError) else None
+            self._error(HTTPStatus.BAD_GATEWAY, f"Couldn't read from S3{f' ({code})' if code else ''}.")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:  # noqa: BLE001 (a request must never print a traceback or kill the server)
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal error.")
+
+    def _method_not_allowed(self) -> None:
+        if not self._host_ok():
+            self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
+        else:
+            self._error(HTTPStatus.METHOD_NOT_ALLOWED, "Read-only: only GET is allowed.")
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = _method_not_allowed
+
+    def _route(self) -> None:
+        if not self._host_ok():
+            return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
+        url = urlsplit(self.path)
+        path, query = url.path, parse_qs(url.query)
+        if path == "/":
+            if not self._token_ok((query.get("token") or [None])[0]):
+                return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
+            return self._static("index.html", no_store=True)
+        if path.startswith("/static/"):
+            name = path[len("/static/"):]
+            if not STATIC_NAME.fullmatch(name) or not name.strip("."):
+                return self._error(HTTPStatus.NOT_FOUND, "Not found.")
+            return self._static(name)
+        if path.startswith("/api/"):
+            if not self._token_ok(self.headers.get("X-Kr-Token")):
+                return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
+            if path == "/api/jobs":
+                return self._json(HTTPStatus.OK, self.server.data.jobs())
+            match = re.fullmatch(r"/api/jobs/([^/]+)/log", path)
+            if match:
+                return self._log(match.group(1), query)
+        self._error(HTTPStatus.NOT_FOUND, "Not found.")
+
+    def _log(self, job_id: str, query: dict) -> None:
+        if not JOB_ID.fullmatch(job_id):
+            return self._error(HTTPStatus.BAD_REQUEST, "Bad job id.")
+        raw = (query.get("offset") or ["0"])[0]
+        try:
+            offset = int(raw)
+        except ValueError:
+            return self._error(HTTPStatus.BAD_REQUEST, "offset must be an integer.")
+        if offset < -1:
+            return self._error(HTTPStatus.BAD_REQUEST, "offset must be -1 or more.")
+        self._json(HTTPStatus.OK, self.server.data.log(job_id, offset))
+
+    def _static(self, name: str, no_store: bool = False) -> None:
+        folder = resources.files("kiro_remote").joinpath("office_static")
+        target = folder.joinpath(name)
+        if not target.is_file():
+            return self._error(HTTPStatus.NOT_FOUND, "Not found.")
+        kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        if kind.startswith("text/") or kind in ("application/javascript", "application/json"):
+            kind += "; charset=utf-8"
+        self._send(HTTPStatus.OK, target.read_bytes(), kind, no_store=no_store)
+
+
+class OfficeServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, port: int, data: OfficeData, token: str):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.data, self.token = data, token
+
+
+def make_server(s3, bucket: str, developer: str, port: int = 0, token: str | None = None) -> OfficeServer:
+    if not 0 <= port <= 65535:
+        raise KrError("--port must be between 0 and 65535.")
+    try:
+        return OfficeServer(port, OfficeData(s3, bucket, developer), token or secrets.token_urlsafe(24))
+    except OSError as error:
+        raise KrError(f"Can't listen on 127.0.0.1:{port}: {error}") from error
+
+
+def run_office(s3, bucket: str, developer: str, port: int = 0, open_browser: bool = True) -> int:
+    server = make_server(s3, bucket, developer, port)
+    url = f"http://127.0.0.1:{server.server_address[1]}/?token={server.token}"
+    print(url, flush=True)
+    say("kr office is read-only and reads the S3 copy of your jobs, so it can lag a few seconds. Ctrl+C stops it.")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        say("\nStopped.")
+    finally:
+        server.server_close()
+    return 0

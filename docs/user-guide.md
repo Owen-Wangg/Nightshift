@@ -34,7 +34,9 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr exec "npm run build" --fetch dist` | Same, then downloads `dist/` into the current folder |
 | `kr run "Fix the flaky login test"` | Gives Kiro a task in a fresh copy of the repository. Kiro pushes an `agent/*` branch to your fork and prints a link for opening the PR. |
 | `kr fan prompts.txt` | Starts one background `kr run` per line of the file (`-` reads standard input), all with the same `--repo`, `--base` and `--model`, and prints the job IDs. Refuses an empty file, a blank line, or more than 8 prompts (`--max-jobs N` raises the limit). |
+| `kr office` | Opens a read-only local pixel-art office where each job is a character; click one for its live log. See [kr office](#kr-office). |
 | `kr run --protect-tests "..."` | Same as `kr run`, and also asks the guard to block edits to existing test files for this job. Also accepted by `kr resume` and `kr fan`. See [Protecting existing tests](#protecting-existing-tests). |
+| `kr run --role qa "..."` | Records the job's role (`ceo`, `board`, `dev`, `qa`, `research`, `ops`, or `judge` stored as `board`) for [kr office](#kr-office). Also accepted by `kr resume` and `kr fan`; in `kr fan` files a line can start with `<role>:`. |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`) |
 | `kr status` | Lists your recent jobs and their state. With no current session that is probably still running, it reads the job folders synced to S3 and starts no microVM: a job with an `exit_code` file is finished, otherwise it is `running` if its `heartbeat` is under 90 seconds old and `stopped` if not. The S3 copy can lag the live state by a short time, so a job may briefly show an older state. If S3 can't be read (for example `AccessDenied`) or holds no job folders, kr says so in one line and uses a short-lived session as before. With a current session it asks that session. |
 | `kr logs [job]` | Follows a job's output (`--no-follow` to just print it). If the job has finished (its `exit_code` is in S3), kr prints `output.log` from S3 and starts no microVM; the copy can lag the live log by a short time. A job still running, or an S3 read that fails, goes through the session as before (a current session, else a short-lived one). |
@@ -59,6 +61,21 @@ kr onboard --profile <PROFILE> --region <REGION>
 By default an agent may edit existing test files, because many tasks need to extend them. Add `--protect-tests` to `kr run`, `kr resume` or `kr fan` when the job must not touch them. `kr` records `protect_tests: true` in the job spec, the runtime exports `KR_GUARD_PROTECT_TESTS=1` to the agent, and the kr-guard hook then refuses `fs_write`, `str_replace` and shell edits to files that already exist and look like tests. New test files are still allowed. Without the flag the hook still blocks pushes to `main`, `master` and `develop`, force pushes and edits to `.github/workflows`.
 
 The flag is a safety net. The guard is a heuristic check that a determined shell trick can get around, so it is not a permission boundary. The hard controls are file permissions and server-side branch protection on your repository. Run the tests and read the diff either way. The flag applies only to the job it is given on: pass it again on `kr resume`.
+
+## kr office
+
+`kr office` serves a small local web page that shows your recent jobs as characters in a pixel-art office. A job is a character at a desk, the subagents it starts appear as small interns next to it, and clicking a character opens a side panel with its live log. It lists the newest 30 jobs.
+
+```bash
+kr office                      # random free port, opens your browser
+kr office --port 8765 --no-browser
+```
+
+- **Read-only.** It never starts a session, a job or a microVM. It reads the S3 copy of your job folders (`spec.json`, `exit_code`, `heartbeat`, `started_at`, `output.log`), so what you see can lag the live job by a few seconds. The job list is cached for 3 seconds, so extra browser tabs do not add S3 reads.
+- **Local only.** The server binds `127.0.0.1` and prints a URL with a random token (`http://127.0.0.1:PORT/?token=...`). Pages and API calls without the token get 403, and so do requests whose `Host` header is not `127.0.0.1:PORT` or `localhost:PORT`. Press Ctrl+C to stop it.
+- **Roles.** Each job has a role that decides where its character sits: `ceo` (planner, orchestrator), `board` (reviewers and judges, who sit as a board of directors), `dev` (worker), `qa` (tester, verifier), `research` (investigations and probes) and `ops` (`kr exec` command runner). Set it with `--role` on `kr run`, `kr resume` and `kr fan`; `judge` is accepted and stored as `board`. Jobs without a role are `ops` for `kr exec` and `dev` otherwise.
+- **Role prefixes in `kr fan` files.** A line may start with `<role>:` (any role name or `judge`) to set that line's role. The prefix is removed from the prompt and overrides `--role`. For example `qa: Run the full suite and report failures` or `judge: Review branch agent/x against the task`.
+- **What a character does.** `thinking`, `tool`, `subagent`, `blocked` (a kr-guard block in the last 5 log lines), `done` (exit 0) or `failed`, worked out from the last 16 KB of the log.
 
 ## Multi-agent workflows
 

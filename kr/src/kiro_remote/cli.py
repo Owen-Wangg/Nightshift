@@ -9,6 +9,8 @@ from . import __version__
 from .aws import login_hint
 from .config import Config, KrError
 
+ROLE_CHOICES = ("ceo", "board", "dev", "qa", "research", "ops", "judge")  # same as commands.ROLE_CHOICES
+
 EXAMPLES = """\
 everyday:
   kr exec "npm test"                 run a command on your current changes (no AI, no Kiro credits)
@@ -17,6 +19,7 @@ everyday:
   kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
   kr resume "Also add a test"        follow up on the last task
   kr status                          list your jobs
+  kr office                          watch your jobs as characters in a local pixel-art office
   kr logs [JOB]                      follow a job's output
   kr attach                          live Kiro session (Ctrl+B then D to detach)
   kr stop                            end the session so it stops billing
@@ -49,6 +52,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
+    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research or ops "
+                   "(judge is stored as board). Shown by kr office")
 
     p = sub.add_parser("fan", parents=[common], help="Start one background kr run per line of a prompt file")
     p.add_argument("prompt_file", metavar="PROMPT_FILE", help="One prompt per line ('-' reads standard input)")
@@ -60,6 +65,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
+    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research or ops "
+                   "(judge is stored as board). Shown by kr office")
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
@@ -67,6 +74,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--bg", action="store_true")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
+    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research or ops "
+                   "(judge is stored as board). Shown by kr office")
 
     p = sub.add_parser("exec", parents=[common], help="Run a shell command on your current local changes")
     p.add_argument("shell_command", metavar="COMMAND")
@@ -81,6 +90,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--no-follow", action="store_true", help="Print what's there and return")
 
     sub.add_parser("status", parents=[common], help="List your recent jobs")
+
+    p = sub.add_parser("office", parents=[common], help="Open a local pixel-art office that shows your jobs")
+    p.add_argument("--port", type=int, default=0, metavar="N", help="Port on 127.0.0.1 (default: a random free port)")
+    p.add_argument("--no-browser", action="store_true", help="Print the URL and don't open the browser")
 
     p = sub.add_parser("fetch", parents=[common], help="Download files from a job's workspace")
     p.add_argument("paths", nargs="+", metavar="PATH",
@@ -142,6 +155,11 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _role(args: argparse.Namespace) -> dict:
+    """--role as a keyword argument, left out when not given."""
+    return {"role": args.role} if args.role else {}
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     from . import commands as c
     from . import provisioning as p
@@ -169,21 +187,23 @@ def _dispatch(args: argparse.Namespace) -> int:
     ctx = c.Context(args.profile, args.region)
     if args.command == "run":
         return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session,
-                         args.protect_tests)
+                         args.protect_tests, **_role(args))
     if args.command == "fan":
         return c.cmd_fan(ctx, args.prompt_file, args.repo, args.base, args.model, args.new_session, args.max_jobs,
-                         args.protect_tests)
+                         args.protect_tests, **_role(args))
     if args.command == "resume":
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')
         job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
-        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests)
+        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args))
     if args.command == "exec":
         return c.cmd_exec(ctx, args.shell_command, args.bg, args.full, args.fetch, args.new_session)
     if args.command == "logs":
         return c.cmd_logs(ctx, args.job, not args.no_follow)
     if args.command == "status":
         return c.cmd_status(ctx)
+    if args.command == "office":
+        return c.cmd_office(ctx, args.port, not args.no_browser)
     if args.command == "fetch":
         return c.cmd_fetch(ctx, args.paths, args.job, args.to)
     if args.command == "attach":

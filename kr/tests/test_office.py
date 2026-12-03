@@ -1,0 +1,370 @@
+"""Tests for kr office (office.py): a stub S3, the HTTP rules, and a real server on a random port."""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from importlib import resources
+
+import pytest
+from botocore.exceptions import ClientError
+
+from kiro_remote import cli, office
+
+DEV = "jane-doe"
+BUCKET = "bkt"
+J1 = "j20261203-225737-7fcd"
+J2 = "j20261203-230000-0a1b"
+J3 = "j20261203-231000-ffff"
+
+
+def key(job, name):
+    return f"agents/users/{DEV}/jobs/{job}/{name}"
+
+
+class Body:
+    def __init__(self, data):
+        self.data = data
+
+    def read(self):
+        return self.data
+
+
+class StubS3:
+    """Just enough S3: objects in a dict, prefix listing, and single-range GETs."""
+
+    def __init__(self, objects=None):
+        self.objects: dict[str, bytes] = objects or {}
+        self.gets: list[tuple[str, str | None]] = []
+        self.error: Exception | None = None
+
+    def put(self, job, name, data):
+        self.objects[key(job, name)] = data.encode() if isinstance(data, str) else data
+
+    def get_object(self, Bucket, Key, Range=None):
+        self.gets.append((Key, Range))
+        if self.error:
+            raise self.error
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        data = self.objects[Key]
+        if Range is None:
+            return {"Body": Body(data)}
+        spec = Range.removeprefix("bytes=")
+        first, last = spec.split("-")
+        if first == "":
+            if not data:
+                raise ClientError({"Error": {"Code": "InvalidRange"}}, "GetObject")
+            start, end = max(len(data) - int(last), 0), len(data) - 1
+        else:
+            start, end = int(first), min(int(last), len(data) - 1)
+            if start >= len(data):
+                raise ClientError({"Error": {"Code": "InvalidRange"}}, "GetObject")
+        return {"Body": Body(data[start:end + 1]), "ContentRange": f"bytes {start}-{end}/{len(data)}"}
+
+    def get_paginator(self, name):
+        stub = self
+
+        class Pager:
+            def paginate(self, Bucket, Prefix, Delimiter):
+                if stub.error:
+                    raise stub.error
+                seen = sorted({k[len(Prefix):].split("/")[0] for k in stub.objects if k.startswith(Prefix)})
+                return [{"CommonPrefixes": [{"Prefix": f"{Prefix}{name}/"} for name in seen]}]
+
+        return Pager()
+
+
+def finished_job(s3, job, code="0", spec=None, log="hello\n"):
+    s3.put(job, "spec.json", json.dumps(spec or {"mode": "run", "prompt": "Fix it", "repo": {"slug": "o/r"}}))
+    s3.put(job, "exit_code", code)
+    s3.put(job, "started_at", "2026-12-03T22:57:37Z")
+    s3.put(job, "output.log", log)
+
+
+@pytest.fixture
+def s3():
+    return StubS3()
+
+
+@pytest.fixture
+def server(s3):
+    srv = office.make_server(s3, BUCKET, DEV, port=0, token="tok")
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+    thread.join(5)
+
+
+def call(srv, path, headers=None, host=None, method="GET"):
+    port = srv.server_address[1]
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers or {}, method=method)
+    if host is not None:
+        req.remove_header("Host")
+        req.add_unredirected_header("Host", host)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as reply:
+            return reply.status, reply.headers, reply.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, error.read()
+
+
+def api(srv, path, **kw):
+    status, headers, body = call(srv, path, {"X-Kr-Token": "tok"}, **kw)
+    return status, headers, json.loads(body)
+
+
+# ------------------------------------------------------------------ pure rules
+
+
+def lines(*text):
+    return list(text)
+
+
+def test_classify_activity_rules():
+    assert office.classify(lines("hello"))["activity"] == "thinking"
+    assert office.classify(lines("[tool] Read a.py", "text"))["activity"] == "tool"
+    assert office.classify(lines("[tool] Sub-agent: x", "text"))["activity"] == "subagent"
+    assert office.classify(lines("[tool] Sub-agent: x", "[tool] Read a"))["activity"] == "tool"
+    assert office.classify(lines("[tool] Sub-agent: x", "[tool] status"))["activity"] == "subagent"
+    assert office.classify(lines("a", "kr-guard BLOCKED push", "b"))["activity"] == "blocked"
+    old_block = ["kr-guard BLOCKED x"] + ["line"] * 5
+    assert office.classify(old_block)["activity"] == "thinking"
+
+
+def test_classify_counts_and_last_line():
+    info = office.classify(lines("[tool] Read a", "[tool] status ok", "[tool] Sub-agent: a", "kr-guard BLOCKED x",
+                                 "[tool] Write b", "z" * 300))
+    assert (info["tools"], info["subagents"], info["blocked"]) == (2, 1, 1)
+    assert info["last_line"] == "z" * 160
+    assert office.classify([])["last_line"] == ""
+
+
+def test_tail_lines_drops_the_partial_first_line_and_blank_lines():
+    assert office._tail_lines(b"cut\n\nfull\nnext\n", 100) == ["full", "next"]
+    assert office._tail_lines(b"first\n\nnext\n", 0) == ["first", "next"]
+
+
+# ------------------------------------------------------------------ jobs
+
+
+def test_jobs_fields_order_and_limit(server, s3):
+    finished_job(s3, J1, "0", log="[tool] Read x\n[tool] Sub-agent: y\ndone\n")
+    s3.put(J2, "spec.json", json.dumps({"mode": "exec", "command": "npm test " + "x" * 200}))
+    s3.put(J2, "heartbeat", str(int(__import__("time").time())))
+    s3.put(J2, "started_at", "2026-12-03T23:00:00Z")
+    s3.put(J2, "output.log", "running tests\n[tool] Read a\n")
+    status, headers, data = api(server, "/api/jobs")
+    assert status == 200 and headers["Cache-Control"] == "no-store"
+    assert data["developer"] == DEV and isinstance(data["generated_at"], float)
+    assert [j["id"] for j in data["jobs"]] == [J2, J1]
+    running, done = data["jobs"]
+    assert running == {"id": J2, "short": "0a1b", "role": "ops", "mode": "exec", "repo": None,
+                       "summary": "npm test " + "x" * 111, "state": "running", "exit_code": None,
+                       "started_at": "2026-12-03T23:00:00Z", "activity": "tool", "last_line": "[tool] Read a",
+                       "tools": 1, "subagents": 0, "blocked": 0}
+    assert done["state"] == "finished" and done["exit_code"] == 0 and done["activity"] == "done"
+    assert done["role"] == "dev" and done["repo"] == "o/r" and (done["tools"], done["subagents"]) == (1, 1)
+
+
+def test_jobs_returns_at_most_30_newest(server, s3):
+    for n in range(35):
+        finished_job(s3, f"j20261203-2200{n:02d}-abcd", "0")
+    _, _, data = api(server, "/api/jobs")
+    ids = [j["id"] for j in data["jobs"]]
+    assert len(ids) == 30 and ids == sorted(ids, reverse=True) and ids[0].endswith("-abcd")
+    assert ids[0] == "j20261203-220034-abcd"
+
+
+def test_failed_stale_blocked_and_role_defaults(server, s3):
+    finished_job(s3, J1, "2", spec={"mode": "run", "prompt": "p", "role": "judge"})
+    s3.put(J2, "spec.json", json.dumps({"mode": "run", "prompt": "p", "role": "wizard"}))
+    s3.put(J2, "heartbeat", "1")
+    s3.put(J2, "output.log", "x\nkr-guard BLOCKED push to main\n")
+    s3.put(J3, "spec.json", json.dumps({"mode": "run", "prompt": "p", "role": "qa"}))
+    jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
+    assert (jobs[J1]["role"], jobs[J1]["activity"], jobs[J1]["exit_code"]) == ("board", "failed", 2)
+    assert (jobs[J2]["role"], jobs[J2]["state"], jobs[J2]["activity"], jobs[J2]["blocked"]) == \
+        ("dev", "stale", "blocked", 1)
+    assert jobs[J3]["role"] == "qa" and jobs[J3]["activity"] == "thinking" and jobs[J3]["last_line"] == ""
+
+
+def test_jobs_tail_is_a_ranged_read_and_drops_the_cut_line(server, s3):
+    log = "A" * 20000 + "\nlast line\n"
+    finished_job(s3, J1, "0", log=log)
+    _, _, data = api(server, "/api/jobs")
+    assert (key(J1, "output.log"), "bytes=-16384") in s3.gets
+    assert data["jobs"][0]["last_line"] == "last line"
+
+
+def test_jobs_are_cached_for_three_seconds(s3):
+    now = [100.0]
+    srv = office.make_server(s3, BUCKET, DEV, token="tok")
+    srv.data.clock = lambda: now[0]
+    try:
+        s3.put(J1, "spec.json", json.dumps({"mode": "run", "prompt": "p"}))
+        first = srv.data.jobs()
+        reads = len(s3.gets)
+        now[0] += 2.9
+        assert srv.data.jobs() is first and len(s3.gets) == reads
+        now[0] += 0.2
+        assert srv.data.jobs() is not first and len(s3.gets) > reads
+    finally:
+        srv.server_close()
+
+
+def test_s3_failure_is_a_json_502_without_a_traceback(server, s3):
+    s3.error = ClientError({"Error": {"Code": "AccessDenied"}}, "ListObjectsV2")
+    status, _, data = api(server, "/api/jobs")
+    assert status == 502 and data == {"error": "Couldn't read from S3 (AccessDenied)."}
+    status, _, data = api(server, f"/api/jobs/{J1}/log?offset=0")
+    assert status == 502 and "Traceback" not in json.dumps(data)
+
+
+# ------------------------------------------------------------------ log
+
+
+def test_log_offsets_and_done(server, s3):
+    finished_job(s3, J1, "0", log="héllo\nworld\n")
+    _, _, first = api(server, f"/api/jobs/{J1}/log?offset=0")
+    assert first == {"text": "héllo\nworld\n", "offset": 13, "done": True}
+    _, _, rest = api(server, f"/api/jobs/{J1}/log?offset=7")
+    assert rest["text"] == "world\n" and rest["offset"] == 13 and rest["done"] is True
+    _, _, past = api(server, f"/api/jobs/{J1}/log?offset=13")
+    assert past == {"text": "", "offset": 13, "done": True}
+
+
+def test_log_of_a_running_job_is_not_done_and_a_missing_log_is_empty(server, s3):
+    s3.put(J1, "output.log", "partial")
+    assert api(server, f"/api/jobs/{J1}/log?offset=0")[2] == {"text": "partial", "offset": 7, "done": False}
+    assert api(server, f"/api/jobs/{J2}/log?offset=0")[2] == {"text": "", "offset": 0, "done": False}
+    assert api(server, f"/api/jobs/{J2}/log?offset=-1")[2] == {"text": "", "offset": 0, "done": False}
+
+
+def test_log_is_capped_at_64_kb_and_continues(server, s3):
+    finished_job(s3, J1, "0", log="a" * 70000)
+    _, _, one = api(server, f"/api/jobs/{J1}/log?offset=0")
+    assert len(one["text"]) == 65536 and one["offset"] == 65536 and one["done"] is False
+    _, _, two = api(server, f"/api/jobs/{J1}/log?offset={one['offset']}")
+    assert len(two["text"]) == 70000 - 65536 and two["done"] is True
+
+
+def test_log_does_not_split_a_multibyte_character(server, s3):
+    s3.put(J1, "output.log", "a" * 65535 + "é" + "tail")
+    _, _, one = api(server, f"/api/jobs/{J1}/log?offset=0")
+    assert one["text"] == "a" * 65535 and one["offset"] == 65535
+    _, _, two = api(server, f"/api/jobs/{J1}/log?offset=65535")
+    assert two["text"] == "étail"
+
+
+def test_log_offset_minus_one_is_the_last_16_kb(server, s3):
+    finished_job(s3, J1, "0", log="b" * 20000 + "END")
+    _, _, data = api(server, f"/api/jobs/{J1}/log?offset=-1")
+    assert len(data["text"]) == 16384 and data["text"].endswith("END")
+    assert data["offset"] == 20003 and data["done"] is True
+
+
+def test_log_rejects_bad_ids_and_offsets(server):
+    for path in ("/api/jobs/x/log", "/api/jobs/j20261203-225737-7FCD/log", "/api/jobs/..%2f..%2fx/log",
+                 f"/api/jobs/{J1}/log?offset=abc", f"/api/jobs/{J1}/log?offset=-2"):
+        assert api(server, path)[0] == 400, path
+
+
+# ------------------------------------------------------------------ access rules
+
+
+def test_api_needs_the_token_header(server):
+    assert call(server, "/api/jobs")[0] == 403
+    assert call(server, "/api/jobs", {"X-Kr-Token": "wrong"})[0] == 403
+    assert call(server, f"/api/jobs/{J1}/log", {"X-Kr-Token": "nope"})[0] == 403
+    assert call(server, "/api/jobs?token=tok")[0] == 403  # the query token only opens the page
+    assert call(server, "/api/nothing", {"X-Kr-Token": "tok"})[0] == 404
+
+
+def test_host_header_must_be_loopback_with_the_port(server):
+    port = server.server_address[1]
+    assert api(server, "/api/jobs", host=f"localhost:{port}")[0] == 200
+    for host in ("evil.example", f"evil.example:{port}", "127.0.0.1", f"127.0.0.1:{port + 1}", f"localhost.evil:{port}"):
+        assert call(server, "/api/jobs", {"X-Kr-Token": "tok"}, host=host)[0] == 403, host
+        assert call(server, "/?token=tok", host=host)[0] == 403, host
+        assert call(server, "/static/index.html", host=host)[0] == 403, host
+
+
+def test_index_needs_the_token_in_the_query(server):
+    assert call(server, "/")[0] == 403
+    assert call(server, "/?token=bad")[0] == 403
+    status, headers, body = call(server, "/?token=tok")
+    assert status == 200 and headers["Content-Type"].startswith("text/html")
+    assert body == resources.files("kiro_remote").joinpath("office_static/index.html").read_bytes()
+
+
+def test_static_files_need_no_token_but_only_safe_names(server, tmp_path):
+    assert call(server, "/static/index.html")[0] == 200
+    for name in ("..", ".", "...", "a/b", "nope.js", "%2e%2e%2fsecret", "a%2fb", "x%20y"):
+        assert call(server, f"/static/{name}")[0] == 404, name
+    assert call(server, "/static/")[0] == 404
+
+
+def test_only_get_is_allowed(server):
+    assert call(server, "/api/jobs", {"X-Kr-Token": "tok"}, method="POST")[0] == 405
+
+
+# ------------------------------------------------------------------ packaging, start-up, CLI
+
+
+def test_the_page_ships_inside_the_package():
+    page = resources.files("kiro_remote").joinpath("office_static", "index.html")
+    assert page.is_file() and "<html" in page.read_text(encoding="utf-8")
+
+
+def test_the_server_binds_loopback_only_and_makes_a_long_token(s3):
+    srv = office.make_server(s3, BUCKET, DEV)
+    try:
+        assert srv.server_address[0] == "127.0.0.1" and srv.server_address[1] > 0
+        assert len(srv.token) >= 32 and srv.token != office.make_server(s3, BUCKET, DEV).token
+    finally:
+        srv.server_close()
+
+
+def test_bad_port_is_an_error(s3):
+    with pytest.raises(office.KrError):
+        office.make_server(s3, BUCKET, DEV, port=70000)
+
+
+def test_run_office_prints_the_url_opens_the_browser_and_stops_on_ctrl_c(s3, monkeypatch, capsys):
+    opened = []
+    monkeypatch.setattr(office.webbrowser, "open", opened.append)
+
+    def interrupt(self, *a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(office.OfficeServer, "serve_forever", interrupt)
+    assert office.run_office(s3, BUCKET, DEV, 0, True) == 0
+    url = capsys.readouterr().out.strip()
+    assert url.startswith("http://127.0.0.1:") and "/?token=" in url and opened == [url]
+    assert office.run_office(s3, BUCKET, DEV, 0, False) == 0 and opened == [url]
+
+
+def test_cli_office_passes_port_and_browser_flag(monkeypatch):
+    seen = {}
+    from kiro_remote import commands as c
+
+    class FakeCtx:
+        def __init__(self, *a):
+            pass
+
+    monkeypatch.setattr(c, "Context", FakeCtx)
+    monkeypatch.setattr(c, "cmd_office", lambda ctx, port, browser: seen.update(port=port, browser=browser) or 0)
+    assert cli.main(["office", "--port", "8123", "--no-browser"]) == 0
+    assert seen == {"port": 8123, "browser": False}
+    assert cli.main(["office"]) == 0 and seen == {"port": 0, "browser": True}
+
+
+def test_cli_roles_match_the_commands_module():
+    from kiro_remote import commands as c
+
+    assert cli.ROLE_CHOICES == c.ROLE_CHOICES

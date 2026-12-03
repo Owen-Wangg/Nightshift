@@ -309,14 +309,31 @@ def require_prompt(prompt: str) -> None:
         raise KrError("The prompt is empty. Say what you want Kiro to do.")
 
 
+ROLES = ("ceo", "board", "dev", "qa", "research", "ops")
+ROLE_CHOICES = (*ROLES, "judge")  # judge is accepted and stored as board
+
+
+def normalize_role(role: str | None) -> str | None:
+    """The role as stored in spec.json: judge becomes board; None stays None (the office picks a default)."""
+    if role is None:
+        return None
+    role = role.strip().lower()
+    if role not in ROLE_CHOICES:
+        raise KrError(f"Unknown role {role!r}. Use one of: {', '.join(ROLE_CHOICES)}.")
+    return "board" if role == "judge" else role
+
+
 def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
-            background: bool, new_session: bool, protect_tests: bool = False) -> int:
+            background: bool, new_session: bool, protect_tests: bool = False, role: str | None = None) -> int:
     require_prompt(prompt)
+    role = normalize_role(role)
     repo = resolve_repo(ctx, repo_arg)
     remote = ctx.work_session(new_session)
     job_id = new_job_id()
     spec = {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base, "model": model,
             "protect_tests": protect_tests}
+    if role:
+        spec["role"] = role
     say(f"Starting job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
     # Record first: the first call on a new session boots a microVM and can time out or fail
     # after the job was already accepted, and the job must stay findable for `kr logs`.
@@ -328,24 +345,43 @@ def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, m
 DEFAULT_MAX_FAN_JOBS = 8
 
 
-def read_fan_prompts(prompt_file: str, max_jobs: int) -> list[str]:
-    """One prompt per line. Refuses an unreadable or empty file, a blank line, or more than max_jobs prompts."""
+_FAN_ROLE_PREFIX = re.compile(r"^(" + "|".join(ROLE_CHOICES) + r"):\s*", re.IGNORECASE)
+
+
+def read_fan_entries(prompt_file: str, max_jobs: int) -> list[tuple[str | None, str]]:
+    """One (role, prompt) per line. A line may start with '<role>:' to set its role; the prefix is stripped.
+
+    Refuses an unreadable or empty file, a blank line, or more than max_jobs prompts.
+    """
     if max_jobs < 1:
         raise KrError("--max-jobs must be at least 1.")
     try:
-        text = sys.stdin.read() if prompt_file == "-" else Path(prompt_file).read_text(encoding="utf-8")
+        # utf-8-sig drops the byte order mark that Windows PowerShell 5.1 writes with Set-Content -Encoding utf8.
+        text = (sys.stdin.read().lstrip("\ufeff") if prompt_file == "-"
+                else Path(prompt_file).read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError) as error:
         raise KrError(f"Can't read {prompt_file}: {error}") from error
     lines = text.splitlines()
     if not lines:
         raise KrError(f"{prompt_file} has no prompts. Put one prompt per line.")
+    entries: list[tuple[str | None, str]] = []
     for number, line in enumerate(lines, 1):
-        if not line.strip():
+        line = line.strip()
+        match = _FAN_ROLE_PREFIX.match(line)
+        role = normalize_role(match.group(1)) if match else None
+        prompt = line[match.end():].strip() if match else line
+        if not prompt:
             raise KrError(f"{prompt_file}, line {number}: the prompt is empty. Remove the blank line.")
+        entries.append((role, prompt))
     if len(lines) > max_jobs:
         raise KrError(f"{prompt_file} has {len(lines)} prompts, over the limit of {max_jobs}. "
                       f"Each job uses the shared session's CPU and Kiro credits. Raise it with --max-jobs N.")
-    return [line.strip() for line in lines]
+    return entries
+
+
+def read_fan_prompts(prompt_file: str, max_jobs: int) -> list[str]:
+    """The prompts of read_fan_entries, without their roles."""
+    return [prompt for _, prompt in read_fan_entries(prompt_file, max_jobs)]
 
 
 def _start_many_unsupported(rc: int, out: str) -> bool:
@@ -382,17 +418,20 @@ def _start_many(remote: Remote, jobs: list[tuple[str, dict]]) -> list[dict] | No
 
 def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | None, model: str | None,
             new_session: bool, max_jobs: int = DEFAULT_MAX_FAN_JOBS,
-            protect_tests: bool = False) -> int:
+            protect_tests: bool = False, role: str | None = None) -> int:
     """Start one background job per prompt line, all with the same repo and base.
 
     Wakes the session once and starts every job in a single `kr-remote start-many` call. A runtime
     image without that command gets one `kr run` per prompt instead.
     """
-    prompts = read_fan_prompts(prompt_file, max_jobs)
+    default_role = normalize_role(role)
+    entries = [(line_role or default_role, prompt) for line_role, prompt in read_fan_entries(prompt_file, max_jobs)]
+    prompts = [prompt for _, prompt in entries]
     repo = resolve_repo(ctx, repo_arg)  # validate everything before anything starts
     remote = ctx.work_session(new_session)
     jobs = [(new_job_id(), {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base,
-                            "model": model, "protect_tests": protect_tests}) for prompt in prompts]
+                            "model": model, "protect_tests": protect_tests, **({"role": job_role} if job_role else {})})
+            for job_role, prompt in entries]
     started: list[str] = []
     failures: list[str] = []
     try:
@@ -405,9 +444,9 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                 ctx.record(job_id, remote.session_id, "run", repo.slug, spec["prompt"])
             raise
         if results is None:
-            for index, prompt in enumerate(prompts):
+            for index, (job_role, prompt) in enumerate(entries):
                 # Only the first job may open a new session; the rest share it.
-                cmd_run(ctx, prompt, repo_arg, base, model, True, new_session and index == 0, protect_tests)
+                cmd_run(ctx, prompt, repo_arg, base, model, True, new_session and index == 0, protect_tests, job_role)
                 started.append(ctx.state.jobs[-1].id)
         else:
             for (job_id, spec), result in zip(jobs, results):
@@ -443,12 +482,15 @@ def job_workdir(remote: Remote, job_id: str) -> str:
 
 
 def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None, background: bool,
-               protect_tests: bool = False) -> int:
+               protect_tests: bool = False, role: str | None = None) -> int:
     require_prompt(prompt)
+    role = normalize_role(role)
     previous = ctx.state.find_job(job_ref, modes=("run", "resume"))
     job_id = new_job_id()
     spec = {"mode": "resume", "prompt": prompt, "resume_job": previous.id, "model": model,
             "repo": {"slug": previous.repo}, "protect_tests": protect_tests}
+    if role:
+        spec["role"] = role
     say(f"Continuing job {previous.id} as {job_id}")
     with ctx.job_session(previous.session) as remote:
         job_workdir(remote, previous.id)
@@ -679,6 +721,13 @@ def _jobs_from_s3(ctx: Context, limit: int = 20) -> list[dict] | None:
         say(f"Couldn't read job state from S3 ({error}); asking the session instead.")
         return None
     return sorted(jobs, key=lambda job: job["started_at"], reverse=True)
+
+
+def cmd_office(ctx: Context, port: int = 0, open_browser: bool = True) -> int:
+    """Serve the read-only local office view of the developer's jobs (from S3; no session is started)."""
+    from .office import run_office
+
+    return run_office(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer, port, open_browser)
 
 
 def cmd_status(ctx: Context) -> int:

@@ -993,3 +993,91 @@ def test_run_with_new_session_records_the_job_even_if_the_start_call_fails(ctx, 
     saved = State.load()
     assert [job.session for job in saved.jobs] == [new_id]
     assert saved.session == new_id != old  # --new-session becomes the current session
+
+
+# ------------------------------------------------------------------ roles and fan file details
+
+
+def test_run_stores_the_role_and_maps_judge_to_board(ctx, monkeypatch):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    assert c.cmd_run(ctx, "Fix it", "o/r", None, None, True, False, role="qa") == 0
+    assert c.cmd_run(ctx, "Review it", "o/r", None, None, True, False, role="judge") == 0
+    assert c.cmd_run(ctx, "Plain", "o/r", None, None, True, False) == 0
+    specs = [json.loads(raw) for raw in remote.stdin]
+    assert [spec.get("role") for spec in specs] == ["qa", "board", None]
+
+
+def test_run_refuses_an_unknown_role(ctx, monkeypatch):
+    use_remote(ctx, monkeypatch, FakeRemote())
+    with pytest.raises(KrError, match="Unknown role"):
+        c.cmd_run(ctx, "Fix it", "o/r", None, None, True, False, role="wizard")
+
+
+def test_resume_stores_the_role(ctx, monkeypatch):
+    add_job(ctx)
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/ws")]))
+    assert c.cmd_resume(ctx, None, "More", None, True, role="judge") == 0
+    assert json.loads(remote.stdin[-1])["role"] == "board"
+
+
+def test_cli_passes_role_to_run_resume_and_fan(monkeypatch):
+    from kiro_remote import cli
+
+    seen = {}
+
+    class FakeCtx:
+        def __init__(self, *a):
+            pass
+
+    monkeypatch.setattr(c, "Context", FakeCtx)
+    monkeypatch.setattr(c, "cmd_run", lambda *a, **k: seen.update(run=k.get("role")) or 0)
+    monkeypatch.setattr(c, "cmd_resume", lambda *a, **k: seen.update(resume=k.get("role")) or 0)
+    monkeypatch.setattr(c, "cmd_fan", lambda *a, **k: seen.update(fan=k.get("role")) or 0)
+    assert cli.main(["run", "x", "--role", "research"]) == 0
+    assert cli.main(["resume", "x", "--role", "judge"]) == 0
+    assert cli.main(["fan", "f.txt", "--role", "ops"]) == 0
+    assert seen == {"run": "research", "resume": "judge", "fan": "ops"}
+    with pytest.raises(SystemExit):
+        cli.main(["run", "x", "--role", "wizard"])
+
+
+def test_fan_line_prefix_sets_the_role_and_overrides_the_flag(ctx, monkeypatch, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    text = "Plain task\nqa: Test it\nJudge:  Review it\nresearch:Probe: the cache\nops: run it\n"
+    assert c.cmd_fan(ctx, fan_file(tmp_path, text), "o/r", None, None, False, role="dev") == 0
+    specs = remote.start_many_calls[0]
+    assert [(i["spec"]["prompt"], i["spec"]["role"]) for i in specs] == [
+        ("Plain task", "dev"), ("Test it", "qa"), ("Review it", "board"), ("Probe: the cache", "research"),
+        ("run it", "ops")]
+
+
+def test_fan_without_roles_adds_no_role_key_and_keeps_unknown_prefixes(ctx, monkeypatch, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "Fix A\nNote: keep this\n"), "o/r", None, None, False) == 0
+    specs = [item["spec"] for item in remote.start_many_calls[0]]
+    assert all("role" not in spec for spec in specs) and specs[1]["prompt"] == "Note: keep this"
+
+
+def test_fan_role_prefix_reaches_the_one_by_one_fallback(ctx, monkeypatch, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    remote.old_image = True
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "qa: Test it\nPlain\n"), "o/r", None, None, False) == 0
+    specs = [json.loads(raw) for raw in remote.stdin if raw]
+    assert [spec.get("role") for spec in specs] == ["qa", None]
+
+
+def test_fan_refuses_a_prefix_with_no_prompt(tmp_path):
+    with pytest.raises(KrError, match="line 2: the prompt is empty"):
+        c.read_fan_prompts(fan_file(tmp_path, "a\nqa:   \n"), 8)
+
+
+def test_fan_file_with_a_utf8_byte_order_mark_loses_it(tmp_path):
+    path = tmp_path / "ps.txt"
+    path.write_bytes(b"\xef\xbb\xbfFix A\r\nqa: Fix B\r\n")  # Windows PowerShell 5.1 Set-Content -Encoding utf8
+    assert c.read_fan_prompts(str(path), 8) == ["Fix A", "Fix B"]
+    assert c.read_fan_entries(str(path), 8) == [(None, "Fix A"), ("qa", "Fix B")]
+
+
+def test_fan_standard_input_with_a_byte_order_mark(monkeypatch):
+    monkeypatch.setattr(c.sys, "stdin", io.StringIO("\ufeffFix A\n"))
+    assert c.read_fan_prompts("-", 8) == ["Fix A"]
