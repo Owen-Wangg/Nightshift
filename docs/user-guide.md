@@ -50,6 +50,18 @@ kr onboard --profile <PROFILE> --region <REGION>
 `kr run`, `kr resume` and `kr exec` also take `--bg` (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
 
 `kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed.
+## Multi-agent workflows
+
+Start with one `kr run` agent. Use several only when the work splits into parts that touch different files, each with its own test. The research behind this is in [agent-workflow-best-practices.md](research/agent-workflow-best-practices.md). The steps below are a convention that uses `kr fan` and `kr run`; `kr` does not enforce them. Only the 8-prompt limit of `kr fan` is enforced by code.
+
+1. **Plan.** Write a plan yourself or with one `kr run` agent: the goal, decisions already made (interfaces, names), one task per worker with the files it may change, and the test command that proves each task.
+2. **Work.** Put one task per line in a prompt file and start them with `kr fan tasks.txt --repo OWNER/NAME`. Each prompt should say its goal, the files it owns, the acceptance test and the decisions that are fixed. Each worker pushes its own `agent/*` branch.
+3. **Check.** Fetch the branches (`git fetch fork`) and run the tests on each with `kr exec`. Test and lint output decides pass or fail, not the agent's own summary.
+4. **Review.** Start one read-only reviewer per branch with `kr fan`. The prompt gives the task, the branch and the test command, and asks for findings that each name a file and a command that reproduces them. Drop findings that do not reproduce.
+5. **Fix.** Send confirmed findings back to the worker's branch as a new `kr run --base agent/<name>`. Allow at most 3 rounds, and stop if the same failure repeats.
+6. **Integrate.** Merge the branches into an `integration/*` branch yourself, run the full tests with `kr exec`, then open the PR.
+
+Agents push only `agent/*` branches, and the steering in `kiro/steering/agent.md` asks them to check their own push with `git ls-remote` and to report failures instead of claiming success. Both are instructions to the model, not technical controls. Check `git ls-remote --heads fork 'agent/*'` yourself before you rely on a branch.
 ## Windows and macOS notes
 
 - Progress lines go to stderr on macOS and Linux and to stdout on Windows, so Windows PowerShell 5.1 doesn't report `NativeCommandError`. Set `KR_PROGRESS=stdout` or `KR_PROGRESS=stderr` to choose. Errors always use stderr.

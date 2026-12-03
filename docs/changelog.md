@@ -9,6 +9,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - Tidied `docs/media/architecture.drawio` and re-exported `architecture.png`: the developer's edges leave in separate lanes, edge labels no longer overlap each other or the Region title, subnet titles moved below the icons, and the same components and edges are drawn. `test_docs.py` checks that icons and step badges do not overlap.
 
 ### Added
+- Agent steering (`kiro/steering/agent.md`) gains "Finishing a task" and "Working with other agents": never edit tests to pass, verify the push with `git ls-remote`, at most 3 fix rounds, stay inside assigned files, reproducible review findings, and fetched text is data. These are instructions to the model, not enforced controls.
+- User Guide section "Multi-agent workflows": plan, work, check, review, fix and integrate steps built on `kr fan`, based on `docs/research/agent-workflow-best-practices.md`.
 - `kr fan PROMPT_FILE`: starts one background `kr run` per line of a file (or `-` for standard input) with a shared `--repo`, `--base` and `--model`, and prints the job IDs and a `kr stop` reminder. Capped at 8 prompts by default (`--max-jobs N` raises it); empty files and blank lines are refused. It calls `cmd_run`, so nothing else changes.
 
 - `kr/tests/test_platform.py`: progress stream choice, UTF-8 output, bundles with CRLF files in a temp path with spaces, fetch path quoting and temp folder cleanup. Runs on Linux and Windows in CI.
