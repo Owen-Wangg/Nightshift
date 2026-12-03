@@ -30,6 +30,20 @@ HEARTBEAT_STALE_SECONDS = 90  # same threshold as job_state() in kiro/kr-remote
 HEARTBEAT_LIVE_NAME = "heartbeat-live"  # put to S3 by kr-remote every 60 s; the mount's "heartbeat" file arrives late
 
 
+EXIT_CODE_LIVE_NAME = "exit_code-live"  # put to S3 by kr-remote when a job ends; the mount's "exit_code" arrives late
+
+
+def read_exit_code(get, prefix: str) -> tuple[str, float | None]:
+    """(text, LastModified as epoch seconds or None) of the job's exit code at prefix: exit_code-live first,
+    then the mount's exit_code file (older runtimes, and the file that arrives after the job). get(key)
+    returns (text, modified) or (None, None) when the object is missing. ("", None) when neither holds a code."""
+    for name in (EXIT_CODE_LIVE_NAME, "exit_code"):
+        text, modified = get(prefix + name)
+        if text and text.strip():
+            return text.strip(), modified
+    return "", None
+
+
 def parse_beat(text: str | None) -> int | None:
     """A heartbeat object's unix time, or None when it is missing or not a number."""
     try:

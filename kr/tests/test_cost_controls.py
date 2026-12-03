@@ -496,7 +496,7 @@ def test_stop_when_done_reads_only_exit_code_files_and_starts_no_extra_session(c
     remote, s3 = start_fan(ctx, monkeypatch, tmp_path)
     Clock(monkeypatch, lambda n, clock: [finish(s3, j) for j in fan_jobs(ctx)])
     c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True)
-    assert s3.gets and all(key.endswith("/exit_code") for key in s3.gets)
+    assert s3.gets and all(key.endswith(("/exit_code", "/exit_code-live")) for key in s3.gets)
     assert remote.commands == [f"{c.KR_REMOTE} start-many"]
 
 

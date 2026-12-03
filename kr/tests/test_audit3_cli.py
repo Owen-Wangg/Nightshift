@@ -48,7 +48,7 @@ CTX_ROUTES = [
     (["stop", "--session", "s1"], "cmd_stop", ("s1", False), {}),
     (["stop", "--all"], "cmd_stop", (None, True), {}),
     (["sh", "ls"], "cmd_sh", ("ls",), {}),
-    (["office", "--port", "80", "--no-browser"], "cmd_office", (80, False), {}),
+    (["office", "--port", "80", "--no-browser"], "cmd_office", (80, False, 30), {}),
     (["run", "do it"], "cmd_run", ("do it", None, None, None, False, False, False), {}),
     (["run", "do it", "--repo", "o/r", "--base", "b", "--model", "m", "--bg", "--new-session",
       "--protect-tests", "--role", "qa"], "cmd_run", ("do it", "o/r", "b", "m", True, True, True), {"role": "qa"}),
