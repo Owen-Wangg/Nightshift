@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from botocore.exceptions import ClientError
 
 from kiro_remote import commands as c
 from kiro_remote.config import Config, JobRecord, KrError, State
@@ -30,6 +31,13 @@ class FakeRemote:
         self.stopped = False
         self.stop_result = True
         self.interactive_command = None
+        self.woken = 0
+        self.old_image = False  # True: `start-many` is an unknown subcommand, as on an older image
+        self.start_many_errors: dict[str, str] = {}  # job index -> reason, for start-many results
+        self.start_many_calls: list[list[dict]] = []
+
+    def wake(self):
+        self.woken += 1
 
     def run_json(self, command, stdin=None):
         self.commands.append(command)
@@ -39,8 +47,17 @@ class FakeRemote:
             raise reply
         return reply
 
-    def run(self, command, on_text=None, **_):
+    def run(self, command, on_text=None, stdin=None, **_):
         self.commands.append(command)
+        if command.endswith("start-many") and not self.run_replies:
+            if self.old_image:
+                return 2, "kr-remote: error: argument command: invalid choice: 'start-many' (choose from 'start')"
+            items = json.loads(stdin)
+            self.start_many_calls.append(items)
+            results = [{"job": it["job"], "ok": True} if str(n) not in self.start_many_errors else
+                       {"job": it["job"], "ok": False, "reason": "x", "error": self.start_many_errors[str(n)]}
+                       for n, it in enumerate(items)]
+            return 0, json.dumps({"ok": True, "results": results})
         reply = self.run_replies.pop(0) if self.run_replies else (0, "")
         if isinstance(reply, Exception):
             raise reply
@@ -484,8 +501,101 @@ def test_ctrl_c_while_exec_is_watching_leaves_the_command_running(ctx, exec_setu
 # ------------------------------------------------------------------ logs / status
 
 
+class FakeS3:
+    """Stands in for the boto3 S3 client: a dict of key -> text, or an error code for every call."""
+
+    def __init__(self, objects=None, error_code=None):
+        self.objects = objects or {}
+        self.error_code = error_code
+        self.gets: list[str] = []
+
+    def _fail(self, op):
+        raise ClientError({"Error": {"Code": self.error_code, "Message": "x"}}, op)
+
+    def get_object(self, Bucket, Key):
+        self.gets.append(Key)
+        if self.error_code:
+            self._fail("GetObject")
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "x"}}, "GetObject")
+        return {"Body": io.BytesIO(self.objects[Key].encode())}
+
+    def get_paginator(self, name):
+        fake = self
+
+        class Paginator:
+            def paginate(self, Bucket, Prefix, Delimiter):
+                if fake.error_code:
+                    fake._fail("ListObjectsV2")
+                names = sorted({k[len(Prefix):].split("/")[0] for k in fake.objects if k.startswith(Prefix)})
+                yield {"CommonPrefixes": [{"Prefix": f"{Prefix}{n}/"} for n in names]}
+
+        return Paginator()
+
+
+BASE = "agents/users/jane-doe/jobs/"
+
+
+def s3_job(job_id, code=None, beat=None, started=None, mode="run", summary="do it"):
+    stamp = started or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
+    files = {"spec.json": json.dumps({"mode": mode, "repo": {"slug": "o/r"}, "prompt": summary}),
+             "started_at": stamp, "output.log": f"log of {job_id}\n"}
+    if code is not None:
+        files["exit_code"] = str(code)
+    if beat is not None:
+        files["heartbeat"] = str(int(beat))
+    return {f"{BASE}{job_id}/{name}": text for name, text in files.items()}
+
+
+def use_s3(ctx, monkeypatch, fake):
+    monkeypatch.setattr(ctx, "s3", lambda: fake)
+    return fake
+
+
+def no_session(*a, **k):
+    raise AssertionError("must not start a session")
+
+
+def test_logs_of_a_finished_job_come_from_s3_without_a_session(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    use_s3(ctx, monkeypatch, FakeS3(s3_job(JOB, code=3)))
+    monkeypatch.setattr(ctx, "tool_session", no_session)
+    assert c.cmd_logs(ctx, None, True) == 3
+    assert capsys.readouterr().out == f"log of {JOB}\n"
+
+
+def test_logs_of_a_running_job_use_the_session(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    use_s3(ctx, monkeypatch, FakeS3(s3_job(JOB, beat=time.time())))
+    use_remote(ctx, monkeypatch, FakeRemote())
+    monkeypatch.setattr(c, "follow", lambda r, job_id, keep_following: "running")
+    assert c.cmd_logs(ctx, None, True) == 0
+    assert "Still running" in capsys.readouterr().err
+
+
+def test_logs_fall_back_to_the_session_when_s3_denies_access(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    use_s3(ctx, monkeypatch, FakeS3(error_code="AccessDenied"))
+    use_remote(ctx, monkeypatch, FakeRemote())
+    monkeypatch.setattr(c, "follow", lambda r, job_id, keep_following: "0")
+    assert c.cmd_logs(ctx, None, True) == 0
+    assert "Couldn't read the log from S3" in capsys.readouterr().err
+
+
+def test_logs_fall_back_when_the_log_object_is_missing(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    objects = {k: v for k, v in s3_job(JOB, code=0).items() if not k.endswith("output.log")}
+    use_s3(ctx, monkeypatch, FakeS3(objects))
+    use_remote(ctx, monkeypatch, FakeRemote())
+    monkeypatch.setattr(c, "follow", lambda r, job_id, keep_following: "0")
+    assert c.cmd_logs(ctx, None, True) == 0
+    assert "isn't in S3 yet" in capsys.readouterr().err
+
+
+
 def test_logs_reports_a_job_that_is_still_running(ctx, monkeypatch, capsys):
     add_job(ctx)
+    use_s3(ctx, monkeypatch, FakeS3())
     use_remote(ctx, monkeypatch, FakeRemote())
     monkeypatch.setattr(c, "follow", lambda remote, job_id, keep_following: "running")
     assert c.cmd_logs(ctx, None, False) == 0
@@ -494,6 +604,7 @@ def test_logs_reports_a_job_that_is_still_running(ctx, monkeypatch, capsys):
 
 def test_logs_explains_a_job_whose_session_ended(ctx, monkeypatch, capsys):
     add_job(ctx)
+    use_s3(ctx, monkeypatch, FakeS3())
     use_remote(ctx, monkeypatch, FakeRemote())
     monkeypatch.setattr(c, "follow", lambda remote, job_id, keep_following: "stopped")
     assert c.cmd_logs(ctx, "abcd", True) == 1
@@ -507,6 +618,7 @@ def test_logs_without_any_job_is_a_clear_error(ctx):
 
 def test_ctrl_c_in_logs_returns_130(ctx, monkeypatch):
     add_job(ctx)
+    use_s3(ctx, monkeypatch, FakeS3())
     use_remote(ctx, monkeypatch, FakeRemote())
 
     def interrupted(*a, **k):
@@ -517,6 +629,7 @@ def test_ctrl_c_in_logs_returns_130(ctx, monkeypatch):
 
 
 def test_status_with_no_jobs(ctx, monkeypatch, capsys):
+    use_s3(ctx, monkeypatch, FakeS3())
     use_remote(ctx, monkeypatch, FakeRemote(json_replies=[[]]))
     assert c.cmd_status(ctx) == 0
     assert "No jobs yet" in capsys.readouterr().err
@@ -532,6 +645,53 @@ def test_status_prints_a_table_and_mentions_a_live_session(ctx, monkeypatch, cap
     captured = capsys.readouterr()
     assert "abcd" in captured.out and "exit 0" in captured.out and "multi line summary" in captured.out
     assert "probably still running" in captured.err
+
+
+def test_status_without_a_session_reads_s3_and_derives_states(ctx, monkeypatch, capsys):
+    now = time.time()
+    objects = {}
+    objects.update(s3_job("j20260101-000000-aaaa", code=0))
+    objects.update(s3_job("j20260102-000000-bbbb", beat=now - 10))
+    objects.update(s3_job("j20260103-000000-cccc", beat=now - 500))
+    objects.update(s3_job("j20260104-000000-dddd"))
+    use_s3(ctx, monkeypatch, FakeS3(objects))
+    monkeypatch.setattr(ctx, "tool_session", no_session)
+    assert c.cmd_status(ctx) == 0
+    out = capsys.readouterr()
+    rows = {line.split()[0]: line for line in out.out.splitlines()[1:]}
+    assert "exit 0" in rows["aaaa"] and "running" in rows["bbbb"]
+    # S3 alone cannot tell a stopped job from a lagging copy, so an old heartbeat reads "stale".
+    assert "stale" in rows["cccc"] and "stale" in rows["dddd"]
+    assert "S3 copy" in out.err and "short time" in out.err and "kr logs <job>" in out.err
+
+
+def test_status_from_s3_lists_the_newest_twenty_first(ctx, monkeypatch, capsys):
+    objects = {}
+    for day in range(1, 26):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - (30 - day) * 3600))
+        objects.update(s3_job(f"j202601{day:02d}-000000-{day:04d}", code=0, started=stamp))
+    fake = use_s3(ctx, monkeypatch, FakeS3(objects))
+    assert c.cmd_status(ctx) == 0
+    ids = [line.split()[0] for line in capsys.readouterr().out.splitlines()[1:]]
+    assert ids == [f"{day:04d}" for day in range(25, 5, -1)]
+    assert not any("j20260105" in key for key in fake.gets)
+
+
+def test_status_uses_the_session_when_one_is_fresh(ctx, monkeypatch, capsys):
+    ctx.state.touch_session("sess-live-123456")
+    fake = use_s3(ctx, monkeypatch, FakeS3(s3_job(JOB, code=0)))
+    use_remote(ctx, monkeypatch, FakeRemote("sess-live-123456", json_replies=[[]]))
+    assert c.cmd_status(ctx) == 0
+    assert fake.gets == []
+
+
+def test_status_falls_back_to_the_session_when_s3_denies_access(ctx, monkeypatch, capsys):
+    use_s3(ctx, monkeypatch, FakeS3(s3_job(JOB, code=0), error_code="AccessDenied"))
+    remote = use_remote(ctx, monkeypatch, FakeRemote(json_replies=[[]]))
+    assert c.cmd_status(ctx) == 0
+    err = capsys.readouterr().err
+    assert "Couldn't read job state from S3" in err and "No jobs yet" in err
+    assert remote.commands == [f"{c.KR_REMOTE} status"]
 
 
 # ------------------------------------------------------------------ fetch
@@ -710,8 +870,10 @@ def fan_file(tmp_path, text):
 def test_fan_starts_one_background_job_per_line_and_lists_ids(ctx, monkeypatch, capsys, tmp_path):
     remote = use_remote(ctx, monkeypatch, FakeRemote())
     assert c.cmd_fan(ctx, fan_file(tmp_path, "Fix A\nFix B\n"), "o/r", "dev", None, False) == 0
-    assert [json.loads(s)["prompt"] for s in remote.stdin] == ["Fix A", "Fix B"]
-    assert all(json.loads(s)["base"] == "dev" for s in remote.stdin)
+    specs = [item["spec"] for item in remote.start_many_calls[0]]
+    assert [s["prompt"] for s in specs] == ["Fix A", "Fix B"]
+    assert all(s["base"] == "dev" and s["mode"] == "run" for s in specs)
+    assert remote.commands == [f"{c.KR_REMOTE} start-many"] and remote.woken == 1
     jobs = State.load().jobs
     err = capsys.readouterr().err
     assert len(jobs) == 2 and all(j.id in err for j in jobs) and "kr stop" in err
@@ -733,7 +895,7 @@ def test_fan_caps_the_job_count_and_the_flag_raises_it(ctx, monkeypatch, tmp_pat
         c.cmd_fan(ctx, nine, "o/r", None, None, False)
     assert remote.commands == []
     assert c.cmd_fan(ctx, nine, "o/r", None, None, False, max_jobs=9) == 0
-    assert len(remote.stdin) == 9
+    assert len(remote.start_many_calls[0]) == 9
 
 
 def test_fan_reports_a_missing_file_and_a_bad_limit(ctx, tmp_path):
@@ -744,7 +906,9 @@ def test_fan_reports_a_missing_file_and_a_bad_limit(ctx, tmp_path):
 
 
 def test_fan_lists_the_jobs_started_before_a_failure(ctx, monkeypatch, capsys, tmp_path):
-    use_remote(ctx, monkeypatch, FakeRemote(json_replies=[{}, KrError("boom")]))
+    remote = FakeRemote(json_replies=[{}, KrError("boom")])
+    remote.old_image = True  # the per-job path
+    use_remote(ctx, monkeypatch, remote)
     with pytest.raises(KrError, match="boom"):
         c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\nc\n"), "o/r", None, None, False)
     assert "Started 1 of 3 jobs" in capsys.readouterr().err
@@ -753,7 +917,68 @@ def test_fan_lists_the_jobs_started_before_a_failure(ctx, monkeypatch, capsys, t
 def test_fan_passes_protect_tests_to_every_job(ctx, monkeypatch, tmp_path):
     remote = use_remote(ctx, monkeypatch, FakeRemote())
     assert c.cmd_fan(ctx, fan_file(tmp_path, "Fix A\nFix B\n"), "o/r", None, None, False, protect_tests=True) == 0
-    assert [json.loads(raw)["protect_tests"] for raw in remote.stdin] == [True, True]
+    assert [i["spec"]["protect_tests"] for i in remote.start_many_calls[0]] == [True, True]
+
+
+def test_fan_reports_jobs_that_failed_to_start_and_records_only_the_started_ones(ctx, monkeypatch, capsys, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    remote.start_many_errors = {"1": "job already exists"}
+    with pytest.raises(KrError, match=r"1 of 3 jobs did not start:\n  j\S+: job already exists"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\nc\n"), "o/r", None, None, False)
+    sent = [i["job"] for i in remote.start_many_calls[0]]
+    assert [j.id for j in State.load().jobs] == [sent[0], sent[2]]
+    err = capsys.readouterr().err
+    assert "Started 2 of 3 jobs" in err and sent[1] not in err
+
+
+def test_fan_falls_back_to_one_run_per_prompt_on_an_older_image(ctx, monkeypatch, capsys, tmp_path):
+    remote = FakeRemote()
+    remote.old_image = True
+    use_remote(ctx, monkeypatch, remote)
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "Fix A\nFix B\n"), "o/r", "dev", None, False, protect_tests=True) == 0
+    assert remote.commands[0].endswith("start-many")
+    assert [cmd.split()[-2] for cmd in remote.commands[1:]] == ["start", "start"]
+    assert [json.loads(raw)["prompt"] for raw in remote.stdin[:2]] == ["Fix A", "Fix B"]
+    assert all(json.loads(raw)["protect_tests"] for raw in remote.stdin[:2])
+    assert len(State.load().jobs) == 2 and "Started 2 of 2 jobs" in capsys.readouterr().err
+
+
+def test_fan_starts_jobs_one_by_one_when_the_specs_are_too_big_for_one_call(ctx, monkeypatch, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    monkeypatch.setattr(c, "MAX_STDIN", 10)
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False) == 0
+    assert not any(cmd.endswith("start-many") for cmd in remote.commands) and len(remote.commands) == 2
+
+
+def test_fan_does_not_fall_back_on_other_start_many_errors(ctx, monkeypatch, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(1, '{"ok": false, "error": "disk full"}')]))
+    with pytest.raises(KrError, match="disk full"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False)
+    assert len(remote.commands) == 1
+    assert len(State.load().jobs) == 2  # the call may have gone through, so the jobs stay findable
+
+
+def test_fan_rejects_garbled_start_many_output(ctx, monkeypatch, tmp_path):
+    use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "garbage")]))
+    with pytest.raises(KrError, match="Unexpected output"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False)
+
+
+def test_fan_checks_the_repo_before_waking_or_starting_anything(ctx, monkeypatch, tmp_path):
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    with pytest.raises(KrError, match="--repo must be"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "not a repo", None, None, False)
+    assert remote.commands == [] and remote.woken == 0
+
+
+def test_fan_with_a_new_session_opens_it_once(ctx, monkeypatch, tmp_path):
+    ctx.work_session()
+    old = ctx.state.session
+    remote = use_remote(ctx, monkeypatch, FakeRemote(session_id="kr-jane-doe-" + "c" * 32))
+    monkeypatch.setattr(c, "new_session_id", lambda developer: "kr-jane-doe-" + "c" * 32)
+    c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, True)
+    assert State.load().session == "kr-jane-doe-" + "c" * 32 != old
+    assert remote.woken == 1 and len(remote.start_many_calls) == 1
 
 
 def test_run_with_new_session_records_the_job_even_if_the_start_call_fails(ctx, monkeypatch):

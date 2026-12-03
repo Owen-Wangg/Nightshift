@@ -330,6 +330,65 @@ def test_start_rejects_bad_ids_unknown_modes_and_duplicates(kr_remote, tmp_path,
     assert (tmp_path / "jobs" / "job-c" / "spec.json").exists()  # the duplicate attempt didn't remove the job
 
 
+def _start_many(kr_remote, monkeypatch, items, returncode=0):
+    tmux = []
+    monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO(json.dumps(items)))
+    monkeypatch.setattr(kr_remote.subprocess, "run", lambda cmd, **kw: tmux.append(cmd) or types.SimpleNamespace(
+        returncode=returncode, stderr="no server", stdout=""))
+    return tmux
+
+
+def test_start_many_starts_each_job_like_start_and_reports_each_result(kr_remote, tmp_path, monkeypatch, capsys):
+    spec = {"mode": "run", "prompt": "x", "repo": {"slug": "a/b"}}
+    items = [{"job": "job-1", "spec": spec},
+             {"job": "job-2", "spec": dict(spec, mode="nope")},
+             {"job": "job-3", "spec": dict(spec, protect_tests="yes")},
+             {"job": "../x", "spec": spec},
+             {"job": "job-5", "spec": spec}]
+    tmux = _start_many(kr_remote, monkeypatch, items)
+    assert kr_remote.cmd_start_many() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    ok = [r["ok"] for r in out["results"]]
+    assert ok == [True, False, False, False, True]
+    assert [r["job"] for r in out["results"]] == ["job-1", "job-2", "job-3", "../x", "job-5"]
+    assert "unknown mode" in out["results"][1]["error"] and "protect_tests" in out["results"][2]["error"]
+    assert "invalid job id" in out["results"][3]["error"]
+    assert [t[4] for t in tmux] == ["job-1", "job-5"]
+    for job in ("job-1", "job-5"):
+        assert json.loads((tmp_path / "jobs" / job / "spec.json").read_text()) == spec
+        assert (kr_remote.MARKER_DIR / job).exists()
+    for job in ("job-2", "job-3"):
+        assert not (tmp_path / "jobs" / job).exists()
+
+
+def test_start_many_reports_a_duplicate_and_cleans_up_a_failed_tmux_start(kr_remote, tmp_path, monkeypatch, capsys):
+    spec = {"mode": "exec", "command": "true", "repo": {"slug": "a/b"}}
+    _start_job(kr_remote, monkeypatch, "job-a")
+    capsys.readouterr()
+    _start_many(kr_remote, monkeypatch, [{"job": "job-a", "spec": spec}])
+    kr_remote.cmd_start_many()
+    assert "already exists" in json.loads(capsys.readouterr().out)["results"][0]["error"]
+    _start_many(kr_remote, monkeypatch, [{"job": "job-b", "spec": spec}], returncode=1)
+    kr_remote.cmd_start_many()
+    assert "could not start the job in tmux" in json.loads(capsys.readouterr().out)["results"][0]["error"]
+    assert not (tmp_path / "jobs" / "job-b").exists() and not (kr_remote.MARKER_DIR / "job-b").exists()
+
+
+def test_start_many_refuses_input_that_is_not_a_list_of_job_specs(kr_remote, monkeypatch):
+    for bad in ({"job": "a"}, [{"job": "a"}], [{"spec": {}}], ["a"], [{"job": 1, "spec": {}}]):
+        _start_many(kr_remote, monkeypatch, bad)
+        with pytest.raises(kr_remote.JobError, match="start-many expects"):
+            kr_remote.cmd_start_many()
+
+
+def test_start_many_is_a_registered_subcommand(kr_remote, monkeypatch, capsys):
+    monkeypatch.setattr(kr_remote.sys, "argv", ["kr-remote", "start-many"])
+    monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO("[]"))
+    assert kr_remote.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "results": []}
+
+
 def test_job_state_is_running_stopped_or_finished(kr_remote, tmp_path):
     job = tmp_path / "jobs" / "job-d"
     job.mkdir()
@@ -818,3 +877,140 @@ def test_start_accepts_a_boolean_protect_tests(kr_remote, tmp_path, monkeypatch,
         returncode=0, stderr="", stdout=""))
     kr_remote.cmd_start("pt4")
     assert json.loads((tmp_path / "jobs" / "pt4" / "spec.json").read_text())["protect_tests"] is value
+
+
+# ------------------------------------------------------------------ status speed, heartbeat, fetch retry
+
+
+def _make_jobs(root, count):
+    for i in range(count):
+        job = root / f"j20250101-{i // 60:02d}{i % 60:02d}00-{i:04x}"
+        job.mkdir()
+        (job / "spec.json").write_text(json.dumps({"mode": "exec", "command": "make", "repo": {"slug": "a/b"}}))
+        (job / "started_at").write_text(f"2025-01-01T{i // 3600:02d}:{i // 60 % 60:02d}:{i % 60:02d}Z")
+        (job / "exit_code").write_text("0")
+
+
+def test_status_reads_only_the_newest_folders_from_300(kr_remote, tmp_path, capsys, monkeypatch):
+    _make_jobs(tmp_path / "jobs", 300)
+    reads = []
+    original = Path.read_text
+
+    def counting(self, *args, **kwargs):
+        reads.append(self.name)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    started = time.perf_counter()
+    kr_remote.cmd_status()
+    elapsed = time.perf_counter() - started
+    jobs = json.loads(capsys.readouterr().out)
+    assert len(jobs) == 50
+    assert jobs[0]["id"] == max(p.name for p in (tmp_path / "jobs").iterdir())
+    assert reads.count("spec.json") == 50  # not 300
+    print(f"status over 300 folders: {len(reads)} file reads, {elapsed * 1000:.0f} ms")
+    assert len(reads) <= 50 * 5
+
+
+def test_status_limit_skips_unreadable_folders_and_does_not_prune(kr_remote, tmp_path, capsys):
+    _make_jobs(tmp_path / "jobs", 5)
+    (tmp_path / "jobs" / "j29990101-000000-zzzz").mkdir()  # newest name, no spec: skipped
+    old = tmp_path / "jobs" / "j20250101-000000-0000"
+    _age(old, 90)
+    kr_remote.cmd_status(limit=3)
+    assert len(json.loads(capsys.readouterr().out)) == 3
+    assert old.exists()  # pruning runs in start only
+
+
+def _alive_job(kr_remote, tmp_path, monkeypatch, pid, boot="boot-1", cmdline=None):
+    job = tmp_path / "jobs" / "job-p"
+    job.mkdir()
+    (job / "heartbeat").write_text(str(int(time.time()) - 1000))
+    (job / "pid").write_text(f"{pid} {boot}")
+    boot_file = tmp_path / "boot_id"
+    boot_file.write_text("boot-1\n")
+    monkeypatch.setattr(kr_remote, "BOOT_ID_FILE", boot_file)
+    if cmdline is not None:
+        monkeypatch.setattr(kr_remote.os, "kill", lambda pid, sig: None)
+        real = Path.read_bytes
+        monkeypatch.setattr(Path, "read_bytes",
+                            lambda self: cmdline if self.name == "cmdline" else real(self))
+
+
+def test_stale_heartbeat_with_a_live_job_process_is_still_running(kr_remote, tmp_path, monkeypatch):
+    _alive_job(kr_remote, tmp_path, monkeypatch, 4242, cmdline=b"python\0/app/kr-remote\0_run\0job-p\0")
+    assert kr_remote.job_state("job-p") == "running"
+
+
+def test_stale_heartbeat_is_stopped_for_dead_recycled_or_foreign_boot_pids(kr_remote, tmp_path, monkeypatch):
+    _alive_job(kr_remote, tmp_path, monkeypatch, 4242, cmdline=b"sleep\0100\0")  # PID reused
+    assert kr_remote.job_state("job-p") == "stopped"
+    (tmp_path / "jobs" / "job-p" / "pid").write_text("4242 boot-OLD")  # earlier microVM
+    assert kr_remote.job_state("job-p") == "stopped"
+    (tmp_path / "jobs" / "job-p" / "pid").write_text("not a pid")
+    assert kr_remote.job_state("job-p") == "stopped"
+
+
+def test_real_dead_pid_is_stopped(kr_remote, tmp_path, monkeypatch):
+    import subprocess
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    _alive_job(kr_remote, tmp_path, monkeypatch, proc.pid)
+    assert kr_remote.job_state("job-p") == "stopped"
+
+
+def test_run_records_its_pid_and_boot_id(kr_remote, tmp_path, monkeypatch):
+    boot_file = tmp_path / "boot_id"
+    boot_file.write_text("boot-9\n")
+    monkeypatch.setattr(kr_remote, "BOOT_ID_FILE", boot_file)
+    _run_job(kr_remote, tmp_path, monkeypatch, "job-q", lambda cmd, **kw: types.SimpleNamespace(returncode=0))
+    assert (tmp_path / "jobs" / "job-q" / "pid").read_text() == f"{os.getpid()} boot-9"
+
+
+def test_heartbeat_failures_are_logged_once_and_the_loop_continues(kr_remote, tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(kr_remote, "HEARTBEAT_SECONDS", 0)
+    calls = []
+
+    def failing(path, text):
+        calls.append(text)
+        if len(calls) >= 3:
+            stop.set()
+        raise OSError("storage stalled")
+
+    monkeypatch.setattr(kr_remote, "write_atomic", failing)
+    stop = threading.Event()
+    logged = []
+    kr_remote.heartbeat(tmp_path / "hb", stop, logged.append)
+    assert len(calls) == 3
+    assert len(logged) == 1 and "storage stalled" in logged[0]
+
+
+def _git_results(kr_remote, monkeypatch, codes):
+    calls, logs, sleeps = [], [], []
+    results = iter(codes)
+
+    def fake_git(*args, **kwargs):
+        calls.append(args)
+        return types.SimpleNamespace(returncode=next(results), stderr="boom", stdout="")
+
+    monkeypatch.setattr(kr_remote, "git", fake_git)
+    monkeypatch.setattr(kr_remote.time, "sleep", sleeps.append)
+    return calls, logs, sleeps
+
+
+def test_fetch_retries_with_backoff_and_logs_each_retry(kr_remote, tmp_path, monkeypatch):
+    calls, logs, sleeps = _git_results(kr_remote, monkeypatch, [1, 1, 0])
+    assert kr_remote.fetch(tmp_path, "upstream", logs.append) is True
+    assert len(calls) == 3 and sleeps == [1, 3]
+    assert sum("retry" in line for line in logs) == 2
+
+
+def test_fetch_fails_after_three_retries(kr_remote, tmp_path, monkeypatch):
+    calls, logs, sleeps = _git_results(kr_remote, monkeypatch, [1, 1, 1, 1])
+    with pytest.raises(kr_remote.JobError) as error:
+        kr_remote.fetch(tmp_path, "upstream", logs.append)
+    assert error.value.reason == "fetch-failed"
+    assert len(calls) == 4 and sleeps == [1, 3, 9]
+    _, _, sleeps = _git_results(kr_remote, monkeypatch, [1, 1, 1, 1])
+    assert kr_remote.fetch(tmp_path, "upstream", logs.append, required=False) is False

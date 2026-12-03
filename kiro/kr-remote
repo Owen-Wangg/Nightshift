@@ -14,6 +14,7 @@ HealthyBusy, so the session outlives the idle timeout.
 
 Commands:
   kr-remote start <job-id>               spec JSON on stdin; returns immediately
+  kr-remote start-many                   JSON list of {"job", "spec"} on stdin; per-job results
   kr-remote import-bundle <job-id>       spec JSON on stdin; imports a kr exec bundle
   kr-remote logs <job-id> [--follow] [--from N]
   kr-remote status
@@ -47,6 +48,9 @@ MARKER_DIR = Path("/tmp/agent-jobs")
 SELF = "/app/kr-remote"
 HEARTBEAT_SECONDS = 30
 HEARTBEAT_STALE_SECONDS = 90
+STATUS_LIMIT = 50  # `status` reads at most this many of the newest job folders
+FETCH_BACKOFF_SECONDS = (1, 3, 9)  # waits before retries 1, 2 and 3 of a failed fetch
+BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
 EXIT_NOT_PUSHED = 5  # the agent committed on an agent/* branch that is missing on origin
 JOB_KEEP_DAYS = 30  # finished jobs older than this are deleted from the shared storage
 # A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
@@ -121,6 +125,30 @@ def read_text(path: Path, default: str = "") -> str:
         return default
 
 
+def boot_id() -> str:
+    return read_text(BOOT_ID_FILE)
+
+
+def job_process_alive(d: Path, job_id: str) -> bool:
+    """True when the job's own process (recorded at start in `pid`) still runs on this microVM."""
+    parts = read_text(d / "pid").split()
+    if len(parts) != 2 or not parts[0].isdigit() or parts[1] != boot_id() or not boot_id():
+        return False  # no record, or written by an earlier microVM: PIDs mean nothing here
+    pid = int(parts[0])
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass  # exists but belongs to someone else: fall through to the command line check
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    # A recycled PID would belong to some other command, not `kr-remote _run <job>`.
+    return b"_run" in cmdline and job_id.encode() in cmdline
+
+
 def job_state(job_id: str) -> str:
     d = job_dir(job_id)
     code = read_text(d / "exit_code")
@@ -135,7 +163,10 @@ def job_state(job_id: str) -> str:
             beat = int(beat_file.stat().st_mtime)
         except OSError:
             beat = 0
-    return "running" if time.time() - beat < HEARTBEAT_STALE_SECONDS else "stopped"
+    if time.time() - beat < HEARTBEAT_STALE_SECONDS:
+        return "running"
+    # A stalled storage write makes the heartbeat stale while the job lives on.
+    return "running" if job_process_alive(d, job_id) else "stopped"
 
 
 def git(*args: str, cwd: Optional[Path] = None, check: bool = True, log=None) -> subprocess.CompletedProcess:
@@ -177,8 +208,15 @@ def ensure_cache(slug: str, remotes: Dict[str, str], log) -> Path:
 
 
 def fetch(cache: Path, remote: str, log, required: bool = True) -> bool:
+    """Fetch is idempotent, so a transient failure is retried with backoff before it counts."""
     log(f"fetching {remote}")
     result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
+    for attempt, wait in enumerate(FETCH_BACKOFF_SECONDS, start=1):
+        if result.returncode == 0:
+            break
+        log(f"fetch of {remote} failed; retry {attempt} of {len(FETCH_BACKOFF_SECONDS)} in {wait}s")
+        time.sleep(wait)
+        result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
     if result.returncode != 0 and required:
         raise JobError(f"could not fetch {remote}: {result.stderr.strip()}. Check that the repository exists "
                        "and that your GitHub token can read it (kr doctor shows the token).",
@@ -280,6 +318,37 @@ def cmd_start(job_id: str) -> int:
     load_runtime_env()
     spec = json.load(sys.stdin)
     prune_old_jobs()
+    start_job(job_id, spec)
+    print(json.dumps({"ok": True, "job": job_id}))
+    return 0
+
+
+def cmd_start_many() -> int:
+    """Start several jobs from one JSON list of {"job": id, "spec": {...}}; one result per job.
+
+    Each job is validated and started exactly as `start` does it; one failing job does not stop the rest.
+    """
+    load_runtime_env()
+    items = json.load(sys.stdin)
+    if not isinstance(items, list) or not all(isinstance(i, dict) and isinstance(i.get("spec"), dict)
+                                              and isinstance(i.get("job"), str) for i in items):
+        raise JobError('start-many expects a JSON list of {"job": "<id>", "spec": {...}}')
+    prune_old_jobs()
+    results = []
+    for item in items:
+        try:
+            start_job(item["job"], item["spec"])
+            results.append({"job": item["job"], "ok": True})
+        except JobError as error:
+            results.append({"job": item["job"], "ok": False, "reason": error.reason, "error": str(error)})
+        except Exception as error:  # one broken job must not hide the results of the others
+            results.append({"job": item["job"], "ok": False, "reason": "internal",
+                            "error": f"{type(error).__name__}: {error}"})
+    print(json.dumps({"ok": True, "results": results}))
+    return 0
+
+
+def start_job(job_id: str, spec: dict) -> None:
     if spec.get("mode") not in ("run", "resume", "exec"):
         raise JobError(f"unknown mode: {spec.get('mode')!r}")
     if not isinstance(spec.get("protect_tests", False), bool):
@@ -311,8 +380,6 @@ def cmd_start(job_id: str) -> int:
         except OSError:
             pass
         raise
-    print(json.dumps({"ok": True, "job": job_id}))
-    return 0
 
 
 def run_context(spec: dict, workdir: Path, base: str, commit: str) -> str:
@@ -403,12 +470,19 @@ def write_atomic(path: Path, text: str) -> None:
     os.replace(str(tmp), str(path))
 
 
-def heartbeat(path: Path, stop: threading.Event) -> None:
+def heartbeat(path: Path, stop: threading.Event, log=None) -> None:
+    warned = False
     while not stop.wait(HEARTBEAT_SECONDS):
         try:
             write_atomic(path, str(int(time.time())))
-        except OSError:
-            pass
+        except OSError as error:
+            # Keep trying, but say so once: clients may show the job as stopped meanwhile.
+            if log is not None and not warned:
+                warned = True
+                try:
+                    log(f"heartbeat write failed ({error}); the job keeps running")
+                except OSError:
+                    pass
 
 
 class Terminated(Exception):
@@ -460,12 +534,17 @@ def cmd_run(job_id: str) -> int:
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, _raise_terminated)
-    threading.Thread(target=heartbeat, args=(d / "heartbeat", stop), daemon=True).start()
+    try:
+        (d / "pid").write_text(f"{os.getpid()} {boot_id()}")
+    except OSError:
+        pass  # the heartbeat still works; only the stalled-storage fallback is lost
     code = 1
     lock = None
     with open(d / "output.log", "ab", buffering=0) as out:
         def log(message: str) -> None:
             out.write(f"[kr] {message}\n".encode())
+
+        threading.Thread(target=heartbeat, args=(d / "heartbeat", stop, log), daemon=True).start()
 
         try:
             workdir, lock = prepare(job_id, spec, log)
@@ -598,27 +677,33 @@ def cmd_logs(job_id: str, follow: bool, offset: int) -> int:
     return 0
 
 
-def cmd_status() -> int:
+def cmd_status(limit: int = STATUS_LIMIT) -> int:
     jobs = []
-    if JOBS_DIR.is_dir():
-        for d in JOBS_DIR.iterdir():
-            if not (d.is_dir() and JOB_ID_PATTERN.match(d.name) and (d / "spec.json").exists()):
-                continue
-            try:
-                spec = json.loads((d / "spec.json").read_text())
-            except ValueError:
-                continue
-            jobs.append({
-                "id": d.name,
-                "mode": spec.get("mode"),
-                "repo": (spec.get("repo") or {}).get("slug"),
-                "summary": (spec.get("command") or spec.get("prompt") or "")[:120],
-                "started_at": read_text(d / "started_at"),
-                "state": job_state(d.name),
-                "workdir_here": Path(read_text(d / "workdir") or "/nonexistent").is_dir(),
-            })
+    try:
+        # Job ids start with a timestamp, so the newest sort first when reversed. Read only as many folders as
+        # needed instead of five files from every folder (217 folders took 2 s warm, 10 s cold).
+        names = sorted((n for n in os.listdir(JOBS_DIR) if JOB_ID_PATTERN.match(n)), reverse=True)
+    except OSError:
+        names = []
+    for name in names:
+        if len(jobs) >= limit:
+            break
+        d = JOBS_DIR / name
+        try:
+            spec = json.loads((d / "spec.json").read_text())
+        except (OSError, ValueError):
+            continue
+        jobs.append({
+            "id": d.name,
+            "mode": spec.get("mode"),
+            "repo": (spec.get("repo") or {}).get("slug"),
+            "summary": (spec.get("command") or spec.get("prompt") or "")[:120],
+            "started_at": read_text(d / "started_at"),
+            "state": job_state(d.name),
+            "workdir_here": Path(read_text(d / "workdir") or "/nonexistent").is_dir(),
+        })
     jobs.sort(key=lambda job: job["started_at"], reverse=True)
-    print(json.dumps(jobs[:50]))
+    print(json.dumps(jobs[:limit]))
     return 0
 
 
@@ -754,6 +839,7 @@ def main() -> int:
     logs.add_argument("--follow", action="store_true")
     logs.add_argument("--from", dest="offset", type=int, default=0)
     logs.add_argument("--framed", action="store_true")
+    sub.add_parser("start-many")
     sub.add_parser("status")
     sub.add_parser("doctor")
     fetch_parser = sub.add_parser("fetch")
@@ -764,6 +850,8 @@ def main() -> int:
     try:
         if args.command == "start":
             return cmd_start(args.job)
+        if args.command == "start-many":
+            return cmd_start_many()
         if args.command == "import-bundle":
             return cmd_import_bundle(args.job)
         if args.command == "_run":

@@ -106,7 +106,13 @@ RUN find /opt/kr/guard -type f -exec sed -i 's/\r$//' {} + \
 # Steering files (global instructions for kiro-cli): agent.md plus the UBC-CIC standards.
 RUN mkdir -p /home/agent/.kiro/steering && chown -R agent:agent /home/agent/.kiro
 COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/
-
+# Headless kiro-cli 3.8.1 loads "auto" steering on every turn and never loads "fileMatch" files
+# (tested in docs/research/headless-kiro-capabilities.md and the lean-steering round). Organization
+# standards therefore become "manual": agent.md lists them and the agent reads the matching ones.
+# Production Safety and Security stay always-on because they apply to every task.
+RUN find /home/agent/.kiro/steering -maxdepth 1 -name 'ubc-cic-*.md' \
+      ! -name 'ubc-cic-production-safety.md' ! -name 'ubc-cic-security-best-practices.md' \
+      -exec sed -i -E '1,/^---[[:space:]]*$/ s/^inclusion:.*/inclusion: manual/' {} +
 # Fallback git identity. With kr, each developer's runtime sets GIT_USER_NAME and
 # GIT_USER_EMAIL, and run.sh / kr-remote commit as that developer instead.
 ARG GIT_USER_NAME="Agent"

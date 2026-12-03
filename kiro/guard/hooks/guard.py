@@ -49,8 +49,20 @@ def protect_tests():
     return os.environ.get("KR_GUARD_PROTECT_TESTS") == "1"
 
 
+def hint(msg):
+    """What the agent can do instead, so a block costs one turn, not several."""
+    if "push" in msg:
+        return "Push your own branch instead: git push -u origin agent/<name>."
+    if "workflows" in msg:
+        return "CI config is out of scope for agents: describe the change in your final message."
+    if "test file" in msg or "test directory" in msg:
+        return "New test files are allowed. Add a new test file, or report the needed change."
+    return ("Use the file edit tool for edits, or a script file that names no protected path. "
+            "Do not retry the same effect another way; report the block if you cannot continue.")
+
+
 def block(msg):
-    sys.stderr.write("kr-guard BLOCKED: " + msg + "\n")
+    sys.stderr.write("kr-guard BLOCKED: " + msg + "\nHint: " + hint(msg) + "\n")
     sys.exit(2)
 
 

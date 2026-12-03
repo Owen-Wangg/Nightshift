@@ -36,8 +36,8 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr fan prompts.txt` | Starts one background `kr run` per line of the file (`-` reads standard input), all with the same `--repo`, `--base` and `--model`, and prints the job IDs. Refuses an empty file, a blank line, or more than 8 prompts (`--max-jobs N` raises the limit). |
 | `kr run --protect-tests "..."` | Same as `kr run`, and also asks the guard to block edits to existing test files for this job. Also accepted by `kr resume` and `kr fan`. See [Protecting existing tests](#protecting-existing-tests). |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`) |
-| `kr status` | Lists your recent jobs and their state. Uses your current session if it is probably still running; otherwise it starts a short-lived session for a few seconds and stops it again. |
-| `kr logs [job]` | Follows a job's output (`--no-follow` to just print it). Session handling is the same as `kr status`. |
+| `kr status` | Lists your recent jobs and their state. With no current session that is probably still running, it reads the job folders synced to S3 and starts no microVM: a job with an `exit_code` file is finished, otherwise it is `running` if its `heartbeat` is under 90 seconds old and `stopped` if not. The S3 copy can lag the live state by a short time, so a job may briefly show an older state. If S3 can't be read (for example `AccessDenied`) or holds no job folders, kr says so in one line and uses a short-lived session as before. With a current session it asks that session. |
+| `kr logs [job]` | Follows a job's output (`--no-follow` to just print it). If the job has finished (its `exit_code` is in S3), kr prints `output.log` from S3 and starts no microVM; the copy can lag the live log by a short time. A job still running, or an S3 read that fails, goes through the session as before (a current session, else a short-lived one). |
 | `kr fetch <path> --job <job>` | Downloads files from a job's workspace, or from `/mnt/s3files/...` |
 | `kr attach` | Live Kiro session in tmux. Detach with Ctrl+B then D, and reattach with `kr attach`. |
 | `kr stop` | Ends the session now, so it stops billing |
@@ -52,7 +52,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 
 `kr run --new-session` starts a separate microVM and makes it the current session, so later jobs, `kr stop` and `kr attach` use it. The session you left is no longer tracked by kr; it ends at its idle timeout, or stop it with `kr stop --session SESSION_ID`. The job is saved in the local job list as soon as it is started, so `kr logs` and `kr status` find it.
 
-`kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed.
+`kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed. On a runtime image that has `kr-remote start-many`, `kr fan` wakes the session once and starts all jobs in one call; on an older image it starts them one by one.
 
 ### Protecting existing tests
 

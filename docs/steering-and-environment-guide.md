@@ -90,6 +90,21 @@ Without steering files, Kiro must infer project behavior from the codebase alone
 
 With steering files, Kiro starts each session with a clear understanding of how the project should be developed.
 
+### **Inclusion modes and context cost**
+
+Every steering file with `inclusion: always` is sent on every turn. In this image `agent.md` uses it, and so should `ubc-cic-production-safety.md`. Keep domain guidance out of that mode.
+
+Measured with kiro-cli 3.8.1 in headless mode (`kiro-cli chat --no-interactive`, a throwaway `HOME`, a codeword in each file, one to three runs per row):
+
+| Front matter | Result |
+| --- | --- |
+| `inclusion: auto` with `name` and `description` | Codeword in context for an unrelated task (`2+2`) and for a CDK task. Not selective. |
+| `inclusion: fileMatch` (`**/*stack*.ts`, `cdk.json` present, `lib/my-stack.ts` read by the agent) | Codeword not in context, also after the agent read the matching file. |
+| `inclusion: manual` | Not loaded for an unrelated task. |
+| `inclusion: manual`, plus a line in an always file telling the agent to `fs_read` it | Not read for `2+2`. Read by the agent for a CDK task. |
+
+So headless, `auto` loads the file every turn and `fileMatch` did not fire. The image therefore uses `manual` files plus the "On-demand steering" list in `agent.md`. Organization files such as `ubc-cic-security-best-practices.md` are git-ignored and copied in by you (see the Modification Guide). The image build (`kiro/Dockerfile`) sets every `ubc-cic-*.md` file to `inclusion: manual` in the image, except `ubc-cic-production-safety.md` and `ubc-cic-security-best-practices.md`, which stay as written because they apply to every task. Your copies in `kiro/steering/` are not changed. With the 2026-12-03 set of files, the steering loaded every turn (`always` plus `auto` files, including `agent.md` and `project.md`) drops from about 89 KB to about 28 KB. To keep another file always-on, add a `! -name` line to that `RUN` step.
+
 ---
 
 # **3\. Recommended Steering File Structure**

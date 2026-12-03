@@ -53,6 +53,13 @@ sh_case() { # EXPECT NAME COMMAND
   local input; input="$(python3 -c 'import json,sys; print(json.dumps({"command":sys.argv[1]}))' "$3")"
   hook_case "$1" "$2" execute_bash "$input"
 }
+hint_case() { # NAME COMMAND EXPECTED_HINT_TEXT  (the block message must carry this hint)
+  local input ev err
+  input="$(python3 -c 'import json,sys; print(json.dumps({"command":sys.argv[1]}))' "$2")"
+  ev="$(python3 -c 'import json,sys; print(json.dumps({"hook_event_name":"PreToolUse","cwd":sys.argv[1],"tool_name":"execute_bash","tool_input":json.loads(sys.argv[2])}))' "$T/repo" "$input")"
+  err="$(printf '%s' "$ev" | MODE_ENV bash "$HOOK" 2>&1 >/dev/null)"
+  case "$err" in *"Hint: "*"$3"*) report "hint: $1" 1 ;; *) report "hint: $1 (got: $err)" 0 ;; esac
+}
 w_case() { # EXPECT NAME TOOL PATH
   local input; input="$(python3 -c 'import json,sys; print(json.dumps({"path":sys.argv[1],"text":"x"}))' "$4")"
   hook_case "$1" "$2" "$3" "$input"
@@ -82,6 +89,9 @@ sh_case allow "sed -i on \$f, nothing protected"        "f=notes.txt; sed -i 's/
 sh_case block "sed -i on \$f set to a workflow"         "f=.github/workflows/ci.yml; sed -i 's/a/b/' \$f"
 sh_case allow "python -c import, nothing protected"     "python3 -c \"import json; print(1)\""
 sh_case block "python -c dynamic code on .github"       "python3 -c \"import shutil; shutil.rmtree('.github/' + 'workflows')\""
+hint_case "push to main points at agent branches"        "git push origin main"                    "agent/<name>"
+hint_case "workflow edit says out of scope"              "echo x > .github/workflows/ci.yml"       "out of scope"
+hint_case "eval suggests the file edit tool"             "eval true"                               "file edit tool"
 echo "== value other than 1 leaves the test rule off"
 for v in 0 true yes ""; do
   ev="$(python3 -c 'import json,sys; print(json.dumps({"hook_event_name":"PreToolUse","cwd":sys.argv[1],"tool_name":"fs_write","tool_input":{"path":sys.argv[1]+"/tests/test_a.py","text":"x"}}))' "$T/repo")"

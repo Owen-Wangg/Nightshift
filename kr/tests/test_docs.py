@@ -302,3 +302,17 @@ def test_guard_docs_state_limits_and_exit_codes() -> None:
     assert "exit code 6" in trouble
     steering = (ROOT / "kiro" / "steering" / "agent.md").read_text(encoding="utf-8")
     assert "safety net, not a permission" in steering
+
+
+def test_lean_steering_keeps_tools_on_demand() -> None:
+    steering = ROOT / "kiro" / "steering"
+    agent = (steering / "agent.md").read_text(encoding="utf-8")
+    tools = (steering / "agent-tools.md").read_text(encoding="utf-8")
+    assert agent.startswith("---\ninclusion: always\n---")
+    assert tools.startswith("---\ninclusion: manual\n---")
+    for heading in ("## Python Projects", "## Browser Testing", "## Tools on this machine"):
+        assert heading in tools
+        assert heading not in agent
+    assert "~/.kiro/steering/agent-tools.md" in agent
+    for item in ("Branch and commit SHAs", "git ls-remote --heads origin <branch>", "Compare link", "Suggested PR title"):
+        assert item in agent

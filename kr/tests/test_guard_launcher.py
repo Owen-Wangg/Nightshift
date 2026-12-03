@@ -107,3 +107,14 @@ def test_install_guard_refuses_non_executable_hook(launcher: dict) -> None:
     result = launcher["run"]()
     assert result.returncode == 6
     assert "run-guard.sh" in result.stderr
+
+
+def test_dockerfile_makes_org_standards_manual_except_safety_and_security() -> None:
+    """Headless kiro-cli loads auto files every turn, so the image switches them to manual."""
+    step = re.search(r"^RUN find /home/agent/\.kiro/steering .*?\{\} \+$", DOCKERFILE, re.MULTILINE | re.DOTALL)
+    assert step, "the steering rewrite step is missing"
+    text = step.group(0)
+    assert "-name 'ubc-cic-*.md'" in text and "inclusion: manual" in text
+    assert "! -name 'ubc-cic-production-safety.md'" in text
+    assert "! -name 'ubc-cic-security-best-practices.md'" in text
+    assert "agent.md" not in text  # agent.md stays always-on

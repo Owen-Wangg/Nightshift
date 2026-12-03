@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import calendar
 import codecs
+import concurrent.futures
 import contextlib
 import json
 import re
@@ -20,7 +21,7 @@ from pathlib import Path
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .aws import make_session
+from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, make_session
 from .config import Config, JobRecord, KrError, State, progress_stream
 from .gitlocal import (
     RepoSpec,
@@ -31,7 +32,7 @@ from .gitlocal import (
     repo_spec,
     snapshot_bundle,
 )
-from .remote import Remote, new_session_id
+from .remote import MAX_STDIN, Remote, new_session_id
 
 EXIT_MARKER = "__KR_EXIT__"  # runtimes before framed logs
 BLOCK_MARKER = "__KR_BLK__"
@@ -347,17 +348,75 @@ def read_fan_prompts(prompt_file: str, max_jobs: int) -> list[str]:
     return [line.strip() for line in lines]
 
 
+def _start_many_unsupported(rc: int, out: str) -> bool:
+    """True when an older runtime image rejected `start-many` as an unknown subcommand (argparse exit 2)."""
+    return rc == 2 and "invalid choice" in out and "start-many" in out
+
+
+def _start_many(remote: Remote, jobs: list[tuple[str, dict]]) -> list[dict] | None:
+    """Start all jobs with one `kr-remote start-many` call.
+
+    Returns one result per job ({"job", "ok"} plus "reason" and "error" on failure), or None when
+    the runtime image has no start-many or the specs are too big for one call; the caller then
+    starts the jobs one by one.
+    """
+    payload = json.dumps([{"job": job_id, "spec": spec} for job_id, spec in jobs]).encode()
+    if len(payload) > MAX_STDIN:
+        return None
+    rc, out = remote.run(f"{KR_REMOTE} start-many", stdin=payload)
+    if _start_many_unsupported(rc, out):
+        return None
+    text = out.strip()
+    try:
+        data = json.loads(text[text.find("{"):])
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and data.get("ok") is False and data.get("error"):
+        raise KrError(data["error"])
+    try:
+        by_id = {item["job"]: item for item in data["results"]}
+        return [by_id[job_id] for job_id, _ in jobs]
+    except (KeyError, TypeError):
+        raise KrError(f"Unexpected output from the runtime (exit {rc}):\n{text[-2000:]}") from None
+
+
 def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | None, model: str | None,
             new_session: bool, max_jobs: int = DEFAULT_MAX_FAN_JOBS,
             protect_tests: bool = False) -> int:
-    """Start one background `kr run` per prompt line, all with the same repo and base."""
+    """Start one background job per prompt line, all with the same repo and base.
+
+    Wakes the session once and starts every job in a single `kr-remote start-many` call. A runtime
+    image without that command gets one `kr run` per prompt instead.
+    """
     prompts = read_fan_prompts(prompt_file, max_jobs)
+    repo = resolve_repo(ctx, repo_arg)  # validate everything before anything starts
+    remote = ctx.work_session(new_session)
+    jobs = [(new_job_id(), {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base,
+                            "model": model, "protect_tests": protect_tests}) for prompt in prompts]
     started: list[str] = []
+    failures: list[str] = []
     try:
-        for index, prompt in enumerate(prompts):
-            # Only the first job may open a new session; the rest share it.
-            cmd_run(ctx, prompt, repo_arg, base, model, True, new_session and index == 0, protect_tests)
-            started.append(ctx.state.jobs[-1].id)
+        remote.wake()
+        try:
+            results = _start_many(remote, jobs)
+        except KrError:
+            # The call may have gone through before it failed; keep the jobs findable for `kr logs`.
+            for job_id, spec in jobs:
+                ctx.record(job_id, remote.session_id, "run", repo.slug, spec["prompt"])
+            raise
+        if results is None:
+            for index, prompt in enumerate(prompts):
+                # Only the first job may open a new session; the rest share it.
+                cmd_run(ctx, prompt, repo_arg, base, model, True, new_session and index == 0, protect_tests)
+                started.append(ctx.state.jobs[-1].id)
+        else:
+            for (job_id, spec), result in zip(jobs, results):
+                if result.get("ok"):
+                    say(f"Starting job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
+                    ctx.record(job_id, remote.session_id, "run", repo.slug, spec["prompt"])
+                    started.append(job_id)
+                else:
+                    failures.append(f"{job_id}: {result.get('error') or result.get('reason') or 'unknown error'}")
     finally:
         if started:
             say(f"Started {len(started)} of {len(prompts)} jobs:")
@@ -365,6 +424,8 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                 say(f"  {job_id}")
             say("Watch them with: kr status, kr logs JOB")
             say("These jobs keep the session running (and billing). When they finish: kr stop")
+    if failures:
+        raise KrError(f"{len(failures)} of {len(prompts)} jobs did not start:\n  " + "\n  ".join(failures))
     return 0
 
 
@@ -516,8 +577,41 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
 # ------------------------------------------------------------------ logs / status / fetch
 
 
+def _s3_text(s3, bucket: str, key: str) -> str | None:
+    """An object's text, or None when it doesn't exist. Any other error (AccessDenied, network) is raised."""
+    try:
+        return s3.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8", errors="replace")
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
+            return None
+        raise
+
+
+def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
+    """Print a finished job's log straight from S3. None means: use the session path instead."""
+    bucket, prefix = ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id)
+    try:
+        s3 = ctx.s3()
+        code = _s3_text(s3, bucket, prefix + "exit_code")
+        if code is None or not code.strip():
+            return None  # no exit code yet: the job is running (or its copy isn't synced); follow it live
+        log = _s3_text(s3, bucket, prefix + "output.log")
+    except (BotoCoreError, ClientError) as error:
+        say(f"Couldn't read the log from S3 ({error}); asking the session instead.")
+        return None
+    if log is None:
+        say("The log isn't in S3 yet; asking the session instead.")
+        return None
+    sys.stdout.write(log)
+    sys.stdout.flush()
+    return exit_status(code.strip())
+
+
 def cmd_logs(ctx: Context, job_ref: str | None, keep_following: bool) -> int:
     job = ctx.state.find_job(job_ref)
+    from_s3 = _logs_from_s3(ctx, job.id)
+    if from_s3 is not None:
+        return from_s3
     with ctx.tool_session(job.session) as remote:
         try:
             state = follow(remote, job.id, keep_following=keep_following)
@@ -540,9 +634,64 @@ def _age(timestamp: str) -> str:
     return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h" if minutes < 2880 else f"{minutes // 1440}d"
 
 
+def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict:
+    """One job row (same fields as `kr-remote status`) from its synced folder."""
+    def get(name: str) -> str | None:
+        return _s3_text(s3, bucket, prefix + name)
+
+    try:
+        spec = json.loads(get("spec.json") or "{}")
+    except ValueError:
+        spec = {}
+    code = (get("exit_code") or "").strip()
+    if code:
+        state = f"finished:{code}"
+    else:
+        try:
+            beat = int((get("heartbeat") or "0").strip())
+        except ValueError:
+            beat = 0
+        # With no exit code and an old heartbeat the job either stopped or the S3 copy is behind.
+        # S3 alone cannot tell which, so say so instead of guessing "stopped".
+        state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
+    return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], "mode": spec.get("mode"),
+            "repo": (spec.get("repo") or {}).get("slug"),
+            "summary": (spec.get("command") or spec.get("prompt") or "")[:120],
+            "started_at": (get("started_at") or "").strip(), "state": state}
+
+
+def _jobs_from_s3(ctx: Context, limit: int = 20) -> list[dict] | None:
+    """The newest jobs, read from the S3 copy of the job folders. None means: use the session path."""
+    bucket, base = ctx.cfg.bucket, job_prefix(ctx.cfg.developer)
+    try:
+        s3 = ctx.s3()
+        prefixes: list[str] = []
+        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=base, Delimiter="/"):
+            prefixes += [entry["Prefix"] for entry in page.get("CommonPrefixes", [])]
+        if not prefixes:
+            say("No job folders found in S3; asking the session instead.")
+            return None
+        newest = sorted(prefixes, reverse=True)[:limit]  # job IDs start with a UTC timestamp
+        now = time.time()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            jobs = list(pool.map(lambda prefix: _job_from_s3(s3, bucket, prefix, now), newest))
+    except (BotoCoreError, ClientError) as error:
+        say(f"Couldn't read job state from S3 ({error}); asking the session instead.")
+        return None
+    return sorted(jobs, key=lambda job: job["started_at"], reverse=True)
+
+
 def cmd_status(ctx: Context) -> int:
-    with ctx.tool_session() as remote:
-        jobs = remote.run_json(f"{KR_REMOTE} status")
+    fresh = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
+    jobs = None if fresh else _jobs_from_s3(ctx)
+    if jobs is None:
+        with ctx.tool_session() as remote:
+            jobs = remote.run_json(f"{KR_REMOTE} status")
+    else:
+        say("(From the S3 copy of the job folders; it can lag the live state by a short time.)")
+        if any(job["state"] == "stale" for job in jobs):
+            say("stale: no exit code and no recent heartbeat in S3. The job stopped, or the copy is behind; "
+                "`kr logs <job>` checks it live.")
     if not jobs:
         say("No jobs yet. Start one with `kr run` or `kr exec`.")
     else:
