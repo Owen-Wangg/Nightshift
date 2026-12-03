@@ -77,7 +77,11 @@ def check_path(raw, cwd, why):
     if not isinstance(raw, str) or not raw:
         return
     if re.search(r"[$`]", raw):
-        block("%s: write target %r uses shell expansion that cannot be resolved" % (why, raw))
+        # The target is only known when the shell runs. Block only when the whole command shows
+        # signs of a protected target; blocking every "$f" stopped ordinary edits.
+        if looks_protected(COMMAND["text"]):
+            block("%s: write target %r uses shell expansion that cannot be resolved" % (why, raw))
+        return
     full = resolve(raw, cwd)
     # Resolve symlinks too, so a link to a test file or workflow is caught.
     for cand in {full, os.path.realpath(full)}:
@@ -173,6 +177,14 @@ def check_git(tokens, cwd):
 
 
 # ---------------------------------------------------------------- shell
+COMMAND = {"text": ""}  # the full shell command being checked, for rules that cannot resolve a target
+
+
+def looks_protected(s):
+    """A protected path is named, or the text hints at a workflow or a push."""
+    return mentions_protected_name(s) or bool(re.search(r"\.github|workflows|\bpush\b|send-pack", s))
+
+
 def mentions_protected_name(s):
     words = [w for w in re.split(r"[\s'\"=:,()<>;|&]+", s) if w]
     return any((protect_tests() and is_test_path(w)) or is_workflow_path(w)
@@ -234,7 +246,10 @@ def check_segment(seg, cwd, depth):
     elif cmd in INTERPRETERS and any(
             a in ("-c", "-e", "-E", "-p", "--eval", "-r") or re.fullmatch(r"-[a-zA-Z]*[ce]", a) for a in args):
         code = " ".join(args)
-        if mentions_protected_name(code) or re.search(r"[$`]|glob|rglob|walk|listdir|os\.system|subprocess|exec|import", code):
+        dynamic = re.search(r"[$`]|glob|rglob|walk|listdir|os\.system|subprocess|exec|import", code)
+        # With --protect-tests any dynamic one-liner may reach a test file, so keep the strict rule.
+        # Otherwise only workflows and pushes are protected: block dynamic code that hints at them.
+        if mentions_protected_name(code) or (dynamic and (protect_tests() or looks_protected(code))):
             block("interpreter one-liner (%s -c/-e) touches test files or workflows, or runs dynamic code" % cmd)
     elif cmd == "tee":
         for a in plain:
@@ -261,10 +276,16 @@ def check_command(cmd, cwd, depth=0):
         block("decoded payload piped into an interpreter is not allowed")
     if re.search(r"\b(python3?|node|perl|ruby|ba?sh)\b[^\n]*<<", cmd) and mentions_protected_name(cmd):
         block("heredoc script mentions test files or workflows")
+    if depth == 0:
+        COMMAND["text"] = cmd
     try:
         segs = split_segments(cmd)
     except ValueError as e:
-        block("could not parse shell command (%s)" % e)
+        # Heredocs and unusual quoting often fail to parse. Block only when the text shows signs
+        # of a protected target, so ordinary multi-line scripts still run.
+        if looks_protected(cmd):
+            block("could not parse shell command (%s)" % e)
+        return
     cur = cwd
     for seg in segs:
         cur = check_segment(seg, cur, depth)

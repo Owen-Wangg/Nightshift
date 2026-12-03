@@ -35,7 +35,7 @@ The first row below applies only in strict mode (`KR_GUARD_PROTECT_TESTS=1`). In
 | `.github/workflows` | Same write checks, whether or not the target exists. | Reading. |
 | Push to `main`/`master`/`develop` | `git push` whose target branch is protected, found through: `origin main`, `HEAD:main`, `HEAD:refs/heads/main`, `src:main`, `:main`, bare `git push` or `origin HEAD` while the current branch is protected, `git -C dir push`, global options before `push`, `;`/`&&`/`\|\|` chains, `bash -c`, env-var prefixes. `--all`, `--mirror`, `--delete`/`-d`, wildcard refspecs. Git aliases that expand to push (`git config alias.*`, `git -c alias.*`). | `git push -u origin agent/x`, `HEAD:refs/heads/agent/y`. |
 | Force push | `--force`, `-f` (also inside bundles such as `-uf`), `--force-with-lease[=...]`, `--force-if-includes`, `+refspec`, on any branch. | |
-| Unanalysable shell | `eval`, a bare `sh`/`bash` reading stdin, `base64 -d \| sh`, a write target containing `$VAR` or backticks, a command that does not parse. | |
+| Unanalysable shell | Always: `eval`, a bare `sh`/`bash` reading stdin, `base64 -d \| sh`. Only when the command names a protected path or mentions `.github`, `workflows`, `push` or `send-pack`: a write target containing `$VAR` or backticks, a command that does not parse, or an interpreter one-liner that runs dynamic code (any dynamic one-liner in strict mode). | Ordinary heredocs, `sed -i ... "$f"` and `python3 -c "import ..."` that show no sign of a protected target. Those cases cannot be analysed either way, so this is a heuristic. |
 | Guard failure | Malformed event JSON, a crash, a hang, a missing `guard.py`: exit 2 (blocked). | |
 
 ## Findings that shaped the design

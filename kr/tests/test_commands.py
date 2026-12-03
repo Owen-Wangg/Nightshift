@@ -138,10 +138,26 @@ def test_tool_session_reuses_a_live_session_without_stopping_it(ctx, monkeypatch
 
 def test_tool_session_starts_and_stops_a_short_lived_one_when_nothing_is_live(ctx, monkeypatch):
     temporary = use_remote(ctx, monkeypatch, FakeRemote("sess-temp"))
-    temporary.stop = MagicMock(side_effect=RuntimeError("already gone"))  # a failing stop must not surface
+    temporary.stop = MagicMock(side_effect=RuntimeError("already gone"))
     with ctx.tool_session() as remote:
         assert remote is temporary
     temporary.stop.assert_called_once()
+
+
+def test_tool_session_warns_when_the_short_lived_one_cannot_be_stopped(ctx, monkeypatch, capsys):
+    temporary = use_remote(ctx, monkeypatch, FakeRemote("sess-temp-123456"))
+    temporary.stop = MagicMock(side_effect=RuntimeError("denied"))
+    with ctx.tool_session():
+        pass
+    err = capsys.readouterr().err
+    assert "denied" in err and "kr stop sess-temp-123456" in err
+
+
+def test_tool_session_stops_the_short_lived_one_when_the_lookup_fails(ctx, monkeypatch):
+    temporary = use_remote(ctx, monkeypatch, FakeRemote("sess-temp"))
+    with pytest.raises(c.KrError), ctx.tool_session():
+        raise c.KrError("boom")
+    assert temporary.stopped
 
 
 def test_job_session_stops_a_stale_session_when_the_lookup_fails(ctx, monkeypatch):
@@ -738,3 +754,17 @@ def test_fan_passes_protect_tests_to_every_job(ctx, monkeypatch, tmp_path):
     remote = use_remote(ctx, monkeypatch, FakeRemote())
     assert c.cmd_fan(ctx, fan_file(tmp_path, "Fix A\nFix B\n"), "o/r", None, None, False, protect_tests=True) == 0
     assert [json.loads(raw)["protect_tests"] for raw in remote.stdin] == [True, True]
+
+
+def test_run_with_new_session_records_the_job_even_if_the_start_call_fails(ctx, monkeypatch):
+    ctx.work_session()
+    old = ctx.state.session
+    new_id = "kr-jane-doe-" + "b" * 32
+    remote = FakeRemote(session_id=new_id, json_replies=[c.KrError("boot timed out")])
+    monkeypatch.setattr(c, "new_session_id", lambda developer: new_id)
+    use_remote(ctx, monkeypatch, remote)
+    with pytest.raises(c.KrError):
+        c.cmd_run(ctx, "Fix it", "o/r", None, None, True, True)
+    saved = State.load()
+    assert [job.session for job in saved.jobs] == [new_id]
+    assert saved.session == new_id != old  # --new-session becomes the current session

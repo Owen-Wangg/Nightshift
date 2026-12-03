@@ -36,10 +36,10 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
     if isinstance(error, be.ProfileNotFound):
         return f"AWS profile '{profile}' not found. Set it with `kr onboard --profile` or $AWS_PROFILE."
     login_errors = (be.TokenRetrievalError, be.SSOTokenLoadError, be.UnauthorizedSSOTokenError,
-                    be.SSOError, be.NoCredentialsError)
+                    be.SSOError, be.NoCredentialsError, be.LoginError)
     text = str(error).lower()
     if isinstance(error, login_errors) or "token has expired" in text or "expiredtoken" in text:
-        return f"Your AWS login has expired or is missing. Run: aws sso login --profile {profile}"
+        return f"Your AWS login has expired or is missing (profile '{profile}'). Run: aws sso login --profile {profile}"
     # Base classes of every timeout, refused connection, proxy and DNS failure.
     network_errors = (be.ConnectionError, be.HTTPClientError)
     if isinstance(error, network_errors):

@@ -166,8 +166,11 @@ def _check_stack_usable(stack: str, status: str | None) -> None:
 
 
 def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: dict[str, str | None],
-                 tags: dict[str, str], after_delete: Callable[[], None] | None = None) -> dict[str, str]:
+                 tags: dict[str, str], after_delete: Callable[[], None] | None = None,
+                 wait: bool = True) -> dict[str, str]:
     """Create or update a stack, print progress, and return its outputs.
+
+    With wait=False the change is only started and {} is returned (the outputs aren't final yet).
 
     A parameter value of None keeps the stack's current value. If the stack has no such
     parameter yet (a newer template added it), the template's default applies.
@@ -206,8 +209,21 @@ def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: 
                 say("  Already up to date.")
                 return stack_outputs(session, stack)
             raise
-    _wait(cf, stack, started)
+    if not wait:
+        return {}
+    try:
+        _wait(cf, stack, started)
+    except KeyboardInterrupt:
+        say(f"\nStopped waiting. The change to {stack} keeps running in CloudFormation. "
+            f"Check it with `{stack_progress_command(stack, session.region_name)}`, or run `kr doctor`.")
+        raise
     return stack_outputs(session, stack)
+
+
+def stack_progress_command(stack: str, region: str | None) -> str:
+    where = f" --region {region}" if region else ""
+    return (f"aws cloudformation describe-stacks --stack-name {stack}{where} "
+            "--query Stacks[0].StackStatus --output text")
 
 
 def _remove_empty_bucket(session: boto3.Session, bucket: str) -> None:
@@ -271,8 +287,20 @@ def _wait(cf, stack: str, since: float) -> None:
 # ------------------------------------------------------------------ admin
 
 
+def _admin_session(profile: str | None, region: str | None):
+    """Session for admin commands: --profile, else the saved profile like other commands.
+
+    Admin commands also work before `kr onboard`, so a missing or unreadable config is not an error.
+    """
+    try:
+        cfg = Config.load()
+    except KrError:
+        return make_session(profile, region)
+    return make_session(profile or cfg.profile, region or cfg.region)
+
+
 def admin_deploy_base(profile: str | None, region: str | None, prefix: str) -> int:
-    session = make_session(profile, region)
+    session = _admin_session(profile, region)
     say(f"Deploying the shared base ({base_stack(prefix)}) in {session.region_name}. This creates a VPC with a NAT "
         "gateway (about US$35/month), an S3 bucket, shared storage, an image registry and a CodeBuild project.")
     account = session.client("sts").get_caller_identity()["Account"]
@@ -312,7 +340,7 @@ def _zip_image_source(source: Path, target: Path) -> int:
 
 
 def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None) -> int:
-    session = make_session(profile, region)
+    session = _admin_session(profile, region)
     outputs = stack_outputs(session, base_stack(prefix))
     src = _find_image_source(source)
     steering = sorted(p.name for p in (src / "steering").glob("*.md") if p.name not in _IMAGE_EXCLUDE)
@@ -470,7 +498,8 @@ def cost_guardrail_params(monthly_budget: float | None, budget_email: str | None
     return {"MonthlyBudgetUsd": amount, "BudgetAlertEmail": email}
 
 
-def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, str]) -> dict[str, str]:
+def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, str],
+                      wait: bool = True) -> dict[str, str]:
     keep = ["Prefix", "DeveloperName", "RuntimeName", "GitHubUsername", "GitUserName", "GitUserEmail", "ImageUri",
             "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess", "MonthlyBudgetUsd",
             "BudgetAlertEmail", "ActivityAlarmGbHours"]
@@ -480,8 +509,10 @@ def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, s
     existing = _stack_tags(session, names.stack)
     tags = {"Project": names.prefix, "Owner": names.developer,
             IDENTITY_TAG: existing.get(IDENTITY_TAG) or identity_name(session)}
-    outputs = deploy_stack(session, names.stack, _template("developer.yaml"), params, tags)
-    ensure_log_retention(session, outputs["RuntimeArn"])
+    outputs = deploy_stack(session, names.stack, _template("developer.yaml"), params, tags,
+                           wait=wait)
+    if wait:  # without waiting there are no outputs yet
+        ensure_log_retention(session, outputs["RuntimeArn"])
     return outputs
 
 
@@ -584,7 +615,7 @@ def pinned_image_uri(latest: str, tag: str) -> str:
 
 def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None = None,
                 monthly_budget: float | None = None, budget_email: str | None = None,
-                image_tag: str | None = None) -> int:
+                image_tag: str | None = None, wait: bool = True) -> int:
     cfg = Config.load()
     session = make_session(profile or cfg.profile, region or cfg.region)
     names = Names(cfg.prefix, cfg.developer)
@@ -597,6 +628,12 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
         changes["AwsAccess"] = aws_access
     if monthly_budget is not None or budget_email is not None:
         changes.update(cost_guardrail_params(monthly_budget, budget_email, _stack_parameters(session, names.stack)))
+    if not wait:
+        _deploy_developer(session, names, changes, wait=False)
+        say(f"Update started for stack {names.stack} (target image {image}). It takes about 4-5 minutes.")
+        say(f"Check progress with `kr doctor` or `{stack_progress_command(names.stack, session.region_name)}`.")
+        say("Log retention is set by the next `kr upgrade` without --no-wait.")
+        return 0
     _deploy_developer(session, names, changes)
     say("Done. New sessions use the new image; stop the current one with `kr stop` to switch now.")
     return 0

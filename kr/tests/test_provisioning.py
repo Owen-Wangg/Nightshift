@@ -805,6 +805,53 @@ def test_upgrade_passes_the_new_image_and_current_parameters_to_the_stack(monkey
     assert "MemoryMiB" not in params  # a parameter the stack never had keeps the template default
 
 
+def test_upgrade_no_wait_starts_the_update_and_says_how_to_check(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    saved_config().save()
+    ssm = MagicMock()
+    ssm.get_parameter.return_value = {"Parameter": {"Value": "img:build-5"}}
+    cf = FakeCloudFormation("CREATE_COMPLETE", parameters=["ImageUri"], tags={p.IDENTITY_TAG: "jane-doe"})
+    monkeypatch.setattr(p, "make_session", lambda *a: session_with(ssm=ssm, cloudformation=cf, sts=sts_as("jane-doe")))
+    monkeypatch.setattr(p, "_wait", lambda *a: pytest.fail("must not wait"))
+    monkeypatch.setattr(p, "ensure_log_retention", lambda *a: pytest.fail("no outputs yet"))
+    assert p.cmd_upgrade(None, None, wait=False) == 0
+    assert call(cf, "update_stack")["Parameters"][0]["ParameterValue"] == "img:build-5"
+    err = capsys.readouterr().err
+    assert "kr-dev-jane-doe" in err and "img:build-5" in err and "kr doctor" in err
+    assert "aws cloudformation describe-stacks --stack-name kr-dev-jane-doe" in err
+
+
+def test_upgrade_waits_by_default(monkeypatch, tmp_path):
+    seen, _ = upgrade_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(p, "_deploy_developer", lambda s, n, c, wait=True: seen.update(wait=wait))
+    p.cmd_upgrade(None, None)
+    assert seen["wait"] is True
+
+
+def test_no_wait_flag_reaches_cmd_upgrade(monkeypatch):
+    from kiro_remote import cli
+
+    got = {}
+    monkeypatch.setattr(p, "cmd_upgrade", lambda *a: got.update(args=a) or 0)
+    assert cli.main(["upgrade", "--no-wait"]) == 0
+    assert got["args"][-1] is False
+    cli.main(["upgrade"])
+    assert got["args"][-1] is True
+
+
+def test_interrupting_the_wait_says_the_update_keeps_running(monkeypatch, capsys):
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(p, "_wait", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        p.deploy_stack(session_with(cloudformation=cf), "kr-dev-x", "{}", {}, {})
+    err = capsys.readouterr().err
+    assert "keeps running in CloudFormation" in err and "describe-stacks --stack-name kr-dev-x" in err
+
+
 # ------------------------------------------------------------------ offboard
 
 
@@ -1062,3 +1109,48 @@ def test_reonboarding_can_still_set_the_cost_guardrails(onboarding):
 def test_a_nan_budget_is_rejected():
     with pytest.raises(KrError, match="between 0 and 1000000"):
         p.cost_guardrail_params(float("nan"), "a@b.ca")
+
+
+# ------------------------------------------------------------------ admin profile
+
+
+def _seen_session_args(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(p, "make_session", lambda profile, region: seen.update(args=(profile, region)) or MagicMock())
+    return seen
+
+
+def test_admin_session_uses_the_saved_profile(monkeypatch):
+    seen = _seen_session_args(monkeypatch)
+    monkeypatch.setattr(p.Config, "load", classmethod(lambda cls: MagicMock(profile="dev", region="ca-central-1")))
+    p._admin_session(None, None)
+    assert seen["args"] == ("dev", "ca-central-1")
+    p._admin_session("other", "us-east-1")
+    assert seen["args"] == ("other", "us-east-1")
+
+
+def test_admin_session_works_without_a_saved_config(monkeypatch):
+    seen = _seen_session_args(monkeypatch)
+
+    def missing(cls):
+        raise p.KrError("not set up")
+
+    monkeypatch.setattr(p.Config, "load", classmethod(missing))
+    p._admin_session(None, None)
+    assert seen["args"] == (None, None)
+
+
+def test_expired_login_prints_the_profile_instead_of_a_traceback(monkeypatch, capsys):
+    import botocore.exceptions as be
+
+    from kiro_remote import cli
+
+    def boom(args):
+        raise be.LoginRefreshRequired()
+
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setattr(cli, "_dispatch", boom)
+    monkeypatch.setattr(cli.Config, "load", classmethod(lambda cls: MagicMock(profile="dev")))
+    assert cli.main(["admin", "build-image"]) == 2
+    err = capsys.readouterr().err
+    assert "profile 'dev'" in err and "aws sso login --profile dev" in err

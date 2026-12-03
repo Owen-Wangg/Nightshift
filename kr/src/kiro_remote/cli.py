@@ -7,7 +7,7 @@ import sys
 
 from . import __version__
 from .aws import login_hint
-from .config import KrError
+from .config import Config, KrError
 
 EXAMPLES = """\
 everyday:
@@ -125,6 +125,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--budget-email", metavar="EMAIL", help="Change where the budget and activity alerts are sent")
     p.add_argument("--image", metavar="TAG", default=None,
                    help="Move to a specific build, such as build-7 or git-1a2b3c4d5e6f, instead of the latest (roll back)")
+    p.add_argument("--no-wait", action="store_true",
+                   help="Start the stack update and return at once; check progress with kr doctor")
 
     p = sub.add_parser("offboard", parents=[common], help="Delete your runtime and keys")
     p.add_argument("--delete-files", action="store_true", help="Also delete your files on the shared storage")
@@ -152,7 +154,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         return p.cmd_keys(args.profile, args.region)
     if args.command == "upgrade":
         return p.cmd_upgrade(args.profile, args.region, args.aws_access, args.monthly_budget, args.budget_email,
-                             args.image)
+                             args.image, not args.no_wait)
     if args.command == "offboard":
         return p.cmd_offboard(args.profile, args.region, args.delete_files, args.yes)
     if args.command == "admin":
@@ -213,7 +215,13 @@ def main(argv: list[str] | None = None) -> int:
         print("\nInterrupted.", file=sys.stderr)
         return 130
     except Exception as error:
-        hint = login_hint(error, getattr(args, "profile", None))
+        profile = getattr(args, "profile", None)
+        if profile is None:
+            try:
+                profile = Config.load().profile
+            except KrError:
+                pass
+        hint = login_hint(error, profile)
         if hint is None:
             raise
         print(f"kr: {hint}", file=sys.stderr)

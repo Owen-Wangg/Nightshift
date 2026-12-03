@@ -36,19 +36,21 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr fan prompts.txt` | Starts one background `kr run` per line of the file (`-` reads standard input), all with the same `--repo`, `--base` and `--model`, and prints the job IDs. Refuses an empty file, a blank line, or more than 8 prompts (`--max-jobs N` raises the limit). |
 | `kr run --protect-tests "..."` | Same as `kr run`, and also asks the guard to block edits to existing test files for this job. Also accepted by `kr resume` and `kr fan`. See [Protecting existing tests](#protecting-existing-tests). |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`) |
-| `kr status` | Lists your recent jobs and their state |
-| `kr logs [job]` | Follows a job's output (`--no-follow` to just print it) |
+| `kr status` | Lists your recent jobs and their state. Uses your current session if it is probably still running; otherwise it starts a short-lived session for a few seconds and stops it again. |
+| `kr logs [job]` | Follows a job's output (`--no-follow` to just print it). Session handling is the same as `kr status`. |
 | `kr fetch <path> --job <job>` | Downloads files from a job's workspace, or from `/mnt/s3files/...` |
 | `kr attach` | Live Kiro session in tmux. Detach with Ctrl+B then D, and reattach with `kr attach`. |
 | `kr stop` | Ends the session now, so it stops billing |
 | `kr doctor` | Checks the AWS login, runtime, image, keys and token expiry, and says what to fix |
 | `kr keys` | Replaces your Kiro key and GitHub token (no redeploy) |
-| `kr upgrade` | Moves your runtime to the latest agent image (`--image build-7` rolls back to a specific build) |
+| `kr upgrade` | Moves your runtime to the latest agent image (`--image build-7` rolls back to a specific build). It waits about 4.5 minutes for the stack update; `--no-wait` starts it, prints the stack name, target image and how to check, and returns. Ctrl+C while waiting does not stop the update. Check it with `kr doctor`. |
 | `kr offboard` | Deletes your runtime and keys |
 | `kr sh "ls /mnt/s3files"` | Runs a raw shell command on the microVM (debugging) |
 | `kr admin deploy-base` / `kr admin build-image` | Account setup, done once by a lead (see the [Deployment Guide](deployment-guide.md)) |
 
 `kr run`, `kr resume` and `kr exec` also take `--bg` (start and return immediately). Closing the window, pressing Ctrl+C or losing the network never stops a job: watch it again with `kr logs`. Jobs are named by their last four characters, as shown by `kr status`.
+
+`kr run --new-session` starts a separate microVM and makes it the current session, so later jobs, `kr stop` and `kr attach` use it. The session you left is no longer tracked by kr; it ends at its idle timeout, or stop it with `kr stop --session SESSION_ID`. The job is saved in the local job list as soon as it is started, so `kr logs` and `kr status` find it.
 
 `kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed.
 

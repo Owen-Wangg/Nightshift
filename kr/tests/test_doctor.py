@@ -56,12 +56,17 @@ def runtime_reply(status="READY", image=IMAGE_OLD, memory=2048):
     return reply
 
 
+def stack_reply(status="UPDATE_COMPLETE", image=IMAGE_NEW):
+    return {"Stacks": [{"StackStatus": status, "Parameters": [{"ParameterKey": "ImageUri", "ParameterValue": image}]}]}
+
+
 def good_clients(**overrides) -> dict[str, Stub]:
     clients = {
         "sts": Stub(get_caller_identity={"Arn": "arn:aws:sts::1:assumed-role/dev/me"}),
         "bedrock-agentcore-control": Stub(get_agent_runtime=runtime_reply(image=IMAGE_NEW)),
         "ssm": Stub(get_parameter={"Parameter": {"Value": IMAGE_NEW}}),
         "s3": Stub(put_object={}, delete_object={}),
+        "cloudformation": Stub(describe_stacks=stack_reply()),
         "logs": Stub(describe_log_groups={"logGroups": [{"logGroupName": LOG_GROUP, "retentionInDays": 30}]}),
     }
     clients.update(overrides)
@@ -397,3 +402,37 @@ def test_failures_are_reset_between_runs(env, capsys):
     env["clients"]["s3"] = Stub(put_object={}, delete_object={})
     assert run() == 0
     assert "Quick checks passed." in capsys.readouterr().out
+
+
+def test_stack_in_progress_shows_both_images(env, capsys):
+    env["clients"]["bedrock-agentcore-control"] = Stub(get_agent_runtime=runtime_reply(image=IMAGE_OLD))
+    env["clients"]["cloudformation"] = Stub(describe_stacks=stack_reply("UPDATE_IN_PROGRESS", IMAGE_NEW))
+    assert run() == 0
+    out = capsys.readouterr().out
+    assert f"[warn] Stack kr-alice: UPDATE_IN_PROGRESS (runtime on {IMAGE_OLD}, stack parameter {IMAGE_NEW})" in out
+    assert "--no-wait" in out
+
+
+@pytest.mark.parametrize("status", ["UPDATE_ROLLBACK_FAILED", "ROLLBACK_COMPLETE"])
+def test_failed_stack_fails(env, status, capsys):
+    env["clients"]["cloudformation"] = Stub(describe_stacks=stack_reply(status))
+    assert run() == 1
+    assert f"[FAIL] Stack kr-alice: {status}" in capsys.readouterr().out
+
+
+def test_rolled_back_update_warns(env, capsys):
+    env["clients"]["cloudformation"] = Stub(describe_stacks=stack_reply("UPDATE_ROLLBACK_COMPLETE"))
+    assert run() == 0
+    assert "rolled back" in capsys.readouterr().out
+
+
+def test_runtime_image_differing_from_a_finished_stack_warns(env, capsys):
+    env["clients"]["bedrock-agentcore-control"] = Stub(get_agent_runtime=runtime_reply(image=IMAGE_OLD))
+    assert run() == 0
+    assert "[warn] Stack kr-alice: UPDATE_COMPLETE" in capsys.readouterr().out
+
+
+def test_unreadable_stack_is_a_warning(env, capsys):
+    env["clients"]["cloudformation"] = Stub(describe_stacks=RuntimeError("denied"))
+    assert run() == 0
+    assert "[warn] Couldn't read stack kr-alice: denied" in capsys.readouterr().out

@@ -80,8 +80,12 @@ class Context:
         try:
             yield temporary
         finally:
-            with contextlib.suppress(Exception):
+            try:
                 temporary.stop()
+            except Exception as error:  # noqa: BLE001 - a failed stop must not hide the lookup's result
+                sid = temporary.session_id
+                say(f"Couldn't end the short-lived session ...{sid[-6:]}: {error}\n"
+                    f"It ends after the idle timeout, or run: kr stop {sid}")
 
     def record(self, job_id: str, session: str, mode: str, repo: str | None, summary: str) -> None:
         self.state.add_job(JobRecord(id=job_id, session=session, mode=mode, repo=repo,
@@ -313,8 +317,10 @@ def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, m
     spec = {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base, "model": model,
             "protect_tests": protect_tests}
     say(f"Starting job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
-    remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
+    # Record first: the first call on a new session boots a microVM and can time out or fail
+    # after the job was already accepted, and the job must stay findable for `kr logs`.
     ctx.record(job_id, remote.session_id, "run", repo.slug, prompt)
+    remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
     return _after_start(ctx, remote, job_id, background, follow_up=True)
 
 

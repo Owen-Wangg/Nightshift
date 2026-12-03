@@ -18,6 +18,10 @@ Start with `kr doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL
 | `[warn] Runtime ...: CREATING` or `UPDATING` | A change is under way, usually right after `kr upgrade`. | Wait a minute or two and run `kr doctor` again. |
 | `[FAIL] Runtime ...` with a status other than `READY` | The runtime is in a failed state. | Run `kr upgrade`. If it keeps failing, run `kr onboard` again. |
 | `[FAIL] Runtime` followed by an error | `kr` could not read the runtime, for example because it was deleted or your role lacks access. | Run `kr onboard` again. |
+| `[warn] Stack ...: UPDATE_IN_PROGRESS (runtime on A, stack parameter B)` | A stack update is running, for example after `kr upgrade --no-wait` or a Ctrl+C during `kr upgrade`. The runtime is still on image A and moves to B when it finishes. | Wait a few minutes and run `kr doctor` again. |
+| `[warn] Stack ...: UPDATE_ROLLBACK_COMPLETE` | The last update failed and CloudFormation rolled it back. | Read the stack events in the CloudFormation console, fix the cause, run `kr upgrade`. |
+| `[FAIL] Stack ...: <status>` | The stack is in a failed state such as `UPDATE_ROLLBACK_FAILED`. | Read the stack events. Continue the rollback in the console, or run `kr onboard` again. |
+| `[warn] Stack ...` with different runtime and stack images | The stack finished but the runtime isn't on its image yet. | Wait a minute, or run `kr upgrade`. |
 | `[warn] Image: newer one available (...)` | A lead published a newer agent image. | `kr upgrade`. |
 | `[warn] Couldn't check for a newer image` | Reading the `/<prefix>/agent-image-uri` SSM parameter failed. `kr admin build-image` creates it. | Ask a lead whether the image was built, and check that your role can read that parameter. |
 | `[FAIL] Upload access for kr exec` | `kr exec` stages files under `exchange/<name>/` in the shared bucket, and your AWS role cannot write there. | Your AWS role needs `s3:PutObject` and `s3:DeleteObject` on that prefix (the check writes a test object and deletes it; `kr fetch` also needs `s3:GetObject`). Ask a lead to grant it. |
@@ -38,7 +42,7 @@ Start with `kr doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL
 
 | Issue | Fix |
 | --- | --- |
-| `Your AWS login has expired` or `Token has expired` | `aws sso login --profile <PROFILE>`. |
+| `Your AWS login has expired` or `Token has expired` | `aws sso login --profile <PROFILE>`. The message names the profile kr used: `--profile`, `$AWS_PROFILE`, or the one saved by `kr onboard` (admin commands too). |
 | `kr onboard` says the name belongs to another person | Two logins reduced to the same short name. Pick another with `--name`. Use `--takeover` only if the stack is yours, for example after your login name changed. |
 | `kr` says a stack is `*_IN_PROGRESS` or `*_FAILED` | Wait for the running change. For `ROLLBACK_FAILED`, `DELETE_FAILED` or `UPDATE_ROLLBACK_FAILED`, continue the rollback or delete the stack in the CloudFormation console, then run the command again. |
 | `kr admin deploy-base` fails again after a failed first deploy | `kr` removes the leftover bucket when it is empty. If it holds data, `kr` stops and says so. Empty or rename the bucket, then retry. |
@@ -57,6 +61,7 @@ Start with `kr doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL
 ## Still stuck
 
 - `kr sh "<command>"` runs a raw command on the microVM for debugging.
+- Short log streams named `runtime-logs-kr-<dev>-<uuid>` that last a few seconds are `kr status`, `kr logs` or `kr doctor` using a short-lived session when no current session is running. `kr` stops it afterwards. If it can't, it prints `Couldn't end the short-lived session` with the ID; run `kr stop <id>`.
 - Runtime logs are in CloudWatch Logs under `/aws/bedrock-agentcore/runtimes/<runtime-id>-DEFAULT`.
 - Problems with the shared base stack or the image build are in the [Deployment Guide](deployment-guide.md).
 - For a suspected leak or misuse, follow the [incident runbook](security-guide.md#incident-runbook).

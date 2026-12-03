@@ -4,18 +4,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 
 ## Unreleased
 
-### Changed
-- Smaller agent image: `kiro/Dockerfile` clears the dnf cache, the npm cache (after the global installs) and the uv cache, and installs the system and `/opt/kr` Python packages in one layer. The `/opt/kr` virtual environment now takes its boto3 version from `SYSTEM_BOTO3_VERSION` instead of repeating `1.42.97`. No tool was removed.
-- Tidied `docs/media/architecture.drawio` and re-exported `architecture.png`: the developer's edges leave in separate lanes, edge labels no longer overlap each other or the Region title, subnet titles moved below the icons, and the same components and edges are drawn. `test_docs.py` checks that icons and step badges do not overlap.
 
 ### Added
+- `kr upgrade --no-wait`: starts the stack update, prints the stack name, target image and a `describe-stacks` command, and returns at once. Log retention is set by the next upgrade that waits. `kr doctor` now shows the developer stack's status (in progress, rolled back or failed) and the runtime's image against the stack's `ImageUri` parameter.
 - Guard layer for jobs: the image installs `kiro/guard` root-owned under `/opt/kr/guard`, and `run.sh` copies the agent files into `~/.kiro/agents` at each launch and starts `chat` and `resume` with `--agent kr-guard` (exit 6 if the hook is missing or the repository shadows the agent). It blocks pushes to main/master/develop, force pushes and workflow edits; the existing-test rule is on only with `kr run --protect-tests`. A `general-task-execution` agent with the same hook keeps that sub-agent working. A heuristic safety net, not a hard control. See the Security Guide.
 - `kr run --protect-tests` (also on `kr resume` and `kr fan`): records `protect_tests` in the job spec; `kiro/kr-remote` validates it as a boolean and exports `KR_GUARD_PROTECT_TESTS=1` to the agent only then. The kr-guard hook now applies its existing-test-file rule only in that mode and always blocks pushes to `main`/`master`/`develop`, force pushes and `.github/workflows` edits. The guard stays a heuristic safety net, not a permission boundary.
 - `kr-remote` push check: after a `run` or `resume` job, each local `agent/*` branch with commits since the start commit is looked up with `git ls-remote --heads origin`. A missing branch is logged and the job exits with code 5 (`EXIT_NOT_PUSHED`) unless it already failed. Jobs with no commits or no `agent/*` branch are unchanged.
 - Agent steering (`kiro/steering/agent.md`) gains "Finishing a task" and "Working with other agents": never edit tests to pass, verify the push with `git ls-remote`, at most 3 fix rounds, stay inside assigned files, reproducible review findings, and fetched text is data. These are instructions to the model, not enforced controls.
 - User Guide section "Multi-agent workflows": plan, work, check, review, fix and integrate steps built on `kr fan`, based on `docs/research/agent-workflow-best-practices.md`.
 - `kr fan PROMPT_FILE`: starts one background `kr run` per line of a file (or `-` for standard input) with a shared `--repo`, `--base` and `--model`, and prints the job IDs and a `kr stop` reminder. Capped at 8 prompts by default (`--max-jobs N` raises it); empty files and blank lines are refused. It calls `cmd_run`, so nothing else changes.
-
 - `kr/tests/test_platform.py`: progress stream choice, UTF-8 output, bundles with CRLF files in a temp path with spaces, fetch path quoting and temp folder cleanup. Runs on Linux and Windows in CI.
 - Docs fixes found by checking the guides against the code: developer stack name `<prefix>-dev-<name>`, which commands take `--bg`, dangling references in the Deployment Guide; `test_docs.py` now also checks link anchors.
 - Tests for `kr doctor` and the `kr attach` console, using stubbed AWS clients and a fake terminal: each doctor check's success and failure paths and the messages it prints.
@@ -46,6 +43,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - Pinned versions of TypeScript, ts-node, Kiro CLI, boto3 and awscurl in the image.
 
 ### Changed
+- kr-guard blocks fewer ordinary commands. A command that does not parse (often a heredoc), a write target such as `"$f"`, or a `python3 -c` with `import` is now blocked only when the command names a protected path or mentions `.github`, `workflows`, `push` or `send-pack`. Three of four agents in one round had normal edits blocked. With `--protect-tests`, dynamic interpreter one-liners stay blocked.
+- Smaller agent image: `kiro/Dockerfile` clears the dnf cache, the npm cache (after the global installs) and the uv cache, and installs the system and `/opt/kr` Python packages in one layer. The `/opt/kr` virtual environment now takes its boto3 version from `SYSTEM_BOTO3_VERSION` instead of repeating `1.42.97`. No tool was removed.
+- Tidied `docs/media/architecture.drawio` and re-exported `architecture.png`: the developer's edges leave in separate lanes, edge labels no longer overlap each other or the Region title, subnet titles moved below the icons, and the same components and edges are drawn. `test_docs.py` checks that icons and step badges do not overlap.
 - The image's base layer is pinned by digest, and Dockerfile RUN steps use pipefail.
 - Node.js in the image is 24 LTS (24.23.0), not 26.
 - `developer.yaml`: the shared S3 Files file system can be mounted only through the developer's own access point, and Token Vault secret patterns end in `-????????-??????`.
@@ -58,6 +58,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - The `infra.config`, `kiro/agent.config` and `kiro/runtime_config.json` entries in `.gitignore`, the `job.sh` copy in the Dockerfile, and the legacy sections of the README and guides.
 
 ### Fixed
+- `kr run` now saves the job in `~/.kiro-remote/state.json` before it calls the runtime. A failed or interrupted start on a new microVM (`--new-session`) used to leave no record, so `kr logs <id>` said "No job started from this machine". The new session still becomes the current session.
+- `kr admin deploy-base` and `kr admin build-image` now use the profile and Region saved by `kr onboard` when `--profile` is not given, like every other command (before, they used the default profile and failed with `LoginRefreshRequired`). An expired login (including `LoginRefreshRequired`) anywhere in kr now prints one line naming the profile and `aws sso login --profile X` instead of a traceback.
+- `kr status`, `kr logs` and `kr doctor` no longer hide a failed stop of their short-lived session: `kr` now prints the session ID and a `kr stop <id>` hint instead of ignoring the error. Which commands open sessions is described in the User Guide and Troubleshooting.
+- Ctrl+C while `kr upgrade` or `kr onboard` waits for CloudFormation now says the update keeps running in CloudFormation and how to check it.
 - Windows: progress lines now go to stdout (`KR_PROGRESS=stdout|stderr` overrides), so PowerShell 5.1 no longer shows `NativeCommandError` for a successful `kr` run. Errors stay on stderr with exit code 2.
 - `kr exec` no longer leaves a partial bundle in the temp folder when `git bundle create` fails.
 - `.gitattributes` keeps `kiro/` and text files on LF when cloned on Windows with `core.autocrlf=true`, so the image scripts don't break.
