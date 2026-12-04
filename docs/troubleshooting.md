@@ -80,6 +80,7 @@ The code is in `kr status` and ends `kr logs`. `kiro/kr-remote` and `kiro/run.sh
 | 4 | A workspace is gone or reused, `kiro-cli` could not find the `kr-guard` agent, or the GitHub token check in `run.sh` failed (see the exit code 4 row above). |
 | 5 | The agent left commits that are not on your fork. See the exit code 5 row above. |
 | 6 | `run.sh` refused to start the guard. See the exit code 6 row above. |
+| 7, 8, 9 | `kr merge` only (and the integrate step of `kr flow`): 7 branches left in conflict, 8 a merge would have committed conflict markers, 9 the tests failed on the merged branch. See [kr merge](merge.md#exit-codes). |
 | 124 | The job time limit was reached (7 h 30 min by default, `JobTimeoutSeconds`). |
 | 128 + N | The job got signal N, for example 143 for SIGTERM. |
 

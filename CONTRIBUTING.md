@@ -56,7 +56,7 @@ The Windows and macOS test jobs run only in the upstream repository (UBC-CIC/Kir
 - every `kr <command> --flag` written in the docs must exist in `kr/src/kiro_remote/cli.py`, and no doc may run `kr stop` with a bare session ID (it takes `--session`);
 - every `ARG ..._VERSION` in `kiro/Dockerfile` must appear in the pinned versions table of `docs/dependency-management.md` with the same value.
 
-When you add or change a command, a template parameter or a file, update the matching guide and add a line under `Unreleased` in [docs/changelog.md](docs/changelog.md). Do not state in a guide something the code does not do. The [Security Guide](docs/security-guide.md) separates "Implemented" from "Recommended" on purpose.
+When you add or change a command, a template parameter or a file, update the matching guide and add a changelog fragment `docs/changes/<slug>.md` (format in [docs/changes/README.md](docs/changes/README.md)). Do not edit [docs/changelog.md](docs/changelog.md) by hand; `python tools/build_changelog.py` assembles the fragments. Do not state in a guide something the code does not do. The [Security Guide](docs/security-guide.md) separates "Implemented" from "Recommended" on purpose.
 
 ## Commits and pull requests
 
