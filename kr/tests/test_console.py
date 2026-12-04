@@ -29,7 +29,16 @@ def test_raw_console_picks_the_class_for_the_os(monkeypatch):
 def test_posix_console_needs_a_terminal(monkeypatch):
     pytest.importorskip("termios")  # POSIX only; the console imports it on entry
     monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(sys, "stdout", types.SimpleNamespace(isatty=lambda: True))
     with pytest.raises(KrError, match="interactive terminal"):
+        console._PosixRawConsole().__enter__()
+
+
+def test_posix_console_needs_stdout_to_be_a_terminal_too(monkeypatch):
+    pytest.importorskip("termios")
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: True, fileno=lambda: 7))
+    monkeypatch.setattr(sys, "stdout", types.SimpleNamespace(isatty=lambda: False))
+    with pytest.raises(KrError, match="stdin and stdout"):
         console._PosixRawConsole().__enter__()
 
 
@@ -38,6 +47,7 @@ def test_posix_console_sets_raw_mode_and_restores_it(monkeypatch):
     tty = pytest.importorskip("tty")
     events = []
     monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: True, fileno=lambda: 7))
+    monkeypatch.setattr(sys, "stdout", types.SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(termios, "tcgetattr", lambda fd: events.append(("get", fd)) or ["old"])
     monkeypatch.setattr(termios, "tcsetattr", lambda fd, when, attrs: events.append(("set", fd, when, attrs)))
     monkeypatch.setattr(tty, "setraw", lambda fd: events.append(("raw", fd)))
@@ -113,6 +123,7 @@ def windows_console(kernel: FakeKernel32) -> console._WindowsRawConsole:
     win._k32 = kernel
     win._hin, win._hout = kernel.GetStdHandle(-10), kernel.GetStdHandle(-11)
     win._in_mode, win._out_mode = Box(), Box()
+    win._high_surrogate = ""
     return win
 
 
@@ -268,12 +279,42 @@ def test_attach_sends_a_resize_when_the_terminal_changes(monkeypatch):
 
     class ResizingShell(FakeShell):
         async def _iterate(self):
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.02)
             current["size"] = os.terminal_size((120, 40))
-            await asyncio.sleep(1.3)  # the watcher polls once a second
+            # Wait for the watcher to notice, however slow the machine is, instead of a fixed sleep.
+            for _ in range(500):
+                if len(self.resizes) >= 2:
+                    break
+                await asyncio.sleep(0.01)
             yield frame(ShellChannel.STATUS)
 
     shell = ResizingShell([])
     monkeypatch.setattr(console, "raw_console", FakeConsole)
-    asyncio.run(console.attach(FakeClient(shell), "arn", "s", "cmd"))
+    asyncio.run(console.attach(FakeClient(shell), "arn", "s", "cmd", resize_poll=0.01))
     assert shell.resizes == [(80, 24), (120, 40)]
+
+
+def test_attach_times_out_when_the_shell_does_not_open(monkeypatch):
+    class HangingShell(FakeShell):
+        async def __aenter__(self):
+            await asyncio.sleep(5)
+
+    monkeypatch.setattr(console, "OPEN_TIMEOUT", 0.05)
+    monkeypatch.setattr(console, "raw_console", FakeConsole)
+    with pytest.raises(KrError, match=r"open a shell on the runtime within 0.05 seconds \(the open step"):
+        asyncio.run(console.attach(FakeClient(HangingShell([])), "arn", "s", "cmd"))
+
+
+def test_windows_console_keeps_a_split_surrogate_pair_together():
+    kernel = FakeKernel32()
+    win = windows_console(kernel)
+    kernel.reads = ["a\ud83d", "\ude00b"]  # U+1F600 split across two reads
+    assert win.read() == b"a"
+    assert win.read() == "\U0001F600b".encode()
+
+
+def test_windows_console_reads_again_when_only_a_high_surrogate_arrived():
+    kernel = FakeKernel32()
+    win = windows_console(kernel)
+    kernel.reads = ["\ud83d", "\ude00"]
+    assert win.read() == "\U0001F600".encode()

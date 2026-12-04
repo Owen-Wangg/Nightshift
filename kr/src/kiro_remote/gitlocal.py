@@ -37,7 +37,12 @@ def parse_github(url_or_slug: str) -> tuple[str, str] | None:
     match = _GITHUB_URL.match(url_or_slug.strip()) or _SLUG.match(url_or_slug.strip())
     if not match:
         return None
-    return match.group("owner"), match.group("name")
+    owner, name = match.group("owner"), match.group("name")
+    if name.lower().endswith(".git"):
+        name = name[:-4]
+    if not name or set(name) == {"."} or set(owner) == {"."}:
+        return None
+    return owner, name
 
 
 def https_url(owner: str, name: str) -> str:

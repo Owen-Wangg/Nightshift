@@ -1,5 +1,7 @@
 """Launcher and image checks for the kr-guard layer (Dockerfile, run.sh, agent JSON)."""
 
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -134,3 +136,226 @@ def test_install_guard_survives_parallel_launches(launcher: dict) -> None:
     for src in AGENT_FILES:
         assert json.loads((agents / src.name).read_text(encoding="utf-8"))["name"] == src.stem
     assert not list(agents.glob(".install.*")), "temp files were left behind"
+
+
+# ---------------------------------------------------------------- image permissions
+def test_dockerfile_copies_launcher_root_owned_and_not_writable() -> None:
+    for name, mode in (("run.sh", "0755"), ("kr-remote", "0755"),
+                       ("git-credential-tokenvault", "0755"), ("healthcheck.py", "0644")):
+        assert re.search(
+            rf"^COPY --chown=root:root --chmod={mode} {re.escape(name)} /app/{re.escape(name)}$",
+            DOCKERFILE, re.MULTILINE), name
+    assert not re.search(r"^COPY --chown=agent[^\n]*/app/", DOCKERFILE, re.MULTILINE)
+    assert "chmod +x /app" not in DOCKERFILE and "chmod 777" not in DOCKERFILE
+
+
+def test_dockerfile_fails_the_build_when_kr_files_are_writable_or_agent_owned() -> None:
+    step = re.search(r"^RUN set -eu; \\\n    bad=\"\$\(find /app /opt/kr .*?exit 1; fi$", DOCKERFILE,
+                     re.MULTILINE | re.DOTALL)
+    assert step, "the permission check step is missing"
+    for part in ("-perm /022", "-user agent", "-group agent", "! -type l"):
+        assert part in step.group(0)
+    # It must run after the last step that writes into /app or /opt/kr, and before USER agent.
+    assert DOCKERFILE.index(step.group(0)) > DOCKERFILE.index("COPY --chown=root:root guard/")
+    assert DOCKERFILE.index(step.group(0)) < DOCKERFILE.rindex("USER agent")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses find and POSIX modes")
+def test_permission_check_command_catches_writable_and_agent_owned(tmp_path: Path) -> None:
+    """Run the Dockerfile's find expression on a tree, with the owner terms pointed at this user."""
+    expr = re.search(r'bad="\$\(find /app /opt/kr (.*?) -print\)"', DOCKERFILE).group(1)
+
+    def find(root: Path, owner_terms: str) -> str:
+        e = expr.replace("-user agent", owner_terms).replace("-group agent", "-gid 99999")
+        return subprocess.run(f"find {root} {e} -print", shell=True, capture_output=True,
+                              text=True, check=False).stdout.strip()
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "f").write_text("x")
+    (tree / "f").chmod(0o644)
+    tree.chmod(0o755)
+    assert find(tree, "-uid 99999") == ""                  # root-style ownership, safe modes: passes
+    assert find(tree, f"-uid {os.getuid()}") != ""         # owned by the agent user: flagged
+    for mode, who in ((0o666, "world"), (0o664, "group"), (0o777, "world")):
+        (tree / "f").chmod(mode)
+        assert find(tree, "-uid 99999").endswith("/f"), who
+    (tree / "f").chmod(0o644)
+    (tree / "link").symlink_to(tree / "f")                 # symlinks are skipped
+    assert find(tree, "-uid 99999") == ""
+
+
+# ---------------------------------------------------------------- run.sh
+def test_install_guard_makes_agent_files_read_only(launcher: dict) -> None:
+    assert launcher["run"]().returncode == 0
+    agents = launcher["home"] / ".kiro" / "agents"
+    for src in AGENT_FILES:
+        assert (agents / src.name).stat().st_mode & 0o777 == 0o444
+
+
+def _fetch_api_key_function() -> str:
+    func = re.search(r"^fetch_api_key\(\) \{\n.*?^\}\n", RUN_SH, re.MULTILINE | re.DOTALL)
+    assert func
+    return func.group(0)
+
+
+def test_fetch_api_key_source_has_no_shell_interpolation() -> None:
+    body = _fetch_api_key_function()
+    python_src = body[body.index('-c "') :]
+    assert "${" not in python_src and "$(" not in python_src
+    for var in ("KR_REGION", "KR_WORKLOAD", "KR_PROVIDER"):
+        assert f"os.environ['{var}']" in python_src
+
+
+@pytest.mark.skipif(os.name == "nt", reason="run.sh is Linux-only")
+def test_fetch_api_key_passes_values_as_environment(tmp_path: Path) -> None:
+    """A quote in the workload name must reach boto3 verbatim and must not run as code."""
+    import sys
+
+    stub = tmp_path / "stub"
+    (stub / "botocore").mkdir(parents=True)
+    (stub / "botocore" / "__init__.py").write_text("")
+    (stub / "botocore" / "config.py").write_text("class Config:\n    def __init__(self, **k): pass\n")
+    (stub / "boto3.py").write_text(
+        "import os, sys\n"
+        "class C:\n"
+        "    def get_workload_access_token(self, workloadName):\n"
+        "        open(os.environ['KR_OUT'], 'w').write(workloadName); return {'workloadAccessToken': 't'}\n"
+        "    def get_resource_api_key(self, workloadIdentityToken, resourceCredentialProviderName):\n"
+        "        return {'apiKey': 'key-' + resourceCredentialProviderName}\n"
+        "def client(name, region_name=None, config=None):\n"
+        "    open(os.environ['KR_OUT'] + '.region', 'w').write(region_name); return C()\n")
+    out, pwned = tmp_path / "out", tmp_path / "pwned"
+    evil = f"x'); import os; os.system('touch {pwned}') #"
+    body = _fetch_api_key_function().replace("/opt/kr/bin/python -s -E", f"{sys.executable} -s")
+    script = tmp_path / "t.sh"
+    script.write_text(body + "\nfetch_api_key\n")
+    env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(stub), "KR_OUT": str(out),
+           "AWS_DEFAULT_REGION": "us-west-2' + 'x", "WORKLOAD_NAME": evil, "CREDENTIAL_PROVIDER": "prov"}
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+    assert result.stdout == "key-prov", result.stderr
+    assert out.read_text() == evil
+    assert Path(str(out) + ".region").read_text() == "us-west-2' + 'x"
+    assert not pwned.exists()
+
+
+# ---------------------------------------------------------------- guard.py rules
+GUARD_PY = KIRO / "guard" / "hooks" / "guard.py"
+
+
+def _guard(command: str | None = None, *, tool: str = "execute_bash", tool_input: dict | None = None,
+           cwd: Path, home: Path, strict: bool = False) -> subprocess.CompletedProcess:
+    import sys
+
+    event = {"hook_event_name": "PreToolUse", "cwd": str(cwd), "tool_name": tool,
+             "tool_input": tool_input if tool_input is not None else {"command": command}}
+    env = {"PATH": os.environ["PATH"], "HOME": str(home)}
+    if strict:
+        env["KR_GUARD_PROTECT_TESTS"] = "1"
+    return subprocess.run([sys.executable, str(GUARD_PY)], input=json.dumps(event), env=env,
+                          capture_output=True, text=True, check=False)
+
+
+@pytest.fixture
+def guard_repo(tmp_path: Path) -> dict:
+    if os.name == "nt":
+        pytest.skip("the guard runs in the Linux image")
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    (home / ".kiro" / "agents").mkdir(parents=True)
+    repo.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True,
+                       env={**os.environ, "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1"})
+    git("init", "-q", "-b", "agent/x")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    (repo / "push.sh").write_text("git push origin main\n")
+    (repo / "ok.sh").write_text("git status\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "init")
+    return {"repo": repo, "home": home, "git": git}
+
+
+BLOCKED_COMMANDS = [
+    "(git push origin main)", "{ git push origin main; }", "if true; then git push origin main; fi",
+    "while true; do git push origin main; done", "git push \\\n origin main", "echo `git push origin main`",
+    "echo $(git push origin main)", "echo a\ngit push origin main", "timeout 30 git push origin main",
+    "stdbuf -oL git push origin main", "nice -n 5 git push origin main", "nohup git push origin main",
+    "env -i git push origin main", "bash -lc 'git push origin main'", "bash -ec 'git push origin main'",
+    "echo main | xargs git push origin", "find . -exec git push origin main \\;", "sh push.sh",
+    "git -c include.path=/tmp/x status", "git -c alias.p=push p", "git -c remote.origin.push=HEAD:main push",
+    "git -c push.default=upstream push", "git -c core.hooksPath=/tmp/h commit -m x",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+    "GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p",
+    "git config alias.p push", "git config --global include.path /tmp/x", "git config remote.origin.push HEAD:main",
+    "git config push.default upstream", "git config core.hooksPath /tmp", "git config branch.x.merge refs/heads/main",
+    "git push --repo=origin main", "echo x > ~/.kiro/agents/general-task-execution.json",
+    "rm ~/.kiro/agents/kr-guard.json", "echo x > /app/run.sh", "echo x >> ~/.gitconfig",
+    "echo x > $HOME/.kiro/agents/kr-guard.json", "d=.github; echo x > $d/workflows/ci.yml",
+]
+ALLOWED_COMMANDS = [
+    "git push -u origin agent/x", "(git status)", "(cd . && git status)", "timeout 30 git push -u origin agent/x",
+    "bash -lc 'git push -u origin agent/x'", "git config user.name x", "git config --get alias.pp",
+    "sh ok.sh", "echo a\ngit status", "echo x > ~/.kiro/sessions/a.txt", "cat ~/.kiro/agents/kr-guard.json",
+    "f=notes.txt; echo hi > $f", "git push --repo=origin agent/x", "git push",
+]
+
+
+@pytest.mark.parametrize("command", BLOCKED_COMMANDS)
+def test_guard_blocks_bypass_forms(guard_repo: dict, command: str) -> None:
+    result = _guard(command, cwd=guard_repo["repo"], home=guard_repo["home"])
+    assert result.returncode == 2, result.stderr
+    assert result.stderr.startswith("kr-guard BLOCKED"), result.stderr
+
+
+@pytest.mark.parametrize("command", ALLOWED_COMMANDS)
+def test_guard_allows_normal_forms(guard_repo: dict, command: str) -> None:
+    result = _guard(command, cwd=guard_repo["repo"], home=guard_repo["home"])
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("mode", ["upstream", "matching"])
+def test_guard_blocks_bare_push_unless_simple_or_current(guard_repo: dict, mode: str) -> None:
+    guard_repo["git"]("config", "push.default", mode)
+    assert _guard("git push", cwd=guard_repo["repo"], home=guard_repo["home"]).returncode == 2
+    guard_repo["git"]("config", "push.default", "current")
+    assert _guard("git push", cwd=guard_repo["repo"], home=guard_repo["home"]).returncode == 0
+
+
+def test_guard_blocks_bare_push_with_configured_main_target(guard_repo: dict) -> None:
+    guard_repo["git"]("config", "remote.origin.push", "HEAD:refs/heads/main")
+    assert _guard("git push", cwd=guard_repo["repo"], home=guard_repo["home"]).returncode == 2
+
+
+@pytest.mark.parametrize("tool", ["fs_write", "str_replace"])
+@pytest.mark.parametrize("rel", [".kiro/agents/general-task-execution.json", ".kiro/steering/agent.md",
+                                 ".kiro/sessions/../agents/kr-guard.json", ".gitconfig"])
+def test_guard_blocks_file_tools_on_kr_paths(guard_repo: dict, tool: str, rel: str) -> None:
+    target = guard_repo["home"] / rel
+    result = _guard(tool=tool, tool_input={"path": str(target), "text": "x"},
+                    cwd=guard_repo["repo"], home=guard_repo["home"])
+    assert result.returncode == 2, result.stderr
+
+
+@pytest.mark.parametrize("path", ["/app/run.sh", "/opt/kr/guard/hooks/guard.py"])
+def test_guard_blocks_file_tools_on_image_paths(guard_repo: dict, path: str) -> None:
+    result = _guard(tool="fs_write", tool_input={"path": path, "text": "x"},
+                    cwd=guard_repo["repo"], home=guard_repo["home"])
+    assert result.returncode == 2, result.stderr
+
+
+def test_guard_allows_runtime_state_and_reads(guard_repo: dict) -> None:
+    home, repo = guard_repo["home"], guard_repo["repo"]
+    write = _guard(tool="fs_write", tool_input={"path": str(home / ".kiro/sessions/s.json"), "text": "x"},
+                   cwd=repo, home=home)
+    assert write.returncode == 0, write.stderr
+    read = _guard(tool="fs_read", tool_input={"path": str(home / ".kiro/agents/kr-guard.json")},
+                  cwd=repo, home=home)
+    assert read.returncode == 0
+
+
+def test_guard_dynamic_write_target_blocked_in_strict_mode_only(guard_repo: dict) -> None:
+    cmd = "d=te; echo x > `echo st/a.te`"
+    assert _guard(cmd, cwd=guard_repo["repo"], home=guard_repo["home"]).returncode == 0
+    strict = _guard(cmd, cwd=guard_repo["repo"], home=guard_repo["home"], strict=True)
+    assert strict.returncode == 2 and "cannot be resolved" in strict.stderr

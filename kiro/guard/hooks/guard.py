@@ -3,9 +3,11 @@
 
 Exit 0 allows the tool call. Exit 2 blocks it and stderr goes to the model.
 Any other exit (including a crash) is turned into 2 by run-guard.sh.
-Heuristic prototype: see README.md "Known gaps". Needs only python3 >= 3.8.
+Heuristic prototype: see README.md "Known gaps". Python 3.9 compatible (stdlib only).
 
-Always on: push to main/master/develop, force push, edits to .github/workflows.
+Always on: push to main/master/develop, force push, git config that changes aliases,
+includes, push targets or hooks, edits to .github/workflows, and writes to kr's own files
+(~/.kiro except runtime state, /app, /opt/kr, ~/.gitconfig).
 Only when KR_GUARD_PROTECT_TESTS=1 (kr run --protect-tests): edits to existing
 test files. Any other value of the variable leaves the test rule off.
 """
@@ -14,7 +16,6 @@ import glob
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 
@@ -32,16 +33,46 @@ PATH_KEYS = ("path", "file_path", "filePath", "filename", "file", "paths",
 SHELL_TOOLS = {"execute_bash", "shell", "bash", "execute_command"}
 GIT_OPTS_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
                      "--exec-path", "--super-prefix", "--config-env"}
-SEPS = {";", "&&", "||", "|", "&", "|&", "\n", ";;"}
 INTERPRETERS = {"python", "python3", "python3.9", "python3.12", "node", "perl",
                 "ruby", "php", "lua", "deno", "bun"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
-WRAPPERS = {"env", "sudo", "command", "nohup", "time", "exec", "nice", "xargs", "builtin"}
 GIT_WRITE_SUBS = {"checkout", "restore", "apply", "am", "rm", "mv", "stash",
                   "reset", "clean", "switch", "pull"}
 FILE_MUTATORS = {"rm", "unlink", "shred", "truncate", "chmod", "chown", "install",
                  "rsync", "ln", "mv", "cp", "dd", "patch", "ed", "ex", "vi", "vim",
                  "nano", "emacs", "split", "csplit", "touch"}
+# Commands that write where their arguments point but only read a test file. They are checked
+# against kr's own files only, so `tar czf out.tgz tests/` still works with --protect-tests.
+SELF_ONLY_MUTATORS = {"mkdir", "rmdir", "curl", "wget", "tar", "unzip"}
+# Reserved words that may start a command position. They are dropped before the command is read.
+RESERVED = {"{", "}", "if", "then", "else", "elif", "fi", "while", "until", "do", "done",
+            "!", "esac", "coproc", "function"}
+MAX_DEPTH = 6
+
+# kr's own files. A job must not change them: they hold the launcher, the guard and the agent files.
+KIRO_RUNTIME_DIRS = {"sessions", "logs", "session-index", "session-leases",
+                     "session-relationships", "cloud-cache"}
+SELF_ROOTS = ("/app", "/opt/kr")
+SELF_FILES = ("/etc/gitconfig",)
+SELF_HOME_FILES = (".gitconfig", ".config/git")
+SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|/opt/kr\b|(?<![\w.~-])/app\b"
+                       r"|\.gitconfig|\.git/(?:config|hooks)\b|\.config/git\b")
+DOT_DIR = re.compile(r"(?<![\w.])\.[A-Za-z_]")
+
+# git configuration that can hide a push, redirect it, or run code around it.
+BAD_CONFIG_KEYS = re.compile(
+    r"^(alias\..+|include\..+|includeif\..+|remote\..+\.(push|pushurl)|push\..+"
+    r"|core\.hookspath|branch\..+\.merge)$")
+BAD_GIT_ENV = re.compile(
+    r"^(export\s+|declare\s+(-x\s+)?)?(GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
+    r"|GIT_EXEC_PATH|GIT_CONFIG)(=|$)")
+GIT_CONTEXT_ENV = {"HOME", "XDG_CONFIG_HOME"}
+GIT_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
+                         "--show-origin", "--show-scope", "--name-only", "--get-color",
+                         "--get-colorbool"}
+GIT_CONFIG_WRITE_SUBS = {"set", "unset"}
+GIT_CONFIG_WRITE_FLAGS = {"--add", "--unset", "--unset-all", "--replace-all"}
+GIT_CONFIG_FILE_OPTS = {"-f", "--file", "--blob", "--type", "--default"}
 
 
 def protect_tests():
@@ -51,6 +82,10 @@ def protect_tests():
 
 def hint(msg):
     """What the agent can do instead, so a block costs one turn, not several."""
+    if msg.startswith("git config"):
+        return "Leave git aliases, includes, push targets and hooks as they are; push with: git push -u origin agent/<name>."
+    if "kr-managed path" in msg:
+        return "kr's own files (~/.kiro, /app, /opt/kr, ~/.gitconfig) are read-only for jobs: report the needed change in your final message."
     if "push" in msg:
         return "Push your own branch instead: git push -u origin agent/<name>."
     if "workflows" in msg:
@@ -67,6 +102,10 @@ def block(msg):
 
 
 # ---------------------------------------------------------------- paths
+def home_dirs():
+    return {os.path.expanduser("~"), "/home/agent"}
+
+
 def is_test_path(p):
     parts = p.replace("\\", "/").split("/")
     if any(fnmatch.fnmatch(parts[-1], g) for g in TEST_FILE_GLOBS):
@@ -79,28 +118,75 @@ def is_workflow_path(p):
     return n.startswith(".github/workflows") or "/.github/workflows" in n
 
 
+def is_self_path(p):
+    """kr's own files: ~/.kiro (except runtime state), /app, /opt/kr, git config files."""
+    n = os.path.normpath(p)
+    if n in SELF_FILES:
+        return True
+    for root in SELF_ROOTS:
+        if n == root or n.startswith(root + "/"):
+            return True
+    for h in home_dirs():
+        kiro = h + "/.kiro"
+        if n == kiro:
+            return True
+        if n.startswith(kiro + "/") and n[len(kiro) + 1:].split("/")[0] not in KIRO_RUNTIME_DIRS:
+            return True
+        for f in SELF_HOME_FILES:
+            if n == h + "/" + f or n.startswith(h + "/" + f + "/"):
+                return True
+    parts = n.split("/")
+    if ".git" in parts:
+        rest = parts[parts.index(".git") + 1:]
+        if rest and (rest[0] == "hooks" or rest[-1] in ("config", "config.worktree")):
+            return True
+    return False
+
+
 def resolve(p, cwd):
     p = os.path.expanduser(p)
     return os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))
 
 
-def check_path(raw, cwd, why):
-    """Block a workflow path, or an existing test file when protect_tests()."""
+def expand_home(raw):
+    for h in sorted(home_dirs()):
+        raw = raw.replace("${HOME}", h).replace("$HOME", h)
+    return raw
+
+
+def dynamic_target_is_risky():
+    """A write target only known at run time. Strict mode always blocks it; otherwise only when
+    the command shows a dot-directory (.github, .kiro, .git), github, or a protected name."""
+    text = COMMAND["text"]
+    if COMMAND["lenient"]:
+        # Inside a script file: ordinary build scripts write to variable paths all the time.
+        return mentions_protected_name(text) or ".github" in text
+    return (protect_tests() or looks_protected(text) or bool(DOT_DIR.search(text))
+            or "github" in text.lower())
+
+
+def check_path(raw, cwd, why, self_only=False):
+    """Block kr's own files, a workflow path, or (when protect_tests()) an existing test file."""
     if not isinstance(raw, str) or not raw:
         return
+    raw = expand_home(raw)
     if re.search(r"[$`]", raw):
-        # The target is only known when the shell runs. Block only when the whole command shows
-        # signs of a protected target; blocking every "$f" stopped ordinary edits.
-        if looks_protected(COMMAND["text"]):
+        if dynamic_target_is_risky():
             block("%s: write target %r uses shell expansion that cannot be resolved" % (why, raw))
         return
     full = resolve(raw, cwd)
-    # Resolve symlinks too, so a link to a test file or workflow is caught.
+    matches = glob.glob(full) if any(c in raw for c in "*?[") else []
+    for m in [full] + matches:
+        # Resolve symlinks too, so a link to a protected file is caught.
+        for cand in {m, os.path.realpath(m)}:
+            if is_self_path(cand):
+                block("%s: %s is a kr-managed path (launcher, guard, agent files, git config)" % (why, raw))
+    if self_only:
+        return
     for cand in {full, os.path.realpath(full)}:
         if is_workflow_path(cand):
             block("%s: %s is under .github/workflows (CI config is read-only for agents)" % (why, raw))
-    matches = glob.glob(full) if any(c in raw for c in "*?[") else [full]
-    for m in matches:
+    for m in matches or [full]:
         for cand in {m, os.path.realpath(m)}:
             if protect_tests() and is_test_path(cand) and os.path.isfile(cand):
                 block("%s: %s is an existing test file (new test files are allowed, edits are not)" % (why, raw))
@@ -118,6 +204,11 @@ def git_out(args, cwd):
         return ""
 
 
+def check_config_key(key, via):
+    if BAD_CONFIG_KEYS.match(key.strip().lower()):
+        block("git config key %r (alias, include, push target, hooks or merge branch) is not allowed %s" % (key, via))
+
+
 def git_subcommand(tokens, cwd):
     """Skip global git options. Returns (subcommand, args, cwd_for_git)."""
     i, gcwd = 0, cwd
@@ -126,18 +217,53 @@ def git_subcommand(tokens, cwd):
         name = t.split("=", 1)[0]
         if t == "-C" and i + 1 < len(tokens):
             gcwd = resolve(tokens[i + 1], gcwd)
-        if t == "-c" and i + 1 < len(tokens) and tokens[i + 1].lower().startswith("alias."):
-            block("git -c alias.* is not allowed (can hide a push)")
+        if t == "-c" and i + 1 < len(tokens):
+            check_config_key(tokens[i + 1].split("=", 1)[0], "on the command line (git -c)")
+        if name == "--config-env":
+            val = t.split("=", 1)[1] if "=" in t else (tokens[i + 1] if i + 1 < len(tokens) else "")
+            check_config_key(val.split("=", 1)[0], "on the command line (git --config-env)")
         i += 2 if (t in ("-C", "-c") or (name in GIT_OPTS_WITH_ARG and "=" not in t)) else 1
     if i >= len(tokens):
         return "", [], gcwd
     return tokens[i], tokens[i + 1:], gcwd
 
 
-def check_push(args, gcwd):
-    force, positional = False, []
-    for a in args:
-        if a in ("--force", "--force-if-includes", "--mirror", "--prune") or a.startswith("--force-with-lease"):
+def refspec_dst(r, current):
+    """Destination branch of one push refspec, after the force/delete/wildcard checks."""
+    if r.startswith("+"):
+        block("force push via '+refspec' is not allowed")
+    if "*" in r:
+        block("git push with a wildcard refspec is not allowed")
+    src, dst = (r.split(":", 1) + [""])[:2] if ":" in r else (r, r)
+    if ":" in r and src == "":
+        block("git push deleting remote ref %r is not allowed" % dst)
+    if dst in ("HEAD", "@"):
+        dst = current
+    dst = re.sub(r"^refs/heads/", "", dst)
+    if dst.lower() in PROTECTED_BRANCHES:
+        block("git push to protected branch %r is not allowed (main/master/develop)" % dst)
+    if not dst or dst == "HEAD":
+        block("git push with an unresolved target branch (detached HEAD?) is not allowed")
+    return dst
+
+
+def check_push(args, gcwd, indirect=False):
+    if indirect:
+        block("git push run through xargs or find -exec is not allowed (the arguments cannot be checked)")
+    force, positional, repo, i = False, [], None, 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            positional.extend(args[i:])
+            break
+        if a == "--repo" and i < len(args):
+            repo, i = args[i], i + 1
+        elif a.startswith("--repo="):
+            repo = a.split("=", 1)[1]
+        elif a in ("-o", "--push-option", "--receive-pack", "--exec") and i < len(args):
+            i += 1
+        elif a in ("--force", "--force-if-includes", "--mirror", "--prune") or a.startswith("--force-with-lease"):
             force = True
         elif a in ("--all", "--delete", "-d"):
             block("git push %s is not allowed (can touch protected branches)" % a)
@@ -149,33 +275,72 @@ def check_push(args, gcwd):
             positional.append(a)
     if force:
         block("force push (--force/-f/--force-with-lease/--mirror) is not allowed")
-    refspecs = positional[1:]
-    if any(r.startswith("+") for r in refspecs):
-        block("force push via '+refspec' is not allowed")
+    # With --repo every positional is treated as a refspec: the repository argument would
+    # win in git, but the guard takes the stricter reading.
+    remote = repo if repo is not None else (positional[0] if positional else None)
+    refspecs = positional if repo is not None else positional[1:]
     current = git_out(["rev-parse", "--abbrev-ref", "HEAD"], gcwd)
-    for r in refspecs or ["HEAD"]:  # bare 'git push [remote]' pushes the current branch
+    if not refspecs:
+        # A bare push follows remote.<name>.push, or else push.default.
+        name = remote or git_out(["config", "--get", "branch.%s.remote" % current], gcwd) or "origin"
+        configured = [x for x in git_out(["config", "--get-all", "remote.%s.push" % name], gcwd).splitlines() if x]
+        if configured:
+            refspecs = configured
+        else:
+            mode = (git_out(["config", "--get", "push.default"], gcwd) or "simple").lower()
+            if mode not in ("simple", "current"):
+                block("bare git push with push.default=%s is not allowed (use simple or current, or name the branch)" % mode)
+            refspecs = ["HEAD"]
+    for r in refspecs:
         if r == "tag":
             continue
-        if "*" in r:
-            block("git push with a wildcard refspec is not allowed")
-        src, dst = (r.split(":", 1) + [""])[:2] if ":" in r else (r, r)
-        if ":" in r and src == "":
-            block("git push deleting remote ref %r is not allowed" % dst)
-        if dst in ("HEAD", "@"):
-            dst = current
-        dst = re.sub(r"^refs/heads/", "", dst)
-        if dst.lower() in PROTECTED_BRANCHES:
-            block("git push to protected branch %r is not allowed (main/master/develop)" % dst)
-        if not dst or dst == "HEAD":
-            block("git push with an unresolved target branch (detached HEAD?) is not allowed")
+        refspec_dst(r, current)
 
 
-def check_git(tokens, cwd):
+def check_git_config(args):
+    """git config writes to keys that hide or redirect pushes, in any scope or file."""
+    pos, i, read, write = [], 0, False, False
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a in ("-e", "--edit"):
+            block("git config --edit is not allowed (the file cannot be checked)")
+        if a in GIT_CONFIG_READ_FLAGS:
+            read = True
+        elif a in GIT_CONFIG_WRITE_FLAGS:
+            write = True
+        elif a in GIT_CONFIG_FILE_OPTS:
+            i += 1
+        elif a == "--":
+            pos.extend(args[i:])
+            break
+        elif not a.startswith("-"):
+            pos.append(a)
+    if pos and pos[0] == "edit":
+        block("git config edit is not allowed (the file cannot be checked)")
+    if pos and pos[0] in ("get", "list"):
+        return
+    if pos and pos[0] in GIT_CONFIG_WRITE_SUBS:
+        write, pos = True, pos[1:]
+    if read and not write:
+        return
+    if "--rename-section" in args or "--remove-section" in args or "rename-section" in args or "remove-section" in args:
+        for p in pos:  # section names: check as if a key inside the section
+            check_config_key(p + ".x", "(git config write)")
+        return
+    if pos and (write or len(pos) >= 2):
+        check_config_key(pos[0], "(git config write)")
+
+
+def check_git(tokens, cwd, indirect=False):
     sub, args, gcwd = git_subcommand(tokens, cwd)
     if not sub:
         return
     if sub == "push":
-        check_push(args, gcwd)
+        check_push(args, gcwd, indirect)
+        return
+    if sub == "config":
+        check_git_config(args)
         return
     alias = git_out(["config", "--get", "alias." + sub], gcwd)
     if alias and re.search(r"\bpush\b|^!", alias):
@@ -188,8 +353,8 @@ def check_git(tokens, cwd):
                 check_path(a, gcwd, "shell git " + sub)
 
 
-# ---------------------------------------------------------------- shell
-COMMAND = {"text": ""}  # the full shell command being checked, for rules that cannot resolve a target
+# ---------------------------------------------------------------- shell text
+COMMAND = {"text": "", "heredocs": [], "written": set(), "lenient": 0}  # whole command being checked
 
 
 def looks_protected(s):
@@ -198,32 +363,233 @@ def looks_protected(s):
 
 
 def mentions_protected_name(s):
+    if SELF_TEXT.search(s):
+        return True
     words = [w for w in re.split(r"[\s'\"=:,()<>;|&]+", s) if w]
     return any((protect_tests() and is_test_path(w)) or is_workflow_path(w)
                or ".github/workflows" in w for w in words)
 
 
-def split_segments(cmd):
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|<>")
-    lex.whitespace_split = True
-    lex.commenters = ""
+class Op(str):
+    """A shell operator token, as opposed to a word."""
+
+
+def _match_paren(s, i):
+    """s[i] is the char after '('. Returns the index of the matching ')'. Quote-aware."""
+    depth, n = 1, len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                raise ValueError("unterminated quote")
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and s[i] != '"':
+                i += 2 if s[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise ValueError("unterminated command substitution")
+
+
+def _match_backtick(s, i):
+    n = len(s)
+    while i < n:
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == "`":
+            return i
+        i += 1
+    raise ValueError("unterminated backtick")
+
+
+OPS = [";;", "&&", "||", "|&", ";", "&", "|", "(", ")"]
+REDIRECTS = ["&>>", "<<<", "<<-", ">>", ">|", "&>", "<<", ">&", "<&", "<>", ">", "<"]
+
+
+def tokenize(cmd, subs, heredocs):
+    """Split shell text into words and Op tokens. Command substitutions go to `subs`, heredoc
+    bodies to `heredocs`. Raises ValueError on unbalanced quotes or substitutions."""
+    toks, cur, has, i, n = [], [], False, 0, len(cmd)
+    pending = []     # (delimiter, strip_tabs) waiting for the next newline
+    expect = [None]  # set after << so the next word becomes the delimiter
+
+    def flush():
+        nonlocal cur, has
+        if has:
+            word = "".join(cur)
+            if expect[0] is not None:
+                pending.append((word, expect[0] == "<<-"))
+                expect[0] = None
+            toks.append(word)
+        cur, has = [], False
+
+    while i < n:
+        c = cmd[i]
+        nxt = cmd[i + 1] if i + 1 < n else ""
+        if c == "\\":
+            if nxt == "\n":
+                i += 2
+                continue
+            cur.append(nxt)
+            has = True
+            i += 2
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                raise ValueError("No closing quotation")
+            cur.append(cmd[i + 1:j])
+            has = True
+            i = j + 1
+        elif c == '"':
+            i += 1
+            has = True
+            while True:
+                if i >= n:
+                    raise ValueError("No closing quotation")
+                d = cmd[i]
+                if d == '"':
+                    i += 1
+                    break
+                if d == "\\" and i + 1 < n:
+                    if cmd[i + 1] in '$`"\\':
+                        cur.append(cmd[i + 1])
+                    elif cmd[i + 1] != "\n":
+                        cur.append(d + cmd[i + 1])
+                    i += 2
+                elif d == "$" and cmd[i + 1:i + 2] == "(":
+                    j = _match_paren(cmd, i + 2)
+                    subs.append(cmd[i + 2:j])
+                    cur.append(cmd[i:j + 1])
+                    i = j + 1
+                elif d == "`":
+                    j = _match_backtick(cmd, i + 1)
+                    subs.append(cmd[i + 1:j])
+                    cur.append(cmd[i:j + 1])
+                    i = j + 1
+                else:
+                    cur.append(d)
+                    i += 1
+        elif c == "$" and nxt == "(":
+            j = _match_paren(cmd, i + 2)
+            subs.append(cmd[i + 2:j])
+            cur.append(cmd[i:j + 1])
+            has = True
+            i = j + 1
+        elif c == "`":
+            j = _match_backtick(cmd, i + 1)
+            subs.append(cmd[i + 1:j])
+            cur.append(cmd[i:j + 1])
+            has = True
+            i = j + 1
+        elif c in "<>" and nxt == "(":
+            j = _match_paren(cmd, i + 2)
+            subs.append(cmd[i + 2:j])
+            cur.append(cmd[i:j + 1])
+            has = True
+            i = j + 1
+        elif c == "$" and nxt == "{":
+            j = cmd.find("}", i)
+            if j < 0:
+                raise ValueError("unterminated ${")
+            cur.append(cmd[i:j + 1])
+            has = True
+            i = j + 1
+        elif c == "\n":
+            flush()
+            toks.append(Op("\n"))
+            i += 1
+            for delim, strip in pending:
+                body = []
+                while i < n:
+                    j = cmd.find("\n", i)
+                    line = cmd[i:] if j < 0 else cmd[i:j]
+                    i = n if j < 0 else j + 1
+                    if (line.lstrip("\t") if strip else line) == delim:
+                        break
+                    body.append(line)
+                heredocs.append("\n".join(body))
+            pending = []
+        elif c in " \t\r":
+            flush()
+            i += 1
+        elif c == "#" and not has:
+            while i < n and cmd[i] != "\n":
+                i += 1
+        else:
+            op = None
+            if c in "<>&" or (c in ";|()" ):
+                for cand in REDIRECTS + OPS:
+                    if cmd.startswith(cand, i):
+                        op = cand
+                        break
+            if op is None:
+                cur.append(c)
+                has = True
+                i += 1
+                continue
+            fd = ""
+            if op in REDIRECTS and has and "".join(cur).isdigit():
+                fd = "".join(cur)
+                cur, has = [], False
+            else:
+                flush()
+            toks.append(Op(fd + op))
+            if op in ("<<", "<<-"):
+                expect[0] = op
+            i += len(op)
+    flush()
+    return toks
+
+
+def split_segments(cmd, subs, heredocs):
+    """Returns a list of word lists, with '(' and ')' markers kept as strings in the list so
+    the caller can track subshell scope."""
     segs, cur = [], []
-    for t in lex:
-        if t in SEPS:
-            segs.append(cur)
+    for t in tokenize(cmd, subs, heredocs):
+        if isinstance(t, Op) and t in (";", ";;", "&&", "||", "|", "|&", "&", "\n"):
+            if cur:
+                segs.append(cur)
             cur = []
+        elif isinstance(t, Op) and t in ("(", ")"):
+            if cur:
+                segs.append(cur)
+            cur = []
+            segs.append(str(t))
         else:
             cur.append(t)
-    segs.append(cur)
-    return [s for s in segs if s]
+    if cur:
+        segs.append(cur)
+    return segs
+
+
+def is_op(t):
+    return isinstance(t, Op)
 
 
 def check_redirects(seg, cwd):
     for i, t in enumerate(seg):
-        if re.fullmatch(r"\d*(>>?|>\||&>>?)", t) and i + 1 < len(seg):
-            check_path(seg[i + 1], cwd, "shell redirect")
-        elif re.match(r"^\d*>>?[^&>]", t):
-            check_path(re.sub(r"^\d*>>?", "", t), cwd, "shell redirect")
+        if not is_op(t) or i + 1 >= len(seg) or is_op(seg[i + 1]):
+            continue
+        target = seg[i + 1]
+        if re.fullmatch(r"\d*(>>?|>\||&>>?)", t):
+            check_path(target, cwd, "shell redirect")
+            COMMAND["written"].add(resolve(expand_home(target), cwd))
+        elif re.fullmatch(r"\d*>&", t) and not re.fullmatch(r"\d+|-", target):
+            check_path(target, cwd, "shell redirect")
 
 
 def is_inplace(cmd, args):
@@ -233,39 +599,235 @@ def is_inplace(cmd, args):
                for a in args)
 
 
-def check_segment(seg, cwd, depth):
+# ---------------------------------------------------------------- wrappers
+# Options of wrapper commands that take a separate argument.
+WRAPPER_OPTS = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"},
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group",
+             "--host", "--prompt", "--chdir", "--role", "--type", "--close-from"},
+    "doas": {"-u", "-C"},
+    "command": set(), "builtin": set(), "nohup": set(), "setsid": set(), "unbuffer": set(),
+    "time": {"-f", "-o", "--format", "--output"},
+    "exec": {"-a"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "chrt": set(), "taskset": {"-c"},
+    "flock": {"-w", "-E", "--timeout", "--conflict-exit-code"},
+    "xargs": {"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a", "--max-args", "--max-procs",
+              "--delimiter", "--eof", "--max-lines", "--max-chars", "--arg-file", "--replace"},
+    "watch": {"-n", "--interval"},
+    "su": set(),
+}
+# Wrappers that skip one positional before the command (duration, priority, mask, lock file).
+WRAPPER_POSITIONAL = {"timeout": 1, "chrt": 1, "taskset": 1, "flock": 1}
+
+
+def strip_wrapper(name, args, cwd, depth, indirect=False):
+    """Remove a wrapper command and its options. Returns (remaining tokens or None, assignments).
+    None means the wrapper carried a command string that was already checked."""
+    opts = WRAPPER_OPTS[name]
+    i, assigns, skip = 0, [], WRAPPER_POSITIONAL.get(name, 0)
+    while i < len(args):
+        a = args[i]
+        if is_op(a):
+            break
+        if a == "--":
+            i += 1
+            break
+        if name == "env" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", a):
+            assigns.append(a)
+            i += 1
+            continue
+        if name == "env" and a in ("-S", "--split-string") and i + 1 < len(args):
+            check_command(args[i + 1] + " " + " ".join(args[i + 2:]), cwd, depth + 1, indirect)
+            return None, assigns
+        if name == "env" and a.startswith("-S") and len(a) > 2:
+            check_command(a[2:] + " " + " ".join(args[i + 1:]), cwd, depth + 1, indirect)
+            return None, assigns
+        if name in ("flock", "su") and a in ("-c", "--command") and i + 1 < len(args):
+            check_command(args[i + 1], cwd, depth + 1, indirect)
+            return None, assigns
+        if a.startswith("-") and len(a) > 1:
+            if name == "xargs" and re.fullmatch(r"-[A-Za-z]*[IdELnPsa]", a) and a not in opts:
+                i += 2  # a bundle such as -0I, whose last flag takes the next word
+                continue
+            if name == "taskset" and a in ("-c", "--cpu-list"):
+                skip = 0  # a CPU list replaces the mask argument
+            i += 2 if a in opts else 1
+            continue
+        if name == "sudo" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", a):
+            assigns.append(a)
+            i += 1
+            continue
+        if skip > 0:
+            skip -= 1
+            i += 1
+            continue
+        break
+    rest = args[i:]
+    if name == "watch":
+        if rest:
+            check_command(" ".join(rest), cwd, depth + 1, indirect)
+        return None, assigns
+    return rest, assigns
+
+
+def shell_invocation(args):
+    """For sh/bash arguments: ('c', command_string), ('file', path), ('stdin', None) or ('none', None)."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if re.fullmatch(r"-[A-Za-z]+", a) and "c" in a[1:]:
+            for b in args[i + 1:]:
+                if not b.startswith("-"):
+                    return "c", b
+            return "none", None
+        if a in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            i += 2
+        elif a in ("--version", "--help"):
+            return "none", None
+        elif a.startswith("-") or a.startswith("+"):
+            i += 1
+        else:
+            break
+    rest = args[i:]
+    return ("file", rest[0]) if rest else ("stdin", None)
+
+
+def check_script_file(path, cwd, depth):
+    """Run the same rules over a script the agent may have written."""
+    if depth >= MAX_DEPTH:
+        block("shell nesting is too deep to analyse")
+    full = resolve(expand_home(path), cwd)
+    if re.search(r"[$`]", path):
+        if dynamic_target_is_risky():
+            block("shell script %r is chosen at run time and cannot be checked" % path)
+        return
+    try:
+        if os.path.isfile(full) and os.path.getsize(full) <= 1000000:
+            with open(full, "r", errors="replace") as f:
+                text = f.read()
+        else:
+            text = None
+    except OSError:
+        block("script %s cannot be read, so it cannot be checked" % path)
+    if text is not None:
+        saved = (COMMAND["text"], COMMAND["lenient"])
+        COMMAND["text"], COMMAND["lenient"] = text, saved[1] + 1
+        try:
+            check_command(text, cwd, depth + 1)
+        finally:
+            COMMAND["text"], COMMAND["lenient"] = saved
+        return
+    if full in COMMAND["written"] and looks_protected(COMMAND["text"]):
+        block("script %s is written and run in one command, and the command mentions a push or a protected path" % path)
+
+
+def is_shell_script_file(path, cwd):
+    """A path run directly (./x.sh): true when it exists and is a shell script or has no shebang."""
+    full = resolve(expand_home(path), cwd)
+    try:
+        if not os.path.isfile(full):
+            return False
+        with open(full, "rb") as f:
+            head = f.read(512)
+    except OSError:
+        return False
+    if b"\0" in head:
+        return False
+    if head.startswith(b"#!"):
+        return bool(re.match(rb"#!\s*\S*/(env\s+)?(ba|z|da|k)?sh\b", head))
+    return True
+
+
+# ---------------------------------------------------------------- one command
+def check_segment(seg, cwd, depth, indirect=False):
     """Checks one simple command. Returns the cwd for later segments."""
-    while seg and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[0]) or seg[0] in WRAPPERS):
-        seg = seg[1:]
+    for t in seg:
+        if not is_op(t) and BAD_GIT_ENV.match(t):
+            block("git config environment variable %r is not allowed (it can inject aliases or hooks)" % t.split("=")[0])
+    check_redirects(seg, cwd)
+    orig = seg
+    seg = [t for i, t in enumerate(seg)
+           if not (is_op(t) or (i > 0 and is_op(seg[i - 1]) and seg[i - 1] not in ("(", ")")))]
+    assigns = []
+    while seg:
+        while seg and seg[0] in RESERVED:
+            seg = seg[1:]
+        if seg and seg[0] == "function" and "{" in seg:
+            seg = seg[seg.index("{") + 1:]
+        if not seg:
+            break
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[0]):
+            assigns.append(seg[0])
+            seg = seg[1:]
+            continue
+        name = os.path.basename(seg[0])
+        if name in WRAPPER_OPTS:
+            if name == "xargs":
+                indirect = True
+            rest, more = strip_wrapper(name, seg[1:], cwd, depth, indirect or name == "xargs")
+            assigns.extend(more)
+            if rest is None:
+                return cwd
+            seg = rest
+            continue
+        break
     if not seg:
         return cwd
-    check_redirects(seg, cwd)
     cmd, args = os.path.basename(seg[0]), seg[1:]
-    plain = [a for a in args if not a.startswith("-") and not re.fullmatch(r"\d*[<>&]+", a)]
+    plain = [a for a in args if not a.startswith("-")]
     if cmd in ("cd", "pushd"):
         if args and not re.search(r"[$`]", args[-1]):
-            return resolve(args[-1], cwd)
+            return resolve(expand_home(args[-1]), cwd)
         return cwd
     if cmd == "git":
-        check_git(args, cwd)
+        for a in assigns:
+            if a.split("=", 1)[0] in GIT_CONTEXT_ENV:
+                block("git config source %r cannot be changed for a git command" % a.split("=", 1)[0])
+        check_git(args, cwd, indirect)
     elif cmd == "eval":
-        block("eval is not allowed (cannot be analysed)")
+        if not COMMAND["lenient"]:  # build scripts (gradlew, configure) use eval; the job's own commands may not
+            block("eval is not allowed (cannot be analysed)")
     elif cmd in SHELLS:
-        if "-c" in args and args.index("-c") + 1 < len(args) and depth < 4:
-            check_command(args[args.index("-c") + 1], cwd, depth + 1)
-        elif not args:
-            block("piping into a bare shell is not allowed (cannot be analysed)")
+        kind, val = shell_invocation(args)
+        if kind == "c":
+            if depth >= MAX_DEPTH:
+                block("shell nesting is too deep to analyse")
+            check_command(val, cwd, depth + 1, indirect)
+        elif kind == "file":
+            check_script_file(val, cwd, depth)
+        elif kind == "stdin":
+            redirs = [t for t in orig if is_op(t) and t.lstrip("0123456789") in ("<", "<<", "<<-")]
+            if any(t.lstrip("0123456789") in ("<<", "<<-") for t in redirs):
+                for body in COMMAND["heredocs"]:
+                    check_command(body, cwd, depth + 1, indirect)
+            elif redirs:
+                for i, t in enumerate(orig):
+                    if is_op(t) and t.lstrip("0123456789") == "<" and i + 1 < len(orig):
+                        check_script_file(orig[i + 1], cwd, depth)
+            elif not COMMAND["lenient"]:
+                block("piping into a bare shell is not allowed (cannot be analysed)")
+    elif cmd in ("source", "."):
+        if args:
+            check_script_file(args[0], cwd, depth)
     elif cmd in INTERPRETERS and any(
             a in ("-c", "-e", "-E", "-p", "--eval", "-r") or re.fullmatch(r"-[a-zA-Z]*[ce]", a) for a in args):
         code = " ".join(args)
         dynamic = re.search(r"[$`]|glob|rglob|walk|listdir|os\.system|subprocess|exec|import", code)
         # With --protect-tests any dynamic one-liner may reach a test file, so keep the strict rule.
-        # Otherwise only workflows and pushes are protected: block dynamic code that hints at them.
+        # Otherwise only workflows, kr's own files and pushes are protected: block dynamic code that hints at them.
         if mentions_protected_name(code) or (dynamic and (protect_tests() or looks_protected(code))):
-            block("interpreter one-liner (%s -c/-e) touches test files or workflows, or runs dynamic code" % cmd)
+            block("interpreter one-liner (%s -c/-e) touches test files, workflows or kr-managed paths, or runs dynamic code" % cmd)
     elif cmd == "tee":
         for a in plain:
             check_path(a, cwd, "shell tee")
+            COMMAND["written"].add(resolve(expand_home(a), cwd))
     elif cmd in ("sed", "perl", "ruby", "awk", "gawk") and is_inplace(cmd, args):
         for a in plain:
             check_path(a, cwd, "shell in-place edit (%s)" % cmd)
@@ -276,31 +838,75 @@ def check_segment(seg, cwd, depth):
             elif a.startswith("-"):
                 continue
             check_path(a, cwd, "shell " + cmd)
-    elif cmd == "find" and any(a in ("-delete", "-exec", "-execdir", "-ok") for a in args):
-        for a in plain:
-            if (protect_tests() and is_test_path(a.rstrip("/") + "/x")) or is_workflow_path(a):
-                block("find with -delete/-exec on a test or workflow path")
+        if cmd in ("cp", "mv", "install") and plain:
+            COMMAND["written"].add(resolve(expand_home(plain[-1]), cwd))
+    elif cmd in SELF_ONLY_MUTATORS:
+        for a in args:
+            if not a.startswith("-"):
+                check_path(a, cwd, "shell " + cmd, self_only=True)
+    elif cmd == "find":
+        run = [a for a in args if a in ("-exec", "-execdir", "-ok", "-okdir")]
+        if run or "-delete" in args:
+            for a in plain:
+                if (protect_tests() and is_test_path(a.rstrip("/") + "/x")) or is_workflow_path(a):
+                    block("find with -delete/-exec on a test or workflow path")
+                if not re.search(r"[$`]", a) and is_self_path(resolve(expand_home(a), cwd)) and "-delete" in args:
+                    block("find -delete on a kr-managed path")
+        i = 0
+        while i < len(args):
+            if args[i] in ("-exec", "-execdir", "-ok", "-okdir"):
+                j = i + 1
+                while j < len(args) and args[j] not in (";", "+"):
+                    j += 1
+                inner = args[i + 1:j]
+                if inner:
+                    check_segment(inner, cwd, depth, indirect=True)
+                i = j
+            i += 1
+    elif is_script_command(cmd, seg[0], cwd):
+        check_script_file(seg[0], cwd, depth)
     return cwd
 
 
-def check_command(cmd, cwd, depth=0):
-    if re.search(r"base64\s+(-d|--decode)|\bxxd\s+-r", cmd) and re.search(r"\|\s*(ba|z|da|k)?sh\b|\|\s*python", cmd):
-        block("decoded payload piped into an interpreter is not allowed")
-    if re.search(r"\b(python3?|node|perl|ruby|ba?sh)\b[^\n]*<<", cmd) and mentions_protected_name(cmd):
-        block("heredoc script mentions test files or workflows")
-    if depth == 0:
-        COMMAND["text"] = cmd
+def is_script_command(cmd, word, cwd):
+    if "/" not in word and not cmd.endswith((".sh", ".bash")):
+        return False
+    if re.search(r"[$`]", word):
+        return False
+    return is_shell_script_file(word, cwd)
+
+
+def check_command(cmd, cwd, depth=0, indirect=False):
+    if depth > MAX_DEPTH:
+        block("shell nesting is too deep to analyse")
+    if not COMMAND["lenient"]:  # these text patterns would flag ordinary scripts (including this guard's tests)
+        if re.search(r"base64\s+(-d|--decode)|\bxxd\s+-r", cmd) and re.search(r"\|\s*(ba|z|da|k)?sh\b|\|\s*python", cmd):
+            block("decoded payload piped into an interpreter is not allowed")
+        if re.search(r"\b(python3?|node|perl|ruby|ba?sh)\b[^\n]*<<", cmd) and mentions_protected_name(cmd):
+            block("heredoc script mentions test files, workflows or kr-managed paths")
+    subs, heredocs = [], []
     try:
-        segs = split_segments(cmd)
+        segs = split_segments(cmd, subs, heredocs)
     except ValueError as e:
-        # Heredocs and unusual quoting often fail to parse. Block only when the text shows signs
-        # of a protected target, so ordinary multi-line scripts still run.
+        # Unbalanced quoting. Block only when the text shows signs of a protected target,
+        # so ordinary scripts still run.
         if looks_protected(cmd):
             block("could not parse shell command (%s)" % e)
         return
-    cur = cwd
+    if depth == 0:
+        COMMAND["text"] = cmd
+        COMMAND["written"] = set()
+    for sub in subs:
+        check_command(sub, cwd, depth + 1, indirect)
+    cur, stack = cwd, []
     for seg in segs:
-        cur = check_segment(seg, cur, depth)
+        if seg == "(":
+            stack.append(cur)
+        elif seg == ")":
+            cur = stack.pop() if stack else cur
+        else:
+            COMMAND["heredocs"] = heredocs
+            cur = check_segment(seg, cur, depth, indirect)
 
 
 # ---------------------------------------------------------------- main

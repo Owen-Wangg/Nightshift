@@ -137,7 +137,7 @@ def _parser() -> argparse.ArgumentParser:
                    help="Set the monthly budget in USD; 0 switches the cost guardrails off (default: keep)")
     p.add_argument("--budget-email", metavar="EMAIL", help="Change where the budget and activity alerts are sent")
     p.add_argument("--image", metavar="TAG", default=None,
-                   help="Move to a specific build, such as build-7 or git-1a2b3c4d5e6f, instead of the latest (roll back)")
+                   help="Move to a specific build, such as build-7 or git-1a2b3c4d5e6f-s0a1b2c3d, instead of the latest (roll back). latest is refused")
     p.add_argument("--no-wait", action="store_true",
                    help="Start the stack update and return at once; check progress with kr doctor")
 

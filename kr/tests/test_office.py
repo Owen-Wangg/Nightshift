@@ -203,7 +203,7 @@ def test_jobs_tail_is_a_ranged_read_and_drops_the_cut_line(server, s3):
     assert data["jobs"][0]["last_line"] == "last line"
 
 
-def test_jobs_are_cached_for_three_seconds(s3):
+def test_jobs_are_cached_for_five_seconds(s3):
     now = [100.0]
     srv = office.make_server(s3, BUCKET, DEV, token="tok")
     srv.data.clock = lambda: now[0]
@@ -211,7 +211,7 @@ def test_jobs_are_cached_for_three_seconds(s3):
         s3.put(J1, "spec.json", json.dumps({"mode": "run", "prompt": "p"}))
         first = srv.data.jobs()
         reads = len(s3.gets)
-        now[0] += 2.9
+        now[0] += 4.9
         assert srv.data.jobs() is first and len(s3.gets) == reads
         now[0] += 0.2
         assert srv.data.jobs() is not first and len(s3.gets) > reads
@@ -459,3 +459,174 @@ def test_links_are_capped_at_300_characters():
     assert len(ok) == 300 and office.parse_links(ok)["compare"] == ok
     assert office.parse_links(too_long)["compare"] is None
     assert office.parse_links(f"{ok}\n{too_long}")["compare"] == ok
+
+
+# ------------------------------------------------------------------ audit fixes
+
+
+def test_links_and_branch_only_from_the_jobs_own_repository_or_fork(server, s3):
+    log = ("https://github.com/evil/x/pull/1\nhttps://github.com/evil/x/compare/main...agent/evil\n"
+           "https://github.com/A/B/pull/5\nhttps://github.com/me/b/compare/main...agent/mine\n"
+           "https://github.com/evil/x/pull/9\n")
+    spec = {"mode": "run", "prompt": "p", "repo": {"slug": "a/b", "fork": "https://github.com/Me/B.git"}}
+    finished_job(s3, J1, "0", spec=spec, log=log)
+    finished_job(s3, J2, "0", spec=spec, log="https://github.com/evil/x/pull/1\nhttps://github.com/evil/x/pull/new/agent/e\n")
+    jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
+    job, other = jobs[J1], jobs[J2]
+    assert job["links"] == {"compare": "https://github.com/me/b/compare/main...agent/mine",
+                            "pr": "https://github.com/A/B/pull/5"}
+    assert job["branch"] == "agent/mine"
+    assert other["links"] == {"compare": None, "pr": None} and other["branch"] is None
+
+
+def test_job_without_a_repo_gets_no_links(server, s3):
+    finished_job(s3, J1, "0", spec={"mode": "exec", "command": "ls"}, log="https://github.com/o/r/pull/1\n")
+    assert api(server, "/api/jobs")[2]["jobs"][0]["links"] == {"compare": None, "pr": None}
+
+
+def test_log_reads_exit_code_before_the_log(server, s3):
+    finished_job(s3, J1, "0", log="abc\n")
+    s3.gets.clear()
+    api(server, f"/api/jobs/{J1}/log?offset=0")
+    names = [k.rsplit("/", 1)[-1] for k, _ in s3.gets]
+    assert names.index("exit_code") < names.index("output.log")
+
+
+def test_log_is_not_done_when_the_job_finishes_between_the_two_reads(s3):
+    finished_job(s3, J1, "0", log="abc\n")
+    del s3.objects[key(J1, "exit_code")]
+    real = s3.get_object
+
+    def finish_after_log_read(Bucket, Key, Range=None):
+        reply = real(Bucket, Key, Range)
+        if Key.endswith("/output.log"):  # the job writes its last bytes and exits just after this read
+            s3.put(J1, "output.log", "abc\nlast\n")
+            s3.put(J1, "exit_code", "0")
+        return reply
+
+    s3.get_object = finish_after_log_read
+    data = office.OfficeData(s3, BUCKET, DEV)
+    first = data.log(J1, 0)
+    assert first["text"] == "abc\n" and first["done"] is False
+    second = data.log(J1, first["offset"])
+    assert second["text"] == "last\n" and second["done"] is True
+
+
+def raw_request(srv, payload: bytes, wait=1.0) -> bytes:
+    import socket
+
+    with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5) as sock:
+        sock.sendall(payload)
+        sock.settimeout(wait)
+        chunks = []
+        try:
+            while chunk := sock.recv(65536):
+                chunks.append(chunk)
+        except TimeoutError:
+            pass
+        return b"".join(chunks)
+
+
+def test_a_post_body_is_not_parsed_as_a_second_request(server):
+    port = server.server_address[1]
+    smuggled = b"GET /api/jobs HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-Kr-Token: tok\r\n\r\n" % port
+    request = (b"POST /api/jobs HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: %d\r\n\r\n" % (port, len(smuggled))
+               + smuggled)
+    reply = raw_request(server, request)
+    assert reply.count(b"HTTP/1.") == 1 and b"405" in reply.split(b"\r\n")[0]
+    assert b"connection: close" in reply.lower()
+
+
+def test_a_get_with_a_body_closes_the_connection(server):
+    port = server.server_address[1]
+    reply = raw_request(server, b"GET /nope HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: 5\r\n\r\nhello" % port)
+    assert b"connection: close" in reply.lower()
+
+
+def test_socket_timeout_and_request_queue_are_set():
+    assert office.Handler.timeout == office.SOCKET_TIMEOUT_SECONDS == 15
+    assert office.OfficeServer.request_queue_size == office.REQUEST_QUEUE_SIZE
+
+
+def test_jobs_cache_is_five_seconds_and_finished_exit_code_is_read_once(s3):
+    assert office.JOBS_CACHE_SECONDS == 5.0
+    now = [100.0]
+    srv = office.make_server(s3, BUCKET, DEV, token="tok")
+    srv.data.clock = lambda: now[0]
+    try:
+        finished_job(s3, J1, "0")
+        srv.data.jobs()
+        now[0] += 4.9
+        reads = len(s3.gets)
+        srv.data.jobs()
+        assert len(s3.gets) == reads
+        now[0] += 0.2
+        srv.data._finished.clear()  # force a re-read of the job itself
+        s3.gets.clear()
+        srv.data.jobs()
+        names = [k.rsplit("/", 1)[-1] for k, _ in s3.gets]
+        assert "exit_code" not in names and "spec.json" not in names and "output.log" in names
+    finally:
+        srv.server_close()
+
+
+def test_one_failing_job_does_not_fail_the_list(server, s3):
+    finished_job(s3, J1, "0", log="one\n")
+    finished_job(s3, J2, "0", log="two\n")
+    real = s3.get_object
+
+    def flaky(Bucket, Key, Range=None):
+        if J2 in Key:
+            raise ClientError({"Error": {"Code": "SlowDown"}}, "GetObject")
+        return real(Bucket, Key, Range)
+
+    s3.get_object = flaky
+    status, _, data = api(server, "/api/jobs")
+    jobs = {j["id"]: j for j in data["jobs"]}
+    assert status == 200 and "error" not in jobs[J1] and jobs[J1]["last_line"] == "one"
+    assert jobs[J2]["error"] == "Couldn't read from S3 (SlowDown)."
+
+
+def test_a_failing_job_keeps_its_last_good_read(s3):
+    finished_job(s3, J1, "0", log="one\n")
+    data = office.OfficeData(s3, BUCKET, DEV)
+    good = data.jobs()["jobs"][0]
+    data._cache = None
+    data._finished.clear()
+    real = s3.get_object
+    s3.get_object = lambda **kw: (_ for _ in ()).throw(ClientError({"Error": {"Code": "SlowDown"}}, "GetObject"))
+    bad = data.jobs()["jobs"][0]
+    s3.get_object = real
+    assert bad["error"] and bad["last_line"] == good["last_line"] == "one"
+
+
+def test_security_headers_on_every_response(server):
+    for path, headers in (("/?token=tok", {}), ("/api/jobs", {"X-Kr-Token": "tok"}), ("/api/jobs", {}),
+                          ("/static/index.html", {}), ("/nope", {})):
+        _, got, _ = call(server, path, headers)
+        assert got["Content-Security-Policy"] == (
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
+            "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"), path
+        assert got["X-Frame-Options"] == "DENY" and got["Cross-Origin-Resource-Policy"] == "same-origin"
+
+
+def test_reload_works_from_the_page_cookie_after_the_token_leaves_the_url(server):
+    _, headers, _ = call(server, "/?token=tok")
+    cookie = headers["Set-Cookie"]
+    assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
+    pair = cookie.split(";")[0]
+    assert call(server, "/", {"Cookie": pair})[0] == 200
+    assert call(server, "/", {"Cookie": pair.split("=")[0] + "=wrong"})[0] == 403
+    assert call(server, "/")[0] == 403
+    assert call(server, "/api/jobs", {"Cookie": pair})[0] == 403  # the API still needs the header
+
+
+@pytest.mark.parametrize("role,text", [
+    ("dev", "Show a preview of the page"), ("dev", "Write an explanation of the cache"),
+    ("dev", "Fix the planetary map"), ("dev", "Update the surveyor tool"),
+    ("board", "Please review it"), ("board", "Audit the code."), ("board", "Be the judge, then critique"),
+    ("ceo", "Planning the work"), ("ceo", "Orchestration and integration"), ("ceo", "coordinate the team"),
+    ("qa", "Run a smoke test"), ("research", "Investigate and survey"),
+])
+def test_infer_role_uses_word_boundaries(role, text):
+    assert office.infer_role(text, "run") == role, text

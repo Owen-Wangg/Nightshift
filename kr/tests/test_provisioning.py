@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 import types
 from pathlib import Path
@@ -146,7 +147,9 @@ NAMES = p.Names("kr", "jane-doe")
 
 
 def test_a_free_name_is_fine():
-    p.check_name_is_yours(session_with(cloudformation=FakeCloudFormation(None), sts=sts_as("jane-doe")), NAMES, False)
+    cf = FakeCloudFormation(None)
+    assert p.check_name_is_yours(session_with(cloudformation=cf, sts=sts_as("jane-doe")), NAMES, False) is None
+    assert cf.calls == []  # nothing exists, so nothing was looked up or touched
 
 
 def test_a_name_owned_by_someone_else_is_refused_and_can_be_taken_over():
@@ -159,7 +162,11 @@ def test_a_name_owned_by_someone_else_is_refused_and_can_be_taken_over():
 
 def test_the_owner_can_onboard_again():
     cf = FakeCloudFormation("CREATE_COMPLETE", tags={p.IDENTITY_TAG: "Jane.Doe"})
-    p.check_name_is_yours(session_with(cloudformation=cf, sts=sts_as("Jane.Doe")), NAMES, False)
+    session = session_with(cloudformation=cf, sts=sts_as("Jane.Doe"))
+    assert p.check_name_is_yours(session, NAMES, False) is None
+    # Another login with the same short name is still refused, so the pass above is the owner check.
+    with pytest.raises(KrError, match="belongs to another person"):
+        p.check_name_is_yours(session_with(cloudformation=cf, sts=sts_as("someone-else")), NAMES, False)
 
 
 def test_an_untagged_stack_is_only_reused_from_the_machine_that_set_it_up(monkeypatch, tmp_path):
@@ -223,7 +230,7 @@ def test_offboard_reports_every_failure_and_keeps_local_settings(monkeypatch, tm
     s3.get_paginator.return_value.paginate.return_value = [{"Versions": [{"Key": "a", "VersionId": "1"}]}]
     s3.delete_objects.return_value = {"Errors": [{"Key": "a", "Code": "AccessDenied", "Message": "no"}]}
     monkeypatch.setattr(p, "make_session", lambda *a: session_with(
-        cloudformation=cf, **{"bedrock-agentcore-control": control, "s3": s3}))
+        cloudformation=cf, logs=logs_mock(), **{"bedrock-agentcore-control": control, "s3": s3}))
 
     assert p.cmd_offboard(None, None, True, True) == 1
     assert (tmp_path / "config.json").exists() and (tmp_path / "state.json").exists()
@@ -240,7 +247,7 @@ def test_offboard_removes_local_settings_when_everything_worked(monkeypatch, tmp
            runtime_arn="arn:x:runtime/kr_jane_doe-AbC", stack="kr-dev-jane-doe").save()
     control = MagicMock()
     monkeypatch.setattr(p, "make_session", lambda *a: session_with(
-        cloudformation=FakeCloudFormation(None), **{"bedrock-agentcore-control": control}))
+        cloudformation=FakeCloudFormation(None), logs=logs_mock(), **{"bedrock-agentcore-control": control}))
     assert p.cmd_offboard(None, None, False, True) == 0
     assert not (tmp_path / "config.json").exists()
 
@@ -415,7 +422,8 @@ def test_a_leftover_bucket_that_cannot_be_inspected_is_left_alone():
     s3 = MagicMock()
     s3.exceptions.ClientError = ClientError
     s3.list_object_versions.side_effect = ClientError({"Error": {"Code": "NoSuchBucket", "Message": "x"}}, "x")
-    p._remove_empty_bucket(session_with(s3=s3), "bkt")
+    assert p._remove_empty_bucket(session_with(s3=s3), "bkt") is None
+    s3.list_object_versions.assert_called_once_with(Bucket="bkt", MaxKeys=1)
     s3.delete_bucket.assert_not_called()
 
 
@@ -470,6 +478,8 @@ def test_image_zip_leaves_out_personal_and_generated_files(tmp_path):
 
 def build_session(builds, log_events=()):
     codebuild, s3, ssm, logs = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    ssm.exceptions.ParameterNotFound = type("ParameterNotFound", (Exception,), {})
+    ssm.get_parameter.side_effect = ssm.exceptions.ParameterNotFound()
     codebuild.start_build.return_value = {"build": {"id": "b1"}}
     codebuild.batch_get_builds.side_effect = [{"builds": [b]} for b in builds]
     logs.get_log_events.return_value = {"events": [{"message": m} for m in log_events]}
@@ -495,7 +505,7 @@ def test_build_image_publishes_the_new_image_uri(image_source, monkeypatch, caps
     monkeypatch.setattr(p, "make_session", lambda *a: session)
     assert p.admin_build_image(None, None, "kr", str(image_source)) == 0
     session.client("s3").upload_file.assert_called_once()
-    assert not (Path(p.config_dir()) / "agent-image.zip").exists()
+    assert not list(Path(p.config_dir()).glob("agent-image*.zip"))
     put = session.client("ssm").put_parameter.call_args.kwargs
     assert put["Name"] == "/kr/agent-image-uri" and put["Value"] == "1.dkr.ecr/kr:build-7"
     assert "Published 1.dkr.ecr/kr:build-7" in capsys.readouterr().err
@@ -586,6 +596,9 @@ def test_store_keys_skips_keys_that_were_not_given():
     control = control_client()
     p.store_keys(session_with(**{"bedrock-agentcore-control": control}), NAMES, None, None)
     control.get_api_key_credential_provider.assert_not_called()
+    control.create_api_key_credential_provider.assert_not_called()
+    control.update_api_key_credential_provider.assert_not_called()
+    control.create_workload_identity.assert_called_once()  # the identity itself is still ensured
 
 
 def test_store_keys_tolerates_an_existing_identity_but_not_other_validation_errors():
@@ -764,6 +777,7 @@ def upgrade_setup(monkeypatch, tmp_path):
     monkeypatch.setattr(p, "make_session", lambda profile, region: seen.update(args=(profile, region)) or
                         session_with(ssm=ssm))
     monkeypatch.setattr(p, "_deploy_developer", lambda session, names, changes: seen.update(changes=changes, names=names))
+    monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"ImageUri": "img:build-3"})
     return seen, ssm
 
 
@@ -866,19 +880,27 @@ def test_delete_prefix_deletes_versions_and_markers_in_batches_of_1000():
     assert [len(c.kwargs["Delete"]["Objects"]) for c in s3.delete_objects.call_args_list] == [1000, 501]
 
 
+def logs_mock():
+    logs = MagicMock()
+    logs.exceptions.ResourceNotFoundException = type("NotFound", (Exception,), {})
+    logs.exceptions.ClientError = ClientError
+    return logs
+
+
 def offboard_setup(monkeypatch, tmp_path, cf):
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     saved_config().save()
     control = control_client()
     s3 = MagicMock()
+    logs = logs_mock()
     monkeypatch.setattr(p, "make_session", lambda *a: session_with(
-        cloudformation=cf, s3=s3, **{"bedrock-agentcore-control": control}))
-    return control, s3
+        cloudformation=cf, s3=s3, logs=logs, **{"bedrock-agentcore-control": control}))
+    return control, s3, logs
 
 
 def test_offboard_asks_for_confirmation_and_deletes_nothing_otherwise(monkeypatch, tmp_path):
     cf = FakeCloudFormation("CREATE_COMPLETE")
-    control, _ = offboard_setup(monkeypatch, tmp_path, cf)
+    control, _, _ = offboard_setup(monkeypatch, tmp_path, cf)
     monkeypatch.setattr("builtins.input", lambda prompt: "wrong")
     with pytest.raises(KrError, match="Not confirmed"):
         p.cmd_offboard(None, None, False, False)
@@ -888,7 +910,7 @@ def test_offboard_asks_for_confirmation_and_deletes_nothing_otherwise(monkeypatc
 
 def test_offboard_deletes_the_stack_keys_and_files_then_the_local_settings(monkeypatch, tmp_path):
     cf = FakeCloudFormation("CREATE_COMPLETE")
-    control, s3 = offboard_setup(monkeypatch, tmp_path, cf)
+    control, s3, _ = offboard_setup(monkeypatch, tmp_path, cf)
     s3.get_paginator.return_value.paginate.return_value = [{"Versions": [{"Key": "a", "VersionId": "1"}]}]
     s3.delete_objects.return_value = {}
     monkeypatch.setattr("builtins.input", lambda prompt: "jane-doe")
@@ -902,7 +924,7 @@ def test_offboard_deletes_the_stack_keys_and_files_then_the_local_settings(monke
 
 
 def test_offboard_ignores_things_that_are_already_gone(monkeypatch, tmp_path):
-    control, s3 = offboard_setup(monkeypatch, tmp_path, FakeCloudFormation(None))
+    control, s3, _ = offboard_setup(monkeypatch, tmp_path, FakeCloudFormation(None))
     gone = control.exceptions.ResourceNotFoundException
     control.delete_api_key_credential_provider.side_effect = gone()
     control.delete_workload_identity.side_effect = gone()
@@ -1154,3 +1176,310 @@ def test_expired_login_prints_the_profile_instead_of_a_traceback(monkeypatch, ca
     assert cli.main(["admin", "build-image"]) == 2
     err = capsys.readouterr().err
     assert "profile 'dev'" in err and "aws sso login --profile dev" in err
+
+
+# ------------------------------------------------------------------ audit fixes: image publishing
+
+
+def test_codebuild_records_the_image_after_every_push_and_never_moves_it_back():
+    text = (TEMPLATES / "base.yaml").read_text()
+    build_spec = text.split("BuildSpec: |")[1].split("Artifacts:")[0]
+    put = build_spec.index("aws ssm put-parameter")
+    for push in ("docker push $IMAGE_REPO:build-", "docker push $IMAGE_REPO:latest", "docker push $IMAGE_REPO:$GIT_IMAGE_TAG"):
+        assert build_spec.index(push) < put, push
+    assert '$IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER"' in build_spec[put:]
+    assert '"$number" -lt "$CODEBUILD_BUILD_NUMBER"' in build_spec  # an older build never overwrites a newer one
+    assert "Name: IMAGE_PARAMETER" in text and '"/${Prefix}/agent-image-uri"' in text
+
+
+def test_image_build_role_can_write_only_the_image_parameter():
+    text = (TEMPLATES / "base.yaml").read_text()
+    assert text.count("ssm:PutParameter") == 1
+    statement = text.split("Sid: PublishImagePointer")[1].split("ImageBuild:")[0]
+    assert "ssm:PutParameter" in statement
+    assert 'parameter/${Prefix}/agent-image-uri"' in statement and 'Resource: "*"' not in statement
+
+
+def _publish_session(current):
+    ssm = MagicMock()
+    ssm.exceptions.ParameterNotFound = type("ParameterNotFound", (Exception,), {})
+    if current is None:
+        ssm.get_parameter.side_effect = ssm.exceptions.ParameterNotFound()
+    else:
+        ssm.get_parameter.return_value = {"Parameter": {"Value": current}}
+    return session_with(ssm=ssm), ssm
+
+
+def test_the_cli_fallback_does_not_move_the_image_back_to_an_older_build():
+    session, ssm = _publish_session("r/kr-agent:build-19")
+    p._record_published_image(session, "kr", "r/kr-agent:build-18")
+    ssm.put_parameter.assert_not_called()
+
+
+def test_the_cli_fallback_writes_a_newer_or_missing_value_and_skips_an_equal_one():
+    for current, expect_write in ((None, True), ("r/kr-agent:build-17", True), ("r/kr-agent:build-18", False)):
+        session, ssm = _publish_session(current)
+        p._record_published_image(session, "kr", "r/kr-agent:build-18")
+        assert ssm.put_parameter.called is expect_write, current
+
+
+def test_an_interrupted_build_prints_the_build_id_and_says_it_continues(image_source, monkeypatch, capsys):
+    session = build_session([])
+    session.client("codebuild").batch_get_builds.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    with pytest.raises(KeyboardInterrupt):
+        p.admin_build_image(None, None, "kr", str(image_source))
+    err = capsys.readouterr().err
+    assert "b1" in err and "keeps running" in err
+    session.client("ssm").put_parameter.assert_not_called()
+
+
+def test_each_build_uploads_its_own_zip_and_starts_from_it(image_source, monkeypatch):
+    keys = []
+    for _ in range(2):
+        session = build_session([{"currentPhase": "COMPLETED", "buildStatus": "SUCCEEDED", "buildNumber": 7}])
+        monkeypatch.setattr(p, "make_session", lambda *a, session=session: session)
+        p.admin_build_image(None, None, "kr", str(image_source))
+        bucket, key = session.client("s3").upload_file.call_args.args[1:3]
+        start = session.client("codebuild").start_build.call_args.kwargs
+        assert key.startswith("build/") and key != "build/agent-image.zip"
+        assert start["sourceLocationOverride"] == f"{bucket}/{key}"
+        keys.append(key)
+    assert keys[0] != keys[1]
+
+
+def test_the_local_zip_is_deleted_when_the_upload_fails(image_source, monkeypatch):
+    session = build_session([])
+    session.client("s3").upload_file.side_effect = RuntimeError("no network")
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    with pytest.raises(RuntimeError):
+        p.admin_build_image(None, None, "kr", str(image_source))
+    assert not list(Path(p.config_dir()).glob("agent-image*.zip"))
+    session.client("codebuild").start_build.assert_not_called()
+
+
+def test_image_zip_is_an_allow_list_without_dotfiles_or_stray_folders(tmp_path):
+    import zipfile
+
+    src = tmp_path / "src"
+    for name in ("Dockerfile", "run.sh", "kr-remote", "healthcheck.py", "git-credential-tokenvault",
+                 "guard/a.sh", "steering/a.md", "steering/.hidden.md", "guard/.secret",
+                 ".env", ".git/config", "node_modules/x/index.js", "notes.txt", "steering/project.md"):
+        (src / name).parent.mkdir(parents=True, exist_ok=True)
+        (src / name).write_text("x")
+    target = tmp_path / "out.zip"
+    p._zip_image_source(src, target)
+    assert sorted(zipfile.ZipFile(target).namelist()) == [
+        "Dockerfile", "git-credential-tokenvault", "guard/a.sh", "healthcheck.py", "kr-remote", "run.sh",
+        "steering/a.md"]
+
+
+def test_dockerignore_allows_what_the_zip_allows():
+    dockerignore = (Path(p.__file__).parents[3] / "kiro" / ".dockerignore").read_text().splitlines()
+    assert "*" in dockerignore
+    allowed = {line[1:] for line in dockerignore if line.startswith("!")}
+    assert allowed == p._IMAGE_INCLUDE
+    assert "**/.*" in dockerignore and "steering/project.md" in dockerignore
+
+
+def test_steering_files_are_hashed_into_the_git_tag_and_listed(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(p.time, "sleep", lambda s: None)
+    monkeypatch.setattr(p, "stack_outputs", lambda *a: {"BucketName": "bkt", "ImageBuildProject": "proj",
+                                                         "ImageRepositoryUri": "1.dkr.ecr/kr"})
+    src = tmp_path / "kiro"
+    src.mkdir()
+    _git_repo(src)
+    (src / "steering").mkdir()
+    (src / "steering" / "ubc-cic-a.md").write_text("one")  # untracked, like the git-ignored ubc-cic files
+
+    def build() -> str:
+        session = build_session([{"currentPhase": "COMPLETED", "buildStatus": "SUCCEEDED", "buildNumber": 7}])
+        monkeypatch.setattr(p, "make_session", lambda *a: session)
+        p.admin_build_image(None, None, "kr", str(src))
+        return session.client("codebuild").start_build.call_args.kwargs["environmentVariablesOverride"][0]["value"]
+
+    first = build()
+    assert re.fullmatch(r"git-[0-9a-f]{12}-s[0-9a-f]{8}-dirty", first)  # the steering file is untracked: dirty
+    assert "steering/ubc-cic-a.md" in capsys.readouterr().err
+    (src / "steering" / "ubc-cic-a.md").write_text("two")
+    assert build().split("-s")[1] != first.split("-s")[1]
+
+
+def test_steering_digest_depends_on_names_and_contents():
+    assert p.steering_digest({"a.md": "1"}) != p.steering_digest({"a.md": "2"})
+    assert p.steering_digest({"a.md": "1"}) != p.steering_digest({"b.md": "1"})
+    assert p.steering_digest({"a.md": "1", "b.md": "2"}) == p.steering_digest({"b.md": "2", "a.md": "1"})
+
+
+def test_pinned_image_uri_takes_the_steering_hash_and_refuses_latest():
+    latest = "1.dkr.ecr.ca-central-1.amazonaws.com/kr-agent:build-9"
+    assert p.pinned_image_uri(latest, "git-1a2b3c4d5e6f-s0a1b2c3d").endswith(":git-1a2b3c4d5e6f-s0a1b2c3d")
+    assert p.pinned_image_uri(latest, "git-1a2b3c4d5e6f-s0a1b2c3d-dirty").endswith("-dirty")
+    with pytest.raises(KrError, match="never updated"):
+        p.pinned_image_uri(latest, "latest")
+
+
+# ------------------------------------------------------------------ audit fixes: build numbers
+
+
+@pytest.mark.parametrize("uri, number", [("r/kr:build-7", 7), ("r/kr:build-12", 12), ("r/kr:latest", None),
+                                         ("r/kr:git-1a2b3c4d5e6f", None), ("r/kr:build-x", None), (None, None)])
+def test_build_number_comes_from_the_tag_not_the_string(uri, number):
+    assert p.build_number(uri) == number
+
+
+def test_build_10_is_newer_than_build_9():
+    assert p.build_number("r/kr:build-10") > p.build_number("r/kr:build-9")  # a string compare says the opposite
+
+
+def test_upgrade_refuses_to_move_to_a_lower_build(monkeypatch, tmp_path):
+    seen, _ = upgrade_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"ImageUri": "img:build-19"})
+    with pytest.raises(KrError, match="build-19.*newer than the published build-4.*--image build-4"):
+        p.cmd_upgrade(None, None)
+    assert "changes" not in seen
+
+
+def test_upgrade_moves_to_a_lower_build_when_asked_with_image(monkeypatch, tmp_path):
+    seen, _ = upgrade_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"ImageUri": "img:build-19"})
+    assert p.cmd_upgrade(None, None, image_tag="build-4") == 0
+    assert seen["changes"] == {"ImageUri": "img:build-4"}
+
+
+def test_upgrade_moves_a_pinned_runtime_to_the_published_build(monkeypatch, tmp_path):
+    seen, _ = upgrade_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"ImageUri": "img:git-1a2b3c4d5e6f"})
+    assert p.cmd_upgrade(None, None) == 0
+    assert seen["changes"] == {"ImageUri": "img:build-4"}
+
+
+# ------------------------------------------------------------------ audit fixes: changed or not
+
+
+def _up_to_date_cf():
+    cf = FakeCloudFormation("CREATE_COMPLETE", parameters=["ImageUri"], tags={p.IDENTITY_TAG: "jane-doe"})
+    cf.update_stack = lambda **kw: (_ for _ in ()).throw(
+        ClientError({"Error": {"Code": "ValidationError", "Message": "No updates are to be performed."}}, "UpdateStack"))
+    return cf
+
+
+def test_deploy_stack_reports_whether_it_changed_anything():
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    assert p.deploy_stack(session_with(cloudformation=cf), "s", "{}", {}, {}).changed is True
+    assert p.deploy_stack(session_with(cloudformation=cf), "s", "{}", {}, {}, wait=False).changed is True
+    assert p.deploy_stack(session_with(cloudformation=_up_to_date_cf()), "s", "{}", {}, {}).changed is False
+
+
+def _upgrade_with_no_updates(monkeypatch, tmp_path, **kwargs):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    saved_config().save()
+    ssm = MagicMock()
+    ssm.get_parameter.return_value = {"Parameter": {"Value": "img:build-5"}}
+    session = session_with(ssm=ssm, cloudformation=_up_to_date_cf(), sts=sts_as("jane-doe"))
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"ImageUri": "img:build-5"})
+    monkeypatch.setattr(p, "ensure_log_retention", lambda *a: True)
+    return p.cmd_upgrade(None, None, **kwargs)
+
+
+def test_upgrade_no_wait_says_already_up_to_date_instead_of_update_started(monkeypatch, tmp_path, capsys):
+    assert _upgrade_with_no_updates(monkeypatch, tmp_path, wait=False) == 0
+    err = capsys.readouterr().err
+    assert "Already up to date" in err and "Update started" not in err
+
+
+def test_upgrade_that_waits_says_nothing_changed(monkeypatch, tmp_path, capsys):
+    assert _upgrade_with_no_updates(monkeypatch, tmp_path) == 0
+    err = capsys.readouterr().err
+    assert "Nothing to change" in err and "Done. New sessions" not in err
+
+
+# ------------------------------------------------------------------ audit fixes: offboard and names
+
+
+def test_offboard_deletes_the_runtime_log_group_after_the_stack(monkeypatch, tmp_path):
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    _, _, logs = offboard_setup(monkeypatch, tmp_path, cf)
+    assert p.cmd_offboard(None, None, False, True) == 0
+    logs.delete_log_group.assert_called_once_with(
+        logGroupName=p.runtime_log_group(saved_config().runtime_arn))
+    assert next(name for name, _ in cf.calls) == "delete_stack"
+
+
+def test_offboard_is_fine_when_the_log_group_is_already_gone(monkeypatch, tmp_path):
+    _, _, logs = offboard_setup(monkeypatch, tmp_path, FakeCloudFormation(None))
+    logs.delete_log_group.side_effect = logs.exceptions.ResourceNotFoundException()
+    assert p.cmd_offboard(None, None, False, True) == 0
+
+
+def test_offboard_reports_a_log_group_it_cannot_delete(monkeypatch, tmp_path, capsys):
+    _, _, logs = offboard_setup(monkeypatch, tmp_path, FakeCloudFormation(None))
+    logs.delete_log_group.side_effect = RuntimeError("boom")
+    assert p.cmd_offboard(None, None, False, True) == 1
+    assert "FAILED runtime log group: boom" in capsys.readouterr().err
+
+
+def test_offboard_tells_a_developer_without_log_permission_how_to_finish(monkeypatch, tmp_path, capsys):
+    _, _, logs = offboard_setup(monkeypatch, tmp_path, FakeCloudFormation(None))
+    logs.delete_log_group.side_effect = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "x")
+    assert p.cmd_offboard(None, None, False, True) == 0
+    assert "aws logs delete-log-group --log-group-name /aws/bedrock-agentcore/runtimes/" in capsys.readouterr().err
+
+
+def test_the_name_base_is_reserved():
+    for raw in ("base", "Base", "BASE"):
+        with pytest.raises(KrError, match="reserved"):
+            p.sanitize_name(raw)
+    assert p.sanitize_name("base-2") == "base-2"
+    assert p.Names("kr", "base").stack == p.base_stack("kr-dev")  # the clash the reservation prevents
+    assert "(?!base$)" in (TEMPLATES / "developer.yaml").read_text()
+
+
+# ------------------------------------------------------------------ audit fixes: templates
+
+
+def test_trust_policies_name_the_source_arn_where_it_is_known():
+    base = (TEMPLATES / "base.yaml").read_text()
+    developer = (TEMPLATES / "developer.yaml").read_text()
+    for service in ("vpc-flow-logs", "elasticfilesystem", "codebuild"):
+        block = base.split(f"Service: {service}.amazonaws.com")[1].split("Policies:")[0]
+        assert "aws:SourceAccount" in block and "ArnLike" in block and "aws:SourceArn" in block, service
+    block = developer.split("Service: bedrock-agentcore.amazonaws.com")[1].split("ManagedPolicyArns")[0]
+    assert "ArnLike" in block and ":bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*" in block
+    assert "project/${Prefix}-agent-image" in base and "file-system/*" in base and "vpc-flow-log/*" in base
+
+
+def test_s3_files_role_events_are_limited_to_this_region_and_account():
+    text = (TEMPLATES / "base.yaml").read_text()
+    assert "arn:aws:events:*" not in text
+    assert text.count("arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/") == 2
+
+
+def test_runtime_role_lists_exact_s3_actions_and_denies_version_deletion():
+    text = (TEMPLATES / "developer.yaml").read_text()
+    block = text.split("Sid: OwnObjects")[1].split("Sid: ListOwnPrefixes")[0]
+    assert "s3:GetObject*" not in text and "s3:PutObject*" not in text and "s3:DeleteObject*" not in text
+    for action in ("s3:GetObject\n", "s3:PutObject\n", "s3:DeleteObject\n"):
+        assert action in block
+    deny = block.split("Sid: NoVersionDeletion")[1]
+    assert "Effect: Deny" in deny and "Action: s3:DeleteObjectVersion" in deny
+    assert "s3:DeleteObjectVersion" not in block.split("Sid: NoVersionDeletion")[0]
+
+
+def test_runtime_role_logs_are_limited_to_this_developers_runtime_log_groups():
+    text = (TEMPLATES / "developer.yaml").read_text()
+    assert "log-group:/aws/bedrock-agentcore/*" not in text
+    logs = text.split("- Sid: Logs\n")[1].split("- Sid: LogsDescribe")[0]
+    assert "log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*" in logs
+    assert "logs:DescribeLogGroups" not in logs
+    assert "random suffix" in text  # the remaining wildcard is explained
+
+
+def test_image_tags_are_immutable_except_latest_and_dirty_builds():
+    text = (TEMPLATES / "base.yaml").read_text()
+    assert "ImageTagMutability: IMMUTABLE_WITH_EXCLUSION" in text
+    filters = text.split("ImageTagMutabilityExclusionFilters:")[1].split("ImageScanningConfiguration")[0]
+    assert "ImageTagMutabilityExclusionFilterValue: latest" in filters and '"git-*-dirty"' in filters
+    assert "build-" not in filters

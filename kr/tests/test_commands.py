@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import tarfile
 import time
 import types
@@ -167,7 +168,7 @@ def test_tool_session_warns_when_the_short_lived_one_cannot_be_stopped(ctx, monk
     with ctx.tool_session():
         pass
     err = capsys.readouterr().err
-    assert "denied" in err and "kr stop sess-temp-123456" in err
+    assert "denied" in err and "kr stop --session sess-temp-123456" in err
 
 
 def test_tool_session_stops_the_short_lived_one_when_the_lookup_fails(ctx, monkeypatch):
@@ -950,12 +951,97 @@ def test_fan_starts_jobs_one_by_one_when_the_specs_are_too_big_for_one_call(ctx,
     assert not any(cmd.endswith("start-many") for cmd in remote.commands) and len(remote.commands) == 2
 
 
-def test_fan_does_not_fall_back_on_other_start_many_errors(ctx, monkeypatch, tmp_path):
+def test_fan_records_nothing_when_the_runtime_reports_a_failure(ctx, monkeypatch, capsys, tmp_path):
     remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(1, '{"ok": false, "error": "disk full"}')]))
-    with pytest.raises(KrError, match="disk full"):
+    with pytest.raises(KrError, match="Nothing was started: disk full"):
         c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False)
-    assert len(remote.commands) == 1
-    assert len(State.load().jobs) == 2  # the call may have gone through, so the jobs stay findable
+    assert len(remote.commands) == 1  # no fallback, no status check
+    assert State.load().jobs == []
+    assert "Started" not in capsys.readouterr().err
+
+
+class S3Listing:
+    def __init__(self, present=(), fail=False):
+        self.present, self.fail = present, fail
+
+    def list_objects_v2(self, Bucket, Prefix, MaxKeys):
+        if self.fail:
+            raise OSError("no s3")
+        return {"Contents": [{"Key": Prefix + "spec.json"}]} if any(j in Prefix for j in self.present) else {}
+
+
+def test_fan_after_a_dropped_connection_records_only_the_jobs_the_session_lists(ctx, monkeypatch, capsys, tmp_path):
+    remote = FakeRemote(run_replies=[KrError("The connection to the runtime closed before the command finished.")])
+    use_remote(ctx, monkeypatch, remote)
+    ids = iter(["j20260101-000000-000001", "j20260101-000000-000002"])
+    monkeypatch.setattr(c, "new_job_id", lambda: next(ids))
+    remote.json_replies = [[{"id": "j20260101-000000-000002"}]]
+    with pytest.raises(KrError, match="start call failed"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False)
+    assert [j.id for j in State.load().jobs] == ["j20260101-000000-000002"]
+    assert "Started 1 of 2" in capsys.readouterr().err
+
+
+def test_fan_marks_jobs_unconfirmed_when_the_check_also_fails(ctx, monkeypatch, capsys, tmp_path):
+    remote = FakeRemote(run_replies=[KrError("closed")], json_replies=[KrError("still down")])
+    use_remote(ctx, monkeypatch, remote)
+    monkeypatch.setattr(ctx, "s3", lambda: S3Listing(fail=True))
+    with pytest.raises(KrError, match="could not be confirmed"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False)
+    jobs = State.load().jobs
+    assert len(jobs) == 2 and all(j.summary.startswith("[unconfirmed] ") for j in jobs)
+    assert "(unconfirmed)" in capsys.readouterr().err
+
+
+def test_fan_uses_s3_when_the_session_check_fails(ctx, monkeypatch, tmp_path):
+    remote = FakeRemote(run_replies=[KrError("closed")], json_replies=[KrError("still down")])
+    use_remote(ctx, monkeypatch, remote)
+    ids = iter(["j20260101-000000-000001", "j20260101-000000-000002"])
+    monkeypatch.setattr(c, "new_job_id", lambda: next(ids))
+    monkeypatch.setattr(ctx, "s3", lambda: S3Listing(present=["000001"]))
+    with pytest.raises(KrError):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False)
+    by_id = {j.id: j.summary for j in State.load().jobs}
+    assert by_id == {"j20260101-000000-000001": "a", "j20260101-000000-000002": "[unconfirmed] b"}
+
+
+def test_fan_retries_one_by_one_after_the_start_timeout_when_no_job_exists(ctx, monkeypatch, tmp_path):
+    timeout = KrError("Couldn't start the command on the runtime within 90 seconds.")
+    remote = FakeRemote(run_replies=[timeout], json_replies=[[], {}, {}])
+    use_remote(ctx, monkeypatch, remote)
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False) == 0
+    starts = [cmd for cmd in remote.commands if " start " in cmd]
+    assert len(starts) == 2
+    sent = [cmd.split()[-1] for cmd in starts]
+    assert [j.id for j in State.load().jobs] == sent  # the same ids as the failed call
+
+
+def test_fan_does_not_retry_after_a_timeout_when_a_job_exists(ctx, monkeypatch, tmp_path):
+    timeout = KrError("Couldn't start the command on the runtime within 90 seconds.")
+    remote = FakeRemote(run_replies=[timeout])
+    use_remote(ctx, monkeypatch, remote)
+    ids = iter(["j20260101-000000-000001", "j20260101-000000-000002"])
+    monkeypatch.setattr(c, "new_job_id", lambda: next(ids))
+    remote.json_replies = [[{"id": "j20260101-000000-000001"}]]
+    with pytest.raises(KrError):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False)
+    assert not any(" start " in cmd for cmd in remote.commands)
+
+
+def test_fan_fallback_does_not_open_a_second_session_and_reports_its_own_ids(ctx, monkeypatch, capsys, tmp_path):
+    remote = FakeRemote()
+    remote.old_image = True
+    use_remote(ctx, monkeypatch, remote)
+    opened = []
+    monkeypatch.setattr(c, "new_session_id", lambda developer: opened.append(1) or "kr-jane-doe-" + "d" * 32)
+    # Another kr process adds a newer job to the saved state while the fallback runs.
+    real = c.new_job_id
+    ours = []
+    monkeypatch.setattr(c, "new_job_id", lambda: ours.append(real()) or ours[-1])
+    c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, True)
+    assert len(opened) == 1
+    err = capsys.readouterr().err
+    assert all(job_id in err for job_id in ours[-2:])
 
 
 def test_fan_rejects_garbled_start_many_output(ctx, monkeypatch, tmp_path):
@@ -1081,3 +1167,61 @@ def test_fan_file_with_a_utf8_byte_order_mark_loses_it(tmp_path):
 def test_fan_standard_input_with_a_byte_order_mark(monkeypatch):
     monkeypatch.setattr(c.sys, "stdin", io.StringIO("\ufeffFix A\n"))
     assert c.read_fan_prompts("-", 8) == ["Fix A"]
+
+
+def test_exec_records_the_job_before_the_start_call(ctx, exec_setup):
+    remote = exec_setup
+    seen = []
+    original = remote.run_json
+    remote.run_json = lambda command, stdin=None: seen.append(len(State.load().jobs)) or original(command, stdin)
+    c.cmd_exec(ctx, "make", True, False, [], False)
+    assert seen == [1]
+
+
+def test_exec_keeps_the_record_when_the_job_exists_despite_a_dropped_connection(ctx, exec_setup, capsys):
+    remote = exec_setup
+    remote.json_replies = [KrError("closed")]
+    original = remote.run_json
+
+    def run_json(command, stdin=None):
+        if command.endswith("status"):
+            return [{"id": State.load().jobs[-1].id}]
+        return original(command, stdin)
+
+    remote.run_json = run_json
+    assert c.cmd_exec(ctx, "make", True, False, [], False) == 0
+    assert len(State.load().jobs) == 1 and "is running" in capsys.readouterr().err
+
+
+def test_exec_drops_the_record_when_the_start_failed_and_no_job_exists(ctx, exec_setup):
+    exec_setup.json_replies = [KrError("bad spec"), []]
+    with pytest.raises(KrError, match="bad spec"):
+        c.cmd_exec(ctx, "make", True, False, [], False)
+    assert State.load().jobs == []
+
+
+def test_exec_keeps_the_record_and_says_so_when_the_check_fails_too(ctx, exec_setup):
+    exec_setup.json_replies = [KrError("closed"), KrError("down")]
+    ctx.s3 = lambda: S3Listing(fail=True)
+    with pytest.raises(KrError, match="Couldn't tell whether job"):
+        c.cmd_exec(ctx, "make", True, False, [], False)
+    assert len(State.load().jobs) == 1
+
+
+def test_resume_records_before_starting_and_drops_a_job_that_does_not_exist(ctx, monkeypatch):
+    add_job(ctx)
+    remote = FakeRemote(run_replies=[(0, "/work/j1\n")], json_replies=[KrError("closed"), []])
+    use_remote(ctx, monkeypatch, remote)
+    with pytest.raises(KrError, match="closed"):
+        c.cmd_resume(ctx, "abcd", "more", None, True)
+    assert [j.id for j in State.load().jobs] == [JOB]
+
+
+def test_new_job_ids_have_six_random_hex_characters_and_old_ids_still_resolve(ctx):
+    assert re.fullmatch(r"j\d{8}-\d{6}-[0-9a-f]{6}", c.new_job_id())
+    add_job(ctx, "j20260101-000000-abcd")
+    add_job(ctx, "j20260101-000001-12abcd")
+    with pytest.raises(KrError, match="more than one job"):
+        ctx.state.find_job("abcd")
+    assert ctx.state.find_job("12abcd").id.endswith("12abcd")
+    assert ctx.state.find_job("j20260101-000000-abcd").id == "j20260101-000000-abcd"

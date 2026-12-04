@@ -7,6 +7,7 @@ Docker on their laptop.
 from __future__ import annotations
 
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,8 +38,15 @@ IDENTITY_TAG = "KrIdentity"
 LOG_RETENTION_DAYS = 30
 # project.md holds one developer's defaults and project.example.md is a template;
 # neither belongs in the shared image, where every steering file is loaded.
-_IMAGE_EXCLUDE = {"project.md", "project.example.md", "__pycache__",
-                  ".DS_Store"}
+_IMAGE_EXCLUDE = {"project.md", "project.example.md", "__pycache__"}
+# Only what the Dockerfile COPYs goes into the build zip (an allow-list, so a stray .env, .git or
+# node_modules next to it never reaches the registry). Dotfiles are always left out. Keep in step with
+# kiro/Dockerfile and kiro/.dockerignore.
+_IMAGE_INCLUDE = {"Dockerfile", "healthcheck.py", "run.sh", "kr-remote", "git-credential-tokenvault",
+                  "guard", "steering"}
+# A developer called `base` gets the stack <prefix>-dev-base, which is the shared base stack's name
+# when the prefix is `<prefix>-dev`. Reserved so the two can never collide.
+RESERVED_NAMES = {"base"}
 
 
 def say(message: str = "") -> None:
@@ -94,6 +103,15 @@ def git_image_tag(source: Path) -> str | None:
     return f"git-{sha[:12]}" + ("-dirty" if dirty else "")
 
 
+_BUILD_TAG = re.compile(r":build-(\d+)$")
+
+
+def build_number(uri: str | None) -> int | None:
+    """The N of an image URI ending in :build-N, or None for any other tag (latest, git-...)."""
+    match = _BUILD_TAG.search(uri or "")
+    return int(match.group(1)) if match else None
+
+
 def describe_image(session: boto3.Session, uri: str) -> str:
     """The image's tag, plus its git tag when the registry has one: `build-7 (git-1a2b3c4d5e6f)`.
     Falls back to the plain tag when the registry can't be read or the image has no git tag."""
@@ -115,7 +133,10 @@ def sanitize_name(raw: str) -> str:
     name = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
     if len(name) < 2 or not name[0].isalpha():  # the template needs a letter first and 2 to 31 characters
         name = "dev-" + name
-    return name[:30].rstrip("-")
+    name = name[:30].rstrip("-")
+    if name in RESERVED_NAMES:
+        raise KrError(f"'{name}' is reserved (the shared stack is called <prefix>-base). Pass a different --name.")
+    return name
 
 
 def identity_name(session: boto3.Session) -> str:
@@ -165,12 +186,25 @@ def _check_stack_usable(stack: str, status: str | None) -> None:
                       "continue the rollback or delete the stack, then run this again.")
 
 
+class DeployResult(dict):
+    """The stack outputs, plus `changed`: False when CloudFormation had nothing to update."""
+
+    changed: bool = True
+
+
+def _result(outputs: dict[str, str], changed: bool) -> DeployResult:
+    result = DeployResult(outputs)
+    result.changed = changed
+    return result
+
+
 def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: dict[str, str | None],
                  tags: dict[str, str], after_delete: Callable[[], None] | None = None,
-                 wait: bool = True) -> dict[str, str]:
+                 wait: bool = True) -> DeployResult:
     """Create or update a stack, print progress, and return its outputs.
 
     With wait=False the change is only started and {} is returned (the outputs aren't final yet).
+    The result's `changed` is False when the stack was already up to date and nothing was started.
 
     A parameter value of None keeps the stack's current value. If the stack has no such
     parameter yet (a newer template added it), the template's default applies.
@@ -207,17 +241,17 @@ def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: 
         except cf.exceptions.ClientError as error:
             if "No updates are to be performed" in str(error):
                 say("  Already up to date.")
-                return stack_outputs(session, stack)
+                return _result(stack_outputs(session, stack), False)
             raise
     if not wait:
-        return {}
+        return _result({}, True)
     try:
         _wait(cf, stack, started)
     except KeyboardInterrupt:
         say(f"\nStopped waiting. The change to {stack} keeps running in CloudFormation. "
             f"Check it with `{stack_progress_command(stack, session.region_name)}`, or run `kr doctor`.")
         raise
-    return stack_outputs(session, stack)
+    return _result(stack_outputs(session, stack), True)
 
 
 def stack_progress_command(stack: str, region: str | None) -> str:
@@ -302,7 +336,7 @@ def _admin_session(profile: str | None, region: str | None):
 def admin_deploy_base(profile: str | None, region: str | None, prefix: str) -> int:
     session = _admin_session(profile, region)
     say(f"Deploying the shared base ({base_stack(prefix)}) in {session.region_name}. This creates a VPC with a NAT "
-        "gateway (about US$35/month), an S3 bucket, shared storage, an image registry and a CodeBuild project.")
+        "gateway (a fixed monthly cost; see Amazon VPC pricing), an S3 bucket, shared storage, an image registry and a CodeBuild project.")
     account = session.client("sts").get_caller_identity()["Account"]
     outputs = deploy_stack(session, base_stack(prefix), _template("base.yaml"),
                            {"Prefix": prefix, "VpcCidr": None, "LogRetentionDays": None}, {"Project": prefix},
@@ -327,50 +361,89 @@ def _find_image_source(source: str | None) -> Path:
                   "repo, or pass --source.")
 
 
+def _image_files(source: Path) -> list[tuple[Path, str]]:
+    """(path, name in the zip) for each file that goes into the image build, in a stable order."""
+    files = []
+    for path in sorted(source.rglob("*")):
+        rel = path.relative_to(source)
+        if path.is_dir() or rel.parts[0] not in _IMAGE_INCLUDE or path.suffix == ".pyc":
+            continue
+        if any(part in _IMAGE_EXCLUDE or part.startswith(".") for part in rel.parts):
+            continue
+        files.append((path, rel.as_posix()))
+    return files
+
+
 def _zip_image_source(source: Path, target: Path) -> int:
-    count = 0
+    files = _image_files(source)
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(source.rglob("*")):
-            rel = path.relative_to(source)
-            if path.is_dir() or any(part in _IMAGE_EXCLUDE for part in rel.parts) or path.suffix == ".pyc":
-                continue
-            archive.write(path, rel.as_posix())
-            count += 1
-    return count
+        for path, name in files:
+            archive.write(path, name)
+    return len(files)
+
+
+def steering_hashes(source: Path) -> dict[str, str]:
+    """SHA-256 of each steering file that goes into the image. Some of these (kiro/steering/ubc-cic-*.md)
+    are git-ignored, so the commit SHA alone doesn't say what the image contains."""
+    return {name.removeprefix("steering/"): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path, name in _image_files(source) if name.startswith("steering/")}
+
+
+def steering_digest(hashes: dict[str, str]) -> str:
+    """A short hash over all steering file names and contents: 8 hex characters."""
+    whole = hashlib.sha256()
+    for name, digest in sorted(hashes.items()):
+        whole.update(f"{name}\0{digest}\n".encode())
+    return whole.hexdigest()[:8]
 
 
 def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None) -> int:
     session = _admin_session(profile, region)
     outputs = stack_outputs(session, base_stack(prefix))
     src = _find_image_source(source)
-    steering = sorted(p.name for p in (src / "steering").glob("*.md") if p.name not in _IMAGE_EXCLUDE)
-    say(f"Packaging {src} ({len(steering)} steering files: {', '.join(steering)})")
-    tmp = Path(config_dir()) / "agent-image.zip"
+    hashes = steering_hashes(src)
+    say(f"Packaging {src} ({len(hashes)} steering files):")
+    for name, digest in hashes.items():
+        say(f"  {digest[:12]}  steering/{name}")
+    # A zip and an S3 key of its own per build: two builds started together can't swap sources.
+    token = uuid.uuid4().hex
+    key = f"build/{token}.zip"
+    tmp = Path(config_dir()) / f"agent-image-{token}.zip"
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    files = _zip_image_source(src, tmp)
-    session.client("s3").upload_file(str(tmp), outputs["BucketName"], "build/agent-image.zip")
-    tmp.unlink()
+    try:
+        files = _zip_image_source(src, tmp)
+        session.client("s3").upload_file(str(tmp), outputs["BucketName"], key)
+    finally:
+        tmp.unlink(missing_ok=True)
     say(f"Uploaded {files} files. Building on CodeBuild (arm64), usually 2 to 3 minutes...")
 
     git_tag = git_image_tag(src)
     if git_tag is None:
         say("Note: the image source isn't in a git repository, so the image gets no git tag.")
-    elif git_tag.endswith("-dirty"):
-        say("Note: the image source has uncommitted changes; the image is tagged " + git_tag + ".")
+    else:
+        dirty = git_tag.endswith("-dirty")
+        git_tag = f"{git_tag.removesuffix('-dirty')}-s{steering_digest(hashes)}" + ("-dirty" if dirty else "")
+        if dirty:
+            say("Note: the image source has uncommitted changes; the image is tagged " + git_tag + ".")
     codebuild = session.client("codebuild")
-    start = {"projectName": outputs["ImageBuildProject"]}
+    start = {"projectName": outputs["ImageBuildProject"], "sourceLocationOverride": f"{outputs['BucketName']}/{key}"}
     if git_tag:
         start["environmentVariablesOverride"] = [{"name": "GIT_IMAGE_TAG", "value": git_tag, "type": "PLAINTEXT"}]
     build_id = codebuild.start_build(**start)["build"]["id"]
     phase = ""
-    while True:
-        time.sleep(10)
-        build = codebuild.batch_get_builds(ids=[build_id])["builds"][0]
-        if build["currentPhase"] != phase:
-            phase = build["currentPhase"]
-            say(f"  {phase}")
-        if build["buildStatus"] != "IN_PROGRESS":
-            break
+    try:
+        while True:
+            time.sleep(10)
+            build = codebuild.batch_get_builds(ids=[build_id])["builds"][0]
+            if build["currentPhase"] != phase:
+                phase = build["currentPhase"]
+                say(f"  {phase}")
+            if build["buildStatus"] != "IN_PROGRESS":
+                break
+    except KeyboardInterrupt:
+        say(f"\nStopped waiting. Build {build_id} keeps running on CodeBuild, and when it succeeds it "
+            f"publishes the image itself. Follow it with `aws codebuild batch-get-builds --ids {build_id}`.")
+        raise
     if build["buildStatus"] != "SUCCEEDED":
         logs = build.get("logs", {})
         events = session.client("logs").get_log_events(logGroupName=logs["groupName"], logStreamName=logs["streamName"],
@@ -380,13 +453,29 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
         raise KrError(f"Image build {build['buildStatus']}. The last log lines are above.")
 
     uri = f"{outputs['ImageRepositoryUri']}:build-{build['buildNumber']}"
-    session.client("ssm").put_parameter(Name=image_parameter(prefix), Value=uri, Type="String", Overwrite=True,
-                                        Description="Latest kr agent image (kr admin build-image)")
+    _record_published_image(session, prefix, uri)
     say(f"\nPublished {uri}.")
     if git_tag:
-        say(f"Git tag: {outputs['ImageRepositoryUri']}:{git_tag}  (roll back by pinning a runtime to this tag)")
+        say(f"Git tag: {outputs['ImageRepositoryUri']}:{git_tag}  (roll back by pinning a runtime to this tag; "
+            "a clean git tag that already existed keeps its first image)")
     say("Developers pick it up with `kr upgrade` (new developers get it automatically with `kr onboard`).")
     return 0
+
+
+def _record_published_image(session: boto3.Session, prefix: str, uri: str) -> None:
+    """The CodeBuild project writes the parameter itself after its last push. This is the fallback for a
+    project from an older base stack. It never moves the parameter to an older build than the one it holds."""
+    ssm = session.client("ssm")
+    name = image_parameter(prefix)
+    try:
+        current = ssm.get_parameter(Name=name)["Parameter"]["Value"]
+    except ssm.exceptions.ParameterNotFound:
+        current = None
+    have, ours = build_number(current), build_number(uri)
+    if current == uri or (have is not None and ours is not None and have > ours):
+        return
+    ssm.put_parameter(Name=name, Value=uri, Type="String", Overwrite=True,
+                      Description="Latest kr agent image (kr admin build-image)")
 
 
 # ------------------------------------------------------------------ keys
@@ -499,7 +588,7 @@ def cost_guardrail_params(monthly_budget: float | None, budget_email: str | None
 
 
 def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, str],
-                      wait: bool = True) -> dict[str, str]:
+                      wait: bool = True) -> DeployResult:
     keep = ["Prefix", "DeveloperName", "RuntimeName", "GitHubUsername", "GitUserName", "GitUserEmail", "ImageUri",
             "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess", "MonthlyBudgetUsd",
             "BudgetAlertEmail", "ActivityAlarmGbHours"]
@@ -518,7 +607,7 @@ def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, s
 
 def _stack_parameters(session: boto3.Session, stack: str) -> dict[str, str]:
     stacks = session.client("cloudformation").describe_stacks(StackName=stack)["Stacks"]
-    return {p["ParameterKey"]: p["ParameterValue"] for p in stacks[0].get("Parameters", [])}
+    return {p["ParameterKey"]: p.get("ParameterValue", "") for p in stacks[0].get("Parameters", [])}
 
 
 def _stack_tags(session: boto3.Session, stack: str) -> dict[str, str]:
@@ -608,7 +697,10 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
 
 def pinned_image_uri(latest: str, tag: str) -> str:
     """The image URI for `tag` (for example build-7 or git-1a2b3c4d5e6f) in the same repository as `latest`."""
-    if not re.fullmatch(r"(build-\d+|git-[0-9a-f]{12}(-dirty)?|latest)", tag):
+    if tag == "latest":
+        raise KrError("'latest' can't be pinned: it moves with every build, and a runtime already on that URI "
+                      "is never updated. Use build-<number>, or run `kr upgrade` without --image.")
+    if not re.fullmatch(r"(build-\d+|git-[0-9a-f]{12}(-s[0-9a-f]{8})?(-dirty)?)", tag):
         raise KrError(f"'{tag}' isn't an image tag kr builds. Use build-<number> or git-<12 hex characters>.")
     return f"{latest.rpartition(':')[0]}:{tag}"
 
@@ -622,6 +714,12 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
     image = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
     if image_tag:  # roll back (or forward) to a specific build instead of the latest
         image = pinned_image_uri(image, image_tag)
+    else:  # the published image is the target; never silently move to an older build than the running one
+        running, target = build_number(_stack_parameters(session, names.stack).get("ImageUri")), build_number(image)
+        if running is not None and target is not None and target < running:
+            raise KrError(f"Your runtime is on build-{running}, which is newer than the published build-{target}. "
+                          f"Nothing was changed. To move to build-{target} anyway, run "
+                          f"`kr upgrade --image build-{target}`.")
     say(f"Moving your runtime to {image} [{describe_image(session, image)}]...")
     changes = {"ImageUri": image}
     if aws_access:
@@ -629,12 +727,18 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
     if monthly_budget is not None or budget_email is not None:
         changes.update(cost_guardrail_params(monthly_budget, budget_email, _stack_parameters(session, names.stack)))
     if not wait:
-        _deploy_developer(session, names, changes, wait=False)
+        result = _deploy_developer(session, names, changes, wait=False)
+        if not getattr(result, "changed", True):
+            say(f"Already up to date: stack {names.stack} already uses {image}. No update was started.")
+            return 0
         say(f"Update started for stack {names.stack} (target image {image}). It takes about 4-5 minutes.")
         say(f"Check progress with `kr doctor` or `{stack_progress_command(names.stack, session.region_name)}`.")
         say("Log retention is set by the next `kr upgrade` without --no-wait.")
         return 0
-    _deploy_developer(session, names, changes)
+    result = _deploy_developer(session, names, changes)
+    if not getattr(result, "changed", True):
+        say("Nothing to change: your runtime is already up to date.")
+        return 0
     say("Done. New sessions use the new image; stop the current one with `kr stop` to switch now.")
     return 0
 
@@ -693,7 +797,23 @@ def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, ye
         except control.exceptions.ResourceNotFoundException:
             pass
 
+    def delete_log_group() -> None:
+        # AgentCore created this group itself, so deleting the stack doesn't remove it.
+        logs = session.client("logs")
+        group = runtime_log_group(cfg.runtime_arn)
+        try:
+            logs.delete_log_group(logGroupName=group)
+            say(f"  Deleted log group {group}")
+        except logs.exceptions.ResourceNotFoundException:
+            pass
+        except logs.exceptions.ClientError as error:
+            if error.response.get("Error", {}).get("Code") not in ("AccessDenied", "AccessDeniedException"):
+                raise
+            say(f"  Couldn't delete log group {group} ({error}). Delete it yourself if you want it gone: "
+                f"aws logs delete-log-group --log-group-name {group}")
+
     attempt(f"stack {names.stack}", delete_stack)
+    attempt("runtime log group", delete_log_group)
     for provider in (names.kiro_provider, names.github_provider):
         attempt(provider, lambda provider=provider: delete_identity(provider, "provider"))
     attempt(names.workload, lambda: delete_identity(names.workload, "identity"))

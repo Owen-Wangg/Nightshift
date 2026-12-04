@@ -61,6 +61,13 @@ Resources:
             ExpirationInDays: 7
             NoncurrentVersionExpiration:
               NoncurrentDays: 1
+          # One source zip per image build (build/<uuid>.zip).
+          - Id: expire-build-sources
+            Status: Enabled
+            Prefix: build/
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
           - Id: expire-old-versions
             Status: Enabled
             NoncurrentVersionExpiration:
@@ -255,6 +262,7 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-flow-log/*" }
       Policies:
         - PolicyName: write-flow-logs
           PolicyDocument:
@@ -287,6 +295,8 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              # As in the S3 Files prerequisites: https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-files-prereq-policies.html
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:s3files:${AWS::Region}:${AWS::AccountId}:file-system/*" }
       Policies:
         - PolicyName: s3files-bucket-access
           PolicyDocument:
@@ -317,7 +327,7 @@ Resources:
                 Condition:
                   StringEquals:
                     events:ManagedBy: elasticfilesystem.amazonaws.com
-                Resource: "arn:aws:events:*:*:rule/DO-NOT-DELETE-S3-Files*"
+                Resource: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/DO-NOT-DELETE-S3-Files*"
               - Sid: EventBridgeRead
                 Effect: Allow
                 Action:
@@ -325,7 +335,7 @@ Resources:
                   - events:ListRuleNamesByTarget
                   - events:ListRules
                   - events:ListTargetsByRule
-                Resource: "arn:aws:events:*:*:rule/*"
+                Resource: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/*"
 
   FileSystem:
     Type: AWS::S3Files::FileSystem
@@ -355,6 +365,14 @@ Resources:
     Type: AWS::ECR::Repository
     Properties:
       RepositoryName: !Sub "${Prefix}-agent"
+      # build-<n> tags never move. `latest` is excluded because every build moves it, and so are
+      # git-*-dirty tags (uncommitted builds). A clean git-<sha> tag is only pushed when it doesn't exist yet.
+      ImageTagMutability: IMMUTABLE_WITH_EXCLUSION
+      ImageTagMutabilityExclusionFilters:
+        - ImageTagMutabilityExclusionFilterType: WILDCARD
+          ImageTagMutabilityExclusionFilterValue: latest
+        - ImageTagMutabilityExclusionFilterType: WILDCARD
+          ImageTagMutabilityExclusionFilterValue: "git-*-dirty"
       ImageScanningConfiguration:
         ScanOnPush: true
       EncryptionConfiguration:
@@ -391,6 +409,8 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              # The project name is spelled out (not !Ref ImageBuild) because the project needs this role first.
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/${Prefix}-agent-image" }
       Policies:
         - PolicyName: build-agent-image
           PolicyDocument:
@@ -418,7 +438,13 @@ Resources:
                   - ecr:UploadLayerPart
                   - ecr:CompleteLayerUpload
                   - ecr:PutImage
+                  - ecr:DescribeImages
                 Resource: !GetAtt ImageRepository.Arn
+              # The build records the image it published, after every push has succeeded. One parameter only.
+              - Sid: PublishImagePointer
+                Effect: Allow
+                Action: [ssm:GetParameter, ssm:PutParameter]
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/agent-image-uri"
 
   ImageBuild:
     Type: AWS::CodeBuild::Project
@@ -445,7 +471,28 @@ Resources:
                 - test "$CODEBUILD_BUILD_SUCCEEDING" = "1"
                 - docker push $IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER
                 - docker push $IMAGE_REPO:latest
-                - if [ -n "$GIT_IMAGE_TAG" ]; then docker push $IMAGE_REPO:$GIT_IMAGE_TAG; fi
+                - |
+                  if [ -n "$GIT_IMAGE_TAG" ]; then
+                    case "$GIT_IMAGE_TAG" in
+                      *-dirty) docker push $IMAGE_REPO:$GIT_IMAGE_TAG ;;
+                      *) if aws ecr describe-images --repository-name "${IMAGE_REPO#*/}" --image-ids imageTag=$GIT_IMAGE_TAG > /dev/null 2>&1; then
+                           echo "$GIT_IMAGE_TAG already exists and tags are immutable: left unchanged. This image is build-$CODEBUILD_BUILD_NUMBER."
+                         else docker push $IMAGE_REPO:$GIT_IMAGE_TAG; fi ;;
+                    esac
+                  fi
+                # Last step: only now does the new build become the one kr upgrade and kr onboard use,
+                # and never one older than what is published.
+                - |
+                  published=$(aws ssm get-parameter --name "$IMAGE_PARAMETER" --query Parameter.Value --output text 2> /dev/null || true)
+                  number=${published##*:build-}
+                  case "$number" in
+                    ''|*[!0-9]*) number=0 ;;
+                  esac
+                  if [ "$number" -lt "$CODEBUILD_BUILD_NUMBER" ]; then
+                    aws ssm put-parameter --name "$IMAGE_PARAMETER" --type String --overwrite --value "$IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER"
+                  else
+                    echo "$IMAGE_PARAMETER already points at build-$number; left unchanged."
+                  fi
       Artifacts:
         Type: NO_ARTIFACTS
       Environment:
@@ -456,6 +503,8 @@ Resources:
         EnvironmentVariables:
           - Name: IMAGE_REPO
             Value: !GetAtt ImageRepository.RepositoryUri
+          - Name: IMAGE_PARAMETER
+            Value: !Sub "/${Prefix}/agent-image-uri"
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED

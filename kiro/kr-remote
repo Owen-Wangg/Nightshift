@@ -26,6 +26,7 @@ Runs on the system Python 3.9 through /opt/kr (a virtual environment with boto3)
 
 import argparse
 import base64
+import errno
 import fcntl
 import json
 import os
@@ -35,6 +36,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import zlib
 import time
@@ -51,7 +53,10 @@ HEARTBEAT_STALE_SECONDS = 90
 STATUS_LIMIT = 50  # `status` reads at most this many of the newest job folders
 FETCH_BACKOFF_SECONDS = (1, 3, 9)  # waits before retries 1, 2 and 3 of a failed fetch
 BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
-EXIT_NOT_PUSHED = 5  # the agent committed on an agent/* branch that is missing on origin
+EXIT_NOT_PUSHED = 5  # the agent left commits that are not on origin
+KILL_GRACE_SECONDS = 5  # a timed-out or terminated job gets this long to exit after SIGTERM, then SIGKILL
+WORKSPACE_OWNER_FILE = ".kr-job"  # in an exec workspace: the job that last used it
+STALE_START_DIR_DAYS = 1  # half-built `.start-*` folders left by a crashed `start` are removed after this
 JOB_KEEP_DAYS = 30  # finished jobs older than this are deleted from the shared storage
 # A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
 JOB_TIMEOUT_SECONDS = int(os.environ.get("KR_JOB_TIMEOUT", str(8 * 3600)))
@@ -273,8 +278,8 @@ def cmd_import_bundle(job_id: str) -> int:
         git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False, log=log)
 
     local = Path(f"/tmp/kr-{check_job_id(job_id)}.bundle")
-    s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
     try:
+        s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
         verify = git("bundle", "verify", str(local), cwd=cache, check=False)
         if verify.returncode != 0:
             missing = "prerequisite" in (verify.stderr + verify.stdout).lower()
@@ -298,8 +303,31 @@ def cmd_import_bundle(job_id: str) -> int:
 # ------------------------------------------------------------------ start / run
 
 
+def remove_job_workspace(folder: Path, job_id: str) -> None:
+    """Remove the job's own worktree and its imported bundle ref. A shared exec workspace is left alone."""
+    workdir = Path(read_text(folder / "workdir") or "/nonexistent")
+    try:
+        slug = (json.loads((folder / "spec.json").read_text()).get("repo") or {}).get("slug", "")
+    except (OSError, ValueError, AttributeError):
+        slug = ""
+    if not SLUG_PATTERN.match(slug or ""):
+        return
+    cache = cache_path(slug)
+    if not cache.is_dir():
+        return
+    if workdir.name == job_id and workdir.is_dir() and workdir.parent == WORK_ROOT:
+        git("worktree", "remove", "--force", str(workdir), cwd=cache, check=False)
+        shutil.rmtree(str(workdir), ignore_errors=True)
+        git("worktree", "prune", cwd=cache, check=False)
+    git("update-ref", "-d", f"refs/kr/jobs/{job_id}", cwd=cache, check=False)
+
+
 def prune_old_jobs(days: int = JOB_KEEP_DAYS) -> None:
-    """Delete job folders older than days from the shared storage, which otherwise only grows."""
+    """Delete job folders older than days from the shared storage, which otherwise only grows.
+
+    Finished jobs and stopped ones (no exit code, no live process) both go. Pruning also removes the
+    job's worktree and its refs/kr/jobs/<id> ref, and half-built `.start-*` folders of a crashed start.
+    """
     cutoff = time.time() - days * 86400
     try:
         folders = list(JOBS_DIR.iterdir())
@@ -307,9 +335,21 @@ def prune_old_jobs(days: int = JOB_KEEP_DAYS) -> None:
         return
     for folder in folders:
         try:
-            if folder.is_dir() and JOB_ID_PATTERN.match(folder.name) and folder.stat().st_mtime < cutoff \
-                    and read_text(folder / "exit_code"):
-                shutil.rmtree(str(folder), ignore_errors=True)
+            if not folder.is_dir():
+                continue
+            if folder.name.startswith(".start-"):
+                if folder.stat().st_mtime < time.time() - STALE_START_DIR_DAYS * 86400:
+                    shutil.rmtree(str(folder), ignore_errors=True)
+                continue
+            if not JOB_ID_PATTERN.match(folder.name) or folder.stat().st_mtime >= cutoff:
+                continue
+            if not read_text(folder / "exit_code") and job_state(folder.name) == "running":
+                continue
+            try:
+                remove_job_workspace(folder, folder.name)
+            except Exception:  # cleanup of the workspace must not keep the folder from being pruned
+                pass
+            shutil.rmtree(str(folder), ignore_errors=True)
         except OSError:
             continue
 
@@ -355,16 +395,29 @@ def start_job(job_id: str, spec: dict) -> None:
         raise JobError(f"protect_tests must be true or false, got {spec['protect_tests']!r}")
     d = job_dir(job_id)
     d.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        d.mkdir()  # the one step that decides which of two parallel starts with the same id wins
-    except FileExistsError:
-        raise JobError(f"job {job_id} already exists") from None
     marker = MARKER_DIR / job_id
+    # Build the whole job folder under a temporary name (hidden from `status` and pruning), then rename it
+    # into place. A reader sees either no job or a complete one with a fresh heartbeat. Renaming onto an
+    # existing job folder fails (it is not empty), which keeps one winner for two starts with the same id.
+    staging = Path(tempfile.mkdtemp(prefix=f".start-{job_id}-", dir=str(d.parent)))
+    placed = False
     try:
-        (d / "spec.json").write_text(json.dumps(spec))
-        (d / "output.log").write_bytes(b"")
-        (d / "started_at").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-        write_atomic(d / "heartbeat", str(int(time.time())))
+        # mkdtemp makes the folder 0700; give it the 0755 that mkdir gives every other job folder.
+        # It holds job files of this one user, no secrets.
+        os.chmod(str(staging), 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+        (staging / "spec.json").write_text(json.dumps(spec))
+        (staging / "output.log").write_bytes(b"")
+        (staging / "started_at").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        write_atomic(staging / "heartbeat", str(int(time.time())))
+        if d.exists():
+            raise JobError(f"job {job_id} already exists")
+        try:
+            os.rename(str(staging), str(d))
+        except OSError as error:
+            if error.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR):
+                raise JobError(f"job {job_id} already exists") from None
+            raise
+        placed = True
         MARKER_DIR.mkdir(parents=True, exist_ok=True)
         marker.touch()
         started = subprocess.run(["tmux", "new-session", "-d", "-s", job_id, "-x", "200", "-y", "50",
@@ -374,15 +427,16 @@ def start_job(job_id: str, spec: dict) -> None:
             raise JobError(f"could not start the job in tmux: {started.stderr.strip()}")
     except BaseException:
         # Don't leave a half-made job that looks like it exists but never runs.
-        shutil.rmtree(str(d), ignore_errors=True)
-        try:
-            marker.unlink()
-        except OSError:
-            pass
+        shutil.rmtree(str(d if placed else staging), ignore_errors=True)
+        if placed:
+            try:
+                marker.unlink()
+            except OSError:
+                pass
         raise
 
 
-def run_context(spec: dict, workdir: Path, base: str, commit: str) -> str:
+def run_context(spec: dict, workdir: Path, base: str, commit: str, remote: str = "upstream") -> str:
     repo = spec["repo"]
     lines = ["Context for this task (from kr):", f"- Repository: {repo['slug']}."]
     if repo.get("fork"):
@@ -390,12 +444,19 @@ def run_context(spec: dict, workdir: Path, base: str, commit: str) -> str:
         lines.append(f"- Your fork: {repo['fork']} (git remote \"origin\"). Push your branch here.")
         owner, name = repo["slug"].split("/")
         fork_owner = repo["fork"].rstrip("/").removesuffix(".git").split("/")[-2]
-        lines.append(f"- Compare link for the PR: https://github.com/{owner}/{name}/compare/{base}..."
-                     f"{fork_owner}:{name}:<branch>?expand=1")
+        if remote == "origin":  # the base only exists on the fork, so the PR compares inside the fork
+            lines.append(f"- Compare link for the PR: https://github.com/{fork_owner}/{name}/compare/{base}..."
+                         "<branch>?expand=1")
+        else:
+            lines.append(f"- Compare link for the PR: https://github.com/{owner}/{name}/compare/{base}..."
+                         f"{fork_owner}:{name}:<branch>?expand=1")
     else:
         lines.append(f"- Push your branch to {repo['upstream']} (git remote \"origin\").")
-    lines.append(f"- You are in {workdir}, a git worktree detached at upstream/{base} ({commit[:12]}). "
+    lines.append(f"- You are in {workdir}, a git worktree detached at {remote}/{base} ({commit[:12]}). "
                  "Create your branch from here.")
+    if remote == "origin":
+        lines.append(f"- Base branch {base!r} was not found on upstream; it comes from your fork "
+                     "(git remote \"origin\").")
     lines.append("- This directory is on the session's local disk and is deleted when the session ends. "
                  "Commit and push before you finish.")
     return "\n".join(lines) + "\n\nTask:\n" + spec["prompt"]
@@ -425,16 +486,24 @@ def prepare(job_id: str, spec: dict, log):
                 raise JobError(f"can't reach your fork {repo['fork']}. Fork {repo['slug']} on GitHub and make "
                                "sure your GitHub token can access the fork.", reason="fork-unreachable")
         base = spec.get("base") or default_branch(cache, "upstream")
+        source = "upstream"
         found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{base}^{{commit}}", cwd=cache,
                     check=False)
+        if found.returncode != 0 and repo.get("fork"):
+            # A base such as agent/<name> from an earlier job exists only on the fork.
+            fetch(cache, "origin", log)
+            source = "origin"
+            found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base}^{{commit}}", cwd=cache,
+                        check=False)
         if found.returncode != 0:
-            raise JobError(f"branch {base!r} doesn't exist in {repo['slug']}. Check the spelling, or leave "
+            where = f"{repo['slug']} or your fork" if repo.get("fork") else repo["slug"]
+            raise JobError(f"branch {base!r} doesn't exist in {where}. Check the spelling, or leave "
                            "--base out to start from the default branch.", reason="no-such-branch")
         commit = found.stdout.strip()
         workdir = WORK_ROOT / job_id
         add_worktree(cache, workdir, commit)
-        spec["_context"] = run_context(spec, workdir, base, commit)
-        log(f"workspace {workdir} at upstream/{base} {commit[:12]}")
+        spec["_context"] = run_context(spec, workdir, base, commit, source)
+        log(f"workspace {workdir} at {source}/{base} {commit[:12]}")
         return workdir, None
 
     # exec: import-bundle already imported the local changes as refs/kr/jobs/<job-id>.
@@ -485,8 +554,10 @@ def heartbeat(path: Path, stop: threading.Event, log=None) -> None:
                     pass
 
 
-class Terminated(Exception):
-    """Raised by the signal handler so cleanup (exit code, marker) still runs."""
+class Terminated(BaseException):
+    """Raised by the signal handler so cleanup (exit code, marker) still runs.
+
+    A BaseException, so an `except Exception` around a step can't swallow a SIGTERM."""
 
     def __init__(self, signum: int):
         super().__init__(f"terminated by signal {signum}")
@@ -509,22 +580,139 @@ def git_read(*args: str, cwd: Path) -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
-def unpushed_branches(workdir: Path, start: str, log) -> List[str]:
-    """agent/* branches with commits after `start` that `git ls-remote --heads origin` doesn't list."""
-    refs = git_read("for-each-ref", "--format=%(refname:short)", "refs/heads/agent/", cwd=workdir).stdout.split()
-    missing = []
-    for branch in refs:
-        count = git_read("rev-list", "--count", f"{start}..{branch}", cwd=workdir).stdout.strip()
-        if not count.isdigit() or int(count) == 0:
-            continue
-        remote = git_read("ls-remote", "--heads", "origin", branch, cwd=workdir)
-        if remote.returncode != 0:
-            log(f"couldn't check whether {branch} was pushed: {remote.stderr.strip()}")
-        elif not remote.stdout.strip():
-            log(f"error: branch {branch} has commits but is not on origin (git ls-remote --heads origin found "
-                f"nothing). The agent's push did not happen; the work is only on this session's disk.")
-            missing.append(branch)
-    return missing
+def kill_process_group(proc: subprocess.Popen) -> None:
+    """SIGTERM the job's whole process group, wait up to KILL_GRACE_SECONDS, then SIGKILL what is left."""
+    saved = {}
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        try:
+            saved[signum] = signal.signal(signum, signal.SIG_IGN)  # a second signal must not cut this short
+        except (ValueError, OSError):
+            pass
+    try:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + KILL_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            proc.poll()  # reaps the leader, otherwise its zombie keeps the group alive
+            try:
+                os.killpg(proc.pid, 0)
+            except OSError:
+                break  # nobody left in the group
+            time.sleep(0.05)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        for signum, handler in saved.items():
+            try:
+                signal.signal(signum, handler)
+            except (ValueError, OSError, TypeError):
+                pass
+
+
+def run_job_process(cmd: List[str], timeout: float, **kwargs) -> int:
+    """Run cmd in its own session and return its exit status. On timeout or when kr-remote itself is
+    terminated, the whole process group (kiro-cli, test runners, sleep ...) is stopped, not just the child."""
+    proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+    try:
+        return proc.wait(timeout=timeout)
+    except BaseException:  # TimeoutExpired, Terminated, KeyboardInterrupt
+        kill_process_group(proc)
+        raise
+
+
+def unpushed_work(workdir: Path, start: str, log) -> List[str]:
+    """Describe work that exists only in this workspace; an empty list means everything is on origin.
+
+    Checks every local branch (and a detached HEAD) for commits after `start`. An agent/* branch must be
+    on origin under exactly that name at the same commit; any other branch must be contained in some
+    origin ref. Uncommitted changes are only logged as a warning.
+    """
+    problems: List[str] = []
+    status = git_read("status", "--porcelain", cwd=workdir)
+    if status.returncode == 0 and status.stdout.strip():
+        log("warning: the workspace has uncommitted changes that are not part of any branch or push")
+    tips = {}
+    for line in git_read("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/",
+                         cwd=workdir).stdout.splitlines():
+        name, _, sha = line.rpartition(" ")
+        if name:
+            tips[name] = sha
+    if git_read("symbolic-ref", "-q", "HEAD", cwd=workdir).returncode != 0:
+        head = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
+        if head:
+            tips["HEAD (detached)"] = head
+    ahead = {}
+    for name, sha in tips.items():
+        count = git_read("rev-list", "--count", f"{start}..{sha}", cwd=workdir).stdout.strip()
+        if count.isdigit() and int(count) > 0:
+            ahead[name] = sha
+    if not ahead:
+        return problems
+    remote = git_read("ls-remote", "origin", cwd=workdir)
+    if remote.returncode != 0:
+        log(f"couldn't check whether the work was pushed: {remote.stderr.strip()}")
+        return problems
+    remote_refs = {}
+    for line in remote.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref and not ref.endswith("^{}"):
+            remote_refs[ref.strip()] = sha.strip()
+    known = [sha for sha in set(remote_refs.values())
+             if git_read("cat-file", "-e", f"{sha}^{{commit}}", cwd=workdir).returncode == 0]
+
+    def on_remote(local: str, remote_sha: str) -> bool:
+        return remote_sha == local or git_read("merge-base", "--is-ancestor", local, remote_sha,
+                                               cwd=workdir).returncode == 0
+
+    for name, sha in ahead.items():
+        if name.startswith("agent/"):
+            remote_sha = remote_refs.get(f"refs/heads/{name}")
+            if remote_sha is None:
+                log(f"error: branch {name} has commits but is not on origin (refs/heads/{name} is missing there). "
+                    "The agent's push did not happen; the work is only on this session's disk.")
+                problems.append(name)
+            elif not on_remote(sha, remote_sha):
+                log(f"error: branch {name} has commits that are not on origin (origin has {remote_sha[:12]}, "
+                    f"the workspace has {sha[:12]}). The latest push did not happen.")
+                problems.append(name)
+        else:
+            left = git_read("rev-list", "--count", sha, f"^{start}", *[f"^{k}" for k in known],
+                            cwd=workdir).stdout.strip()
+            if left != "0":
+                log(f"error: {name} has commits that are not contained in any origin ref. "
+                    "The work is only on this session's disk.")
+                problems.append(name)
+    return problems
+
+
+def record_workspace_owner(workdir: Path, job_id: str) -> None:
+    """Note which job uses an exec workspace, so fetch and workdir of an older job can tell it was reused."""
+    try:
+        (workdir / WORKSPACE_OWNER_FILE).write_text(job_id)
+        exclude = git_read("rev-parse", "--git-path", "info/exclude", cwd=workdir).stdout.strip()
+        if exclude:
+            path = Path(exclude) if os.path.isabs(exclude) else workdir / exclude
+            if WORKSPACE_OWNER_FILE not in read_text(path).splitlines():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(str(path), "a") as f:
+                    f.write("\n" + WORKSPACE_OWNER_FILE + "\n")
+    except OSError:
+        pass  # only the reuse warning is lost
+
+
+def check_workspace_owner(workdir: Path, job_id: str) -> None:
+    owner = read_text(workdir / WORKSPACE_OWNER_FILE)
+    if owner and owner != job_id:
+        raise JobError(f"job {job_id}'s workspace was reused by job {owner}; its files are gone. Files the agent "
+                       "saved under /mnt/s3files can still be fetched by absolute path.", code=4)
 
 
 def cmd_run(job_id: str) -> int:
@@ -549,6 +737,8 @@ def cmd_run(job_id: str) -> int:
         try:
             workdir, lock = prepare(job_id, spec, log)
             (d / "workdir").write_text(str(workdir))
+            if spec["mode"] == "exec":
+                record_workspace_owner(workdir, job_id)
             start_dir = workdir
             subdir = spec.get("subdir")
             if subdir and spec["mode"] == "exec":
@@ -574,15 +764,15 @@ def cmd_run(job_id: str) -> int:
             if spec["mode"] in ("run", "resume"):
                 start_commit = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
             try:
-                code = exit_code_of(subprocess.run(
-                    cmd, cwd=str(start_dir), env=env, stdout=out, stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL, timeout=JOB_TIMEOUT_SECONDS, check=False).returncode)
+                code = exit_code_of(run_job_process(
+                    cmd, JOB_TIMEOUT_SECONDS, cwd=str(start_dir), env=env, stdout=out, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL))
             except subprocess.TimeoutExpired:
                 log(f"error: the job ran longer than {JOB_TIMEOUT_SECONDS // 3600} hours and was stopped")
                 code = 124
             if start_commit and code != 124:
                 try:
-                    if unpushed_branches(workdir, start_commit, log) and code == 0:
+                    if unpushed_work(workdir, start_commit, log) and code == 0:
                         code = EXIT_NOT_PUSHED
                 except Exception as error:  # the check must never hide the agent's own result
                     log(f"couldn't check for a push: {error!r}")
@@ -596,16 +786,28 @@ def cmd_run(job_id: str) -> int:
             log(f"unexpected error: {error!r}")
             code = 2
         finally:
+            # A signal here would skip the exit code and leave the job "stopped" for good.
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                try:
+                    signal.signal(signum, signal.SIG_IGN)
+                except (ValueError, OSError):
+                    pass
             stop.set()
-            if lock is not None:
-                lock.close()
-            log(f"finished with exit code {code}")
             # Atomic: a reader that saw "1" of "124" would report the job as finished with the wrong code.
-            write_atomic(d / "exit_code", str(code))
+            # Written first: nothing after it may keep the job from being recorded as finished.
             try:
-                (MARKER_DIR / job_id).unlink()
-            except FileNotFoundError:
-                pass
+                write_atomic(d / "exit_code", str(code))
+            finally:
+                try:
+                    log(f"finished with exit code {code}")
+                except OSError:
+                    pass
+                if lock is not None:
+                    lock.close()
+                try:
+                    (MARKER_DIR / job_id).unlink()
+                except OSError:
+                    pass
     return 0
 
 
@@ -618,10 +820,16 @@ def write_block(out, position: int, data: bytes) -> None:
     out.flush()
 
 
+def check_offset(offset: int) -> None:
+    if offset < 0:
+        raise JobError(f"--from must be 0 or more, got {offset}")
+
+
 def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
     """Like cmd_logs, but as `__KR_BLK__ <offset> <crc32> <base64>` lines and a final
     `__KR_END__ <offset> <state>` line. Content can't be mistaken for markers, and a
     client that missed a block sees the offset jump."""
+    check_offset(offset)
     path = job_dir(job_id) / "output.log"
     if not path.exists():
         raise JobError(f"no job {job_id}")
@@ -638,7 +846,7 @@ def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
             if follow and job_state(job_id) == "running":
                 time.sleep(0.5)
                 continue
-            rest = f.read()  # the job writes its last log line before exit_code
+            rest = f.read()  # the job's last log line may land just after exit_code
             while rest:
                 write_block(out, position, rest[:BLOCK_BYTES])
                 position += len(rest[:BLOCK_BYTES])
@@ -652,6 +860,7 @@ def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
 
 
 def cmd_logs(job_id: str, follow: bool, offset: int) -> int:
+    check_offset(offset)
     path = job_dir(job_id) / "output.log"
     if not path.exists():
         raise JobError(f"no job {job_id}")
@@ -667,7 +876,7 @@ def cmd_logs(job_id: str, follow: bool, offset: int) -> int:
             if follow and job_state(job_id) == "running":
                 time.sleep(0.5)
                 continue
-            # The job writes its last log line before exit_code; drain anything left.
+            # The job's last log line may land just after exit_code; drain anything left.
             out.write(f.read())
             break
     state = job_state(job_id)
@@ -730,18 +939,23 @@ def cmd_fetch(job_id: str, key: str, paths: List[str]) -> int:
     if needs_workspace and not workdir.is_dir():
         raise JobError(f"job {job_id}'s workspace is gone: its session ended. Files the agent saved under "
                        "/mnt/s3files can still be fetched by absolute path.", code=4)
+    if needs_workspace:
+        check_workspace_owner(workdir, job_id)
     root = workdir.resolve() if workdir.is_dir() else Path("/nonexistent")
-    archive = Path(f"/tmp/kr-fetch-{job_id}.tar.gz")
+    handle, archive_name = tempfile.mkstemp(prefix=f"kr-fetch-{job_id}-", suffix=".tar.gz")
+    os.close(handle)
+    archive = Path(archive_name)
     missing = []
     try:
         with tarfile.open(str(archive), "w:gz") as tar:
-            for rel in paths:
+            for index, rel in enumerate(paths):
                 target = resolve_fetch_path(root, rel)
                 if not target.exists():
                     missing.append(rel)
                     continue
                 if rel.startswith("/"):
-                    arcname = target.name or "s3files"
+                    # The index keeps two files with the same name from different folders apart.
+                    arcname = f"{index}-{target.name or 's3files'}"
                 else:
                     arcname = str(target.relative_to(root)) if target != root else "."
                 tar.add(str(target), arcname=arcname)
@@ -763,6 +977,7 @@ def cmd_workdir(job_id: str) -> int:
     workdir = Path(text) if text else None
     if workdir is None or not workdir.is_dir():
         raise JobError(f"job {job_id} has no workspace on this session: it ended or never got that far", code=4)
+    check_workspace_owner(workdir, job_id)
     print(workdir)
     return 0
 

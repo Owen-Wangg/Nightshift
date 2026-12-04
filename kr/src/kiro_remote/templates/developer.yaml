@@ -11,7 +11,7 @@ Parameters:
     AllowedPattern: "^[a-z][a-z0-9-]{0,14}$"
   DeveloperName:
     Type: String
-    AllowedPattern: "^[a-z][a-z0-9-]{1,30}$"
+    AllowedPattern: "^(?!base$)[a-z][a-z0-9-]{1,30}$"
     Description: Short, unique name for the developer (resource names and storage folder).
   RuntimeName:
     Type: String
@@ -111,6 +111,9 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              # Any AgentCore resource in this account and Region: the runtime's ARN isn't known yet,
+              # because the runtime needs this role first.
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*" }
       ManagedPolicyArns: !If
         - AwsView
         - [arn:aws:iam::aws:policy/job-function/ViewOnlyAccess]
@@ -120,15 +123,23 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
+              # AgentCore names the runtime's log group /aws/bedrock-agentcore/runtimes/<runtime id>-DEFAULT, and the
+              # runtime id is <RuntimeName>-<random suffix>. The suffix is not known when the role is created
+              # (the runtime needs the role first), so the trailing "*" stays. RuntimeName cannot contain "-",
+              # so this pattern cannot match another developer's runtime.
               - Sid: Logs
                 Effect: Allow
                 Action:
                   - logs:CreateLogGroup
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                  - logs:DescribeLogGroups
                   - logs:DescribeLogStreams
-                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/*"
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*"
+              # AgentCore's documented runtime policy grants DescribeLogGroups on log-group:*; it only lists names.
+              - Sid: LogsDescribe
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
               - Sid: XRay
                 Effect: Allow
                 Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
@@ -168,9 +179,10 @@ Resources:
               - Sid: OwnObjects
                 Effect: Allow
                 Action:
-                  - s3:GetObject*
-                  - s3:PutObject*
-                  - s3:DeleteObject*
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:DeleteObject
                   - s3:AbortMultipartUpload
                 Resource:
                   - !Sub
@@ -179,6 +191,14 @@ Resources:
                   - !Sub
                     - "${BucketArn}/exchange/${DeveloperName}/*"
                     - BucketArn: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+              # The bucket is versioned. Deleting a version destroys data for good, so the runtime can only
+              # add delete markers (s3:DeleteObject); the lifecycle rules expire old versions.
+              - Sid: NoVersionDeletion
+                Effect: Deny
+                Action: s3:DeleteObjectVersion
+                Resource: !Sub
+                  - "${BucketArn}/*"
+                  - BucketArn: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
               - Sid: ListOwnPrefixes
                 Effect: Allow
                 Action: s3:ListBucket

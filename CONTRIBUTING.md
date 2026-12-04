@@ -13,13 +13,26 @@ You do not need Docker, Node.js or CDK to work on `kr`. The agent image is built
 
 ## Check your change
 
-Run these from `kr/` before every commit. CI runs the same checks.
+Run these from `kr/` before every commit. `ruff` and `pytest-cov` are pinned in the dev dependency group of `kr/pyproject.toml`, so `uv run` uses the same versions everywhere.
 
 ```bash
 uv sync --frozen
-uvx ruff check .
-uv run --frozen pytest -q
+uv run ruff check .
+uv run pytest -q --cov=kiro_remote --cov-report=term-missing:skip-covered
 ```
+
+The coverage floor (`fail_under` in `kr/pyproject.toml`) applies to that last command.
+
+If you change anything under `kiro/`, also run these from the repository root:
+
+```bash
+bash kiro/guard/test-guard.sh
+python3 -m py_compile kiro/kr-remote kiro/healthcheck.py kiro/guard/hooks/guard.py
+bash -n kiro/run.sh kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh
+(cd kr && uv run ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py)
+```
+
+`test-guard.sh` needs only bash, python3, git and `/tmp`. The `kiro/` Python runs on Python 3.9, so use a 3.9 interpreter for `py_compile`; `kiro/ruff.toml` sets the lint target to `py39`.
 
 CI also runs cfn-lint and Checkov on the templates, Bandit and Semgrep, `pip-audit`, gitleaks, and an image job (ShellCheck, Hadolint, a build and a Trivy scan). See [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
@@ -37,7 +50,9 @@ CI also runs cfn-lint and Checkov on the templates, Bandit and Semgrep, `pip-aud
 
 - relative markdown links in the README and `docs/` must resolve;
 - every path in the README `Directories` tree must exist;
-- every `kr` command in `kr --help` must appear in `docs/user-guide.md`, and every `kr` command used there must exist.
+- every `kr` command in `kr --help` must appear in `docs/user-guide.md`, and every `kr` command used there must exist;
+- every `kr <command> --flag` written in the docs must exist in `kr/src/kiro_remote/cli.py`, and no doc may run `kr stop` with a bare session ID (it takes `--session`);
+- every `ARG ..._VERSION` in `kiro/Dockerfile` must appear in the pinned versions table of `docs/dependency-management.md` with the same value.
 
 When you add or change a command, a template parameter or a file, update the matching guide and add a line under `Unreleased` in [docs/changelog.md](docs/changelog.md). Do not state in a guide something the code does not do. The [Security Guide](docs/security-guide.md) separates "Implemented" from "Recommended" on purpose.
 

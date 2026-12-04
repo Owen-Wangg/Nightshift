@@ -30,6 +30,7 @@ class _WindowsRawConsole:
         self._hin = self._k32.GetStdHandle(self.STD_INPUT_HANDLE)
         self._hout = self._k32.GetStdHandle(self.STD_OUTPUT_HANDLE)
         self._in_mode, self._out_mode = wintypes.DWORD(), wintypes.DWORD()
+        self._high_surrogate = ""  # a high surrogate at the end of one read waits for its pair
 
     def __enter__(self):
         k32, ct = self._k32, self._ctypes
@@ -60,10 +61,16 @@ class _WindowsRawConsole:
         """Blocking read of keystrokes (as VT sequences), returned as UTF-8."""
         buf = self._ctypes.create_unicode_buffer(1024)
         count = self._wintypes.DWORD()
-        if not self._k32.ReadConsoleW(self._hin, buf, 1024, self._ctypes.byref(count), None):
-            return b""
-        text = buf[: count.value]
-        return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace").encode("utf-8")
+        while True:
+            if not self._k32.ReadConsoleW(self._hin, buf, 1024, self._ctypes.byref(count), None):
+                return b""
+            text = self._high_surrogate + buf[: count.value]
+            self._high_surrogate = ""
+            # A surrogate pair (an emoji) can be split across two reads; keep the first half.
+            if text and "\ud800" <= text[-1] <= "\udbff":
+                self._high_surrogate, text = text[-1], text[:-1]
+            if text:
+                return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace").encode("utf-8")
 
 
 class _PosixRawConsole:
@@ -71,8 +78,8 @@ class _PosixRawConsole:
         import termios
         import tty
 
-        if not sys.stdin.isatty():
-            raise KrError("kr attach needs an interactive terminal.")
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise KrError("kr attach needs an interactive terminal (stdin and stdout must both be a terminal).")
         self._fd = sys.stdin.fileno()
         self._old = termios.tcgetattr(self._fd)
         tty.setraw(self._fd)
@@ -91,13 +98,24 @@ def raw_console():
     return _WindowsRawConsole() if os.name == "nt" else _PosixRawConsole()
 
 
-async def attach(client, runtime_arn: str, session_id: str, command: str) -> None:
+# How long opening the shell may take; the cold-start wait happens earlier, in Remote.wake().
+OPEN_TIMEOUT = 90
+
+
+async def attach(client, runtime_arn: str, session_id: str, command: str,
+                 resize_poll: float = 1.0) -> None:
     from bedrock_agentcore.runtime.shell import ShellChannel
 
     loop = asyncio.get_running_loop()
     failures: list = []
-    async with client.open_shell(runtime_arn=runtime_arn, session_id=session_id,
-                                 shell_id=str(uuid.uuid4())) as shell:
+    shell_cm = client.open_shell(runtime_arn=runtime_arn, session_id=session_id, shell_id=str(uuid.uuid4()))
+    started = time.monotonic()
+    try:
+        shell = await asyncio.wait_for(shell_cm.__aenter__(), OPEN_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise KrError(f"Couldn't open a shell on the runtime within {OPEN_TIMEOUT:g} seconds (the open step "
+                      f"waited {time.monotonic() - started:.1f} s). Try again.") from None
+    try:
         with raw_console() as console:
             size = shutil.get_terminal_size()
             await shell.resize(size.columns, size.lines)
@@ -128,7 +146,7 @@ async def attach(client, runtime_arn: str, session_id: str, command: str) -> Non
             async def watch_resize():
                 nonlocal size
                 while True:
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(resize_poll)
                     new = shutil.get_terminal_size()
                     if new != size:
                         size = new
@@ -148,6 +166,8 @@ async def attach(client, runtime_arn: str, session_id: str, command: str) -> Non
                     task.cancel()
                 # A failed keyboard or resize task would otherwise leave you typing into nothing.
                 failures = [t.exception() for t in tasks if t.done() and not t.cancelled() and t.exception()]
+    finally:
+        await shell_cm.__aexit__(*sys.exc_info())
     print()
     if failures:
         raise KrError(f"The terminal connection failed: {failures[0]}")

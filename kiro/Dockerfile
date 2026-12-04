@@ -85,12 +85,16 @@ RUN pip3 install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}" "awscur
     && python3 -m venv /opt/kr \
     && /opt/kr/bin/pip install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}"
 
-COPY --chown=agent:agent healthcheck.py /app/healthcheck.py
-COPY run.sh /app/run.sh
-COPY kr-remote /app/kr-remote
-COPY git-credential-tokenvault /app/git-credential-tokenvault
-RUN chmod +x /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
-    && sed -i 's/\r$//' /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
+# kr's launcher and tools are root-owned and not writable by the agent user, so a job cannot rewrite
+# run.sh (which starts the guard) for later jobs on the same microVM. healthcheck.py is only read
+# by the CMD below, so it needs no execute bit. The final check in this file fails the build if
+# anything under /app or /opt/kr is writable by group or others, or owned by agent.
+COPY --chown=root:root --chmod=0755 run.sh /app/run.sh
+COPY --chown=root:root --chmod=0755 kr-remote /app/kr-remote
+COPY --chown=root:root --chmod=0755 git-credential-tokenvault /app/git-credential-tokenvault
+COPY --chown=root:root --chmod=0644 healthcheck.py /app/healthcheck.py
+RUN sed -i 's/\r$//' /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
+    && chmod 0755 /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
     && git config --system credential.helper /app/git-credential-tokenvault
 
 # Guard layer for `kr run` jobs (see guard/README.md). Root-owned and not writable by the agent
@@ -121,6 +125,12 @@ RUN git config --global user.name "${GIT_USER_NAME}" && \
     git config --global user.email "${GIT_USER_EMAIL}" && \
     git config --global --add safe.directory '*' && \
     su - agent -c "git config --global user.name '${GIT_USER_NAME}' && git config --global user.email '${GIT_USER_EMAIL}'"
+
+# Fail the build when the agent user could rewrite kr's own files (symlinks are skipped: their
+# mode is always 777 and only the target counts).
+RUN set -eu; \
+    bad="$(find /app /opt/kr ! -type l \( -perm /022 -o -user agent -o -group agent \) -print)"; \
+    if [ -n "$bad" ]; then echo "ERROR: writable by group/others or owned by agent:" >&2; echo "$bad" >&2; exit 1; fi
 
 ENV PATH="/home/agent/.local/bin:${PATH}"
 WORKDIR /app

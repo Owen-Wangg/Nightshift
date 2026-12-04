@@ -42,7 +42,7 @@ _MAX_RECONNECTS = 20
 
 
 def new_job_id() -> str:
-    return "j" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)
+    return "j" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3)
 
 
 def say(message: str = "") -> None:
@@ -86,7 +86,7 @@ class Context:
             except Exception as error:  # noqa: BLE001 - a failed stop must not hide the lookup's result
                 sid = temporary.session_id
                 say(f"Couldn't end the short-lived session ...{sid[-6:]}: {error}\n"
-                    f"It ends after the idle timeout, or run: kr stop {sid}")
+                    f"It ends after the idle timeout, or run: kr stop --session {sid}")
 
     def record(self, job_id: str, session: str, mode: str, repo: str | None, summary: str) -> None:
         self.state.add_job(JobRecord(id=job_id, session=session, mode=mode, repo=repo,
@@ -292,6 +292,63 @@ def watch_hint(job_id: str) -> str:
     return f"kr logs {job_id[-4:]}"
 
 
+# ------------------------------------------------------------------ starting jobs
+
+
+class StartRejected(KrError):
+    """The runtime answered and said it did not start the job(s)."""
+
+
+def _job_states(ctx: Context, remote: Remote, job_ids: list[str]) -> dict[str, str]:
+    """Which of these jobs exist: "started", "absent" or "unknown", after a start call failed.
+
+    Asks the session first (`kr-remote status`), which is authoritative. If that fails, looks for the
+    job folders in S3 like `kr status` does; a folder proves the job started, but its absence does not
+    prove anything because the copy lags, so it stays "unknown". If both fail everything is "unknown".
+    """
+    try:
+        listing = remote.run_json(f"{KR_REMOTE} status")
+        if isinstance(listing, list):
+            known = {job.get("id") for job in listing if isinstance(job, dict)}
+            return {job_id: "started" if job_id in known else "absent" for job_id in job_ids}
+    except Exception:  # noqa: BLE001, S110 - the session just failed us once; try S3
+        pass
+    states = dict.fromkeys(job_ids, "unknown")
+    try:
+        s3 = ctx.s3()
+        for job_id in job_ids:
+            found = s3.list_objects_v2(Bucket=ctx.cfg.bucket, Prefix=job_prefix(ctx.cfg.developer, job_id),
+                                       MaxKeys=1)
+            if found.get("Contents"):
+                states[job_id] = "started"
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return states
+
+
+def _start_recorded(ctx: Context, remote: Remote, job_id: str, mode: str, repo: str | None,
+                    summary: str, spec: dict) -> None:
+    """Record the job, then start it. If the start call fails, check whether the job exists.
+
+    A dropped connection can lose the answer of a start that went through, so the record comes first.
+    A job that is confirmed absent is removed from the record again; one that cannot be confirmed
+    stays, and the error says so. A job that exists despite the error is kept and the error is dropped.
+    """
+    ctx.record(job_id, remote.session_id, mode, repo, summary)
+    try:
+        remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
+    except Exception as error:
+        state = _job_states(ctx, remote, [job_id])[job_id]
+        if state == "started":
+            say(f"The start call failed ({error}), but job {job_id} is running.")
+            return
+        if state == "absent":
+            ctx.state.discard_job(job_id)
+            raise
+        raise KrError(f"{error}\nCouldn't tell whether job {job_id} started; it stays in `kr status` "
+                      f"and `kr logs {job_id[-4:]}` shows whether it exists.") from error
+
+
 # ------------------------------------------------------------------ run / resume
 
 
@@ -325,6 +382,13 @@ def normalize_role(role: str | None) -> str | None:
 
 def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
             background: bool, new_session: bool, protect_tests: bool = False, role: str | None = None) -> int:
+    return _run_job(ctx, prompt, repo_arg, base, model, background, new_session, protect_tests, role)[0]
+
+
+def _run_job(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
+             background: bool, new_session: bool, protect_tests: bool = False,
+             role: str | None = None) -> tuple[int, str]:
+    """cmd_run, also returning the id of the job it created (state.jobs[-1] can be another process's)."""
     require_prompt(prompt)
     role = normalize_role(role)
     repo = resolve_repo(ctx, repo_arg)
@@ -339,7 +403,7 @@ def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, m
     # after the job was already accepted, and the job must stay findable for `kr logs`.
     ctx.record(job_id, remote.session_id, "run", repo.slug, prompt)
     remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
-    return _after_start(ctx, remote, job_id, background, follow_up=True)
+    return _after_start(ctx, remote, job_id, background, follow_up=True), job_id
 
 
 DEFAULT_MAX_FAN_JOBS = 8
@@ -408,7 +472,7 @@ def _start_many(remote: Remote, jobs: list[tuple[str, dict]]) -> list[dict] | No
     except ValueError:
         data = None
     if isinstance(data, dict) and data.get("ok") is False and data.get("error"):
-        raise KrError(data["error"])
+        raise StartRejected(data["error"])
     try:
         by_id = {item["job"]: item for item in data["results"]}
         return [by_id[job_id] for job_id, _ in jobs]
@@ -434,20 +498,49 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             for job_role, prompt in entries]
     started: list[str] = []
     failures: list[str] = []
+    unconfirmed: list[str] = []
+    problem: KrError | None = None
     try:
         remote.wake()
+        results: list[dict] | None
+        one_by_one = False
         try:
             results = _start_many(remote, jobs)
-        except KrError:
-            # The call may have gone through before it failed; keep the jobs findable for `kr logs`.
+        except StartRejected as error:
+            # The runtime answered: nothing was started, so nothing is recorded.
+            raise KrError(f"Nothing was started: {error}") from None
+        except Exception as error:
+            states = _job_states(ctx, remote, [job_id for job_id, _ in jobs])
+            if all(state == "absent" for state in states.values()) and "Couldn't start the command" in str(error):
+                say("Starting all jobs in one call timed out and none exists; starting them one at a time.")
+                results, one_by_one = None, True
+            else:
+                for job_id, spec in jobs:
+                    if states[job_id] == "absent":
+                        continue
+                    sure = states[job_id] == "started"
+                    ctx.record(job_id, remote.session_id, "run", repo.slug,
+                               spec["prompt"] if sure else "[unconfirmed] " + spec["prompt"])
+                    (started if sure else unconfirmed).append(job_id)
+                if not started and not unconfirmed:
+                    raise KrError(f"Nothing was started: {error}") from error
+                problem = KrError(f"The start call failed ({error}). {len(started)} job(s) are running; "
+                                  f"{len(unconfirmed)} could not be confirmed (recorded as unconfirmed, check "
+                                  "`kr status`).")
+                results = []
+        if results is None and one_by_one:
             for job_id, spec in jobs:
-                ctx.record(job_id, remote.session_id, "run", repo.slug, spec["prompt"])
-            raise
-        if results is None:
-            for index, (job_role, prompt) in enumerate(entries):
-                # Only the first job may open a new session; the rest share it.
-                cmd_run(ctx, prompt, repo_arg, base, model, True, new_session and index == 0, protect_tests, job_role)
-                started.append(ctx.state.jobs[-1].id)
+                try:
+                    _start_recorded(ctx, remote, job_id, "run", repo.slug, spec["prompt"], spec)
+                    say(f"Started job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
+                    started.append(job_id)
+                except KrError as error:
+                    failures.append(f"{job_id}: {error}")
+        elif results is None:
+            for job_role, prompt in entries:
+                # The session was opened above; the fallback jobs must not open another one.
+                _, job_id = _run_job(ctx, prompt, repo_arg, base, model, True, False, protect_tests, job_role)
+                started.append(job_id)
         else:
             for (job_id, spec), result in zip(jobs, results):
                 if result.get("ok"):
@@ -457,12 +550,16 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                 else:
                     failures.append(f"{job_id}: {result.get('error') or result.get('reason') or 'unknown error'}")
     finally:
-        if started:
+        if started or unconfirmed:
             say(f"Started {len(started)} of {len(prompts)} jobs:")
             for job_id in started:
                 say(f"  {job_id}")
+            for job_id in unconfirmed:
+                say(f"  {job_id} (unconfirmed)")
             say("Watch them with: kr status, kr logs JOB")
             say("These jobs keep the session running (and billing). When they finish: kr stop")
+    if problem:
+        raise problem
     if failures:
         raise KrError(f"{len(failures)} of {len(prompts)} jobs did not start:\n  " + "\n  ".join(failures))
     return 0
@@ -494,8 +591,7 @@ def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None
     say(f"Continuing job {previous.id} as {job_id}")
     with ctx.job_session(previous.session) as remote:
         job_workdir(remote, previous.id)
-        remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
-    ctx.record(job_id, remote.session_id, "resume", previous.repo, prompt)
+        _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt, spec)
     return _after_start(ctx, remote, job_id, background, follow_up=True)
 
 
@@ -591,8 +687,7 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
     job_id = new_job_id()
     _import_changes(ctx, remote, root, job_id, repo, history)
     spec = {"mode": "exec", "command": command, "repo": repo, "subdir": _subdir(root)}
-    remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
-    ctx.record(job_id, remote.session_id, "exec", repo["slug"], command)
+    _start_recorded(ctx, remote, job_id, "exec", repo["slug"], command, spec)
     say(f"Job {job_id}: {command}")
     if background:
         say(f"Running in the background. Watch it with: kr logs {job_id[-4:]}")
@@ -836,5 +931,5 @@ def cmd_stop(ctx: Context, session_id: str | None) -> int:
 
 def cmd_sh(ctx: Context, command: str) -> int:
     remote = ctx.work_session()
-    rc, _ = remote.run(command, on_text=lambda text: (sys.stdout.write(text), sys.stdout.flush()))
+    rc, _ = remote.run(command, tty_stdin=True, on_text=lambda text: (sys.stdout.write(text), sys.stdout.flush()))
     return rc

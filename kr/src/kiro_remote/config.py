@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
 import tempfile
 import time
@@ -83,19 +84,43 @@ def atomic_write(path: Path, text: str) -> None:
         raise
 
 
+def _lock_token(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _unlink_if_token(path: Path, token: str | None) -> None:
+    """Remove the lock file only while it still holds token, so a live lock of another process stays."""
+    if token is not None and _lock_token(path) == token:
+        path.unlink(missing_ok=True)
+
+
 @contextmanager
 def file_lock(path: Path, timeout: float = 10.0, stale: float = 30.0) -> Iterator[None]:
-    """Cross-process lock using an exclusively created lock file (works on Windows and POSIX)."""
+    """Cross-process lock using an exclusively created lock file (works on Windows and POSIX).
+
+    The file holds a random token. A holder removes the file only if the token is still its own, and a
+    process that finds the lock stale removes it only if the token it judged stale is still there.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
+    mine = secrets.token_hex(16)
     while True:
         try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, mine.encode())
+            finally:
+                os.close(fd)
             break
         except FileExistsError:
             try:
                 if time.time() - path.stat().st_mtime > stale:
-                    path.unlink(missing_ok=True)  # left behind by a crashed process
+                    seen = _lock_token(path)  # left behind by a crashed process
+                    if seen is not None and time.time() - path.stat().st_mtime > stale:
+                        _unlink_if_token(path, seen)
                     continue
             except OSError:
                 continue
@@ -105,7 +130,7 @@ def file_lock(path: Path, timeout: float = 10.0, stale: float = 30.0) -> Iterato
     try:
         yield
     finally:
-        path.unlink(missing_ok=True)
+        _unlink_if_token(path, mine)
 
 
 @dataclass
@@ -144,10 +169,26 @@ class State:
         path = cls._path()
         if not path.exists():
             return cls()
+        text = None
+        for attempt in range(5):
+            try:
+                text = path.read_text(encoding="utf-8")
+                break
+            except PermissionError:  # Windows: a concurrent os.replace holds the file for a moment
+                time.sleep(0.05 * (attempt + 1))
+            except FileNotFoundError:
+                return cls()
+            except UnicodeDecodeError:
+                text = "\0"  # damaged: handled as a parse error below
+                break
+            except OSError:
+                break
+        if text is None:
+            return cls()  # unreadable right now; not proven damaged, so leave the file where it is
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(text)
             data.get("jobs")  # raises AttributeError unless this is a JSON object
-        except (OSError, ValueError, AttributeError):
+        except (ValueError, AttributeError):
             # Only a cache of recent jobs; set the damaged file aside and start fresh.
             try:
                 os.replace(path, path.with_suffix(".json.bad"))
@@ -203,6 +244,17 @@ class State:
 
     def add_job(self, record: JobRecord) -> None:
         self.jobs.append(record)
+
+    def discard_job(self, job_id: str) -> None:
+        """Forget a job that turned out not to exist, here and in the saved state."""
+        self.jobs = [job for job in self.jobs if job.id != job_id]
+        with file_lock(self._path().with_suffix(".lock")):
+            disk = State.load()
+            if any(job.id == job_id for job in disk.jobs):
+                disk.jobs = [job for job in disk.jobs if job.id != job_id]
+                data = {"session": disk.session, "session_used": disk.session_used,
+                        "jobs": [asdict(job) for job in disk.jobs], "stopped": disk.stopped}
+                atomic_write(self._path(), json.dumps(data, indent=2) + "\n")
 
     def find_job(self, job_id: str | None, modes: tuple[str, ...] | None = None) -> JobRecord:
         everything = self.jobs

@@ -1,0 +1,17 @@
+# Only what the Dockerfile COPYs goes into the build context. Keep in step with
+# _IMAGE_INCLUDE in kr/src/kiro_remote/provisioning.py (kr admin build-image zips the same list).
+*
+!Dockerfile
+!healthcheck.py
+!run.sh
+!kr-remote
+!git-credential-tokenvault
+!guard
+!steering
+
+# Never in the image, even inside the folders above.
+**/.*
+**/__pycache__
+**/*.pyc
+steering/project.md
+steering/project.example.md

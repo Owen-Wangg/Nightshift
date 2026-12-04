@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from .aws import login_hint, make_session
 from .config import Config, KrError, State, config_dir, progress_stream
-from .provisioning import describe_image, image_parameter, runtime_log_group
+from .provisioning import build_number, describe_image, image_parameter, runtime_log_group
 
 _failures = 0
 
@@ -101,8 +101,18 @@ def run_doctor(quick: bool) -> int:
     try:
         latest = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
         if runtime_image and runtime_image != latest:
-            _report("warn", f"Image: {describe_image(session, runtime_image)}; newer one available "
-                            f"({describe_image(session, latest)})", "kr upgrade")
+            mine, published = build_number(runtime_image), build_number(latest)
+            shown = f"Image: {describe_image(session, runtime_image)}"
+            if mine is not None and published is not None and published > mine:
+                _report("warn", f"{shown}; newer one available ({describe_image(session, latest)})", "kr upgrade")
+            elif mine is not None and published is not None and published < mine:
+                _report("info", f"{shown}; ahead of the published image ({describe_image(session, latest)})",
+                        "Nothing to do. `kr upgrade` refuses to move back unless you pass --image.")
+            elif mine is None or published is None:
+                _report("info", f"{shown}; pinned (published image: {describe_image(session, latest)})",
+                        "`kr upgrade` moves it to the published image.")
+            else:
+                _report("ok", f"{shown} (latest)")
         elif runtime_image:
             _report("ok", f"Image: {describe_image(session, runtime_image)} (latest)")
     except Exception as error:

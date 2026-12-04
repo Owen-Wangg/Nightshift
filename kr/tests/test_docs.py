@@ -316,3 +316,80 @@ def test_lean_steering_keeps_tools_on_demand() -> None:
     assert "~/.kiro/steering/agent-tools.md" in agent
     for item in ("Branch and commit SHAs", "git ls-remote --heads origin <branch>", "Compare link", "Suggested PR title"):
         assert item in agent
+
+
+# ------------------------------------------------------------------ dependency table and CLI flags
+
+
+def test_dependency_table_matches_dockerfile_version_args() -> None:
+    dockerfile = (ROOT / "kiro" / "Dockerfile").read_text(encoding="utf-8")
+    args = dict(re.findall(r"^ARG (\w+_VERSION)=(\S+)", dockerfile, re.MULTILINE))
+    assert args, "no ARG ..._VERSION found in kiro/Dockerfile"
+    text = (ROOT / "docs" / "dependency-management.md").read_text(encoding="utf-8")
+    table = text.split("| Tool | Version | Source |", 1)[1]
+    rows = [line for line in table.splitlines()[1:] if line.startswith("|")]
+    for name, value in args.items():
+        row = next((r for r in rows if f"`{name}`" in r), None)
+        assert row, f"{name} is missing from the pinned versions table in docs/dependency-management.md"
+        cells = [c.strip() for c in row.strip("|").split("|")]
+        assert cells[1].split()[0] == value, f"{name}: table says {cells[1]!r}, Dockerfile says {value!r}"
+
+
+def test_dependency_table_has_no_build_label() -> None:
+    text = (ROOT / "docs" / "dependency-management.md").read_text(encoding="utf-8")
+    assert not re.search(r"\(build \d+\)", text)
+
+
+def _subparsers(parser):
+    import argparse
+
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return action.choices
+    return {}
+
+
+def _flags_by_command() -> dict[str, set[str]]:
+    from kiro_remote.cli import _parser
+
+    flags: dict[str, set[str]] = {}
+
+    def walk(parser, path: str) -> None:
+        for name, sub in _subparsers(parser).items():
+            key = f"{path} {name}".strip()
+            flags[key] = {o for a in sub._actions for o in a.option_strings if o.startswith("--")}
+            walk(sub, key)
+
+    walk(_parser(), "")
+    return flags
+
+
+def test_documented_kr_flags_exist_in_cli() -> None:
+    flags = _flags_by_command()
+    wrong = []
+    for doc in [*DOCS, ROOT / "CONTRIBUTING.md"]:
+        if doc.name == "changelog.md":
+            continue  # history may name flags that were later renamed
+        for line in _code_text(doc).splitlines():
+            for m in re.finditer(r"\bkr ((?:admin )?[a-z][a-z-]*)((?: +(?:--[a-z][a-z-]*|[A-Za-z0-9_.<>/:=-]+|\"[^\"]*\"))*)", line):
+                cmd = m.group(1)
+                if cmd not in flags:
+                    continue
+                for flag in re.findall(r"(?<![\w-])(--[a-z][a-z-]*)", m.group(2)):
+                    if flag not in flags[cmd] | {"--help"}:
+                        wrong.append(f"{doc.name}: kr {cmd} {flag}")
+    assert not wrong, f"docs use flags missing from cli.py: {wrong}"
+
+
+# Docs owned by another change that still say `kr stop <id>`; remove the entry when it is fixed.
+STOP_BARE_ID_PENDING: set[str] = set()
+
+
+def test_no_doc_runs_kr_stop_with_a_bare_session_id() -> None:
+    bad = []
+    for doc in [*DOCS, ROOT / "CONTRIBUTING.md"]:
+        if doc.name in STOP_BARE_ID_PENDING:
+            continue
+        for m in re.finditer(r"\bkr stop +(?:<[^>]+>|SESSION_ID|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)", doc.read_text(encoding="utf-8")):
+            bad.append(f"{doc.name}: {m.group(0)}")
+    assert not bad, f"kr stop takes --session SESSION_ID, not a bare ID: {bad}"

@@ -29,14 +29,18 @@ from .config import KrError
 MAX_JOBS = 30
 TAIL_BYTES = 16 * 1024
 MAX_LOG_BYTES = 64 * 1024
-JOBS_CACHE_SECONDS = 3.0
+JOBS_CACHE_SECONDS = 5.0
 FINISHED_CACHE_SECONDS = 60.0
-JOB_ID = re.compile(r"^j\d{8}-\d{6}-[0-9a-f]{4}$")
+JOB_ID = re.compile(r"^j\d{8}-\d{6}-[0-9a-f]{4,6}$")  # 6 hex digits since the client change; older ids have 4
 STATIC_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 SUMMARY_CHARS = 120
 LAST_LINE_CHARS = 160
 BLOCKED_MARK = "kr-guard BLOCKED"
+SOCKET_TIMEOUT_SECONDS = 15
+REQUEST_QUEUE_SIZE = 16
+CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
+       "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 
 
 # ------------------------------------------------------------------ reading S3
@@ -102,16 +106,22 @@ def classify(lines: list[str]) -> dict:
 # Role inference for jobs without a valid role in spec.json. First matching row wins; exec jobs are ops first.
 ROLE_KEYWORDS: tuple[tuple[str, re.Pattern], ...] = tuple(
     (role, re.compile(pattern, re.IGNORECASE)) for role, pattern in (
-        ("board", r"review|judge|council|audit|critique"),
-        ("ceo", r"plan|orchestrat|coordinate|integrat"),
-        ("qa", r"smoke test|verif|\bqa\b|test suite"),
-        ("research", r"research|probe|investigat|assess|survey"),
+        ("board", (r"\b(?:review(?:s|ed|er|ers|ing)?|judges?|judged|judging|councils?|audit(?:s|ed|ing|or|ors)?"
+                  r"|critiques?|critiqued|critiquing)\b")),
+        ("ceo", (r"\b(?:plan(?:s|ner|ners|ning)?|orchestrat(?:e|es|ed|ing|or|ors|ion)"
+                r"|coordinat(?:e|es|ed|ing|or|ors|ion)|integrat(?:e|es|ed|ing|ion))\b")),
+        ("qa", r"\b(?:smoke tests?|verif(?:y|ies|ied|ying|ication|ications)|qa|test suites?)\b"),
+        ("research", (r"\b(?:research(?:es|ed|er|ers|ing)?|probes?|probed|probing"
+                     r"|investigat(?:e|es|ed|ing|ion|ions|or)|assess(?:es|ed|ing|ment|ments)?"
+                     r"|survey(?:s|ed|ing)?)\b")),
     ))
 LINK_MAX_CHARS = 300
 LINK_TRAILING = ")]>`*,.;\"'"
 GITHUB_URL = re.compile(r"https://github\.com/[^\s\"'<>`)\]]+")
 COMPARE_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:compare|pull/new)/\S+")
 PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+URL_SLUG = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)(?:/|$)")
+FORK_SLUG = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?/?$")
 PUSHED_REF = re.compile(r"refs/heads/(agent/[A-Za-z0-9._/-]+)")
 LINK_BRANCH = re.compile(r"/(?:compare/(?:[^\s?#]*\.\.\.)?|pull/new/)(agent/[A-Za-z0-9._/-]+)")
 
@@ -136,30 +146,55 @@ def _role(spec: dict) -> tuple[str, str]:
     return infer_role(str(spec.get("command") or spec.get("prompt") or ""), spec.get("mode")), "inferred"
 
 
-def _github_urls(text: str) -> list[str]:
-    """https://github.com URLs in text, trimmed of trailing punctuation and markdown, at most 300 characters."""
+def job_slugs(spec: dict) -> frozenset[str]:
+    """Lower-cased owner/repo slugs a job's links may point to: its repository and its fork."""
+    repo = spec.get("repo")
+    if not isinstance(repo, dict):
+        return frozenset()
+    found = set()
+    if isinstance(repo.get("slug"), str):
+        found.add(repo["slug"].lower())
+    fork = FORK_SLUG.match(repo["fork"]) if isinstance(repo.get("fork"), str) else None
+    if fork:
+        found.add(fork.group(1).lower())
+    return frozenset(found)
+
+
+def _github_urls(text: str, slugs=None) -> list[str]:
+    """https://github.com URLs in text, trimmed of trailing punctuation and markdown, at most 300 characters.
+
+    With slugs (lower-case owner/repo strings), only URLs of those repositories are kept; None keeps all."""
     urls = []
     for found in GITHUB_URL.findall(text):
         url = found.rstrip(LINK_TRAILING)
-        if len(url) <= LINK_MAX_CHARS:
-            urls.append(url)
+        if len(url) > LINK_MAX_CHARS:
+            continue
+        if slugs is not None:
+            match = URL_SLUG.match(url)
+            if not match or match.group(1).lower() not in slugs:
+                continue
+        urls.append(url)
     return urls
 
 
-def parse_links(text: str) -> dict:
-    """{"compare": last compare or pull/new URL or None, "pr": last pull/<number> URL or None}."""
-    urls = _github_urls(text)
+def parse_links(text: str, slugs=None) -> dict:
+    """{"compare": last compare or pull/new URL or None, "pr": last pull/<number> URL or None}.
+
+    slugs limits the links to those repositories (see _github_urls)."""
+    urls = _github_urls(text, slugs)
     compare = [u for u in urls if COMPARE_URL.fullmatch(u)]
     pulls = [u for u in urls if PR_URL.fullmatch(u)]
     return {"compare": compare[-1] if compare else None, "pr": pulls[-1] if pulls else None}
 
 
-def parse_branch(text: str) -> str | None:
-    """The agent/* branch pushed: the last refs/heads/ match, else the last compare or pull/new link's branch."""
+def parse_branch(text: str, slugs=None) -> str | None:
+    """The agent/* branch pushed: the last refs/heads/ match, else the last compare or pull/new link's branch.
+
+    slugs limits the links to those repositories (see _github_urls)."""
     pushed = [m.rstrip("./") for m in PUSHED_REF.findall(text)]
     if pushed:
         return pushed[-1]
-    found = [m.group(1).rstrip("./") for url in _github_urls(text) if (m := LINK_BRANCH.search(url))
+    found = [m.group(1).rstrip("./") for url in _github_urls(text, slugs) if (m := LINK_BRANCH.search(url))
              and COMPARE_URL.fullmatch(url)]
     return found[-1] if found else None
 
@@ -175,11 +210,15 @@ def read_meta(s3, bucket: str, prefix: str) -> dict:
 
 
 def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None) -> dict:
-    """One JOB object. meta, when given, is the result of read_meta from an earlier read."""
+    """One JOB object. meta, when given, is the result of read_meta from an earlier read.
+
+    It also remembers a finished job's exit code in meta, so later reads skip that request."""
     job_id = prefix.rstrip("/").rsplit("/", 1)[-1]
     meta = meta or read_meta(s3, bucket, prefix)
     spec = meta["spec"]
-    code_text = (_s3_text(s3, bucket, prefix + "exit_code") or "").strip()
+    code_text = meta.get("exit_code") or (_s3_text(s3, bucket, prefix + "exit_code") or "").strip()
+    if code_text:
+        meta["exit_code"] = code_text  # a job's exit code never changes
     exit_code: int | None = None
     if code_text:
         state = "finished"
@@ -200,17 +239,18 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     if state == "finished":
         info["activity"] = "done" if exit_code == 0 else "failed"
     repo = spec.get("repo")
+    slugs = job_slugs(spec)
     mode = spec.get("mode")
     role, role_source = _role(spec)
     return {"id": job_id, "short": job_id[-4:], "role": role, "role_source": role_source, "mode": mode if mode in ("run", "resume", "exec")
             else "run", "repo": repo.get("slug") if isinstance(repo, dict) else None,
             "summary": str(spec.get("command") or spec.get("prompt") or "")[:SUMMARY_CHARS],
             "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info,
-            "branch": parse_branch(text), "links": parse_links(text)}
+            "branch": parse_branch(text, slugs), "links": parse_links(text, slugs)}
 
 
 class OfficeData:
-    """Reads jobs and logs from S3. /api/jobs is cached for a few seconds so several tabs share one read."""
+    """Reads jobs and logs from S3. /api/jobs is cached for 5 s so several tabs share one read."""
 
     def __init__(self, s3, bucket: str, developer: str, clock=time.monotonic):
         self.s3, self.bucket, self.developer, self.clock = s3, bucket, developer, clock
@@ -218,6 +258,7 @@ class OfficeData:
         self._cache: tuple[float, dict] | None = None
         self._meta: dict[str, dict] = {}  # job id -> spec and started_at, which never change
         self._finished: dict[str, tuple[float, dict]] = {}
+        self._last: dict[str, dict] = {}  # job id -> the last job read without an error
 
     def jobs(self) -> dict:
         with self._lock:
@@ -240,10 +281,14 @@ class OfficeData:
             cached = self._finished.get(job_id)
             if cached and tick - cached[0] < FINISHED_CACHE_SECONDS:
                 return cached[1]
-            meta = self._meta.get(job_id) or read_meta(self.s3, self.bucket, prefix)
-            if meta["spec"]:  # an empty spec may just not be synced yet; read it again next time
-                self._meta[job_id] = meta
-            job = read_job(self.s3, self.bucket, prefix, now, meta)
+            try:
+                meta = self._meta.get(job_id) or read_meta(self.s3, self.bucket, prefix)
+                if meta["spec"]:  # an empty spec may just not be synced yet; read it again next time
+                    self._meta[job_id] = meta
+                job = read_job(self.s3, self.bucket, prefix, now, meta)
+            except (BotoCoreError, ClientError) as error:  # one bad job must not hide the others
+                return {**(self._last.get(job_id) or _stub_job(job_id)), "error": _s3_message(error)}
+            self._last[job_id] = job
             if job["state"] == "finished":
                 self._finished[job_id] = (tick, job)
             return job
@@ -251,7 +296,7 @@ class OfficeData:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             jobs = list(pool.map(one, newest))
         keep = {prefix.rstrip("/").rsplit("/", 1)[-1] for prefix in newest}
-        for table in (self._meta, self._finished):
+        for table in (self._meta, self._finished, self._last):
             for stale in set(table) - keep:
                 del table[stale]
         return {"generated_at": time.time(), "developer": self.developer, "jobs": jobs}
@@ -259,6 +304,9 @@ class OfficeData:
     def log(self, job_id: str, offset: int) -> dict:
         prefix = job_prefix(self.developer, job_id)
         key = prefix + "output.log"
+        # exit_code first: if it exists, the log below is already complete. Reading it after the log
+        # could report done while the job's last bytes arrived between the two reads.
+        finished = bool((_s3_text(self.s3, self.bucket, prefix + "exit_code") or "").strip())
         if offset == -1:
             data, start, total = _ranged(self.s3, self.bucket, key, f"bytes=-{TAIL_BYTES}")
             skip = 0
@@ -269,13 +317,25 @@ class OfficeData:
             data, start, total = _ranged(self.s3, self.bucket, key, f"bytes={offset}-{offset + MAX_LOG_BYTES - 1}",
                                          empty_total=offset)
         end = start + len(data)
-        finished = bool((_s3_text(self.s3, self.bucket, prefix + "exit_code") or "").strip())
         at_end = end >= total
         if not (at_end and finished):
             data = _complete_utf8(data)  # keep a split character for the next read
         end = start + len(data)
         return {"text": data.decode("utf-8", errors="replace"), "offset": end,
                 "done": finished and at_end and end >= total}
+
+
+def _s3_message(error: Exception) -> str:
+    code = error.response.get("Error", {}).get("Code") if isinstance(error, ClientError) else None
+    return f"Couldn't read from S3{f' ({code})' if code else ''}."
+
+
+def _stub_job(job_id: str) -> dict:
+    """A placeholder for a job that could not be read and has no earlier good read."""
+    return {"id": job_id, "short": job_id[-4:], "role": "dev", "role_source": "inferred", "mode": "run", "repo": None,
+            "summary": "", "state": "stale", "exit_code": None, "started_at": "", "activity": "thinking",
+            "last_line": "", "tools": 0, "subagents": 0, "blocked": 0, "branch": None,
+            "links": {"compare": None, "pr": None}}
 
 
 def _complete_utf8(data: bytes) -> bytes:
@@ -296,18 +356,26 @@ class Handler(BaseHTTPRequestHandler):
     server: OfficeServer
     server_version = "kr-office"
     protocol_version = "HTTP/1.1"
+    timeout = SOCKET_TIMEOUT_SECONDS  # a client that stalls mid-request frees its thread
 
     def log_message(self, *args) -> None:  # request lines hold the token; keep the terminal quiet
         pass
 
-    def _send(self, status: int, body: bytes, content_type: str, no_store: bool = False) -> None:
+    def _send(self, status: int, body: bytes, content_type: str, no_store: bool = False, cookie: bool = False) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if no_store:
             self.send_header("Cache-Control", "no-store")
+        if cookie:
+            self.send_header("Set-Cookie", f"{self._cookie_name()}={self.server.token}; Path=/; HttpOnly; SameSite=Strict")
         self.end_headers()
         self.wfile.write(body)
 
@@ -321,21 +389,34 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         return (self.headers.get("Host") or "") in (f"127.0.0.1:{port}", f"localhost:{port}")
 
+    def _cookie_name(self) -> str:
+        return f"kr_office_{self.server.server_address[1]}"  # cookies ignore ports, so the name carries it
+
+    def _cookie_token(self) -> str | None:
+        """The token from the page cookie, which lets a reload work after the page removed it from the URL."""
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == self._cookie_name():
+                return value
+        return None
+
     def _token_ok(self, supplied: str | None) -> bool:
         return supplied is not None and hmac.compare_digest(supplied.encode(), self.server.token.encode())
 
     def do_GET(self) -> None:
+        if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
+            self.close_connection = True  # a GET body is never read; it must not become the next request
         try:
             self._route()
         except (BotoCoreError, ClientError) as error:
-            code = error.response.get("Error", {}).get("Code") if isinstance(error, ClientError) else None
-            self._error(HTTPStatus.BAD_GATEWAY, f"Couldn't read from S3{f' ({code})' if code else ''}.")
+            self._error(HTTPStatus.BAD_GATEWAY, _s3_message(error))
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:  # noqa: BLE001 (a request must never print a traceback or kill the server)
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal error.")
 
     def _method_not_allowed(self) -> None:
+        self.close_connection = True  # the request body is never read, so the connection can't be reused
         if not self._host_ok():
             self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
         else:
@@ -349,9 +430,9 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query)
         if path == "/":
-            if not self._token_ok((query.get("token") or [None])[0]):
+            if not self._token_ok((query.get("token") or [None])[0] or self._cookie_token()):
                 return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
-            return self._static("index.html", no_store=True)
+            return self._static("index.html", no_store=True, cookie=True)
         if path.startswith("/static/"):
             name = path[len("/static/"):]
             if not STATIC_NAME.fullmatch(name) or not name.strip("."):
@@ -379,7 +460,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(HTTPStatus.BAD_REQUEST, "offset must be -1 or more.")
         self._json(HTTPStatus.OK, self.server.data.log(job_id, offset))
 
-    def _static(self, name: str, no_store: bool = False) -> None:
+    def _static(self, name: str, no_store: bool = False, cookie: bool = False) -> None:
         folder = resources.files("kiro_remote").joinpath("office_static")
         target = folder.joinpath(name)
         if not target.is_file():
@@ -387,12 +468,13 @@ class Handler(BaseHTTPRequestHandler):
         kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
         if kind.startswith("text/") or kind in ("application/javascript", "application/json"):
             kind += "; charset=utf-8"
-        self._send(HTTPStatus.OK, target.read_bytes(), kind, no_store=no_store)
+        self._send(HTTPStatus.OK, target.read_bytes(), kind, no_store=no_store, cookie=cookie)
 
 
 class OfficeServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = REQUEST_QUEUE_SIZE
 
     def __init__(self, port: int, data: OfficeData, token: str):
         super().__init__(("127.0.0.1", port), Handler)

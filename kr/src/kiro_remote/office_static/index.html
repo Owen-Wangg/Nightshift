@@ -42,12 +42,13 @@
     gap: calc(var(--u) * 2); padding: calc(var(--u) * 2); align-content: start; scrollbar-width: thin; }
   .note { font: inherit; text-align: left; border: 0; border-radius: 0; margin: 0; padding: calc(var(--u) * 1.5) calc(var(--u) * 2);
     min-width: 0; box-shadow: calc(var(--u) * 0.8) calc(var(--u) * 0.8) 0 #0003; cursor: pointer; overflow: hidden; }
+  .li { display: flex; min-width: 0; } .li > .note { flex: 1; }
   .note b { display: block; font-size: calc(var(--u) * 5); }
   .note span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word;
     font-size: calc(var(--u) * 4.4); }
   .note:hover, .note:focus-visible { outline: calc(var(--u) * 0.8) solid #ffd58a; background-blend-mode: normal; filter: brightness(1.12); }
   .note.sel { outline: calc(var(--u) * 0.8) solid #111; }
-  .empty { grid-column: 1 / -1; color: #8a909a; font-size: calc(var(--u) * 4.4); padding: calc(var(--u) * 1); }
+  .empty { grid-column: 1 / -1; color: #5c626c; font-size: calc(var(--u) * 4.4); padding: calc(var(--u) * 1); }
   #pr { left: calc(var(--u) * 488); top: calc(var(--u) * 8); width: calc(var(--u) * 304); height: calc(var(--u) * 114);
     background: #b98a55; color: #2a1a0c; border: calc(var(--u) * 2) solid #5a3a1c; box-shadow: 0 calc(var(--u) * 2) 0 #0005; }
   #pr h2 { background: #8a5f33; color: #fff4dc; }
@@ -61,7 +62,7 @@
   .pin .meta button { font-size: inherit; padding: 0 calc(var(--u) * 1.5); background: #ece2c8; color: #2a1a0c; border: 1px solid #8a6f4a; border-radius: 0; }
   .pin .open { align-self: flex-start; font-size: calc(var(--u) * 4.4); font-weight: bold; text-decoration: none; background: #2a6f3a; color: #fff;
     padding: calc(var(--u) * 0.8) calc(var(--u) * 3); border: 1px solid #144a22; }
-  .pin .open:hover, .pin .open:focus-visible { background: #3a8f4c; outline: 2px solid #ffd58a; }
+  .pin .open:hover, .pin .open:focus-visible { background: #2f7f42; outline: 2px solid #ffd58a; }
   .pin.s-done { border-left-color: #1fbf4a; } .pin.s-fail { border-left-color: #d94141; } .pin.s-block { border-left-color: #e8a43a; } .pin.s-prog { border-left-color: #3d8bd9; }
   #panel { display: none; width: 340px; max-width: 48vw; flex-direction: column; background: #231c29;
     border-left: 2px solid #3d3247; padding: 10px; gap: 8px; min-height: 0; }
@@ -103,7 +104,7 @@
     <p id="pSummary"></p>
     <dl id="pInfo"></dl>
     <div id="pBtns"><button id="bAttach"></button><button id="bLogs"></button></div>
-    <div id="termInfo"></div>
+    <div id="termInfo" role="status" aria-live="polite" aria-atomic="true"></div>
     <pre id="term" tabindex="0"></pre>
   </aside>
 </main>
@@ -113,13 +114,22 @@
 const W = 800, H = 480;   // logical size of the office; SC device pixels per logical pixel
 let SC = 2, DPR = 1;
 const params = new URLSearchParams(location.search);
-const TOKEN = params.get('token') || '';
+let TOKEN = params.get('token') || '';
+try {   // keep the token in memory and sessionStorage, not in the address bar, history or a copied URL
+  if (TOKEN) sessionStorage.setItem('kr-office-token', TOKEN); else TOKEN = sessionStorage.getItem('kr-office-token') || '';
+} catch (e) { /* storage blocked: the token stays in memory for this load */ }
+if (params.has('token')) {
+  params.delete('token');
+  const rest = params.toString();
+  history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + location.hash);
+}
 const DEMO = params.get('demo') === '1';
 const TTL = (DEMO && Number(params.get('ttl'))) || 600; // seconds a finished job stays
 const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
 let REDUCED = motionQuery.matches;
 if (motionQuery.addEventListener) motionQuery.addEventListener('change', e => { REDUCED = e.matches; });
 
+const JOBS_POLL_MS = 5000;   // the server caches /api/jobs for 5 s
 const ROLES = ['ceo', 'board', 'dev', 'qa', 'research', 'ops'];
 const ROLE_COL = { ceo: '#c0392b', board: '#8e6bbf', dev: '#3d8bd9', qa: '#3cb371', research: '#d9a441', ops: '#e67e22' };
 const $ = id => document.getElementById(id);
@@ -130,7 +140,7 @@ const ctx = cv.getContext('2d');
 function api(path) {
   if (DEMO) return demoApi(path);
   return fetch(path, { headers: { 'X-Kr-Token': TOKEN }, cache: 'no-store' }).then(r => {
-    if (!r.ok) throw new Error('HTTP ' + r.status + ' for ' + path.split('?')[0].replace(/j\d{8}-\d{6}-[0-9a-f]{4}/, '<id>'));
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' for ' + path.split('?')[0].replace(/j\d{8}-\d{6}-[0-9a-f]{4,6}/, '<id>'));
     return r.json();
   });
 }
@@ -646,6 +656,7 @@ function updateHeader() {
   if (apiError) { b.style.display = 'block'; b.textContent = 'API error: ' + apiError; } else b.style.display = 'none';
 }
 function pollJobs() {
+  if (document.hidden) return;   // no S3 reads for a background tab; it polls again when shown
   let p;
   try { p = api('/api/jobs'); } catch (e) { p = Promise.reject(e); }
   p.then(d => {
@@ -656,7 +667,7 @@ function pollJobs() {
   }).catch(e => { apiError = String(e && e.message || e); }).then(() => { updateHeader(); });
 }
 
-const term = $('term'); let logOff = -1, logTimer = 0, logFor = null, stick = true, logGen = 0;
+const term = $('term'); let logNode = null, logLen = 0, logOff = -1, logTimer = 0, logFor = null, stick = true, logGen = 0;
 term.addEventListener('scroll', () => { stick = term.scrollTop + term.clientHeight >= term.scrollHeight - 8; });
 function shortOf(job) { return /^[0-9a-f]{4}$/.test(job.short) ? job.short : job.id; }
 function row(dl, k, v) { const dt = document.createElement('dt'); dt.textContent = k; const dd = document.createElement('dd'); dd.textContent = v; dl.appendChild(dt); dl.appendChild(dd); }
@@ -671,6 +682,7 @@ function fillPanel() {
   row(dl, 'state', String(j.state) + ' (' + String(j.activity) + ')');
   row(dl, 'exit code', j.exit_code === null || j.exit_code === undefined ? '-' : String(j.exit_code));
   row(dl, 'started', String(j.started_at || '-'));
+  if (j.error) row(dl, 'error', String(j.error));
   if (j.branch) row(dl, 'branch', String(j.branch));
   row(dl, 'tools', String(j.tools)); row(dl, 'sub-agents', String(j.subagents)); row(dl, 'blocked', String(j.blocked));
   $('bAttach').textContent = 'copy: kr attach --job ' + shortOf(j);
@@ -681,20 +693,26 @@ function select(id) {
   selected = id; $('panel').classList.add('open');
   fillPanel(); renderBoards(); layout();
   if (logFor !== id) {
-    logFor = id; logOff = -1; term.textContent = ''; stick = true; logGen++;
+    logFor = id; logOff = -1; resetLog(); stick = true; logGen++;
     clearTimeout(logTimer); pollLog(logGen);
   }
 }
 function closePanel() { selected = null; logFor = null; logGen++; clearTimeout(logTimer); $('panel').classList.remove('open'); renderBoards(); layout(); }
+function resetLog() { term.textContent = ''; logNode = document.createTextNode(''); term.appendChild(logNode); logLen = 0; }
+function appendLog(text) {   // one text node and a running length: no textContent read per poll
+  if (!logNode) resetLog();
+  logNode.appendData(text); logLen += text.length;
+  if (logLen > 400000) { logNode.deleteData(0, logLen - 300000); logLen = 300000; }
+}
 function pollLog(gen) {
   if (gen !== logGen || !logFor) return;
+  if (document.hidden) { logTimer = setTimeout(() => pollLog(gen), 2000); return; }
   let p;
   try { p = api('/api/jobs/' + encodeURIComponent(logFor) + '/log?offset=' + logOff); } catch (e) { p = Promise.reject(e); }
   p.then(d => {
     if (gen !== logGen) return;
     if (d.text) {
-      term.appendChild(document.createTextNode(String(d.text)));
-      if (term.textContent.length > 400000) term.textContent = term.textContent.slice(-300000);
+      appendLog(String(d.text));
       if (stick) term.scrollTop = term.scrollHeight;
     }
     if (typeof d.offset === 'number') logOff = d.offset;
@@ -726,6 +744,7 @@ const COLS = [
   { key: 'prog', title: 'In progress', cls: 'c-prog' }, { key: 'block', title: 'Blocked', cls: 'c-block' },
   { key: 'done', title: 'Done', cls: 'c-done' }, { key: 'fail', title: 'Failed', cls: 'c-fail' },
 ];
+const NOTE_BG = { ceo: '#c0392b', board: '#7a55ad', dev: '#2a6fc0', qa: '#3cb371', research: '#d9a441', ops: '#e67e22' };   // note colours keep 4.5:1 with NOTE_TEXT
 const NOTE_TEXT = { ceo: '#fff', board: '#fff', dev: '#fff', qa: '#10241a', research: '#2a1c04', ops: '#2a1604' };
 function bucket(j) {
   if (j.state === 'finished') return j.exit_code === 0 ? 'done' : 'fail';
@@ -738,7 +757,7 @@ const colBoxes = {};
     const col = document.createElement('div'); col.className = 'col ' + c.cls;
     const h = document.createElement('h3'); const t = document.createElement('span'); t.textContent = c.title;
     const n = document.createElement('span'); h.appendChild(t); h.appendChild(n);
-    const cards = document.createElement('div'); cards.className = 'cards';
+    const cards = document.createElement('div'); cards.className = 'cards'; cards.setAttribute('role', 'list'); cards.setAttribute('aria-label', c.title + ' jobs');
     col.appendChild(h); col.appendChild(cards); box.appendChild(col);
     colBoxes[c.key] = { cards, n };
   });
@@ -770,19 +789,21 @@ function renderBoards() {
     list.forEach(j => {
       const role = normRole(j.role);
       const b = document.createElement('button'); b.type = 'button'; b.className = 'note' + (selected === j.id ? ' sel' : '');
-      b.style.background = ROLE_COL[role]; b.style.color = NOTE_TEXT[role];
-      const id = document.createElement('b'); id.textContent = shortOf(j) + (j.role_source === 'inferred' ? '?' : '');
+      b.style.background = NOTE_BG[role]; b.style.color = NOTE_TEXT[role];
+      const id = document.createElement('b'); id.textContent = shortOf(j) + (j.role_source === 'inferred' ? '?' : '') + (j.error ? ' !' : '');
       const sm = document.createElement('span'); sm.textContent = String(j.summary || '').slice(0, 60);
-      b.title = role + ' ' + shortOf(j) + ': ' + String(j.summary || '');
+      b.title = role + ' ' + shortOf(j) + ': ' + String(j.summary || '') + (j.error ? ' (' + String(j.error) + ')' : '');
+      b.setAttribute('aria-pressed', selected === j.id ? 'true' : 'false');
       b.appendChild(id); b.appendChild(sm);
       b.addEventListener('click', () => select(j.id));
-      cards.appendChild(b);
+      const li = document.createElement('div'); li.setAttribute('role', 'listitem'); li.className = 'li'; li.appendChild(b);
+      cards.appendChild(li);
     });
     cards.scrollTop = keep;
   });
   const pr = $('prCards'); const keep = pr.scrollTop; pr.textContent = '';
   const withBranch = jobs.filter(j => typeof j.branch === 'string' && j.branch);
-  if (!withBranch.length) { const e = document.createElement('div'); e.className = 'empty'; e.style.color = '#4a3a2a'; e.textContent = 'no pushed branches yet'; pr.appendChild(e); }
+  if (!withBranch.length) { const e = document.createElement('div'); e.className = 'empty'; e.style.color = '#2a1a0c'; e.textContent = 'no pushed branches yet'; pr.appendChild(e); }
   withBranch.forEach(j => {
     const [label, cls] = pinState(j);
     const card = document.createElement('div'); card.className = 'pin ' + cls;
@@ -858,7 +879,8 @@ function frame(now) {
   render(REDUCED ? 0 : now / 1000);
   if (REDUCED) setTimeout(() => requestAnimationFrame(frame), 500); else requestAnimationFrame(frame);
 }
-layout(); pollJobs(); setInterval(pollJobs, 4000);
+layout(); pollJobs(); setInterval(pollJobs, JOBS_POLL_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { pollJobs(); if (logFor) { clearTimeout(logTimer); pollLog(logGen); } } });
 setInterval(updateHeader, 1000);
 requestAnimationFrame(frame);
 })();

@@ -48,20 +48,24 @@ CREDENTIAL_PROVIDER="${AGENTCORE_CREDENTIAL_PROVIDER:-kiro-api-key}"
 
 # ── Fetch KIRO_API_KEY from AgentCore Identity Token Vault ───
 fetch_api_key() {
+  # The values reach Python as environment variables, never as part of the source text, so a
+  # quote in AGENTCORE_WORKLOAD_NAME cannot change the code that runs.
+  KR_REGION="$AWS_DEFAULT_REGION" KR_WORKLOAD="$WORKLOAD_NAME" KR_PROVIDER="$CREDENTIAL_PROVIDER" \
   /opt/kr/bin/python -s -E -W ignore -c "
-import boto3, sys, warnings
+import os, sys, warnings
+import boto3
 warnings.filterwarnings('ignore')
 
 from botocore.config import Config
 
 config = Config(connect_timeout=5, read_timeout=10, retries={'max_attempts': 2})
-client = boto3.client('bedrock-agentcore', region_name='${AWS_DEFAULT_REGION}', config=config)
+client = boto3.client('bedrock-agentcore', region_name=os.environ['KR_REGION'], config=config)
 
 try:
-    token = client.get_workload_access_token(workloadName='${WORKLOAD_NAME}')['workloadAccessToken']
+    token = client.get_workload_access_token(workloadName=os.environ['KR_WORKLOAD'])['workloadAccessToken']
     key = client.get_resource_api_key(
         workloadIdentityToken=token,
-        resourceCredentialProviderName='${CREDENTIAL_PROVIDER}'
+        resourceCredentialProviderName=os.environ['KR_PROVIDER']
     )['apiKey']
     print(key, end='')
 except Exception as e:
@@ -189,8 +193,10 @@ install_guard() {
     # Jobs started together (kr fan) install at the same moment, and two "cp -f" onto one file
     # can fail with "File exists". A copy to a private temp file plus a rename is atomic.
     local tmp=""
+    # The copy is read-only (0444) so an accidental or scripted edit fails; the guard hook also
+    # blocks writes to ~/.kiro. The directory belongs to the agent user, so this is not a hard control.
     if ! { tmp="$(mktemp "$HOME/.kiro/agents/.install.XXXXXX")" && cp "$src" "$tmp" \
-           && mv -f "$tmp" "$HOME/.kiro/agents/$(basename "$src")"; }; then
+           && chmod 0444 "$tmp" && mv -f "$tmp" "$HOME/.kiro/agents/$(basename "$src")"; }; then
       rm -f "$tmp"
       echo "[guard] ERROR: could not install $src into ~/.kiro/agents." >&2
       exit 6

@@ -46,8 +46,8 @@ def _rc_cmd(token: str) -> str:
 
 # Linux terminals accept at most 4095 bytes per input line, so payloads go in short lines.
 _CHUNK = 1000
-# The SDK refuses frames over 64 KB; send the script in pieces well below that.
-SEND_LIMIT = 32000
+# A big frame sent to a shell that is still starting can stall it, so the script goes in small pieces.
+SEND_LIMIT = 4096
 MAX_STDIN = 512 * 1024
 
 
@@ -68,19 +68,108 @@ def split_script(script: str, limit: int = SEND_LIMIT) -> list[str]:
     if current:
         pieces.append("".join(current))
     return pieces
-# How long opening the shell, or getting the first output from it, may take.
-SHELL_TIMEOUT = 90
+# Each phase of a run has its own timeout, and a timeout message names the phase.
+# open: the WebSocket handshake. ready: the shell answers a tiny probe (longer for the first shell
+# of a session, which can still be starting). send: one piece of the script is accepted.
+# begin: bash starts the command after the whole script was sent.
+SHELL_TIMEOUT = 90  # default for _within, and the open phase
+READY_TIMEOUT = 30
+READY_TIMEOUT_FIRST = 120
+SEND_TIMEOUT = 30
+BEGIN_TIMEOUT = 90
+# How long the SDK keeps trying to reattach after the connection drops (close code 1001 and others).
+RECONNECT_WINDOW = 300
 # AgentCore answers "Session operation in progress, please retry" when several kr commands wake the
 # same cold session at once (for example three kr exec --bg in a row). They all get through if they retry.
 WAKE_RETRY_SECONDS = 150
 
 
-async def _within(awaitable, what: str):
+async def _within(awaitable, what: str, timeout: float | None = None, phase: str = "open"):
+    timeout = SHELL_TIMEOUT if timeout is None else timeout
+    started = time.monotonic()
     try:
-        return await asyncio.wait_for(awaitable, SHELL_TIMEOUT)
+        return await asyncio.wait_for(awaitable, timeout)
     except asyncio.TimeoutError:
-        raise KrError(f"Couldn't {what} within {SHELL_TIMEOUT} seconds. Check your internet connection "
-                      "and try again. Jobs that already started keep running; check them with `kr status`.") from None
+        raise KrError(_timeout_message(what, timeout, phase, time.monotonic() - started)) from None
+
+
+def _timeout_message(what: str, timeout: float, phase: str, elapsed: float) -> str:
+    return (f"Couldn't {what} within {timeout:g} seconds (the {phase} step waited {elapsed:.1f} s). "
+            "The runtime did not answer in time. Try again. Jobs that already started keep running; "
+            "check them with `kr status`.")
+
+
+def ready_marker(token: str) -> str:
+    return f"__KR_READY_{token}__"
+
+
+def _ready_cmd(token: str) -> str:
+    return f'echo __KR_READ""Y_{token}__'
+
+
+class ReplayGuard:
+    """Drops output the server replays after a reconnect that we already received.
+
+    The server keeps up to 256 KB of output for a detached shell and replays it when the
+    client reattaches. Feeding that twice to OutputFilter would repeat output and could match
+    a marker again. We remember what we saw; after a reconnect the first new text is compared
+    with it, and the part that repeats is dropped. Text that does not overlap is passed on.
+    """
+
+    LIMIT = 512 * 1024
+    PROBE = 64
+
+    def __init__(self):
+        self.raw = ""
+        self._held: str | None = None  # text since the reconnect, until the overlap is decided
+
+    def reconnected(self) -> None:
+        self._held = ""
+
+    def feed(self, text: str) -> str:
+        if self._held is None:
+            return self._take(text)
+        new = self._held + text
+        if not new:
+            return ""
+        size = len(self.raw)
+        probe = new[:min(self.PROBE, size)]
+        start = 0
+        while True:
+            pos = self.raw.find(probe, start)
+            if pos < 0:
+                self._held = None  # no overlap: this is new output
+                return self._take(new)
+            overlap = min(len(new), size - pos)
+            if self.raw[pos:pos + overlap] == new[:overlap]:
+                break
+            start = pos + 1
+        if len(new) < size - pos:
+            self._held = new  # still inside the replay; wait for more
+            return ""
+        self._held = None
+        return self._take(new[size - pos:])
+
+    def _take(self, text: str) -> str:
+        self.raw = (self.raw + text)[-self.LIMIT:]
+        return text
+
+
+async def _wait_for_event(event: asyncio.Event, reader: asyncio.Task, timeout: float, what: str,
+                          phase: str) -> bool:
+    """Wait for event. False if the output ended first; raises KrError on timeout."""
+    started = time.monotonic()
+    waiter = asyncio.ensure_future(event.wait())
+    try:
+        await asyncio.wait({waiter, reader}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        waiter.cancel()
+    if event.is_set():
+        return True
+    if reader.done():
+        reader.result()  # re-raise a read failure; otherwise the stream just ended
+        return False
+    raise KrError(_timeout_message(what, timeout, phase, time.monotonic() - started))
 
 
 def new_session_id(developer: str) -> str:
@@ -152,6 +241,30 @@ class OutputFilter:
         return "".join(self.captured)
 
 
+def build_script(command: str, token: str, stdin: bytes | None = None, tty_stdin: bool = False) -> str:
+    """The text we type into the runtime shell to run command and report its exit status.
+
+    The shell here is interactive: a multi-line command would print "> " continuation
+    prompts into the output, a trailing "# comment" would swallow what follows it, and
+    a line over 4095 bytes is cut off. So the command travels as a base64 file (short
+    lines, before the begin marker) and runs with bash; the shell only sees one line.
+    Without stdin, bash reads /dev/null so a command that reads input ends instead of
+    waiting on the terminal forever. tty_stdin=True (kr sh) leaves stdin on the terminal.
+    """
+    script = "stty -echo 2>/dev/null\n"
+    name = f"/tmp/kr-{uuid.uuid4().hex}"  # nosec B108 - path on the microVM, random name
+    script += heredoc(f"{name}.cmd.b64", command.encode("utf-8"))
+    run = f"base64 -d {name}.cmd.b64 > {name}.sh && rm -f {name}.cmd.b64 && bash {name}.sh"
+    if stdin is not None:
+        script += heredoc(f"{name}.in.b64", stdin)
+        run = f"base64 -d {name}.in.b64 > {name}.in && rm -f {name}.in.b64 && " + run + f" < {name}.in"
+    elif not tty_stdin:
+        run += " < /dev/null"
+    script += (f"{_begin_cmd(token)}; {run}; KR_S=$?; rm -f {name}.sh {name}.in {name}.cmd.b64 "
+               f"{name}.in.b64; (exit $KR_S); {_rc_cmd(token)}; exit\n")
+    return script
+
+
 class Remote:
     """One developer runtime session (one microVM)."""
 
@@ -160,6 +273,7 @@ class Remote:
         self.runtime_arn = runtime_arn
         self.session_id = session_id
         self._woken = False
+        self._shells = 0
 
     def wake(self) -> None:
         """Start (or wake) the microVM over HTTP. Opening the shell on a cold session can time out."""
@@ -197,31 +311,20 @@ class Remote:
 
         return AgentCoreRuntimeClient(region=self.boto.region_name, session=self.boto)
 
-    def run(self, command: str, *, stdin: bytes | None = None,
+    def run(self, command: str, *, stdin: bytes | None = None, tty_stdin: bool = False,
             on_text: Callable[[str], None] | None = None) -> tuple[int, str]:
         """Run a shell command on the microVM. Returns (exit status, output).
 
         stdin, if given, is written to a temporary file first and piped in.
         on_text, if given, receives output as it arrives.
+        tty_stdin keeps the command's stdin on the terminal (for kr sh) instead of /dev/null.
         """
         if stdin is not None and len(stdin) > MAX_STDIN:
             raise KrError(f"That input is {len(stdin) // 1024} KB; the limit is {MAX_STDIN // 1024} KB. "
                           "Shorten the prompt or put the details in a file in the repository.")
         self.wake()
         flt = OutputFilter(on_text)
-        # The shell here is interactive: a multi-line command would print "> " continuation
-        # prompts into the output, a trailing "# comment" would swallow what follows it, and
-        # a line over 4095 bytes is cut off. So the command travels as a base64 file (short
-        # lines, before the begin marker) and runs with bash; the shell only sees one line.
-        script = "stty -echo 2>/dev/null\n"
-        name = f"/tmp/kr-{uuid.uuid4().hex}"  # nosec B108 - path on the microVM, random name
-        script += heredoc(f"{name}.cmd.b64", command.encode("utf-8"))
-        run = f"base64 -d {name}.cmd.b64 > {name}.sh && rm -f {name}.cmd.b64 && bash {name}.sh"
-        if stdin is not None:
-            script += heredoc(f"{name}.in.b64", stdin)
-            run = f"base64 -d {name}.in.b64 > {name}.in && rm -f {name}.in.b64 && " + run + f" < {name}.in"
-        script += (f"{_begin_cmd(flt.token)}; {run}; KR_S=$?; rm -f {name}.sh {name}.in {name}.cmd.b64 "
-                   f"{name}.in.b64; (exit $KR_S); {_rc_cmd(flt.token)}; exit\n")
+        script = build_script(command, flt.token, stdin, tty_stdin)
         asyncio.run(self._run_script(script, flt))
         if flt.rc is None:
             raise KrError("The connection to the runtime closed before the command finished. "
@@ -231,29 +334,70 @@ class Remote:
     async def _run_script(self, script: str, flt: OutputFilter) -> None:
         from bedrock_agentcore.runtime.shell import ShellChannel
 
-        shell_cm = self._client().open_shell(runtime_arn=self.runtime_arn, session_id=self.session_id,
-                                             shell_id=str(uuid.uuid4()))
-        shell = await _within(shell_cm.__aenter__(), "open a shell on the runtime")
+        guard = ReplayGuard()
+        options: dict = {}
         try:
+            from bedrock_agentcore.runtime.shell import ReconnectConfig
+
+            options["reconnect_config"] = ReconnectConfig(reconnect_window=RECONNECT_WINDOW,
+                                                          on_reconnect=guard.reconnected)
+        except ImportError:  # older SDK: a close code 1001 then ends the command
+            pass
+        first = self._shells == 0
+        self._shells += 1
+        shell_cm = self._client().open_shell(runtime_arn=self.runtime_arn, session_id=self.session_id,
+                                             shell_id=str(uuid.uuid4()), **options)
+        shell = await _within(shell_cm.__aenter__(), "open a shell on the runtime", SHELL_TIMEOUT, "open")
+        ready, begun = asyncio.Event(), asyncio.Event()
+        reader = asyncio.create_task(self._read(shell, flt, guard, ready, begun, ShellChannel))
+        try:
+            # 1. Wait until the shell is alive, using a tiny probe, before sending anything big.
+            await _within(shell.send(_ready_cmd(flt.token) + "\n"), "send the ready check to the runtime",
+                          SEND_TIMEOUT, "send")
+            if not await _wait_for_event(ready, reader, READY_TIMEOUT_FIRST if first else READY_TIMEOUT,
+                                         "get a reply from the shell on the runtime", "ready"):
+                return
+            # 2. Send the script in small pieces. The reader task keeps draining output meanwhile.
             for piece in split_script(script):
-                await shell.send(piece)
-            frames = shell.__aiter__()
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            while True:
-                # Until the command starts, silence means the shell isn't working. After
-                # that, a quiet job is normal; WebSocket pings catch a dead connection.
-                step = frames.__anext__()
-                try:
-                    frame = await (step if flt.started else _within(step, "start the command on the runtime"))
-                except StopAsyncIteration:
-                    break
-                if frame.channel in (ShellChannel.STATUS, ShellChannel.CLOSE):
-                    break
-                if frame.channel in (ShellChannel.STDOUT, ShellChannel.STDERR) and \
-                        flt.feed(decoder.decode(frame.payload)):
-                    break
+                await _within(shell.send(piece), "send the command to the runtime", SEND_TIMEOUT, "send")
+            # 3. Until the command starts, silence means the shell isn't working. After that,
+            # a quiet job is normal; WebSocket pings catch a dead connection.
+            if not await _wait_for_event(begun, reader, BEGIN_TIMEOUT, "start the command on the runtime",
+                                         "begin"):
+                return
+            await reader
         finally:
+            if not reader.done():
+                reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
             await shell_cm.__aexit__(None, None, None)
+
+    @staticmethod
+    async def _read(shell, flt: OutputFilter, guard: ReplayGuard, ready: asyncio.Event,
+                    begun: asyncio.Event, channels) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        probe = ready_marker(flt.token)
+        seen = ""  # output before the ready probe was answered
+        async for frame in shell:
+            if frame.channel in (channels.STATUS, channels.CLOSE):
+                return
+            if frame.channel not in (channels.STDOUT, channels.STDERR):
+                continue
+            if guard._held is not None:
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            text = guard.feed(decoder.decode(frame.payload))
+            if not ready.is_set():
+                seen = (seen + text)[-(len(probe) + 4096):]
+                idx = seen.find(probe)
+                if idx < 0:
+                    continue
+                ready.set()
+                text = seen[idx + len(probe):]
+            done = flt.feed(text)
+            if flt.started:
+                begun.set()
+            if done:
+                return
 
     def run_json(self, command: str, *, stdin: bytes | None = None) -> dict | list:
         """Run a kr-remote command that prints one JSON document."""

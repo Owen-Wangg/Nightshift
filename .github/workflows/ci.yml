@@ -33,13 +33,35 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Install (locked)
         run: uv sync --frozen
+      # ruff and pytest-cov are pinned in the dev group (uv.lock), so CI and CONTRIBUTING.md match.
       - name: Lint
-        run: uvx ruff check .
+        run: uv run --frozen ruff check .
       - name: Tests and coverage (floor set in pyproject.toml)
-        run: uv run --frozen --with pytest-cov pytest -q --cov=kiro_remote --cov-report=term-missing:skip-covered
+        run: uv run --frozen pytest -q --cov=kiro_remote --cov-report=term-missing:skip-covered
       - name: Dependency audit
         if: matrix.os == 'ubuntu-latest'
-        run: uvx pip-audit --strict --progress-spinner off -r <(uv export --frozen --no-hashes --no-emit-project)
+        run: uvx pip-audit==2.10.1 --strict --progress-spinner off -r <(uv export --frozen --no-hashes --no-emit-project)
+
+  runtime:
+    name: in-VM code (guard, Python 3.9)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # The guard hook is the only check between an agent and a push to main; its cases are its tests.
+      - name: kr-guard cases
+        run: bash kiro/guard/test-guard.sh
+      # kiro/ runs on the image's system Python 3.9, while kr/ is tested on 3.12.
+      - name: Compile on Python 3.9
+        run: uv run --no-project --python 3.9 python -m py_compile kiro/kr-remote kiro/healthcheck.py kiro/guard/hooks/guard.py
+      - name: Lint for Python 3.9
+        working-directory: kr
+        run: >
+          uv sync --frozen && uv run --frozen ruff check --config ../kiro/ruff.toml
+          ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py
 
   iac:
     name: CloudFormation templates
@@ -106,7 +128,7 @@ jobs:
         with:
           persist-credentials: false
       - name: ShellCheck
-        run: shellcheck kiro/run.sh kiro/git-credential-tokenvault
+        run: shellcheck kiro/run.sh kiro/git-credential-tokenvault kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh
       - name: Hadolint
         run: >
           docker run --rm -v "$PWD/kiro:/work" -w /work

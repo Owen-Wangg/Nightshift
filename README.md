@@ -33,12 +33,12 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. The guide also lists what works on AgentCore and its limits.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. The guide also lists what works on AgentCore and its limits.
 
 ## Directories
 
 ```text
-├── .github/                      # CI workflow (ruff, pytest, pip-audit, gitleaks), version-drift check and Dependabot
+├── .github/                      # CI workflow (ruff, pytest, pip-audit, cfn-lint, Checkov, Bandit, Semgrep, gitleaks, image build and scan), version-drift check and Dependabot
 ├── CONTRIBUTING.md               # How to set up, test and submit changes
 ├── LICENSE                       # MIT
 ├── docs/                         # Guides
@@ -49,7 +49,10 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 │   ├── run.sh                    # Starts kiro-cli with the Kiro key from Token Vault
 │   ├── healthcheck.py            # /ping endpoint (HealthyBusy while a job runs)
 │   ├── git-credential-tokenvault # git credential helper: GitHub token from Token Vault on demand
-│   ├── steering/                 # agent.md and project.example.md (plus organization standards)
+│   ├── .hadolint.yaml            # Hadolint rules the image build ignores on purpose
+│   ├── ruff.toml                 # Lint settings for the Python 3.9 files in kiro/
+│   ├── guard/                    # kr-guard agent, hook (guard.py, run-guard.sh) and test-guard.sh
+│   ├── steering/                 # agent.md, agent-tools.md and project.example.md (plus organization standards)
 └── kr/                           # The kr CLI (Python 3.10+, uv)
     ├── src/kiro_remote/          # cli, commands, remote (runtime shell), gitlocal, config, provisioning, doctor, console
     │   └── templates/            # base.yaml (shared stack) and developer.yaml (per-developer stack)

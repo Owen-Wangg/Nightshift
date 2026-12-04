@@ -96,7 +96,7 @@ def test_a_terminated_job_still_records_its_exit_code(kr_remote, tmp_path, monke
         raise kr_remote.Terminated(15)
 
     monkeypatch.setattr(kr_remote, "prepare", lambda *a: (tmp_path, None))
-    monkeypatch.setattr(kr_remote.subprocess, "run", interrupted)
+    _patch_runner(kr_remote, monkeypatch, interrupted)
     monkeypatch.setattr(kr_remote.signal, "signal", lambda *a: None)
     kr_remote.MARKER_DIR.mkdir()
     (kr_remote.MARKER_DIR / "job5").touch()
@@ -115,7 +115,7 @@ def test_job_that_overruns_the_time_limit_is_stopped(kr_remote, tmp_path, monkey
         raise kr_remote.subprocess.TimeoutExpired("x", 1)
 
     monkeypatch.setattr(kr_remote, "prepare", lambda *a: (tmp_path, None))
-    monkeypatch.setattr(kr_remote.subprocess, "run", too_slow)
+    _patch_runner(kr_remote, monkeypatch, too_slow)
     monkeypatch.setattr(kr_remote.signal, "signal", lambda *a: None)
     kr_remote.MARKER_DIR.mkdir()
     kr_remote.cmd_run("job6")
@@ -180,7 +180,7 @@ def test_health_is_idle_without_markers(healthcheck):
     assert healthcheck.current_status()["status"] == "Healthy"
 
 
-def test_finished_jobs_are_pruned_from_shared_storage_after_30_days(kr_remote, tmp_path):
+def test_finished_and_stopped_jobs_are_pruned_from_shared_storage_after_30_days(kr_remote, tmp_path):
     import os
     import time as _time
 
@@ -194,7 +194,7 @@ def test_finished_jobs_are_pruned_from_shared_storage_after_30_days(kr_remote, t
     for folder in (old_done, old_running):
         os.utime(folder, (long_ago, long_ago))
     kr_remote.prune_old_jobs()
-    assert not old_done.exists() and old_running.exists() and new_done.exists()
+    assert not old_done.exists() and not old_running.exists() and new_done.exists()  # stopped jobs go too
 
 
 def test_exec_runs_in_the_subfolder_it_was_started_from(kr_remote, tmp_path, monkeypatch):
@@ -207,8 +207,7 @@ def test_exec_runs_in_the_subfolder_it_was_started_from(kr_remote, tmp_path, mon
     seen = {}
     monkeypatch.setattr(kr_remote, "prepare", lambda *a: (work, None))
     monkeypatch.setattr(kr_remote.signal, "signal", lambda *a: None)
-    monkeypatch.setattr(kr_remote.subprocess, "run", lambda cmd, **kw: seen.update(kw) or types.SimpleNamespace(
-        returncode=0))
+    _patch_runner(kr_remote, monkeypatch, lambda cmd, **kw: seen.update(kw) or types.SimpleNamespace(returncode=0))
     kr_remote.MARKER_DIR.mkdir()
     kr_remote.cmd_run("job8")
     assert seen["cwd"] == str((work / "frontend").resolve())
@@ -278,6 +277,11 @@ def test_healthcheck_process_keeps_serving_ping():
 # ------------------------------------------------------------------ job lifecycle, time limit, framing, locking
 
 
+def _patch_runner(kr_remote, monkeypatch, run):
+    """Replace the process runner of cmd_run: `run(cmd, **kw)` returns an object with .returncode."""
+    monkeypatch.setattr(kr_remote, "run_job_process", lambda cmd, timeout, **kw: run(cmd, timeout=timeout, **kw).returncode)
+
+
 def _start_job(kr_remote, monkeypatch, job_id, spec=None, returncode=0):
     """Run `kr-remote start` with tmux replaced by a recorder. Returns the recorded tmux command lines."""
     spec = spec or {"mode": "exec", "command": "true", "repo": {"slug": "a/b"}}
@@ -295,7 +299,7 @@ def _run_job(kr_remote, tmp_path, monkeypatch, job_id, run, spec=None, prepare=N
     spec = spec or {"mode": "exec", "command": "true", "repo": {"slug": "a/b"}}
     (job / "spec.json").write_text(json.dumps(spec))
     monkeypatch.setattr(kr_remote, "prepare", prepare or (lambda *a: (tmp_path, None)))
-    monkeypatch.setattr(kr_remote.subprocess, "run", run)
+    _patch_runner(kr_remote, monkeypatch, run)
     monkeypatch.setattr(kr_remote.signal, "signal", lambda *a: None)
     kr_remote.MARKER_DIR.mkdir(exist_ok=True)
     (kr_remote.MARKER_DIR / job_id).touch()
@@ -491,7 +495,7 @@ def _age(path, days):
     os.utime(path, (then, then))
 
 
-def test_pruning_only_removes_finished_job_folders_older_than_the_limit(kr_remote, tmp_path):
+def test_pruning_only_removes_job_folders_older_than_the_limit(kr_remote, tmp_path):
     jobs = tmp_path / "jobs"
     assert kr_remote.JOB_KEEP_DAYS == 30
     names = ["old-done", "just-over", "just-under", "old-running", "old-empty-code", "bad name", "9starts-digit"]
@@ -502,14 +506,13 @@ def test_pruning_only_removes_finished_job_folders_older_than_the_limit(kr_remot
     (jobs / "old-empty-code" / "exit_code").write_text("")
     (jobs / "stray-file").write_text("x")
     for name in ("old-done", "just-over", "old-running", "old-empty-code", "bad name", "9starts-digit", "stray-file"):
-        _age(jobs / name, 31 if name == "just-over" else 90)
+        _age(jobs / name, 31 if name == "just-over" else 90)  # old-running and old-empty-code: stopped, no live pid
     _age(jobs / "just-under", 29)
     kr_remote.prune_old_jobs()
     survivors = sorted(p.name for p in jobs.iterdir())
-    assert survivors == sorted(["just-under", "old-running", "old-empty-code", "bad name", "9starts-digit",
-                                "stray-file"])
+    assert survivors == sorted(["just-under", "bad name", "9starts-digit", "stray-file"])
     kr_remote.prune_old_jobs(days=28)  # the limit is a parameter: 29 days is now too old
-    assert not (jobs / "just-under").exists() and (jobs / "old-running").exists()
+    assert not (jobs / "just-under").exists() and (jobs / "bad name").exists()
 
 
 def test_pruning_survives_a_missing_jobs_folder_and_runs_on_start(kr_remote, tmp_path, monkeypatch):
@@ -818,8 +821,8 @@ def test_a_pushed_agent_branch_keeps_exit_code_0(kr_remote, tmp_path, monkeypatc
     assert code == "0" and "not on origin" not in log
 
 
-@pytest.mark.parametrize("branch,commit", [(None, False), ("agent/x", False), ("feature/y", True)])
-def test_jobs_without_agent_commits_are_not_checked(kr_remote, tmp_path, monkeypatch, branch, commit):
+@pytest.mark.parametrize("branch,commit", [(None, False), ("agent/x", False), ("feature/y", False)])
+def test_jobs_without_new_commits_are_not_checked(kr_remote, tmp_path, monkeypatch, branch, commit):
     code, log = _push_check_job(kr_remote, tmp_path, monkeypatch, "job-p3", branch, commit=commit, push=False)
     assert code == "0" and "not on origin" not in log
 
@@ -839,7 +842,7 @@ def _run_job_and_capture_env(kr_remote, tmp_path, monkeypatch, name, spec, inher
     else:
         monkeypatch.delenv("KR_GUARD_PROTECT_TESTS", raising=False)
     monkeypatch.setattr(kr_remote, "prepare", lambda *a: (tmp_path, None))
-    monkeypatch.setattr(kr_remote.subprocess, "run", fake_run)
+    _patch_runner(kr_remote, monkeypatch, fake_run)
     monkeypatch.setattr(kr_remote.signal, "signal", lambda *a: None)
     kr_remote.MARKER_DIR.mkdir(exist_ok=True)
     kr_remote.cmd_run(name)
@@ -1014,3 +1017,321 @@ def test_fetch_fails_after_three_retries(kr_remote, tmp_path, monkeypatch):
     assert len(calls) == 4 and sleeps == [1, 3, 9]
     _, _, sleeps = _git_results(kr_remote, monkeypatch, [1, 1, 1, 1])
     assert kr_remote.fetch(tmp_path, "upstream", logs.append, required=False) is False
+
+
+# ------------------------------------------------------------------ runner lifecycle fixes
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a zombie still answers kill 0
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def _wait_for(path, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text().strip():
+            return int(path.read_text().strip())
+        time.sleep(0.05)
+    raise AssertionError(f"{path} was not written")
+
+
+def _gone(pid, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and _alive(pid):
+        time.sleep(0.05)
+    return not _alive(pid)
+
+
+posix_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="process groups on Linux")
+
+
+@posix_only
+@pytest.mark.parametrize("script", ["sleep 300 & echo $! > {pid}; wait",
+                                    "trap '' TERM; (trap '' TERM; sleep 300) & echo $! > {pid}; wait"])
+def test_a_timeout_stops_grandchildren_too_even_when_they_ignore_sigterm(kr_remote, tmp_path, monkeypatch, script):
+    monkeypatch.setattr(kr_remote, "KILL_GRACE_SECONDS", 1)
+    pidfile = tmp_path / "pid"
+    with pytest.raises(kr_remote.subprocess.TimeoutExpired):
+        kr_remote.run_job_process(["bash", "-c", script.format(pid=pidfile)], 1)
+    assert _gone(_wait_for(pidfile)), "the grandchild kept running after the timeout"
+
+
+@posix_only
+def test_sigterm_stops_the_job_group_and_records_143(kr_remote, tmp_path, monkeypatch):
+    import signal
+    import threading
+
+    monkeypatch.setattr(kr_remote, "KILL_GRACE_SECONDS", 1)
+    pidfile = tmp_path / "pid"
+    spec = {"mode": "exec", "command": f"sleep 300 & echo $! > {pidfile}; wait", "repo": {"slug": "a/b"}}
+    job = tmp_path / "jobs" / "job-term"
+    job.mkdir()
+    (job / "spec.json").write_text(json.dumps(spec))
+    monkeypatch.setattr(kr_remote, "prepare", lambda *a: (tmp_path, None))
+    kr_remote.MARKER_DIR.mkdir(exist_ok=True)
+    saved = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    try:
+        def send():
+            _wait_for(pidfile)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        timer = threading.Thread(target=send)
+        timer.start()
+        kr_remote.cmd_run("job-term")
+        timer.join()
+    finally:
+        for number, handler in saved.items():
+            signal.signal(number, handler)
+    assert (job / "exit_code").read_text() == "143"
+    assert _gone(int(pidfile.read_text()))
+
+
+def test_a_sigterm_during_the_push_check_is_not_swallowed(kr_remote, tmp_path, monkeypatch):
+    def terminated(*args):
+        raise kr_remote.Terminated(15)
+
+    monkeypatch.setattr(kr_remote, "git_read", lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="abc\n",
+                                                                                      stderr=""))
+    monkeypatch.setattr(kr_remote, "unpushed_work", terminated)
+    spec = {"mode": "run", "prompt": "p", "_context": "c", "repo": {"slug": "a/b"}}
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-swallow", lambda *a, **k: types.SimpleNamespace(
+        returncode=0), spec)
+    assert (job / "exit_code").read_text() == "143"
+    assert not issubclass(kr_remote.Terminated, Exception)
+
+
+def test_finishing_writes_the_exit_code_first_and_ignores_signals(kr_remote, tmp_path, monkeypatch):
+    import signal
+
+    events = []
+    real_write = kr_remote.write_atomic
+    monkeypatch.setattr(kr_remote, "write_atomic", lambda path, text: (
+        events.append(("write", path.name, "finished with" in (path.parent / "output.log").read_text())),
+        real_write(path, text))[1])
+    job = tmp_path / "jobs" / "job-fin"
+    job.mkdir()
+    (job / "spec.json").write_text(json.dumps({"mode": "exec", "command": "true", "repo": {"slug": "a/b"}}))
+    monkeypatch.setattr(kr_remote, "prepare", lambda *a: (tmp_path, None))
+    _patch_runner(kr_remote, monkeypatch, lambda *a, **k: types.SimpleNamespace(returncode=0))
+    monkeypatch.setattr(kr_remote.signal, "signal", lambda n, h: events.append(("signal", n, h)))
+    kr_remote.MARKER_DIR.mkdir(exist_ok=True)
+    kr_remote.cmd_run("job-fin")
+    exit_write = events.index(("write", "exit_code", False))  # the log line was not written yet
+    for number in (signal.SIGTERM, signal.SIGINT):
+        assert events.index(("signal", number, signal.SIG_IGN)) < exit_write
+    assert (job / "exit_code").read_text() == "0"
+
+
+def _agent_job(kr_remote, tmp_path, monkeypatch, job_id, script):
+    """A run job in a real repo with an `origin`; script(work, remote) plays the agent. Returns (exit, log)."""
+    remote, work = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "--bare", "-q", str(remote))
+    _git(tmp_path, "init", "-q", str(work))
+    _git(work, "commit", "-q", "--allow-empty", "-m", "start")
+    _git(work, "remote", "add", "origin", str(remote))
+
+    def agent(cmd, **kw):
+        script(work, remote)
+        return types.SimpleNamespace(returncode=0)
+
+    spec = {"mode": "run", "prompt": "p", "_context": "c", "repo": {"slug": "a/b"}}
+    job = _run_job(kr_remote, tmp_path, monkeypatch, job_id, agent, spec, prepare=lambda *a: (work, None))
+    return (job / "exit_code").read_text(), (job / "output.log").read_text()
+
+
+def test_a_suffix_match_on_another_remote_branch_does_not_count_as_pushed(kr_remote, tmp_path, monkeypatch):
+    def script(work, remote):
+        _git(work, "switch", "-q", "-c", "agent/foo")
+        _git(work, "commit", "-q", "--allow-empty", "-m", "work")
+        _git(work, "push", "-q", "origin", "agent/foo:team/agent/foo")
+
+    code, log = _agent_job(kr_remote, tmp_path, monkeypatch, "job-sfx", script)
+    assert code == "5" and "branch agent/foo has commits but is not on origin" in log
+
+
+def test_a_branch_whose_latest_commit_was_not_pushed_exits_with_5(kr_remote, tmp_path, monkeypatch):
+    def script(work, remote):
+        _git(work, "switch", "-q", "-c", "agent/foo")
+        _git(work, "commit", "-q", "--allow-empty", "-m", "one")
+        _git(work, "push", "-q", "origin", "agent/foo")
+        _git(work, "commit", "-q", "--allow-empty", "-m", "two")
+
+    code, log = _agent_job(kr_remote, tmp_path, monkeypatch, "job-stale", script)
+    assert code == "5" and "agent/foo has commits that are not on origin" in log
+
+
+@pytest.mark.parametrize("detach", [False, True])
+def test_commits_on_any_branch_or_a_detached_head_must_be_on_origin(kr_remote, tmp_path, monkeypatch, detach):
+    def script(work, remote):
+        _git(work, "switch", "-q", "--detach") if detach else _git(work, "switch", "-q", "-c", "feature/y")
+        _git(work, "commit", "-q", "--allow-empty", "-m", "work")
+
+    code, log = _agent_job(kr_remote, tmp_path, monkeypatch, "job-any", script)
+    assert code == "5" and "not contained in any origin ref" in log
+
+
+def test_commits_contained_in_an_origin_ref_and_uncommitted_files_are_not_fatal(kr_remote, tmp_path, monkeypatch):
+    def script(work, remote):
+        _git(work, "switch", "-q", "-c", "feature/y")
+        _git(work, "commit", "-q", "--allow-empty", "-m", "work")
+        _git(work, "push", "-q", "origin", "feature/y:refs/heads/elsewhere")  # contained in another origin ref
+        (work / "scratch.txt").write_text("x")
+
+    code, log = _agent_job(kr_remote, tmp_path, monkeypatch, "job-warn", script)
+    assert code == "0" and "uncommitted changes" in log and "error:" not in log
+
+
+@posix_only
+def test_a_fork_job_can_start_from_a_base_branch_that_only_exists_on_the_fork(kr_remote, tmp_path, monkeypatch):
+    up, fork, seed = tmp_path / "up.git", tmp_path / "fork.git", tmp_path / "seed"
+    _git(tmp_path, "init", "--bare", "-q", "-b", "main", str(up))
+    _git(tmp_path, "init", "--bare", "-q", "-b", "main", str(fork))
+    _git(tmp_path, "init", "-q", "-b", "main", str(seed))
+    _git(seed, "commit", "-q", "--allow-empty", "-m", "base")
+    _git(seed, "push", "-q", str(up), "main")
+    _git(seed, "push", "-q", str(fork), "main")
+    _git(seed, "switch", "-q", "-c", "agent/prev")
+    _git(seed, "commit", "-q", "--allow-empty", "-m", "earlier job")
+    _git(seed, "push", "-q", str(fork), "agent/prev")
+    wanted = _git(seed, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(kr_remote, "REPO_CACHE", tmp_path / "cache")
+    repo = {"slug": "own/proj", "upstream": str(up), "fork": str(fork)}
+    spec = {"mode": "run", "base": "agent/prev", "prompt": "do it", "repo": repo}
+    workdir, _ = kr_remote.prepare("job-fork", spec, lambda m: None)
+    assert _git(workdir, "rev-parse", "HEAD").strip() == wanted
+    assert "detached at origin/agent/prev" in spec["_context"] and "not found on upstream" in spec["_context"]
+    spec = {"mode": "run", "prompt": "do it", "repo": repo}
+    kr_remote.prepare("job-main", spec, lambda m: None)
+    assert "detached at upstream/main" in spec["_context"] and "not found on upstream" not in spec["_context"]
+    with pytest.raises(kr_remote.JobError, match="doesn't exist"):
+        kr_remote.prepare("job-none", {**spec, "base": "agent/none"}, lambda m: None)
+
+
+def test_start_publishes_a_complete_job_folder_in_one_rename(kr_remote, tmp_path, monkeypatch):
+    seen = {}
+    real_rename = os.rename
+
+    def check(src, dst):
+        folder = Path(src)
+        seen["files"] = sorted(p.name for p in folder.iterdir())
+        seen["listed"] = [p.name for p in (tmp_path / "jobs").iterdir()]
+        seen["dst_exists"] = Path(dst).exists()
+        real_rename(src, dst)
+
+    monkeypatch.setattr(kr_remote.os, "rename", check)
+    _start_job(kr_remote, monkeypatch, "job-atom")
+    assert {"spec.json", "heartbeat", "output.log", "started_at"} <= set(seen["files"])
+    assert seen["dst_exists"] is False and "job-atom" not in seen["listed"]
+    assert kr_remote.job_state("job-atom") == "running"
+    assert [p.name for p in (tmp_path / "jobs").iterdir()] == ["job-atom"]  # no staging folder left behind
+
+
+def test_a_failed_start_removes_its_staging_folder(kr_remote, tmp_path, monkeypatch):
+    with pytest.raises(kr_remote.JobError, match="tmux"):
+        _start_job(kr_remote, monkeypatch, "job-fail", returncode=1)
+    assert list((tmp_path / "jobs").iterdir()) == []
+
+
+def test_pruning_removes_the_job_worktree_and_bundle_ref_and_stale_staging_folders(kr_remote, tmp_path, monkeypatch):
+    cache = tmp_path / "cache" / "a__b.git"
+    monkeypatch.setattr(kr_remote, "REPO_CACHE", tmp_path / "cache")
+    _git(tmp_path, "init", "--bare", "-q", str(cache))
+    seed = tmp_path / "seed"
+    _git(tmp_path, "init", "-q", str(seed))
+    _git(seed, "commit", "-q", "--allow-empty", "-m", "x")
+    _git(seed, "push", "-q", str(cache), "HEAD:refs/kr/jobs/old-job")
+    workdir = kr_remote.WORK_ROOT / "old-job"
+    kr_remote.add_worktree(cache, workdir, "refs/kr/jobs/old-job")
+    job = tmp_path / "jobs" / "old-job"
+    job.mkdir()
+    (job / "spec.json").write_text(json.dumps({"mode": "exec", "command": "x", "repo": {"slug": "a/b"}}))
+    (job / "workdir").write_text(str(workdir))
+    stale = tmp_path / "jobs" / ".start-old-xyz"
+    stale.mkdir()
+    for path in (job, stale):
+        _age(path, 40)
+    kr_remote.prune_old_jobs()
+    assert not job.exists() and not workdir.exists() and not stale.exists()
+    assert _git(cache, "for-each-ref", "refs/kr/jobs/").strip() == ""
+    assert "old-job" not in _git(cache, "worktree", "list")
+
+
+def test_a_failed_bundle_download_leaves_no_file_in_tmp(kr_remote, tmp_path, monkeypatch):
+    leftover = Path("/tmp/kr-job-dl.bundle")
+
+    class S3:
+        def download_file(self, bucket, key, path):
+            Path(path).write_bytes(b"partial")
+            raise OSError("connection reset")
+
+    monkeypatch.setenv("KR_DEVELOPER", "dev")
+    monkeypatch.setenv("KR_BUCKET", "b")
+    monkeypatch.setattr(kr_remote, "s3_client", lambda: S3())
+    monkeypatch.setattr(kr_remote, "ensure_cache", lambda *a: tmp_path)
+    spec = {"bundle": {"key": "exchange/dev/x.bundle", "ref": "HEAD"}, "repo": {"slug": "a/b"}}
+    monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO(json.dumps(spec)))
+    with pytest.raises(OSError):
+        kr_remote.cmd_import_bundle("job-dl")
+    assert not Path("/tmp/kr-job-dl.bundle").exists() and not leftover.exists()
+
+
+@pytest.mark.parametrize("framed", [False, True])
+def test_logs_reject_a_negative_offset(kr_remote, tmp_path, framed):
+    job = tmp_path / "jobs" / "job-neg"
+    job.mkdir()
+    (job / "output.log").write_text("x")
+    with pytest.raises(kr_remote.JobError, match="--from"):
+        (kr_remote.cmd_logs_framed if framed else kr_remote.cmd_logs)("job-neg", False, -1)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="kr-remote runs only in the Linux image; this test uses POSIX absolute paths")
+def test_fetch_uses_unique_archives_and_index_prefixed_names(kr_remote, tmp_path, monkeypatch, capsys):
+    import tarfile
+
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "x.txt").write_text(folder)
+    uploads = []
+
+    class S3:
+        def upload_file(self, path, bucket, key):
+            with tarfile.open(path) as tar:
+                uploads.append((path, sorted(tar.getnames())))
+
+    monkeypatch.setenv("KR_DEVELOPER", "dev")
+    monkeypatch.setenv("KR_BUCKET", "b")
+    monkeypatch.setattr(kr_remote, "s3_client", lambda: S3())
+    monkeypatch.setattr(kr_remote, "resolve_fetch_path", lambda root, rel: Path(rel))
+    paths = [str(tmp_path / "a" / "x.txt"), str(tmp_path / "b" / "x.txt")]
+    kr_remote.cmd_fetch("job-f1", "exchange/dev/k", paths)
+    kr_remote.cmd_fetch("job-f1", "exchange/dev/k", paths)
+    assert uploads[0][1] == ["0-x.txt", "1-x.txt"]
+    assert uploads[0][0] != uploads[1][0] and not Path(uploads[0][0]).exists()
+
+
+def test_fetch_and_workdir_say_when_an_exec_workspace_was_reused_by_a_newer_job(kr_remote, tmp_path, monkeypatch):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _git(tmp_path, "init", "-q", str(workspace))
+    for name in ("job-old", "job-new"):
+        (tmp_path / "jobs" / name).mkdir()
+        (tmp_path / "jobs" / name / "workdir").write_text(str(workspace))
+    _run_job(kr_remote, tmp_path, monkeypatch, "job-owner", lambda *a, **k: types.SimpleNamespace(returncode=0),
+                   prepare=lambda *a: (workspace, None))
+    assert (workspace / ".kr-job").read_text() == "job-owner"
+    assert ".kr-job" in _git(workspace, "status", "--porcelain", "--ignored") and \
+        _git(workspace, "status", "--porcelain").strip() == ""
+    monkeypatch.setenv("KR_DEVELOPER", "dev")
+    with pytest.raises(kr_remote.JobError, match="reused by job job-owner"):
+        kr_remote.cmd_workdir("job-old")
+    with pytest.raises(kr_remote.JobError, match="reused by job job-owner"):
+        kr_remote.cmd_fetch("job-old", "exchange/dev/k", ["file.txt"])
+    (tmp_path / "jobs" / "job-owner" / "workdir").write_text(str(workspace))
+    assert kr_remote.cmd_workdir("job-owner") == 0
