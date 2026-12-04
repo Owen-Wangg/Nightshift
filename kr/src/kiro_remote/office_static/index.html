@@ -72,7 +72,7 @@
   button { font: inherit; background: #3d3247; color: #f2ead8; border: 1px solid #5a4a6b; padding: 3px 8px;
     cursor: pointer; border-radius: 3px; }
   button:hover, button:focus-visible { background: #55426a; outline: 1px solid #ffd58a; }
-  #pSummary { margin: 0; white-space: pre-wrap; word-break: break-word; color: #d8cfe2; max-height: 4.5em; overflow: auto; }
+  #pSummary { margin: 0; white-space: pre-wrap; word-break: break-word; color: #d8cfe2; max-height: 12em; overflow: auto; }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 0; }
   dt { color: #9d8fb0; } dd { margin: 0; word-break: break-all; }
   #pBtns { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -675,7 +675,7 @@ function fillPanel() {
   const j = jobsById.get(selected); if (!j) return;
   const role = normRole(j.role);
   $('pTitle').textContent = role + ' ' + shortOf(j);
-  $('pSummary').textContent = j.summary || '';
+  $('pSummary').textContent = j.prompt || j.summary || '';
   const dl = $('pInfo'); dl.textContent = '';
   row(dl, 'role', role + (j.role_source === 'inferred' ? ' (inferred from the ' + (j.mode === 'exec' ? 'command' : 'prompt') + ')' : ''));
   row(dl, 'mode', String(j.mode)); row(dl, 'repo', j.repo || '-');
@@ -864,7 +864,11 @@ function hit(p) {
   return best;
 }
 cv.addEventListener('click', ev => { const c = hit(toLogical(ev)); if (c) select(c.id); });
-cv.addEventListener('mousemove', ev => { cv.style.cursor = hit(toLogical(ev)) ? 'pointer' : 'default'; });
+cv.addEventListener('mousemove', ev => {
+  const c = hit(toLogical(ev)); cv.style.cursor = c ? 'pointer' : 'default';
+  const j = c && jobsById.get(c.id);
+  cv.title = j ? String(j.prompt || j.summary || '').slice(0, 600) : '';   // native tooltip, text only
+});
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') { closePanel(); return; }
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;

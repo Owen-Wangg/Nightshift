@@ -6,6 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 
 
 ### Added
+- `kr office` jobs keep `summary` as the first line of the prompt (120 characters) and add `prompt` (the full text, 4000 characters). The details panel shows `prompt`, and hovering a character on the 2D canvas shows it as a tooltip.
 - `kiro/ruff.toml` lints `kr-remote`, `healthcheck.py` and `guard.py` for Python 3.9 (correctness rules only, `FA102` catches 3.10-only annotations), and `CONTRIBUTING.md` lists the `kiro/` checks (`test-guard.sh`, `py_compile`, `bash -n`, ruff). CI runs them in the new "in-VM code (guard, Python 3.9)" job, and ShellCheck now also covers `kiro/guard/hooks/run-guard.sh` and `test-guard.sh`. CI uses the pinned `ruff`, `pytest-cov` and `pip-audit==2.10.1`.
 - `kr/tests/test_docs.py` checks that every `ARG ..._VERSION` in `kiro/Dockerfile` is in the pinned versions table of `docs/dependency-management.md` with the same value, that every `kr <command> --flag` in the docs exists in `cli.py`, and that no doc runs `kr stop` with a bare session ID.
 - `kr office` jobs gain `role_source` (`set` or `inferred`), an inferred role from prompt or command keywords when none is set (`ops` for `kr exec`), `branch` (the `agent/*` branch pushed) and `links` (`compare` and `pr` GitHub URLs), all parsed from the log tail, for the task whiteboard and PR board.

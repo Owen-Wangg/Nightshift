@@ -165,13 +165,20 @@ def test_jobs_fields_order_and_limit(server, s3):
     running, done = data["jobs"]
     assert running == {"id": J2, "short": "0a1b", "role": "ops", "role_source": "inferred",
                        "mode": "exec", "repo": None,
-                       "summary": "npm test " + "x" * 111, "state": "running", "exit_code": None,
+                       "summary": "npm test " + "x" * 111, "prompt": "npm test " + "x" * 200, "state": "running", "exit_code": None,
                        "started_at": "2026-12-03T23:00:00Z", "activity": "tool", "last_line": "[tool] Read a",
                        "tools": 1, "subagents": 0, "blocked": 0,
                        "branch": None, "links": {"compare": None, "pr": None}}
     assert done["state"] == "finished" and done["exit_code"] == 0 and done["activity"] == "done"
     assert done["role"] == "dev" and done["repo"] == "o/r" and (done["tools"], done["subagents"]) == (1, 1)
 
+
+def test_summary_is_the_first_line_and_prompt_is_the_full_text(server, s3):
+    long_prompt = "First line\n\n" + "detail " * 1000
+    finished_job(s3, J1, spec={"mode": "run", "prompt": long_prompt, "repo": {"slug": "o/r"}})
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["summary"] == "First line"
+    assert job["prompt"] == long_prompt[:office.PROMPT_CHARS]
 
 def test_jobs_returns_at_most_30_newest(server, s3):
     for n in range(35):

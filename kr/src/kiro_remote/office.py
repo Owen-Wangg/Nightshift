@@ -35,6 +35,7 @@ JOB_ID = re.compile(r"^j\d{8}-\d{6}-[0-9a-f]{4,6}$")  # 6 hex digits since the c
 STATIC_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 SUMMARY_CHARS = 120
+PROMPT_CHARS = 4000  # full text for the details panel; the list view uses the first line
 LAST_LINE_CHARS = 160
 BLOCKED_MARK = "kr-guard BLOCKED"
 SOCKET_TIMEOUT_SECONDS = 15
@@ -242,11 +243,16 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     slugs = job_slugs(spec)
     mode = spec.get("mode")
     role, role_source = _role(spec)
+    full = str(spec.get("command") or spec.get("prompt") or "")
     return {"id": job_id, "short": job_id[-4:], "role": role, "role_source": role_source, "mode": mode if mode in ("run", "resume", "exec")
             else "run", "repo": repo.get("slug") if isinstance(repo, dict) else None,
-            "summary": str(spec.get("command") or spec.get("prompt") or "")[:SUMMARY_CHARS],
+            "summary": _first_line(full)[:SUMMARY_CHARS], "prompt": full[:PROMPT_CHARS],
             "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info,
             "branch": parse_branch(text, slugs), "links": parse_links(text, slugs)}
+
+
+def _first_line(text: str) -> str:
+    return next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
 
 
 class OfficeData:
