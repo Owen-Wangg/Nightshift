@@ -60,10 +60,10 @@ class Context:
     def remote(self, session_id: str) -> Remote:
         return Remote(self.boto, self.cfg.runtime_arn, session_id)
 
-    def work_session(self, new: bool = False) -> Remote:
-        """The current session for new jobs (one microVM shared by your jobs)."""
+    def work_session(self, new: bool = False, mode: str = "run") -> Remote:
+        """The current session for new jobs (one microVM shared by your jobs). mode is what starts it."""
         session = new_session_id(self.cfg.developer) if new or not self.state.session else self.state.session
-        self.state.touch_session(session)
+        self.state.touch_session(session, mode)
         self.state.save()
         return self.remote(session)
 
@@ -78,6 +78,8 @@ class Context:
             yield self.remote(preferred)
             return
         temporary = self.remote(new_session_id(self.cfg.developer))
+        self.state.track_session(temporary.session_id, "other")
+        self.state.save()
         try:
             yield temporary
         finally:
@@ -87,6 +89,10 @@ class Context:
                 sid = temporary.session_id
                 say(f"Couldn't end the short-lived session ...{sid[-6:]}: {error}\n"
                     f"It ends after the idle timeout, or run: kr stop --session {sid}")
+            else:
+                self.state.forget_session(temporary.session_id)
+                with contextlib.suppress(Exception):  # only the local record is stale
+                    self.state.save()
 
     def record(self, job_id: str, session: str, mode: str, repo: str | None, summary: str) -> None:
         self.state.add_job(JobRecord(id=job_id, session=session, mode=mode, repo=repo,
@@ -482,17 +488,25 @@ def _start_many(remote: Remote, jobs: list[tuple[str, dict]]) -> list[dict] | No
 
 def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | None, model: str | None,
             new_session: bool, max_jobs: int = DEFAULT_MAX_FAN_JOBS,
-            protect_tests: bool = False, role: str | None = None) -> int:
+            protect_tests: bool = False, role: str | None = None, stop_when_done: bool = False,
+            timeout_minutes: float | None = None) -> int:
     """Start one background job per prompt line, all with the same repo and base.
 
     Wakes the session once and starts every job in a single `kr-remote start-many` call. A runtime
     image without that command gets one `kr run` per prompt instead.
+
+    With stop_when_done, waits for the jobs it started (exit_code files in S3, no session needed) and
+    then stops the session, unless another job of yours still runs on it.
     """
+    if timeout_minutes is not None and not stop_when_done:
+        raise KrError("--timeout only applies together with --stop-when-done.")
+    if timeout_minutes is not None and timeout_minutes <= 0:
+        raise KrError("--timeout must be more than 0 minutes.")
     default_role = normalize_role(role)
     entries = [(line_role or default_role, prompt) for line_role, prompt in read_fan_entries(prompt_file, max_jobs)]
     prompts = [prompt for _, prompt in entries]
     repo = resolve_repo(ctx, repo_arg)  # validate everything before anything starts
-    remote = ctx.work_session(new_session)
+    remote = ctx.work_session(new_session, "fan")
     jobs = [(new_job_id(), {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base,
                             "model": model, "protect_tests": protect_tests, **({"role": job_role} if job_role else {})})
             for job_role, prompt in entries]
@@ -557,16 +571,105 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             for job_id in unconfirmed:
                 say(f"  {job_id} (unconfirmed)")
             say("Watch them with: kr status, kr logs JOB")
-            say("These jobs keep the session running (and billing). When they finish: kr stop")
+            if stop_when_done:
+                say("kr waits for these jobs and then stops the session (Ctrl+C stops waiting; the session keeps running).")
+            else:
+                say("These jobs keep the session running (and billing). When they finish: kr stop")
+    code = 0
+    if stop_when_done:
+        if unconfirmed:
+            say(f"Not stopping the session automatically: {len(unconfirmed)} job(s) could not be confirmed. "
+                f"When they have finished: kr stop --session {remote.session_id}")
+        else:
+            code = _stop_when_done(ctx, remote, started,
+                                   FAN_TIMEOUT_MINUTES if timeout_minutes is None else timeout_minutes)
     if problem:
         raise problem
     if failures:
         raise KrError(f"{len(failures)} of {len(prompts)} jobs did not start:\n  " + "\n  ".join(failures))
+    return code
+
+
+FAN_TIMEOUT_MINUTES = 8 * 60  # the job time limit of kr-remote
+FAN_POLL_SECONDS = 30
+FAN_MAX_READ_ERRORS = 5  # consecutive polls that fail to read S3 before kr stops waiting
+
+
+def _exit_code_present(ctx: Context, job_id: str) -> bool:
+    """True once the job's exit_code is in S3 (the same read `kr status` uses). S3 errors are raised."""
+    code = _s3_text(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id) + "exit_code")
+    return bool(code and code.strip())
+
+
+def _leave_running(session_id: str, why: str) -> None:
+    say(f"{why} The session keeps running (and billing). Stop it with: kr stop --session {session_id}")
+
+
+def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_minutes: float) -> int:
+    """Wait for these jobs, then stop their session. Returns kr's exit code.
+
+    Leaves the session running (and says how to stop it) on Ctrl+C, on timeout, when S3 can't be read
+    repeatedly, when another job of this machine on the same session has not finished, and when the stop fails.
+    Only this session is ever stopped.
+    """
+    sid = remote.session_id
+    pending = list(job_ids)
+    deadline = time.monotonic() + timeout_minutes * 60
+    errors = 0
+    say(f"Waiting for {len(pending)} job(s); checking S3 every {FAN_POLL_SECONDS} s, for up to "
+        f"{timeout_minutes:g} min.")
+    try:
+        while pending:
+            try:
+                pending = [job_id for job_id in pending if not _exit_code_present(ctx, job_id)]
+                errors = 0
+            except (BotoCoreError, ClientError) as error:
+                errors += 1
+                say(f"Couldn't read job state from S3 ({error}).")
+                if errors >= FAN_MAX_READ_ERRORS:
+                    _leave_running(sid, f"Gave up after {errors} failed reads.")
+                    return 1
+            if not pending:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _leave_running(sid, f"Timed out after {timeout_minutes:g} min with {len(pending)} job(s) not finished.")
+                return 1
+            time.sleep(min(FAN_POLL_SECONDS, remaining))
+        # Other jobs on this session (an earlier kr run, kr exec ...) must not be killed with it.
+        others = [job.id for job in State.load().jobs if job.session == sid and job.id not in job_ids]
+        running = []
+        for job_id in others:
+            try:
+                if not _exit_code_present(ctx, job_id):
+                    running.append(job_id)
+            except (BotoCoreError, ClientError):
+                running.append(job_id)  # can't tell: assume it runs
+        if running:
+            _leave_running(sid, f"Another job on this session may still be running ({', '.join(running[-3:])}).")
+            return 0
+    except KeyboardInterrupt:
+        say("")
+        _leave_running(sid, "Stopped waiting.")
+        return 130
+    say("All jobs finished.")
+    try:
+        ended = remote.stop()
+    except Exception as error:  # noqa: BLE001 - keep the job results; say how to retry
+        _leave_running(sid, f"Couldn't stop the session: {error}.")
+        return 1
+    say(f"Stopped session ...{sid[-6:]}." if ended else f"Session ...{sid[-6:]} had already ended.")
+    ctx.state.forget_session(sid)
+    ctx.state.save()
     return 0
 
 
+class WorkspaceGone(KrError):
+    """The runtime has no workspace for the job: its session ended."""
+
+
 def job_workdir(remote: Remote, job_id: str) -> str:
-    """The job's workspace path on that session's disk, or KrError if it's gone."""
+    """The job's workspace path on that session's disk, or WorkspaceGone (a KrError) if it's gone."""
     rc, out = remote.run(f"{KR_REMOTE} workdir {job_id}")
     text = out.strip()
     if rc != 0:
@@ -574,7 +677,7 @@ def job_workdir(remote: Remote, job_id: str) -> str:
             message = json.loads(text[text.find("{"):]).get("error")
         except ValueError:
             message = None
-        raise KrError(message or f"Couldn't find job {job_id}'s workspace; its session has probably ended.")
+        raise WorkspaceGone(message or f"Couldn't find job {job_id}'s workspace; its session has probably ended.")
     return text.splitlines()[-1]
 
 
@@ -589,8 +692,17 @@ def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None
     if role:
         spec["role"] = role
     say(f"Continuing job {previous.id} as {job_id}")
-    with ctx.job_session(previous.session) as remote:
-        job_workdir(remote, previous.id)
+    try:
+        with ctx.job_session(previous.session) as remote:
+            job_workdir(remote, previous.id)
+            _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt, spec)
+    except WorkspaceGone as gone:
+        # The session that ran the job ended. The runtime rebuilds the workspace from the branch it saved
+        # and restores the conversation from shared storage, so the job starts in the current session
+        # (or a new one) instead of failing. job_session already stopped the idle lookup session.
+        say(f"{gone}\nStarting in a new session: the runtime restores the saved conversation and the work "
+            "the job saved to your fork.")
+        remote = ctx.work_session()
         _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt, spec)
     return _after_start(ctx, remote, job_id, background, follow_up=True)
 
@@ -683,7 +795,7 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
         raise KrError("The command is empty.")
     root = repo_root()
     repo = _exec_repo(ctx, root)
-    remote = ctx.work_session(new_session)
+    remote = ctx.work_session(new_session, "exec")
     job_id = new_job_id()
     _import_changes(ctx, remote, root, job_id, repo, history)
     spec = {"mode": "exec", "command": command, "repo": repo, "subdir": _subdir(root)}
@@ -906,7 +1018,7 @@ def cmd_attach(ctx: Context, job_ref: str | None, new_session: bool) -> int:
             workdir = job_workdir(remote, job.id)
         tmux = f"tmux new-session -A -s attach-{job.id[-4:]} -e KIRO_WORKDIR={shlex.quote(workdir)} /app/run.sh"
     else:
-        remote = ctx.work_session(new_session)
+        remote = ctx.work_session(new_session, "other")
         tmux = "tmux new-session -A -s kiro /app/run.sh"
     say("Attaching. Detach with Ctrl+B then D; Kiro keeps running.")
     remote.interactive(tmux)
@@ -916,7 +1028,13 @@ def cmd_attach(ctx: Context, job_ref: str | None, new_session: bool) -> int:
     return 0
 
 
-def cmd_stop(ctx: Context, session_id: str | None) -> int:
+def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -> int:
+    if all_sessions:
+        if session_id:
+            raise KrError("Use either --all or --session, not both.")
+        from .sessions import stop_all
+
+        return stop_all(ctx)
     target = session_id or ctx.state.session
     if not target:
         say("No current session.")
@@ -930,6 +1048,6 @@ def cmd_stop(ctx: Context, session_id: str | None) -> int:
 
 
 def cmd_sh(ctx: Context, command: str) -> int:
-    remote = ctx.work_session()
+    remote = ctx.work_session(mode="other")
     rc, _ = remote.run(command, tty_stdin=True, on_text=lambda text: (sys.stdout.write(text), sys.stdout.flush()))
     return rc

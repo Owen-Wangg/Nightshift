@@ -17,12 +17,15 @@ everyday:
   kr exec "npm ci && npm run build" --fetch dist
   kr run "Fix the flaky login test"  give Kiro a task; it pushes an agent/* branch to your fork
   kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
+  kr flow flow.yaml --dry-run        check a plan-work-test-review-integrate manifest and print its plan
   kr resume "Also add a test"        follow up on the last task
   kr status                          list your jobs
   kr office                          watch your jobs as characters in a local pixel-art office
   kr logs [JOB]                      follow a job's output
   kr attach                          live Kiro session (Ctrl+B then D to detach)
-  kr stop                            end the session so it stops billing
+  kr fan prompts.txt --stop-when-done   ... and stop the session once every job has finished
+  kr sessions                        list the sessions kr started and which are probably alive
+  kr stop                            end the session so it stops billing (--all: every tracked session)
 
 setup:
   kr onboard                         set up your own runtime (once per developer)
@@ -62,11 +65,23 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
     p.add_argument("--max-jobs", type=int, default=8, metavar="N",
                    help="Refuse more than N prompts (default: 8; raise it on purpose)")
+    p.add_argument("--stop-when-done", action="store_true",
+                   help="Wait until every job has finished (reads S3, Ctrl+C stops waiting), then stop the session")
+    p.add_argument("--timeout", type=float, metavar="MINUTES",
+                   help="With --stop-when-done: stop waiting after this long and leave the session running "
+                   "(default: 480, the 8 hour job limit)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
     p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research or ops "
                    "(judge is stored as board). Shown by kr office")
+
+    p = sub.add_parser("flow", parents=[common], help="Run plan, work, test, review, fix and integrate from a manifest")
+    p.add_argument("manifest", metavar="MANIFEST", help="YAML (or JSON) manifest file")
+    p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
+    p.add_argument("--max-jobs", type=int, default=None, metavar="N",
+                   help="Refuse a flow that needs more than N jobs, and stop it at N (default: 8; raise it on purpose)")
+    p.add_argument("--dry-run", action="store_true", help="Check the manifest and print the plan; start nothing")
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
@@ -107,6 +122,9 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("stop", parents=[common], help="End the current session now")
     p.add_argument("--session", help="A specific session ID")
+    p.add_argument("--all", action="store_true", help="End every session kr has recorded (see kr sessions)")
+
+    sub.add_parser("sessions", parents=[common], help="List the sessions kr started and which are probably alive")
 
     p = sub.add_parser("sh", parents=[common], help="Run a raw shell command on the microVM (debugging)")
     p.add_argument("shell_command", metavar="COMMAND")
@@ -160,6 +178,16 @@ def _role(args: argparse.Namespace) -> dict:
     return {"role": args.role} if args.role else {}
 
 
+def _wait_options(args: argparse.Namespace) -> dict:
+    """--stop-when-done and --timeout as keyword arguments, left out when not given."""
+    options: dict = {}
+    if args.stop_when_done:
+        options["stop_when_done"] = True
+    if args.timeout is not None:
+        options["timeout_minutes"] = args.timeout
+    return options
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     from . import commands as c
     from . import provisioning as p
@@ -184,13 +212,18 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         return run_doctor(args.quick)
 
+    if args.command == "flow":
+        from .flow import cmd_flow
+
+        return cmd_flow(args.profile, args.region, args.manifest, args.repo, args.max_jobs, args.dry_run)
+
     ctx = c.Context(args.profile, args.region)
     if args.command == "run":
         return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session,
                          args.protect_tests, **_role(args))
     if args.command == "fan":
         return c.cmd_fan(ctx, args.prompt_file, args.repo, args.base, args.model, args.new_session, args.max_jobs,
-                         args.protect_tests, **_role(args))
+                         args.protect_tests, **_role(args), **_wait_options(args))
     if args.command == "resume":
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')
@@ -209,7 +242,11 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "attach":
         return c.cmd_attach(ctx, args.job, args.new_session)
     if args.command == "stop":
-        return c.cmd_stop(ctx, args.session)
+        return c.cmd_stop(ctx, args.session, args.all)
+    if args.command == "sessions":
+        from .sessions import cmd_sessions
+
+        return cmd_sessions(ctx)
     return c.cmd_sh(ctx, args.shell_command)
 
 

@@ -144,6 +144,23 @@ class JobRecord:
 
 
 MAX_JOBS = 100
+MAX_SESSIONS = 100
+MAX_STOPPED = 200  # more than MAX_SESSIONS, so a session forgotten by `kr stop --all` is never brought back
+SESSION_MODES = ("run", "exec", "fan", "other")
+
+
+@dataclass
+class SessionRecord:
+    """A session kr started. mode is the command that started it: run, exec, fan, or other (attach, sh, lookups)."""
+
+    id: str
+    started: float
+    last_used: float
+    mode: str = "run"
+
+
+def _number(value: object, default: float = 0.0) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
 
 
 @dataclass
@@ -158,6 +175,7 @@ class State:
     session_used: float = 0.0
     jobs: list[JobRecord] = field(default_factory=list)
     stopped: list[str] = field(default_factory=list)
+    sessions: list[SessionRecord] = field(default_factory=list)
     _session_changed: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
@@ -200,12 +218,27 @@ class State:
         for job in data.get("jobs") or []:
             if isinstance(job, dict) and known <= job.keys():
                 jobs.append(JobRecord(**{k: job[k] for k in known}))
-        return cls(
-            session=data.get("session"),
-            session_used=used if isinstance(used := data.get("session_used"), (int, float)) else 0.0,
-            jobs=jobs,
-            stopped=[s for s in data.get("stopped") or [] if isinstance(s, str)],
-        )
+        stopped = [s for s in data.get("stopped") or [] if isinstance(s, str)]
+        session = data.get("session") if isinstance(data.get("session"), str) else None
+        session_used = _number(data.get("session_used"))
+        sessions: list[SessionRecord] = []
+        raw_sessions = data.get("sessions")
+        for item in raw_sessions if isinstance(raw_sessions, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] not in stopped \
+                    and all(item["id"] != known.id for known in sessions):
+                mode = item.get("mode")
+                started = _number(item.get("started"))
+                sessions.append(SessionRecord(item["id"], started, _number(item.get("last_used"), started),
+                                              mode if mode in SESSION_MODES else "other"))
+        if session and session not in stopped and all(session != known.id for known in sessions):
+            # A state file from before sessions were tracked: the current session is the only one it knows.
+            sessions.append(SessionRecord(session, session_used, session_used, "other"))
+        return cls(session=session, session_used=session_used, jobs=jobs, stopped=stopped, sessions=sessions)
+
+    def _payload(self) -> dict:
+        return {"session": self.session, "session_used": self.session_used,
+                "jobs": [asdict(job) for job in self.jobs], "stopped": self.stopped,
+                "sessions": [asdict(record) for record in self.sessions]}
 
     def save(self) -> None:
         path = self._path()
@@ -214,30 +247,51 @@ class State:
             by_id = {job.id: job for job in disk.jobs}
             by_id.update({job.id: job for job in self.jobs})
             self.jobs = sorted(by_id.values(), key=lambda job: job.started)[-MAX_JOBS:]
-            self.stopped = list(dict.fromkeys([*disk.stopped, *self.stopped]))[-20:]
+            self.stopped = list(dict.fromkeys([*disk.stopped, *self.stopped]))[-MAX_STOPPED:]
+            merged: dict[str, SessionRecord] = {record.id: record for record in disk.sessions}
+            for record in self.sessions:
+                other = merged.get(record.id)
+                if other is not None:
+                    record = SessionRecord(record.id, min(record.started, other.started) or record.started,
+                                           max(record.last_used, other.last_used),
+                                           record.mode if record.started <= other.started else other.mode)
+                merged[record.id] = record
+            self.sessions = sorted((r for r in merged.values() if r.id not in self.stopped),
+                                   key=lambda record: record.started)[-MAX_SESSIONS:]
             if self._session_changed:
                 if self.session in self.stopped:
                     self.session = None
             else:
                 self.session, self.session_used = disk.session, disk.session_used
             self._session_changed = False
-            data = {"session": self.session, "session_used": self.session_used,
-                    "jobs": [asdict(job) for job in self.jobs], "stopped": self.stopped}
-            atomic_write(path, json.dumps(data, indent=2) + "\n")
+            atomic_write(path, json.dumps(self._payload(), indent=2) + "\n")
 
     def session_is_fresh(self, idle_timeout: int) -> bool:
         """True if the current session was used recently enough that its microVM is probably still up."""
         return bool(self.session) and time.time() - self.session_used < idle_timeout - 60
 
-    def touch_session(self, session_id: str) -> None:
+    def touch_session(self, session_id: str, mode: str = "run") -> None:
+        """Make this the current session and record its use. mode only counts when the session is new."""
+        now = time.time()
         self.session = session_id
-        self.session_used = time.time()
+        self.session_used = now
         self._session_changed = True
+        self.track_session(session_id, mode, now)
+
+    def track_session(self, session_id: str, mode: str = "run", now: float | None = None) -> None:
+        """Record a session kr started (or its use) without making it the current one."""
+        now = time.time() if now is None else now
+        for record in self.sessions:
+            if record.id == session_id:
+                record.last_used = now
+                return
+        self.sessions.append(SessionRecord(session_id, now, now, mode if mode in SESSION_MODES else "other"))
 
     def forget_session(self, session_id: str) -> None:
         """Record that a session was stopped so no other kr process brings it back."""
         if session_id not in self.stopped:
             self.stopped.append(session_id)
+        self.sessions = [record for record in self.sessions if record.id != session_id]
         if self.session == session_id:
             self.session = None
             self._session_changed = True
@@ -252,9 +306,7 @@ class State:
             disk = State.load()
             if any(job.id == job_id for job in disk.jobs):
                 disk.jobs = [job for job in disk.jobs if job.id != job_id]
-                data = {"session": disk.session, "session_used": disk.session_used,
-                        "jobs": [asdict(job) for job in disk.jobs], "stopped": disk.stopped}
-                atomic_write(self._path(), json.dumps(data, indent=2) + "\n")
+                atomic_write(self._path(), json.dumps(disk._payload(), indent=2) + "\n")
 
     def find_job(self, job_id: str | None, modes: tuple[str, ...] | None = None) -> JobRecord:
         everything = self.jobs

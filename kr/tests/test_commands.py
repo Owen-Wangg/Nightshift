@@ -362,12 +362,37 @@ def test_resume_refuses_exec_jobs_and_empty_prompts(ctx):
         c.cmd_resume(ctx, "abcd", "", None, True)
 
 
-def test_resume_stops_the_stale_session_when_the_workspace_is_gone(ctx, monkeypatch):
+def test_resume_starts_in_a_new_session_when_the_old_one_is_gone(ctx, monkeypatch, capsys):
     add_job(ctx, session="sess-old")
-    remote = use_remote(ctx, monkeypatch, FakeRemote("sess-old", run_replies=[(1, "")]))
-    with pytest.raises(KrError):
+    old = FakeRemote("sess-old", run_replies=[(1, 'x {"error": "job j has no workspace on this session"}')])
+    new = FakeRemote("sess-new")
+    remotes = {"sess-old": old}
+    monkeypatch.setattr(ctx, "remote", lambda session_id: remotes.get(session_id, new))
+    assert c.cmd_resume(ctx, "abcd", "more", None, True) == 0
+    assert old.stopped  # the lookup session is not left running
+    assert old.stdin == [] and len(new.stdin) == 1
+    spec = json.loads(new.stdin[0])
+    assert spec["mode"] == "resume" and spec["resume_job"] == JOB
+    err = capsys.readouterr().err
+    assert "has no workspace on this session" in err and "Starting in a new session" in err
+    assert State.load().jobs[-1].mode == "resume" and State.load().jobs[-1].session != "sess-old"
+
+
+def test_resume_still_fails_on_errors_other_than_a_missing_workspace(ctx, monkeypatch):
+    add_job(ctx, session="sess-old")
+
+    class Broken(FakeRemote):
+        def run(self, *a, **k):
+            raise KrError("connection lost")
+
+    use_remote(ctx, monkeypatch, Broken("sess-old"))
+    with pytest.raises(KrError, match="connection lost"):
         c.cmd_resume(ctx, "abcd", "more", None, True)
-    assert remote.stopped
+
+
+def test_job_workdir_raises_workspace_gone_for_a_missing_workspace():
+    with pytest.raises(c.WorkspaceGone):
+        c.job_workdir(FakeRemote(run_replies=[(1, "")]), "j1")
 
 
 # ------------------------------------------------------------------ exec

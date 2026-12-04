@@ -1,0 +1,80 @@
+# kr flow
+
+`kr flow` runs the [multi-agent workflow](user-guide.md#multi-agent-workflows) from one manifest file: plan, work, test, review, fix and integrate. The orchestrator runs on your machine. It starts jobs on AgentCore with the same code as `kr fan` (agent jobs) and `kr exec` (test jobs), and reads each job's `exit_code` and `output.log` from the S3 copy of the job folders. It never runs `git push` or `git merge` itself: workers push their `agent/*` branches, and one integration job on AgentCore merges them.
+
+```bash
+kr flow flow.yaml --dry-run                 # check the manifest, print the plan and the job count; starts nothing
+kr flow flow.yaml --repo OWNER/NAME         # run it (at most 8 jobs)
+kr flow flow.yaml --repo OWNER/NAME --max-jobs 20
+```
+
+Run it from a clone of the repository the flow works on. The test jobs upload a snapshot of that clone like `kr exec` does, then check out the pushed branch, so kr refuses a `--repo` that differs from the clone you are in.
+
+## Manifest
+
+YAML (a small subset: maps, lists, plain or quoted values, `[a, b]` lists and `|` text blocks) or JSON.
+
+```yaml
+name: login-fix                 # integration branch: agent/integration-login-fix
+goal: Fix the login timeout and show a clear error
+base: main                      # optional; default: the repository's default branch
+max_fix_rounds: 2               # optional; default 2, hard maximum 5
+planner:                        # optional; one read-only job that writes shared decisions
+  prompt: Decide the error type and message names both tasks must use.
+tasks:
+  - id: api
+    branch: agent/login-api
+    files: [src/api/, docs/api.md]
+    prompt: Return a 504 with code LOGIN_TIMEOUT when the identity call times out.
+  - id: ui
+    branch: agent/login-ui
+    files:
+      - src/ui/login/**
+    prompt: Show the LOGIN_TIMEOUT message on the login page.
+test:
+  command: npm ci && npm test
+reviewer:
+  prompt: Check error handling and that no secrets are logged.
+```
+
+kr checks the manifest before anything starts and lists every problem at once:
+
+- Unknown keys are refused at every level. Required: `name`, `goal`, `tasks`, `test.command`, `reviewer.prompt`, and `id`, `branch`, `files`, `prompt` in each task.
+- `name` and task `id` are lowercase letters, digits and `-`. Each `branch` is `agent/<lowercase name>` and unique.
+- `files` are paths relative to the repository root (folders and `*` globs allowed); absolute paths, `..`, `.github` and `.github/workflows` are refused. No two tasks may own overlapping entries. The overlap check is conservative: two globs in the same folder count as overlapping.
+- At most 8 tasks, 50 files per task, 8000 characters per text.
+
+The file lists go into each worker's prompt. They are instructions to the agent; kr does not check which files a branch changed.
+
+## Steps
+
+1. **Plan** (only with `planner`). One `ceo` job prints the plan between lines `KR_PLAN_BEGIN` and `KR_PLAN_END`. The plan (at most 3000 characters) goes into every worker prompt. No plan block stops the flow.
+2. **Work.** One `dev` job per task, started together like `kr fan`. Each prompt has the goal, the plan, the task, the owned files, the branch to push and the test command.
+3. **Test.** One `kr exec` job per worker that exited 0. It runs `git fetch <your fork URL> <branch>`, checks out `FETCH_HEAD` and runs `test.command`. The exit code is the verdict.
+4. **Review.** When every task's tests pass, one `board` job reviews all branches. kr reads only lines that start with `KR_FINDING <task-id>: ...` and needs a final `KR_REVIEW_DONE` line. Without that line the flow stops.
+5. **Fix.** Tasks whose worker failed, whose tests failed, or that have findings get a new worker job. It starts from the task's branch (or from the base when the worker never exited 0) and its prompt has the failures and findings, marked as data. Then steps 3 and 4 run again.
+6. **Integrate.** One `ceo` job creates `agent/integration-<name>` from the base, merges the task branches with `git merge --no-ff`, pushes that branch to your fork and prints `KR_INTEGRATE_DONE`. On a conflict it is asked to abort and print `KR_INTEGRATE_CONFLICT <branch>`.
+7. **Final test.** One `kr exec` job runs `test.command` on `agent/integration-<name>`.
+
+kr does not open a PR. Compare the integration branch on GitHub yourself.
+
+## Limits counted by kr
+
+These are checked in Python by the orchestrator, not left to an agent prompt:
+
+- **Fix rounds.** `max_fix_rounds` (default 2, hard maximum 5, 0 allowed) caps how many fix rounds start. When failures or findings remain after the last round, the flow stops and prints them under "Unresolved". A finding for a task id that is not in the manifest cannot be given to a worker, so it also stops the flow.
+- **Jobs.** At most 8 jobs per flow unless you pass `--max-jobs N`. A flow whose minimum (every step once, no fix round) is over the limit is refused before anything starts, also with `--dry-run`. If fix rounds would pass the limit later, the flow stops before that step and reports it.
+- **Waiting.** kr polls S3 every 15 seconds. A batch whose jobs have no exit code after 5 hours counts those jobs as failed.
+
+## Session and output
+
+If no session was running, `kr flow` opens one, and stops it at the end (also after an error or Ctrl+C). A session that was already running is left running, with a reminder to run `kr stop`. Job logs and pushed branches stay.
+
+At the end kr prints a table with one row per job (step, task, last 4 characters of the job ID, exit code, note), the result, the number of jobs started and fix rounds used, and the unresolved items. The exit code is 0 only when the final test on the integration branch passed. Each job is also listed in `kr status`, `kr logs` and `kr office`.
+
+## What kr flow does not do
+
+- The `KR_*` markers, the owned files and "do not push" for the planner and reviewer are instructions to the agents. The kr-guard hook still blocks pushes to `main`, `master` and `develop`, force pushes and `.github/workflows` edits, as for any `kr run`.
+- The integration branch is named `agent/integration-<name>` so the agent steering and guard allow the push. It is confirmed by the final test job, which fails when the branch can't be fetched.
+- Test jobs use the shared `kr exec` workspace (or a fresh one when it is busy), so they also upload a snapshot of your local clone first.
+- The S3 copy of a job folder can lag. kr waits up to 4 extra polls for the runner's last log line before it reads the markers.

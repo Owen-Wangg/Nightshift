@@ -33,6 +33,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -58,6 +59,12 @@ KILL_GRACE_SECONDS = 5  # a timed-out or terminated job gets this long to exit a
 WORKSPACE_OWNER_FILE = ".kr-job"  # in an exec workspace: the job that last used it
 STALE_START_DIR_DAYS = 1  # half-built `.start-*` folders left by a crashed `start` are removed after this
 JOB_KEEP_DAYS = 30  # finished jobs older than this are deleted from the shared storage
+RESULT_FILE = "result.json"  # in the job folder: what became of the job's work (see preserve_work)
+STATE_DIR = "kiro-state"  # in the job folder: the part of Kiro's data folder that `kr resume` needs
+# Kiro's conversation store: sessions and their index files. Credentials, logs, agents and caches are left out.
+KIRO_STATE_PATHS = ("sessions", "session-index", "session-relationships")
+STATE_MAX_BYTES = 200 * 1024 * 1024  # a job's saved conversation state stops growing here
+PUSH_TIMEOUT_SECONDS = 120  # for the safety branch push
 # A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
 JOB_TIMEOUT_SECONDS = int(os.environ.get("KR_JOB_TIMEOUT", str(8 * 3600)))
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
@@ -181,6 +188,11 @@ def git(*args: str, cwd: Optional[Path] = None, check: bool = True, log=None) ->
     if check and result.returncode != 0:
         raise JobError(f"git {args[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
     return result
+
+
+def kiro_dir() -> Path:
+    """Kiro's per-user data folder (KR_KIRO_DIR overrides it for tests)."""
+    return Path(os.environ.get("KR_KIRO_DIR") or os.path.join(os.path.expanduser("~"), ".kiro"))
 
 
 def cache_path(slug: str) -> Path:
@@ -470,9 +482,13 @@ def prepare(job_id: str, spec: dict, log):
         workdir = Path(read_text(JOBS_DIR / previous / "workdir"))
         # Compare path components: a plain string prefix would also accept /home/agent/work-other.
         inside = workdir.is_absolute() and WORK_ROOT.resolve() in workdir.resolve().parents
-        if not workdir.is_dir() or not inside:
+        if not inside:
             raise JobError(f"job {previous}'s workspace is gone: its session ended. Start a new "
                            "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
+        if not workdir.is_dir():
+            # The session that ran the job ended. Rebuild the workspace at the same path (Kiro keeps
+            # conversations per directory) from the work the runner saved when that job ended.
+            restore_workspace(previous, workdir, spec, log)
         return workdir, None
 
     repo = spec["repo"]
@@ -530,6 +546,261 @@ def prepare(job_id: str, spec: dict, log):
         add_worktree(cache, workdir, commit)
     log(f"workspace {workdir} at your local changes ({commit[:12]})")
     return workdir, lock
+
+
+def git_safe(*args: str, cwd: Path, env: Optional[dict] = None, timeout: int = 60) -> subprocess.CompletedProcess:
+    """Run git for the work-saving step: never raises, and a hung git (a push) ends after `timeout`."""
+    try:
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False,
+                              env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"git {args[0]} timed out after {timeout}s")
+    except OSError as error:
+        return subprocess.CompletedProcess(args, 127, "", str(error))
+
+
+def safety_commit(workdir: Path, job_id: str, head: str) -> str:
+    """Commit everything in the working tree (respecting .gitignore) on top of HEAD without touching the
+    index, the working tree or any branch: a private index file, write-tree and commit-tree. Returns the sha,
+    or raises JobError."""
+    gitdir = git_safe("rev-parse", "--absolute-git-dir", cwd=workdir).stdout.strip()
+    if not gitdir:
+        raise JobError("not a git workspace")
+    index = Path(gitdir) / f"kr-safety-index-{job_id}"
+    env = dict(os.environ, GIT_INDEX_FILE=str(index))
+    for var, value in (("GIT_AUTHOR_NAME", "kr"), ("GIT_COMMITTER_NAME", "kr"),
+                       ("GIT_AUTHOR_EMAIL", "kr@localhost"), ("GIT_COMMITTER_EMAIL", "kr@localhost")):
+        env.setdefault(var, value)
+    try:
+        for args in (("read-tree", head), ("add", "-A", "--", ".")):
+            step = git_safe(*args, cwd=workdir, env=env)
+            if step.returncode != 0:
+                raise JobError(f"git {args[0]} failed: {step.stderr.strip()}")
+        tree = git_safe("write-tree", cwd=workdir, env=env)
+        if tree.returncode != 0:
+            raise JobError(f"git write-tree failed: {tree.stderr.strip()}")
+        if tree.stdout.strip() == git_safe("rev-parse", f"{head}^{{tree}}", cwd=workdir).stdout.strip():
+            return head  # only ignored or empty things changed: nothing to snapshot
+        commit = git_safe("commit-tree", tree.stdout.strip(), "-p", head, "-m",
+                          f"wip: kr safety snapshot of job {job_id}\n\nUncommitted changes left in the workspace "
+                          "when the job ended. Saved by kr-remote; review before using.", cwd=workdir, env=env)
+        if commit.returncode != 0 or not commit.stdout.strip():
+            raise JobError(f"git commit-tree failed: {commit.stderr.strip()}")
+        return commit.stdout.strip()
+    finally:
+        try:
+            index.unlink()
+        except OSError:
+            pass
+
+
+def safety_branch_name(workdir: Path, job_id: str, head_branch: str, sha: str) -> str:
+    """agent/<topic>-wip when the agent worked on agent/<topic> and that name is free (or only needs a
+    fast-forward); otherwise agent/safety-<job-id>, which no other job uses."""
+    fallback = f"agent/safety-{job_id}"
+    if not head_branch or not head_branch.startswith("agent/") or head_branch.endswith("-wip"):
+        return fallback
+    candidate = head_branch + "-wip"
+    if git_safe("check-ref-format", "--branch", candidate, cwd=workdir).returncode != 0:
+        return fallback
+    listed = git_safe("ls-remote", "origin", f"refs/heads/{candidate}", cwd=workdir, timeout=PUSH_TIMEOUT_SECONDS)
+    if listed.returncode != 0:
+        return fallback
+    existing = listed.stdout.split()[0] if listed.stdout.strip() else ""
+    if not existing or existing == sha or git_safe("merge-base", "--is-ancestor", existing, sha,
+                                                    cwd=workdir).returncode == 0:
+        return candidate
+    return fallback
+
+
+def push_checked(workdir: Path, sha: str, name: str) -> str:
+    """Push sha to refs/heads/<name> on origin (a plain push, never forced), then ask origin for that exact
+    ref, as the push check does. Returns "" on success, otherwise the reason."""
+    ref = f"refs/heads/{name}"
+    git_safe("update-ref", ref, sha, "", cwd=workdir)  # keeps the commit reachable here; fails if the name exists
+    pushed = git_safe("push", "origin", f"{sha}:{ref}", cwd=workdir, timeout=PUSH_TIMEOUT_SECONDS)
+    if pushed.returncode != 0:
+        return f"git push failed: {(pushed.stderr.strip() or pushed.stdout.strip())[-300:]}"
+    listed = git_safe("ls-remote", "origin", ref, cwd=workdir, timeout=PUSH_TIMEOUT_SECONDS)
+    found = listed.stdout.split()[0] if listed.returncode == 0 and listed.stdout.strip() else ""
+    if found != sha:
+        return f"the push finished but origin has {found[:12] or 'no such branch'} at {ref}, not {sha[:12]}"
+    return ""
+
+
+def preserve_work(workdir: Path, job_id: str, problems: List[str], log) -> dict:
+    """Save work that exists only in this workspace: uncommitted changes and commits that are not on origin.
+
+    The work goes to a new branch (agent/<topic>-wip, else agent/safety-<job-id>) built with commit-tree, so the
+    branch the agent used and the working tree are not touched, and is pushed without force. Returns the record
+    for result.json: status clean, preserved or failed, plus branch, sha and reason."""
+    record = {"status": "clean", "dirty": False, "unpushed": list(problems)}
+    status = git_safe("status", "--porcelain", "--untracked-files=all", cwd=workdir)
+    if status.returncode != 0:
+        record.update(status="failed", reason=f"git status failed: {status.stderr.strip() or 'no git workspace'}")
+        log(f"error: could not check the workspace for unsaved work: {record['reason']}")
+        return record
+    head = git_safe("rev-parse", "HEAD", cwd=workdir).stdout.strip()
+    head_branch = git_safe("symbolic-ref", "-q", "--short", "HEAD", cwd=workdir).stdout.strip()
+    record.update(head_sha=head, head_branch=head_branch or None)
+    dirty = bool(status.stdout.strip())
+    if not dirty and not problems:
+        return record
+    record["dirty"] = dirty
+    reasons: List[str] = []
+    targets: List[tuple] = []  # (sha, branch name)
+    try:
+        primary = ""
+        if dirty:
+            primary = safety_commit(workdir, job_id, head)
+        if not primary and (head_branch in problems or "HEAD (detached)" in problems):
+            primary = head
+        if primary:
+            targets.append((primary, safety_branch_name(workdir, job_id, head_branch, primary)))
+        for name in problems:
+            if name in (head_branch, "HEAD (detached)"):
+                continue
+            tip = git_safe("rev-parse", f"refs/heads/{name}", cwd=workdir).stdout.strip()
+            if not tip or (primary and git_safe("merge-base", "--is-ancestor", tip, primary,
+                                                cwd=workdir).returncode == 0):
+                continue  # already inside the primary snapshot
+            targets.append((tip, f"agent/safety-{job_id}-{len(targets) + 1}"))
+    except JobError as error:
+        reasons.append(str(error))
+    pushed = []
+    for sha, name in targets:
+        reason = push_checked(workdir, sha, name)
+        if reason:
+            reasons.append(f"{name}: {reason} (commit {sha[:12]} is only on this session's disk)")
+            record.setdefault("local_sha", sha)
+        else:
+            pushed.append({"branch": name, "sha": sha})
+            log(f"work preserved: pushed refs/heads/{name} at {sha[:12]}")
+    if pushed:
+        record.update(branch=pushed[0]["branch"], sha=pushed[0]["sha"])
+        if len(pushed) > 1:
+            record["more"] = pushed[1:]
+    if reasons or not pushed:
+        record.update(status="failed", reason="; ".join(reasons) or "nothing could be saved")
+        log(f"error: could not preserve the work: {record['reason']}")
+    else:
+        record["status"] = "preserved"
+    return record
+
+
+def previous_repo(previous: str) -> dict:
+    """The repository of an earlier job; a resume job's spec carries only the slug, so follow the chain."""
+    for _ in range(50):
+        try:
+            spec = json.loads(read_text(JOBS_DIR / previous / "spec.json") or "{}")
+        except ValueError:
+            return {}
+        repo = spec.get("repo") or {}
+        if repo.get("upstream"):
+            return dict(repo, base=spec.get("base"))
+        previous = str(spec.get("resume_job") or "")
+        if not JOB_ID_PATTERN.match(previous):
+            return {}
+    return {}
+
+
+def read_result(job_id: str) -> dict:
+    try:
+        data = json.loads(read_text(JOBS_DIR / job_id / RESULT_FILE) or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def restore_workspace(previous: str, workdir: Path, spec: dict, log) -> None:
+    """Recreate an ended job's workspace on a fresh session, at the commit its result.json recorded."""
+    repo = previous_repo(previous)
+    if not repo.get("slug") or not repo.get("upstream"):
+        raise JobError(f"job {previous}'s workspace is gone and its repository is unknown. Start a new "
+                       "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
+    result = read_result(previous)
+    remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
+    cache = ensure_cache(repo["slug"], remotes, log)
+    fetch(cache, "upstream", log)
+    if repo.get("fork"):
+        fetch(cache, "origin", log, required=False)
+    saved = f"the work saved on {result['branch']}" if result.get("branch") else "the saved work"
+    for sha, what in ((result.get("sha"), saved), (result.get("head_sha"), "the last commit of the job"),
+                      (result.get("start_commit"), "the commit the job started from")):
+        if sha and re.fullmatch(r"[0-9a-f]{40}", str(sha)) and git(
+                "cat-file", "-e", f"{sha}^{{commit}}", cwd=cache, check=False).returncode == 0:
+            add_worktree(cache, workdir, sha)
+            log(f"the session of job {previous} ended; workspace {workdir} rebuilt at {what} ({sha[:12]})")
+            spec["_restored"] = f"{what} ({sha[:12]})"
+            return
+    base = repo.get("base") or default_branch(cache, "upstream")
+    found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{base}^{{commit}}", cwd=cache,
+                check=False)
+    if found.returncode != 0:
+        raise JobError(f"job {previous}'s workspace is gone and nothing it saved could be found. Start a new "
+                       "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
+    sha = found.stdout.strip()
+    add_worktree(cache, workdir, sha)
+    log(f"warning: job {previous} left no saved work (it may have been killed before it could save); workspace "
+        f"{workdir} rebuilt at upstream/{base} ({sha[:12]}). Its uncommitted work is lost.")
+    spec["_restored"] = f"upstream/{base} ({sha[:12]}); the earlier job left no saved work"
+
+
+def save_kiro_state(d: Path, since: float, log) -> int:
+    """Copy the Kiro conversation files this job wrote into the job folder on shared storage, so `kr resume`
+    works after the session ends. Returns the number of files saved. Never raises."""
+    saved = total = 0
+    root = kiro_dir()
+    for name in KIRO_STATE_PATHS:
+        for base, dirs, files in os.walk(str(root / name)):
+            dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
+            for file in files:
+                src = Path(base) / file
+                try:
+                    info = src.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_mtime < since - 2:
+                        continue
+                    if total + info.st_size > STATE_MAX_BYTES:
+                        log(f"warning: the conversation state is over {STATE_MAX_BYTES // (1024 * 1024)} MB; "
+                            f"not saving {src.relative_to(root)}")
+                        continue
+                    dst = d / STATE_DIR / src.relative_to(root)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dst.with_name(dst.name + ".tmp")
+                    shutil.copyfile(str(src), str(tmp))
+                    os.replace(str(tmp), str(dst))
+                    total += info.st_size
+                    saved += 1
+                except OSError as error:
+                    log(f"warning: could not save {file}: {error}")
+    return saved
+
+
+def restore_kiro_state(previous: str, log) -> int:
+    """Copy a job's saved conversation state back into Kiro's data folder before kiro-cli starts. Files that
+    already exist are kept, so a live session's own (newer) state wins. Returns the number of files restored."""
+    src_root = JOBS_DIR / previous / STATE_DIR
+    dest_root = kiro_dir()
+    restored = 0
+    for name in KIRO_STATE_PATHS:
+        for base, dirs, files in os.walk(str(src_root / name)):
+            dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
+            for file in files:
+                src = Path(base) / file
+                if file.endswith(".tmp") or src.is_symlink():
+                    continue
+                dst = dest_root / src.relative_to(src_root)
+                try:
+                    if dst.exists() or dst.is_symlink():
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(str(src), str(dst))
+                    restored += 1
+                except OSError as error:
+                    log(f"warning: could not restore {file}: {error}")
+    if restored:
+        log(f"restored {restored} Kiro conversation files saved by job {previous}")
+    return restored
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -715,6 +986,33 @@ def check_workspace_owner(workdir: Path, job_id: str) -> None:
                        "saved under /mnt/s3files can still be fetched by absolute path.", code=4)
 
 
+def save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, problems, code: int,
+                 began: float, log) -> None:
+    """At the end of every job: save unsaved work to a safety branch, write result.json, and copy the
+    conversation state to the job folder. Each step is independent; a failure of one is logged, not raised."""
+    record = {"job": job_id, "mode": spec.get("mode"), "exit_code": code, "status": "skipped",
+              "reason": "no git workspace for this job"}
+    if workdir is not None and start_commit:
+        if problems is None:  # the push check did not run (timeout, signal, error): do it now
+            try:
+                problems = unpushed_work(workdir, start_commit, log)
+            except (Exception, Terminated) as error:
+                problems = []
+                log(f"couldn't check for a push: {error!r}")
+        record = dict(preserve_work(workdir, job_id, problems, log), job=job_id, mode=spec.get("mode"),
+                      exit_code=code, start_commit=start_commit)
+    elif workdir is not None:
+        record["reason"] = "exec jobs have no branch to save; their workspace is a copy of your local changes"
+    try:
+        write_atomic(d / RESULT_FILE, json.dumps(record, indent=1, sort_keys=True))
+    except OSError as error:
+        log(f"couldn't write {RESULT_FILE}: {error}")
+    if spec.get("mode") in ("run", "resume"):
+        count = save_kiro_state(d, began, log)
+        if count:
+            log(f"saved {count} Kiro conversation files for kr resume")
+
+
 def cmd_run(job_id: str) -> int:
     load_runtime_env()
     d = job_dir(job_id)
@@ -728,6 +1026,10 @@ def cmd_run(job_id: str) -> int:
         pass  # the heartbeat still works; only the stalled-storage fallback is lost
     code = 1
     lock = None
+    workdir = None
+    start_commit = ""
+    problems = None  # the push check's findings; None until it has run
+    began = time.time()
     with open(d / "output.log", "ab", buffering=0) as out:
         def log(message: str) -> None:
             out.write(f"[kr] {message}\n".encode())
@@ -753,13 +1055,24 @@ def cmd_run(job_id: str) -> int:
             if spec.get("protect_tests") is True:
                 env["KR_GUARD_PROTECT_TESTS"] = "1"
             model = ["--model", spec["model"]] if spec.get("model") else []
+            restored = 0
+            if spec["mode"] == "resume":
+                restored = restore_kiro_state(spec["resume_job"], log)  # before kiro-cli starts
             if spec["mode"] == "exec":
                 log(f"$ {spec['command']}")
                 cmd = ["bash", "-c", spec["command"]]
             elif spec["mode"] == "run":
                 cmd = ["/app/run.sh", *model, "chat", spec["_context"]]
             else:
-                cmd = ["/app/run.sh", *model, "resume", spec["prompt"]]
+                prompt = spec["prompt"]
+                if spec.get("_restored"):
+                    prompt = ("Context for this task (from kr): the session that ran the earlier job ended, so "
+                              f"this workspace was rebuilt at {spec['_restored']}. Uncommitted changes of that job "
+                              "are on its agent/*-wip or agent/safety-* branch if the runner could save them. "
+                              + ("Your earlier conversation was restored." if restored else
+                                 "Your earlier conversation could not be restored; rely on the files here.")
+                              + "\n\nTask:\n" + prompt)
+                cmd = ["/app/run.sh", *model, "resume", prompt]
             start_commit = ""
             if spec["mode"] in ("run", "resume"):
                 start_commit = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
@@ -772,7 +1085,8 @@ def cmd_run(job_id: str) -> int:
                 code = 124
             if start_commit and code != 124:
                 try:
-                    if unpushed_work(workdir, start_commit, log) and code == 0:
+                    problems = unpushed_work(workdir, start_commit, log)
+                    if problems and code == 0:
                         code = EXIT_NOT_PUSHED
                 except Exception as error:  # the check must never hide the agent's own result
                     log(f"couldn't check for a push: {error!r}")
@@ -791,6 +1105,15 @@ def cmd_run(job_id: str) -> int:
                 try:
                     signal.signal(signum, signal.SIG_IGN)
                 except (ValueError, OSError):
+                    pass
+            # Save the work while the heartbeat still runs (a push can take a while), before the exit code
+            # marks the job finished. It never changes the exit code (see EXIT_NOT_PUSHED above).
+            try:
+                save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log)
+            except (Exception, Terminated) as error:
+                try:
+                    log(f"couldn't save the job's results: {error!r}")
+                except OSError:
                     pass
             stop.set()
             # Atomic: a reader that saw "1" of "124" would report the job as finished with the wrong code.

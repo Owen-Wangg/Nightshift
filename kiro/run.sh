@@ -215,7 +215,8 @@ case "$ACTION" in
     exec kiro-cli chat "${MODEL_ARGS[@]}" --agent kr-guard --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
   resume)
-    # Continue the most recent conversation in $HOME on this microVM.
+    # Continue the most recent conversation of this directory. kr-remote restored the saved conversation
+    # files from the job folder (shared storage) before calling this, so it also works on a fresh session.
     install_guard
     exec kiro-cli chat "${MODEL_ARGS[@]}" --agent kr-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
