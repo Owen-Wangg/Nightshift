@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -609,6 +610,166 @@ def test_state_machine_survives_a_timeout_result():
     assert state.outcome == "unresolved" and "timed out" in state.unresolved[0]
 
 
+# ------------------------------------------------------------------ audit fixes
+
+
+def review_state():
+    state = f.new_state(manifest(), 30)
+    return run_to(state, [good(), good()])
+
+
+@pytest.mark.parametrize("line", ["KR_FINDING API: src/a.py: bad", "KR_FINDING api - text", "KR_FINDING: api: text",
+                                  "KR_FINDING <task-id>: <file>: <command>: bad", "KR_FINDING a:no space"])
+def test_unparsable_finding_lines_never_reach_integrate(line):
+    state = review_state()
+    assert state.phase == "review"
+    done = f.advance(state, {"review:-:0": f.JobResult("r", 0, line + "\nKR_REVIEW_DONE")})
+    assert done.outcome == "unresolved" and "unparsed review finding" in done.unresolved[0]
+    assert not any(r.kind == "integrate" for r in done.pending)
+
+
+def test_a_reviewer_that_exits_non_zero_is_not_a_pass():
+    state = review_state()
+    done = f.advance(state, {"review:-:0": f.JobResult("r", 2, "KR_REVIEW_DONE")})
+    assert done.outcome == "review-incomplete"
+    assert f.advance(review_state(), {"review:-:0": f.JobResult("r", 0, "all fine")}).outcome == "review-incomplete"
+
+
+def test_markers_printed_early_in_a_long_log_survive_the_s3_reader():
+    prefix = "agents/users/jane/jobs/j1/"
+    end = "\n[kr] finished with exit code 0\n"
+    noise = "noise line\n" * 40000
+    log = "start\nKR_PLAN_BEGIN\nthe plan\nKR_PLAN_END\n" + noise + "KR_FINDING a: src/a.py: bad\n" + noise \
+        + "KR_REVIEW_DONE" + end
+    result = f.S3Reader(FakeS3Client({prefix + "exit_code": "0", prefix + "output.log": log}), "b", "jane").read("j1")
+    assert len(result.log) < f.LOG_KEEP_CHARS + 1000
+    assert f.parse_plan(result.log) == "the plan"
+    assert f.parse_review(result.log) == (True, [("a", "src/a.py: bad")])
+
+
+def test_a_timed_out_worker_is_unresolved_and_gets_no_fix_round():
+    state = f.new_state(manifest(), 30)
+    state = f.advance(state, {"work:a:0": f.JobResult("w1", None, "", "no exit code after 300 minutes"),
+                              "work:b:0": f.JobResult("w2", 1, "x")})
+    assert state.outcome == "unresolved" and state.fix_rounds == 0 and not state.pending
+    assert "may still be running" in state.unresolved[0] and "agent/a" in state.unresolved[0]
+    assert len(state.unresolved) == 1
+
+
+def test_a_worker_that_never_started_still_gets_a_fix_round():
+    state = f.new_state(manifest(), 30)
+    state = f.advance(state, {"work:a:0": f.JobResult(None, None, "", "not started"), "work:b:0": ok("b")})
+    assert state.phase == "test" and not state.outcome
+
+
+def test_the_fix_prompt_matches_whether_the_branch_continues():
+    state = f.new_state(manifest(base="dev"), 30)
+    state = f.advance(state, {"work:a:0": f.JobResult("w1", 5, "x"), "work:b:0": f.JobResult("w2", 0, "")})
+    state = f.advance(state, {"test:b:0": f.JobResult("t", 1, "FAILED")})
+    prompts = {r.task: r.prompt for r in state.pending}
+    assert "already has work" not in prompts["a"] and "may not exist" in prompts["a"]
+    assert "already has work" in prompts["b"]
+    assert [r.base for r in state.pending] == ["dev", "agent/b"]
+
+
+@pytest.mark.parametrize(("a", "b", "overlap"), [
+    ("./", "src/a.py", True), (".", "src/a.py", True), ("src//a.py", "src/a.py", True),
+    ("src/./a.py", "src/a.py", True), ("./src/a.py", "src/a.py", True), ("src/a/", "src/a/b.py", True),
+    ("src/a", "src/ab/x.py", False), ("/abs", "src/a.py", True), ("src/../x", "y", True)])
+def test_files_overlap_normalises_paths(a, b, overlap):
+    assert f.files_overlap(a, b) is overlap and f.files_overlap(b, a) is overlap
+
+
+def test_file_entries_are_stored_normalised_and_dot_dot_is_refused():
+    tasks = data()["tasks"]
+    tasks[0]["files"] = ["./src//a/./x.py", "docs/"]
+    assert f.validate_manifest(data(tasks=tasks)).tasks[0].files == ("src/a/x.py", "docs/")
+    tasks[0]["files"] = ["src/./../x"]
+    assert "'..'" in errors_of(tasks=tasks)
+    tasks[0]["files"] = ["./.github//workflows/x.yml"]
+    assert ".github/workflows" in errors_of(tasks=tasks)
+
+
+def test_task_branch_may_not_clash_with_the_integration_branch_the_base_or_each_other():
+    tasks = data()["tasks"]
+    tasks[0]["branch"] = "agent/integration-demo"
+    assert "integration branch" in errors_of(tasks=tasks)
+    tasks = data()["tasks"]
+    tasks[0]["branch"] = "agent/a"
+    assert "base branch" in errors_of(tasks=tasks, base="agent/a")
+    assert "base branch" in errors_of(tasks=tasks, base="Agent/A")
+    assert "base branch" in errors_of(tasks=tasks, base="agent/a/b")
+    tasks[1]["branch"] = "agent/c.lock/d"
+    assert "not a valid branch name" in errors_of(tasks=tasks)
+    assert "not a valid branch name" in errors_of(base="main/x.lock/y")
+    assert "not a valid branch name" in errors_of(base="main/.hidden")
+
+
+def test_ownership_helpers():
+    assert f.ownership_violations(["src/a/", "docs/x.md", "web/**"], ["src/a/x.py", "docs/x.md", "web/a/b.js",
+                                                                      "src/b.py", "docs/y.md"]) == [
+        "src/b.py", "docs/y.md"]
+    assert f.owns("src/a", "src/a") and f.owns("src/*.py", "src/x.py") and f.owns(".", "any/thing")
+    assert not f.owns("/abs", "abs") and not f.owns("src/a", "src/ab/x.py")
+
+
+def test_test_jobs_list_changed_files_and_a_violation_blocks_integration():
+    state = f.new_state(manifest(base="main"), 30)
+    state = f.advance(state, results_for(state))
+    command = state.pending[0].command
+    assert "KR_CHANGED_DONE" in command and "kr_base='main'" in command
+    assert command.endswith("( make test\n)")
+    clean = "KR_CHANGED src/a/x.py\nKR_CHANGED_DONE\n"
+    dirty = "KR_CHANGED src/a/x.py\nKR_CHANGED src/b/y.py\nKR_CHANGED_DONE\n"
+    state = f.advance(state, {"test:a:0": f.JobResult("t1", 0, dirty), "test:b:0": f.JobResult("t2", 0, "KR_CHANGED src/b/z\nKR_CHANGED_DONE")})
+    assert state.phase == "fix" and [r.task for r in state.pending] == ["a"]
+    assert "outside the owned list: src/b/y.py" in state.pending[0].prompt
+    state = f.advance(state, {state.pending[0].key: ok("w")})
+    state = f.advance(state, {"test:a:1": f.JobResult("t3", 0, clean)})
+    assert state.phase == "review" and not state.warnings
+
+
+def test_a_missing_changed_file_list_is_only_a_warning():
+    state = f.new_state(manifest(), 30)
+    state = f.advance(state, results_for(state))
+    state = f.advance(state, results_for(state))
+    assert state.phase == "review" and len(state.warnings) == 2
+    assert "Warnings:" in f.format_summary(dataclass_replace(state, outcome="unresolved"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs sh")
+def test_the_changed_file_command_lists_files_and_keeps_the_test_exit_code(tmp_path):
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t", "PATH": __import__("os").environ["PATH"], "HOME": str(tmp_path)}
+
+    def git(*args, cwd):
+        return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True)
+
+    origin, work = tmp_path / "origin", tmp_path / "work"
+    origin.mkdir()
+    git("init", "-q", "-b", "main", cwd=origin)
+    (origin / "a.txt").write_text("1")
+    git("add", ".", cwd=origin)
+    git("commit", "-qm", "base", cwd=origin)
+    git("checkout", "-qb", "agent/x", cwd=origin)
+    (origin / "src").mkdir()
+    (origin / "src" / "n.txt").write_text("2")
+    git("add", ".", cwd=origin)
+    git("commit", "-qm", "work", cwd=origin)
+    git("checkout", "-q", "main", cwd=origin)
+    git("clone", "-q", str(origin), str(work), cwd=tmp_path)
+    for base in ("main", None):
+        command = f.exec_test_command("agent/x", "exit 3", str(origin), base, check_files=True)
+        done = subprocess.run(["sh", "-c", command], check=False, cwd=work, env=env, capture_output=True, text=True)
+        assert done.returncode == 3, done.stderr
+        assert f.changed_files(done.stdout) == ["src/n.txt"], (base, done.stdout, done.stderr)
+
+
 # ------------------------------------------------------------------ S3 reader
 
 
@@ -631,8 +792,8 @@ def test_s3_reader_returns_none_until_the_exit_code_exists_then_the_log_tail():
     end = "\n[kr] finished with exit code 3\n"
     objects = {prefix + "exit_code": "3\n", prefix + "output.log": "x" * (f.LOG_KEEP_CHARS + 5) + "END" + end}
     result = f.S3Reader(FakeS3Client(objects), "b", "jane").read("j1")
-    assert (result.exit_code, result.job_id, result.log.endswith("END" + end), len(result.log)) == (
-        3, "j1", True, f.LOG_KEEP_CHARS)
+    assert (result.exit_code, result.job_id, result.log.endswith("END" + end)) == (3, "j1", True)
+    assert f.LOG_KEEP_CHARS <= len(result.log) < f.LOG_KEEP_CHARS + 500
     odd = f.S3Reader(FakeS3Client({prefix + "exit_code": "abc"}), "b", "jane").read("j1")
     assert odd.exit_code is None and "unreadable" in odd.error
 

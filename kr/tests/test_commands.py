@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import re
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from kiro_remote import commands as c
 from kiro_remote.config import Config, JobRecord, KrError, State
@@ -183,6 +184,52 @@ def test_job_session_stops_a_stale_session_when_the_lookup_fails(ctx, monkeypatc
     with pytest.raises(KrError), ctx.job_session("sess-old"):
         raise KrError("gone")
     assert stale.stopped
+
+
+def test_job_session_never_stops_a_session_that_may_still_run_other_jobs(ctx, monkeypatch):
+    # Job started 3 hours ago, kr unused for hours: the session stays alive through the health check.
+    add_job(ctx, session="sess-busy")
+    ctx.state.jobs[-1].started = time.time() - 3 * 3600
+    ctx.state.track_session("sess-busy", "run", time.time() - 3 * 3600)
+    ctx.state.sessions[-1].last_used = time.time() - 2 * 3600
+    ctx.state.save()
+    busy = use_remote(ctx, monkeypatch, FakeRemote("sess-busy"))
+    with pytest.raises(KrError), ctx.job_session("sess-busy"):
+        raise KrError("job_workdir timed out")
+    assert not busy.stopped
+
+
+def test_job_session_stops_a_session_past_the_eight_hour_cap(ctx, monkeypatch):
+    add_job(ctx, session="sess-dead")
+    ctx.state.jobs[-1].started = time.time() - 9 * 3600
+    dead = use_remote(ctx, monkeypatch, FakeRemote("sess-dead"))
+    with pytest.raises(KrError), ctx.job_session("sess-dead"):
+        raise KrError("gone")
+    assert dead.stopped
+
+
+def test_tool_session_reuses_a_preferred_session_that_may_still_be_up(ctx, monkeypatch):
+    # Not fresh in local state (idle for 2 h) but a job started 3 h ago may still run there.
+    add_job(ctx, session="sess-busy")
+    ctx.state.jobs[-1].started = time.time() - 3 * 3600
+    ctx.state.track_session("sess-busy", "run", time.time() - 3 * 3600)
+    ctx.state.sessions[-1].last_used = time.time() - 2 * 3600
+    ctx.state.save()
+    made = []
+    monkeypatch.setattr(ctx, "remote", lambda sid: made.append(sid) or FakeRemote(sid))
+    with ctx.tool_session("sess-busy") as remote:
+        assert remote.session_id == "sess-busy"
+    assert made == ["sess-busy"] and not remote.stopped
+
+
+def test_tool_session_starts_a_short_lived_one_for_a_preferred_session_past_the_cap(ctx, monkeypatch):
+    add_job(ctx, session="sess-dead")
+    ctx.state.jobs[-1].started = time.time() - 9 * 3600
+    made = {}
+    monkeypatch.setattr(ctx, "remote", lambda sid: made.setdefault(sid, FakeRemote(sid)))
+    with ctx.tool_session("sess-dead") as remote:
+        assert remote.session_id != "sess-dead"
+    assert remote.stopped
 
 
 def test_job_session_leaves_the_live_session_running_when_the_lookup_fails(ctx, monkeypatch):
@@ -364,6 +411,7 @@ def test_resume_refuses_exec_jobs_and_empty_prompts(ctx):
 
 def test_resume_starts_in_a_new_session_when_the_old_one_is_gone(ctx, monkeypatch, capsys):
     add_job(ctx, session="sess-old")
+    ctx.state.jobs[-1].started = time.time() - 9 * 3600  # past the 8 hour cap: that session cannot be up
     old = FakeRemote("sess-old", run_replies=[(1, 'x {"error": "job j has no workspace on this session"}')])
     new = FakeRemote("sess-new")
     remotes = {"sess-old": old}
@@ -534,6 +582,7 @@ class FakeS3:
         self.objects = objects or {}
         self.error_code = error_code
         self.gets: list[str] = []
+        self.modified = None  # epoch seconds reported as LastModified of every object
 
     def _fail(self, op):
         raise ClientError({"Error": {"Code": self.error_code, "Message": "x"}}, op)
@@ -544,7 +593,10 @@ class FakeS3:
             self._fail("GetObject")
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "x"}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key].encode())}
+        reply = {"Body": io.BytesIO(self.objects[Key].encode())}
+        if self.modified is not None:
+            reply["LastModified"] = datetime.datetime.fromtimestamp(self.modified, datetime.timezone.utc)
+        return reply
 
     def get_paginator(self, name):
         fake = self
@@ -597,6 +649,49 @@ def test_logs_of_a_running_job_use_the_session(ctx, monkeypatch, capsys):
     monkeypatch.setattr(c, "follow", lambda r, job_id, keep_following: "running")
     assert c.cmd_logs(ctx, None, True) == 0
     assert "Still running" in capsys.readouterr().err
+
+
+def test_logs_just_after_the_exit_wait_for_the_rest_of_the_log(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    fake = FakeS3(s3_job(JOB, code=0))
+    fake.modified = time.time() - 2  # the exit code was written two seconds ago
+    log_key = f"{BASE}{JOB}/output.log"
+    fake.objects[log_key] = "first\n"
+    use_s3(ctx, monkeypatch, fake)
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        fake.objects[log_key] = "first\nlast\n"
+
+    monkeypatch.setattr(c.time, "sleep", sleep)
+    assert c.cmd_logs(ctx, None, True) == 0
+    assert capsys.readouterr().out == "first\nlast\n" and len(sleeps) == 2
+
+
+def test_logs_just_after_the_exit_warn_when_the_log_keeps_growing(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    fake = FakeS3(s3_job(JOB, code=0))
+    fake.modified = time.time() - 2
+    use_s3(ctx, monkeypatch, fake)
+    size = []
+
+    def grow(seconds):
+        size.append(1)
+        fake.objects[f"{BASE}{JOB}/output.log"] = "x" * len(size)
+
+    monkeypatch.setattr(c.time, "sleep", grow)
+    assert c.cmd_logs(ctx, None, True) == 0
+    assert "log was still being copied" in capsys.readouterr().err
+
+
+def test_logs_of_a_job_that_ended_long_ago_do_not_wait(ctx, monkeypatch):
+    add_job(ctx)
+    fake = FakeS3(s3_job(JOB, code=0))
+    fake.modified = time.time() - 3600
+    use_s3(ctx, monkeypatch, fake)
+    monkeypatch.setattr(c.time, "sleep", lambda s: pytest.fail("must not wait"))
+    assert c.cmd_logs(ctx, None, True) == 0
 
 
 def test_logs_fall_back_to_the_session_when_s3_denies_access(ctx, monkeypatch, capsys):
@@ -834,6 +929,21 @@ def test_stop_ends_the_session_and_forgets_it(ctx, monkeypatch, capsys):
     assert c.cmd_stop(ctx, None) == 0
     assert remote.stopped and State.load().session is None
     assert "Stopped session" in capsys.readouterr().err
+
+
+def test_stop_reports_a_failed_stop_and_forgets_nothing(ctx, monkeypatch, capsys):
+    ctx.state.touch_session("sess-current-1")
+    ctx.state.save()
+    remote = use_remote(ctx, monkeypatch, FakeRemote("sess-current-1"))
+    for error in (ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "StopRuntimeSession"),
+                  EndpointConnectionError(endpoint_url="x")):
+        remote.stop = MagicMock(side_effect=error)
+        assert c.cmd_stop(ctx, None) == 1
+        err = capsys.readouterr().err
+        assert "Couldn't stop session ...rent-1" in err and "kr stop --session sess-current-1" in err
+        state = State.load()
+        assert state.session == "sess-current-1" and [r.id for r in state.sessions] == ["sess-current-1"]
+        assert "sess-current-1" not in state.stopped
 
 
 def test_stop_reports_a_session_that_had_already_ended(ctx, monkeypatch, capsys):
@@ -1192,6 +1302,12 @@ def test_fan_file_with_a_utf8_byte_order_mark_loses_it(tmp_path):
 def test_fan_standard_input_with_a_byte_order_mark(monkeypatch):
     monkeypatch.setattr(c.sys, "stdin", io.StringIO("\ufeffFix A\n"))
     assert c.read_fan_prompts("-", 8) == ["Fix A"]
+
+
+def test_fan_reads_stdin_as_utf8_bytes_whatever_the_console_encoding(monkeypatch):
+    raw = io.BytesIO("\ufeffFix café\nnaïve\n".encode())
+    monkeypatch.setattr(c.sys, "stdin", io.TextIOWrapper(raw, encoding="cp1252"))
+    assert c.read_fan_prompts("-", 8) == ["Fix café", "naïve"]
 
 
 def test_exec_records_the_job_before_the_start_call(ctx, exec_setup):

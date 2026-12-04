@@ -35,6 +35,21 @@ def config_dir() -> Path:
     return Path(os.environ.get("KR_CONFIG_DIR") or Path.home() / ".kiro-remote")
 
 
+_CONFIG_TEXT_KEYS = ("region", "prefix", "developer", "github_user", "bucket", "runtime_arn", "stack")
+
+
+def _check_config_types(path: Path, data: dict) -> None:
+    """Fail with a message naming the key when a value has the wrong type, instead of crashing later."""
+    bad = [key for key in _CONFIG_TEXT_KEYS if not isinstance(data.get(key), str)]
+    if "profile" in data and data["profile"] is not None and not isinstance(data["profile"], str):
+        bad.append("profile")
+    timeout = data.get("idle_timeout", 3600)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        bad.append("idle_timeout")
+    if bad:
+        raise KrError(f"{path} has a wrong value for {', '.join(bad)}. Delete it and run `kr onboard` again.")
+
+
 @dataclass
 class Config:
     profile: str | None
@@ -62,6 +77,7 @@ class Config:
         missing = [f.name for f in fields(cls) if f.default is MISSING and f.name not in data]
         if missing:
             raise KrError(f"{path} is missing {', '.join(missing)}. Delete it and run `kr onboard` again.")
+        _check_config_types(path, data)
         return cls(**{k: v for k, v in data.items() if k in known})
 
     def save(self) -> Path:
@@ -94,7 +110,12 @@ def _lock_token(path: Path) -> str | None:
 def _unlink_if_token(path: Path, token: str | None) -> None:
     """Remove the lock file only while it still holds token, so a live lock of another process stays."""
     if token is not None and _lock_token(path) == token:
-        path.unlink(missing_ok=True)
+        for attempt in range(5):
+            try:
+                path.unlink(missing_ok=True)
+                return
+            except PermissionError:  # Windows: another process has the file open for a moment
+                time.sleep(0.05 * (attempt + 1))
 
 
 @contextmanager
@@ -115,7 +136,9 @@ def file_lock(path: Path, timeout: float = 10.0, stale: float = 30.0) -> Iterato
             finally:
                 os.close(fd)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError) as error:
+            # Windows raises PermissionError while another process has the lock file open and it is
+            # being deleted or replaced (no FILE_SHARE_DELETE). That is contention: retry.
             try:
                 if time.time() - path.stat().st_mtime > stale:
                     seen = _lock_token(path)  # left behind by a crashed process
@@ -123,8 +146,10 @@ def file_lock(path: Path, timeout: float = 10.0, stale: float = 30.0) -> Iterato
                         _unlink_if_token(path, seen)
                     continue
             except OSError:
-                continue
+                pass
             if time.monotonic() > deadline:
+                if isinstance(error, PermissionError) and not path.exists():
+                    raise  # a real permission problem, not a held lock
                 raise KrError(f"Another kr command is holding {path}. Try again in a moment.") from None
             time.sleep(0.05)
     try:
@@ -146,6 +171,7 @@ class JobRecord:
 MAX_JOBS = 100
 MAX_SESSIONS = 100
 MAX_STOPPED = 200  # more than MAX_SESSIONS, so a session forgotten by `kr stop --all` is never brought back
+SESSION_MAX_SECONDS = 8 * 3600  # same value as sessions.SESSION_MAX_SECONDS (sessions.py imports this module)
 SESSION_MODES = ("run", "exec", "fan", "other")
 
 
@@ -163,6 +189,12 @@ def _number(value: object, default: float = 0.0) -> float:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
 
 
+def _job_types_ok(job: dict) -> bool:
+    return (all(isinstance(job[key], str) for key in ("id", "session", "mode", "summary"))
+            and (job["repo"] is None or isinstance(job["repo"], str))
+            and isinstance(job["started"], (int, float)) and not isinstance(job["started"], bool))
+
+
 @dataclass
 class State:
     """Which session is current and which jobs this machine started.
@@ -177,6 +209,7 @@ class State:
     stopped: list[str] = field(default_factory=list)
     sessions: list[SessionRecord] = field(default_factory=list)
     _session_changed: bool = field(default=False, repr=False, compare=False)
+    _unreadable: bool = field(default=False, repr=False, compare=False)  # the file exists but couldn't be read
 
     @classmethod
     def _path(cls) -> Path:
@@ -202,7 +235,11 @@ class State:
             except OSError:
                 break
         if text is None:
-            return cls()  # unreadable right now; not proven damaged, so leave the file where it is
+            # Unreadable right now; not proven damaged, so leave the file where it is. save() must not
+            # overwrite what it could not read.
+            state = cls()
+            state._unreadable = True
+            return state
         try:
             data = json.loads(text)
             data.get("jobs")  # raises AttributeError unless this is a JSON object
@@ -215,9 +252,15 @@ class State:
             return cls()
         known = {f.name for f in fields(JobRecord)}
         jobs = []
-        for job in data.get("jobs") or []:
-            if isinstance(job, dict) and known <= job.keys():
+        dropped = 0
+        raw_jobs = data.get("jobs")
+        for job in raw_jobs if isinstance(raw_jobs, list) else []:
+            if isinstance(job, dict) and known <= job.keys() and _job_types_ok(job):
                 jobs.append(JobRecord(**{k: job[k] for k in known}))
+            else:
+                dropped += 1
+        if dropped:
+            print(f"kr: ignored {dropped} damaged job record(s) in {path}", file=sys.stderr)
         stopped = [s for s in data.get("stopped") or [] if isinstance(s, str)]
         session = data.get("session") if isinstance(data.get("session"), str) else None
         session_used = _number(data.get("session_used"))
@@ -240,10 +283,24 @@ class State:
                 "jobs": [asdict(job) for job in self.jobs], "stopped": self.stopped,
                 "sessions": [asdict(record) for record in self.sessions]}
 
+    def _refuse_to_overwrite_unreadable(self, path: Path) -> None:
+        """Called on the state just loaded from disk: set an unreadable file aside, or stop."""
+        if not self._unreadable:
+            return
+        try:
+            os.replace(path, path.with_suffix(".json.bad"))
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise KrError(f"{path} can't be read, so kr won't overwrite it. Close whatever has it open "
+                          "and try again.") from None
+        print(f"kr: {path} couldn't be read; moved it to {path.with_suffix('.json.bad').name}", file=sys.stderr)
+
     def save(self) -> None:
         path = self._path()
         with file_lock(path.with_suffix(".lock")):
             disk = State.load()
+            disk._refuse_to_overwrite_unreadable(path)
             by_id = {job.id: job for job in disk.jobs}
             by_id.update({job.id: job for job in self.jobs})
             self.jobs = sorted(by_id.values(), key=lambda job: job.started)[-MAX_JOBS:]
@@ -268,7 +325,14 @@ class State:
 
     def session_is_fresh(self, idle_timeout: int) -> bool:
         """True if the current session was used recently enough that its microVM is probably still up."""
-        return bool(self.session) and time.time() - self.session_used < idle_timeout - 60
+        if not self.session:
+            return False
+        now = time.time()
+        if now - self.session_used >= idle_timeout - 60:
+            return False
+        # A session ends after at most 8 hours however busy it is (same cap as sessions.probably_alive).
+        started = next((r.started for r in self.sessions if r.id == self.session), 0.0)
+        return not (started > 0 and now - started >= SESSION_MAX_SECONDS)
 
     def touch_session(self, session_id: str, mode: str = "run") -> None:
         """Make this the current session and record its use. mode only counts when the session is new."""
@@ -304,6 +368,7 @@ class State:
         self.jobs = [job for job in self.jobs if job.id != job_id]
         with file_lock(self._path().with_suffix(".lock")):
             disk = State.load()
+            disk._refuse_to_overwrite_unreadable(self._path())
             if any(job.id == job_id for job in disk.jobs):
                 disk.jobs = [job for job in disk.jobs if job.id != job_id]
                 atomic_write(self._path(), json.dumps(disk._payload(), indent=2) + "\n")

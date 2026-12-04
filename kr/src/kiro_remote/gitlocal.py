@@ -8,14 +8,15 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import KrError
+from .config import KrError, progress_stream
 
 _GITHUB_URL = re.compile(
-    r"^(?:https?://(?:[^@/]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
-    r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+    r"^(?:https?://(?:[^@/\s]+@)?(?:www\.)?github\.com(?::\d+)?/|git@github\.com:"
+    r"|ssh://git@github\.com(?::\d+)?/)"
+    r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?/*$", re.IGNORECASE
 )
 _SLUG = re.compile(r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+)$")
 # Each snapshot gets its own ref and bundle name, so parallel kr runs in one repo don't collide.
@@ -49,8 +50,9 @@ def https_url(owner: str, name: str) -> str:
     return f"https://github.com/{owner}/{name}.git"
 
 
-def repo_spec(owner: str, name: str, github_user: str) -> RepoSpec:
-    fork = None if owner.lower() == github_user.lower() else https_url(github_user, name)
+def repo_spec(owner: str, name: str, github_user: str, fork_name: str | None = None) -> RepoSpec:
+    """fork_name is the repository name of the developer's fork when it differs from the upstream's."""
+    fork = None if owner.lower() == github_user.lower() else https_url(github_user, fork_name or name)
     return RepoSpec(slug=f"{owner}/{name}", upstream=https_url(owner, name), fork=fork)
 
 
@@ -95,9 +97,25 @@ def detect_repo(github_user: str, cwd: Path | str | None = None) -> RepoSpec:
     found = remotes(root)
     for name in ("upstream", "origin"):
         if name in found and (parsed := parse_github(found[name])):
-            return repo_spec(*parsed, github_user)
+            owner, repo = parsed
+            fork_name = None
+            if owner.lower() != github_user.lower():
+                fork_name = _fork_name(found, github_user)
+                if fork_name is None:
+                    print(f"kr: no 'fork' or 'origin' remote points to {github_user}; assuming your fork is "
+                          f"{github_user}/{repo}.", file=progress_stream(), flush=True)
+            return repo_spec(owner, repo, github_user, fork_name)
     raise KrError("Couldn't find a GitHub remote (origin or upstream) in this repository. "
                   "Pass --repo owner/name.")
+
+
+def _fork_name(found: dict[str, str], github_user: str) -> str | None:
+    """Repository name of the remote named fork, or origin, that points to github_user."""
+    for remote in ("fork", "origin"):
+        parsed = parse_github(found[remote]) if remote in found else None
+        if parsed and parsed[0].lower() == github_user.lower():
+            return parsed[1]
+    return None
 
 
 def github_remote_urls(root: Path) -> list[str]:
@@ -117,19 +135,43 @@ class Snapshot:
     commit: str     # snapshot commit (your working tree, including uncommitted changes)
     kind: str       # "changes" (needs your remote branches), "history" (self-contained) or "files" (no history)
     size: int
+    skipped: list[str] = field(default_factory=list)  # untracked files left out (secrets, big files)
 
     @property
     def self_contained(self) -> bool:
         return self.kind != "changes"
 
 
+# Untracked files with these names are not bundled: they usually hold secrets.
+_SECRET_NAME = re.compile(r"^(\.env(\..*)?|.*\.pem|.*\.key|id_rsa.*|credentials.*|\.npmrc|\.pypirc)$", re.IGNORECASE)
+_SECRET_OK = re.compile(r"^\.env\.(example|sample|template|dist)$", re.IGNORECASE)
+MAX_UNTRACKED_BYTES = 10 * 1024 * 1024
+
+
+def _skip_untracked(root: Path, max_bytes: int) -> list[str]:
+    """Untracked, not git-ignored files that kr exec should not bundle."""
+    out = _git("ls-files", "--others", "--exclude-standard", "-z", cwd=root, check=False)
+    skipped = []
+    for rel in filter(None, out.split("\0")):
+        name = rel.rsplit("/", 1)[-1]
+        too_big = False
+        try:
+            too_big = (root / rel).stat().st_size > max_bytes
+        except OSError:
+            pass
+        if (_SECRET_NAME.match(name) and not _SECRET_OK.match(name)) or too_big:
+            skipped.append(rel)
+    return skipped
+
+
 def is_shallow(root: Path) -> bool:
     return _git("rev-parse", "--is-shallow-repository", cwd=root, check=False) == "true"
 
 
-def snapshot_bundle(root: Path, kind: str = "changes") -> Snapshot:
+def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int = MAX_UNTRACKED_BYTES) -> Snapshot:
     """Bundle the working tree as it is now: committed work, uncommitted changes and
-    untracked files that aren't git-ignored. Your branch, index and files are untouched.
+    untracked files that aren't git-ignored, except likely secrets (.env*, *.pem, *.key, id_rsa*,
+    credentials*, .npmrc, .pypirc) and untracked files over max_untracked_bytes. Your branch, index and files are untouched.
 
     The snapshot is a commit built with a temporary index. kind decides what else goes in:
       changes  on top of HEAD, leaving out everything reachable from your remote-tracking
@@ -156,6 +198,9 @@ def snapshot_bundle(root: Path, kind: str = "changes") -> Snapshot:
             shutil.copyfile(index, tmp_index)
         env["GIT_INDEX_FILE"] = str(tmp_index)
         _git("add", "--all", cwd=root, env=env)
+        skipped = _skip_untracked(root, max_untracked_bytes)
+        for i in range(0, len(skipped), 100):
+            _git("--literal-pathspecs", "rm", "--cached", "-q", "--ignore-unmatch", "--", *skipped[i:i + 100], cwd=root, env=env)
         tree = _git("write-tree", cwd=root, env=env)
         head = _git("rev-parse", "--verify", "--quiet", "HEAD", cwd=root, check=False)
         parents = ["-p", head] if head and kind != "files" else []
@@ -177,4 +222,8 @@ def snapshot_bundle(root: Path, kind: str = "changes") -> Snapshot:
         raise
     finally:
         _git("update-ref", "-d", ref, cwd=root, check=False)
-    return Snapshot(path=bundle, ref=ref, commit=commit, kind=kind, size=bundle.stat().st_size)
+    if skipped:
+        shown = ", ".join(skipped[:5]) + (f" and {len(skipped) - 5} more" if len(skipped) > 5 else "")
+        print(f"kr: not sending {len(skipped)} untracked file(s) (secret names or over "
+              f"{max_untracked_bytes // 1024 // 1024} MB): {shown}", file=progress_stream(), flush=True)
+    return Snapshot(path=bundle, ref=ref, commit=commit, kind=kind, size=bundle.stat().st_size, skipped=skipped)

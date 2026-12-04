@@ -63,18 +63,28 @@ When either timeout fires, the microVM terminates but the filesystem persists. R
 
 ### Configure with kr
 
-`kr onboard --idle-timeout <seconds>` sets the idle timeout (default 3600). The maximum lifetime is the `MaxLifetimeSeconds` parameter of your developer stack (`<prefix>-dev-<name>`); change it with a CloudFormation stack update.
+`kr onboard --idle-timeout <seconds>` sets the idle timeout (default 3600). `kr onboard` also always sends `MaxLifetimeSeconds=28800`, so a re-run of `kr onboard` resets the maximum lifetime to 8 hours. No `kr` option changes it. `kr upgrade` keeps the value the stack has.
 
-### Change on an existing runtime
+### Change the maximum lifetime of an existing runtime
+
+CloudFormation owns the runtime, so change the stack parameter. This keeps every other parameter and the current template (replace `<STACK>` with `<prefix>-dev-<name>`, which is `kr-dev-<name>` by default):
 
 ```bash
-aws bedrock-agentcore-control update-agent-runtime \
-  --agent-runtime-id <RUNTIME_ID> \
-  --lifecycle-configuration '{"idleRuntimeSessionTimeout": 1800, "maxLifetime": 14400}' \
-  --region <REGION> --profile <PROFILE>
+aws cloudformation update-stack --stack-name <STACK> --use-previous-template \
+  --capabilities CAPABILITY_IAM --region <REGION> --profile <PROFILE> \
+  --parameters ParameterKey=MaxLifetimeSeconds,ParameterValue=14400 \
+    ParameterKey=Prefix,UsePreviousValue=true ParameterKey=DeveloperName,UsePreviousValue=true \
+    ParameterKey=RuntimeName,UsePreviousValue=true ParameterKey=GitHubUsername,UsePreviousValue=true \
+    ParameterKey=GitUserName,UsePreviousValue=true ParameterKey=GitUserEmail,UsePreviousValue=true \
+    ParameterKey=ImageUri,UsePreviousValue=true ParameterKey=MemoryMiB,UsePreviousValue=true \
+    ParameterKey=IdleTimeoutSeconds,UsePreviousValue=true ParameterKey=AwsAccess,UsePreviousValue=true \
+    ParameterKey=MonthlyBudgetUsd,UsePreviousValue=true ParameterKey=BudgetAlertEmail,UsePreviousValue=true \
+    ParameterKey=ActivityAlarmGbHours,UsePreviousValue=true
 ```
 
-CloudFormation owns the runtime, so the next stack update resets such a change. Prefer the stack parameters.
+Every parameter of the stack must be listed (see `aws cloudformation describe-stacks`). The change lasts until the next `kr onboard`.
+
+Do not change the runtime with `aws bedrock-agentcore-control update-agent-runtime` on its own. That call replaces the whole runtime configuration, so it also needs the artifact and the role ARN, and anything you leave out (environment variables, network configuration, file system mount) can be reset. If you must use it, run `get-agent-runtime` first and repeat every existing value in the call. The next stack update then overwrites the change.
 
 ### Common patterns
 

@@ -286,7 +286,7 @@ def test_conversation_files_written_by_the_job_are_saved_to_the_job_folder(kr_re
 
     job, _, log, _ = _job(kr_remote, tmp_path, monkeypatch, "job-s1", work, agent)
     saved = sorted(str(p.relative_to(job / "kiro-state")) for p in (job / "kiro-state").rglob("*") if p.is_file())
-    assert saved == ["session-index/idx.json", "sessions/s1/history.json"]
+    assert saved == ["session-index/idx.json", "sessions/s1/history.json", "state-complete"]
     assert "saved 2 Kiro conversation files for kr resume" in log
 
 
@@ -471,3 +471,235 @@ def test_a_rebuilt_workspace_is_announced_to_the_agent(kr_remote, fresh_session,
     assert "could not be restored" in seen[0][2]  # job-old saved no conversation files
     assert (job / "exit_code").read_text() == "0"
     assert json.loads((job / "result.json").read_text())["status"] == "clean"
+
+
+# ------------------------------------------------------------------ audit fixes: shutdown path
+
+
+def _fail_plain_ls_remote(kr_remote, monkeypatch):
+    """Make the push check's `git ls-remote origin` fail, as when the network drops; the push itself works."""
+    real = kr_remote.git_safe
+
+    def fake(*args, **kw):
+        if args[0] == "ls-remote" and len(args) == 2:
+            return subprocess.CompletedProcess(args, 128, "", "fatal: unable to access origin")
+        return real(*args, **kw)
+
+    monkeypatch.setattr(kr_remote, "git_safe", fake)
+
+
+@posix_only
+def test_unpushed_work_treats_a_failed_ls_remote_as_not_pushed(kr_remote, tmp_path, monkeypatch):
+    _fork, work = _repo(tmp_path)
+    start = _git(work, "rev-parse", "HEAD").strip()
+    _git(work, "switch", "-q", "-c", "agent/z")
+    _git(work, "commit", "-q", "--allow-empty", "-m", "work")
+    _git(work, "remote", "set-url", "origin", str(tmp_path / "nowhere.git"))
+    messages = []
+    assert kr_remote.unpushed_work(work, start, messages.append) == ["agent/z"]
+    assert any("couldn't check" in m for m in messages)
+
+
+@posix_only
+def test_unpushed_work_ignores_branches_of_other_worktrees_of_the_same_repository(kr_remote, tmp_path):
+    # Concurrent jobs share one bare repository, so refs/heads/ also holds the other jobs' branches.
+    _fork, work = _repo(tmp_path)
+    start = _git(work, "rev-parse", "HEAD").strip()
+    other = tmp_path / "other-job"
+    _git(work, "worktree", "add", "-q", "-b", "agent/other", str(other), start)
+    _git(other, "commit", "-q", "--allow-empty", "-m", "someone else's unpushed work")
+    messages = []
+    assert kr_remote.unpushed_work(work, start, messages.append) == []
+    _git(work, "switch", "-q", "-c", "agent/mine")
+    _git(work, "commit", "-q", "--allow-empty", "-m", "mine")
+    _git(work, "switch", "-q", "--detach", start)  # moving away from the branch must not hide it
+    assert kr_remote.unpushed_work(work, start, messages.append) == ["agent/mine"]
+
+@posix_only
+def test_commits_are_still_pushed_to_a_safety_branch_when_ls_remote_fails(kr_remote, tmp_path, monkeypatch):
+    fork, work = _repo(tmp_path)
+    _fail_plain_ls_remote(kr_remote, monkeypatch)
+
+    def agent(w):
+        _git(w, "switch", "-q", "-c", "agent/z")
+        _git(w, "commit", "-q", "--allow-empty", "-m", "work")
+
+    _, code, _log, result = _job(kr_remote, tmp_path, monkeypatch, "job-ls", work, agent)
+    assert code == "5" and result["status"] == "preserved"
+    assert _remote_heads(fork)["agent/z-wip"] == _git(work, "rev-parse", "agent/z").strip()
+
+
+@posix_only
+def test_a_hung_git_read_times_out_instead_of_blocking_the_runner(kr_remote, tmp_path, monkeypatch):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text("#!/bin/sh\nexec sleep 30\n")
+    (fake / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(kr_remote, "GIT_TIMEOUT_SECONDS", 1)
+    began = time.monotonic()
+    result = kr_remote.git_read("ls-remote", "origin", cwd=tmp_path)
+    assert result.returncode == 124 and "timed out" in result.stderr
+    assert time.monotonic() - began < 10
+
+
+@posix_only
+def test_an_used_up_shutdown_budget_still_writes_result_and_exit_code(kr_remote, tmp_path, monkeypatch):
+    fork, work = _repo(tmp_path)
+    monkeypatch.setattr(kr_remote, "SHUTDOWN_BUDGET_SECONDS", 0)
+    _job_dir, code, _log, result = _job(kr_remote, tmp_path, monkeypatch, "job-bud", work,
+                                       lambda w: (w / "n.txt").write_text("x"))
+    assert code == "0" and result["status"] == "failed" and "n.txt" not in str(_remote_heads(fork))
+    assert list(_remote_heads(fork)) == ["main"]
+    assert kr_remote.shutdown_time_left() is None  # the budget does not outlive save_results
+
+
+@posix_only
+def test_a_signal_right_after_the_handlers_are_set_still_writes_exit_code(kr_remote, tmp_path, monkeypatch):
+    def hit(*args):
+        raise kr_remote.Terminated(15)
+
+    monkeypatch.setattr(kr_remote, "boot_id", hit)  # first thing cmd_run does after installing the handler
+    _fork, work = _repo(tmp_path)
+    _job_dir, code, log, _result = _job(kr_remote, tmp_path, monkeypatch, "job-gap", work, lambda w: None)
+    assert code == "143" and "terminated by signal 15" in log
+
+
+@posix_only
+def test_exit_code_write_is_retried_and_falls_back_to_the_local_disk(kr_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(kr_remote, "EXIT_WRITE_BACKOFF", (0, 0, 0))
+    job = tmp_path / "jobs" / "job-ec"
+    job.mkdir()
+    real = kr_remote.write_atomic
+    calls = []
+
+    def flaky(path, text):
+        calls.append(path.name)
+        if len(calls) < 3:
+            raise OSError("stalled")
+        real(path, text)
+
+    monkeypatch.setattr(kr_remote, "write_atomic", flaky)
+    assert kr_remote.write_exit_code(job, "job-ec", 7, lambda m: None) is True
+    assert (job / "exit_code").read_text() == "7" and len(calls) == 3
+
+    messages = []
+    other = tmp_path / "jobs" / "job-ec2"
+    other.mkdir()
+    monkeypatch.setattr(kr_remote, "write_atomic", lambda path, text: (_ for _ in ()).throw(OSError("stalled")))
+    assert kr_remote.write_exit_code(other, "job-ec2", 9, messages.append) is False
+    assert any("could not write exit_code" in m for m in messages)
+    assert kr_remote.exit_fallback_file("job-ec2").read_text() == "9"
+    assert kr_remote.job_state("job-ec2") == "finished:9"
+
+
+# ------------------------------------------------------------------ audit fixes: safety snapshot contents
+
+
+@posix_only
+def test_secrets_big_files_and_dependency_folders_stay_off_the_safety_branch(kr_remote, tmp_path, monkeypatch):
+    _fork, work = _repo(tmp_path)
+    monkeypatch.setattr(kr_remote, "SAFETY_MAX_FILE_BYTES", 50)
+
+    def agent(w):
+        (w / "ok.txt").write_text("fine\n")
+        (w / ".env.example").write_text("A=\n")
+        (w / ".env").write_text("TOKEN=secret\n")
+        (w / "deploy.pem").write_text("key")
+        (w / "id_rsa").write_text("key")
+        (w / "credentials.json").write_text("{}")
+        (w / "big.bin").write_text("x" * 100)
+        (w / "node_modules" / "p").mkdir(parents=True)
+        (w / "node_modules" / "p" / "i.js").write_text("js")
+
+    _, _code, log, result = _job(kr_remote, tmp_path, monkeypatch, "job-sec", work, agent)
+    tree = _git(work, "ls-tree", "-r", "--name-only", result["sha"]).split()
+    assert "ok.txt" in tree and ".env.example" in tree
+    for name in (".env", "deploy.pem", "id_rsa", "credentials.json", "big.bin", "node_modules/p/i.js"):
+        assert name not in tree
+    skipped = {item["path"]: item["reason"] for item in result["skipped"]}
+    assert set(skipped) == {".env", "deploy.pem", "id_rsa", "credentials.json", "big.bin", "node_modules/p/i.js"}
+    assert result["skipped_total"] == 6 and "untracked files were not put" in log
+
+
+# ------------------------------------------------------------------ audit fixes: conversation state
+
+
+@posix_only
+def test_only_this_jobs_sessions_are_saved_not_other_recent_ones(kr_remote, tmp_path, monkeypatch):
+    _fork, work = _repo(tmp_path)
+    kiro = _kiro(tmp_path, monkeypatch)
+    (kiro / "sessions" / "other").mkdir(parents=True)
+    (kiro / "sessions" / "other" / "history.json").write_text("someone else's, written a moment ago")
+
+    def agent(w):
+        (kiro / "sessions" / "mine").mkdir(parents=True)
+        (kiro / "sessions" / "mine" / "history.json").write_text("mine")
+        (kiro / "sessions" / "mine" / "early.json").write_text("written first")
+
+    job, *_ = _job(kr_remote, tmp_path, monkeypatch, "job-own", work, agent)
+    saved = sorted(str(p.relative_to(job / "kiro-state")) for p in (job / "kiro-state").rglob("*") if p.is_file())
+    assert saved == ["sessions/mine/early.json", "sessions/mine/history.json", "state-complete"]
+    assert not (job / "kiro-state" / "state-incomplete").exists()
+
+
+def _saved_job(tmp_path, job, files, resume_job=None, markers=("state-complete",)):
+    folder = tmp_path / "jobs" / job
+    for rel, text in files.items():
+        (folder / "kiro-state" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (folder / "kiro-state" / rel).write_text(text)
+    for marker in markers:
+        (folder / "kiro-state" / marker).write_text("1")
+    (folder / "spec.json").write_text(json.dumps({"resume_job": resume_job} if resume_job else {}))
+    return folder
+
+
+@posix_only
+def test_restore_walks_the_chain_of_resumed_jobs_newest_first(kr_remote, tmp_path, monkeypatch):
+    _saved_job(tmp_path, "job-c1", {"sessions/s0/h.json": "old", "sessions/s9/h.json": "old nine"})
+    _saved_job(tmp_path, "job-c2", {"sessions/s9/h.json": "new nine"}, resume_job="job-c1")
+    kiro = _kiro(tmp_path, monkeypatch, "kiro-fresh")
+    carried = set()
+    assert kr_remote.restore_kiro_state("job-c2", lambda m: None, carried) == 2
+    assert (kiro / "sessions" / "s0" / "h.json").read_text() == "old"
+    assert (kiro / "sessions" / "s9" / "h.json").read_text() == "new nine"
+    assert carried == {("sessions", "s0"), ("sessions", "s9")}
+
+
+@posix_only
+def test_a_newer_saved_file_replaces_an_older_existing_one_but_not_the_other_way(kr_remote, tmp_path, monkeypatch):
+    saved = _saved_job(tmp_path, "job-n1", {"sessions/s1/a.json": "saved", "sessions/s1/b.json": "saved"})
+    kiro = _kiro(tmp_path, monkeypatch, "kiro-reused")
+    (kiro / "sessions" / "s1").mkdir(parents=True)
+    old, new = kiro / "sessions" / "s1" / "a.json", kiro / "sessions" / "s1" / "b.json"
+    old.write_text("stale copy from an earlier job")
+    new.write_text("live")
+    now = time.time()
+    os.utime(str(old), (now - 7200, now - 7200))
+    os.utime(str(saved / "kiro-state" / "sessions" / "s1" / "a.json"), (now - 3600, now - 3600))
+    os.utime(str(saved / "kiro-state" / "sessions" / "s1" / "b.json"), (now - 3600, now - 3600))
+    assert kr_remote.restore_kiro_state("job-n1", lambda m: None) == 1
+    assert old.read_text() == "saved" and new.read_text() == "live"
+
+
+@posix_only
+def test_restore_ignores_a_save_that_never_completed(kr_remote, tmp_path, monkeypatch):
+    _saved_job(tmp_path, "job-half", {"sessions/s1/h.json": "partial"}, markers=("state-incomplete",))
+    _saved_job(tmp_path, "job-done", {"sessions/s1/h.json": "whole"}, markers=("state-incomplete", "state-complete"))
+    kiro = _kiro(tmp_path, monkeypatch, "kiro-fresh")
+    messages = []
+    assert kr_remote.restore_kiro_state("job-half", messages.append) == 0
+    assert any("incomplete" in m for m in messages) and not (kiro / "sessions").exists()
+    assert kr_remote.restore_kiro_state("job-done", messages.append) == 1
+
+
+@posix_only
+def test_a_resume_job_saves_the_sessions_it_restored_even_if_unchanged(kr_remote, tmp_path, monkeypatch):
+    _fork, work = _repo(tmp_path)
+    _saved_job(tmp_path, "job-prev", {"sessions/s1/history.json": "turn 1"})
+    _kiro(tmp_path, monkeypatch, "kiro-fresh")
+    job, code, _log, _ = _job(kr_remote, tmp_path, monkeypatch, "job-r2", work, None, mode="resume",
+                              runner=lambda cmd, **kw: types.SimpleNamespace(returncode=0))
+    assert code == "0"
+    assert (job / "kiro-state" / "sessions" / "s1" / "history.json").read_text() == "turn 1"
+    assert (job / "kiro-state" / "state-complete").exists()

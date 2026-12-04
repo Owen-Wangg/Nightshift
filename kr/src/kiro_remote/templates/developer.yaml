@@ -73,6 +73,23 @@ Parameters:
     Description: >-
       Alarm threshold for the cost guardrail: GB-hours of runtime memory used in 24 hours. The default is
       one 8 GB session running all day.
+  ActivityAlarmHourlyGbHours:
+    Type: Number
+    Default: 32
+    MinValue: 1
+    Description: >-
+      Alarm threshold for the fast cost guardrail: GB-hours of runtime memory used in one hour, so a
+      runaway session is reported within about an hour instead of a day. The default is one 8 GB session
+      bursting to 4x its baseline for the whole hour.
+  JobTimeoutSeconds:
+    Type: Number
+    Default: 27000
+    MinValue: 60
+    MaxValue: 28800
+    Description: >-
+      KR_JOB_TIMEOUT for kr-remote: how long one job may run. Keep it at least 30 minutes below
+      MaxLifetimeSeconds, so kr-remote ends a job and saves its work before the platform ends the session.
+      The default is 7 h 30 min.
 
 Conditions:
   AwsView: !Equals [!Ref AwsAccess, view]
@@ -111,9 +128,11 @@ Resources:
             Action: sts:AssumeRole
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
-              # Any AgentCore resource in this account and Region: the runtime's ARN isn't known yet,
-              # because the runtime needs this role first.
-              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*" }
+              # The runtime's own ARN cannot be used: the runtime needs this role first, so referencing it
+              # would be circular. The runtime id is <RuntimeName>-<random suffix> and RuntimeName cannot
+              # contain "-", so this pattern matches only this developer's runtime, not other AgentCore
+              # resources or other developers' runtimes. Not verified against a live deployment.
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${RuntimeName}-*" }
       ManagedPolicyArns: !If
         - AwsView
         - [arn:aws:iam::aws:policy/job-function/ViewOnlyAccess]
@@ -220,6 +239,12 @@ Resources:
                   - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default"
                   - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-kiro"
                   - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-github"
+              # Residual risk: agent shell commands run as this role, so a prompt-injected agent can read the
+              # developer's own GitHub PAT and Kiro key through GetResourceApiKey or this secret read. Both are
+              # kept: kr-remote and run.sh fetch the keys with GetResourceApiKey, and AgentCore Identity
+              # documents secretsmanager:GetSecretValue on the provider's secret as part of the execution role
+              # for API-key providers. That the direct read is unneeded is not proven, so it stays.
+              # The scope is this developer's two secrets only.
               - Sid: OwnTokenVaultSecrets
                 Effect: Allow
                 Action: secretsmanager:GetSecretValue
@@ -291,6 +316,7 @@ Resources:
         AGENTCORE_GITHUB_CREDENTIAL: !Sub "${Prefix}-${DeveloperName}-github"
         KR_BUCKET: { "Fn::ImportValue": !Sub "${Prefix}-BucketName" }
         KR_DEVELOPER: !Ref DeveloperName
+        KR_JOB_TIMEOUT: !Ref JobTimeoutSeconds
       Tags:
         Project: !Ref Prefix
         Owner: !Ref DeveloperName
@@ -367,6 +393,29 @@ Resources:
       Period: 86400
       EvaluationPeriods: 1
       Threshold: !Ref ActivityAlarmGbHours
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref CostAlertTopic]
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
+
+  # Same metric over 1 hour: the daily alarm above fires up to a day after a runaway starts.
+  RuntimeActivityHourlyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CostGuardrails
+    Properties:
+      AlarmName: !Sub "${Prefix}-${DeveloperName}-runtime-activity-hourly"
+      AlarmDescription: !Sub "Runtime memory use of ${DeveloperName} is above ${ActivityAlarmHourlyGbHours} GB-hours in 1 hour."
+      Namespace: AWS/Bedrock-AgentCore
+      MetricName: MemoryUsed-GBHours
+      Dimensions:
+        - { Name: Service, Value: AgentCore.Runtime }
+        - { Name: Resource, Value: !GetAtt Runtime.AgentRuntimeArn }
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref ActivityAlarmHourlyGbHours
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref CostAlertTopic]

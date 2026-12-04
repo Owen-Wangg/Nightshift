@@ -386,12 +386,85 @@ def test_stop_when_done_waits_for_every_job_then_stops_the_fan_session(ctx, monk
 
     clock = Clock(monkeypatch, on_sleep)
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False, stop_when_done=True) == 0
-    assert len(clock.sleeps) == 2 and set(clock.sleeps) == {c.FAN_POLL_SECONDS}
+    assert clock.sleeps == [c.FAN_POLL_SECONDS, c.FAN_POLL_SECONDS, c.FAN_GRACE_SECONDS]
     assert remote.stopped
     err = capsys.readouterr().err
     assert "All jobs finished." in err and "Stopped session ...aaaaaa" in err
     state = State.load()
     assert state.session is None and state.sessions == []
+
+
+def test_stop_when_done_waits_a_grace_period_before_stopping(ctx, monkeypatch, tmp_path):
+    remote, s3 = start_fan(ctx, monkeypatch, tmp_path)
+    stopped_at = []
+    remote.stop = lambda: stopped_at.append(list(clock.sleeps)) or True
+    clock = Clock(monkeypatch, lambda n, clock: [finish(s3, j) for j in fan_jobs(ctx)])
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 0
+    assert stopped_at == [[c.FAN_POLL_SECONDS, c.FAN_GRACE_SECONDS]]
+    assert c.FAN_GRACE_SECONDS == 20
+
+
+def test_stop_when_done_ignores_a_crashed_job_of_the_session(ctx, monkeypatch, tmp_path, capsys):
+    # An older job on this session has no exit_code and its heartbeat stopped an hour ago.
+    add_job(ctx, "j20250101-000000-dead", session="sess-fan-aaaaaa")
+    ctx.state.jobs[-1].started = time.time() - 7200
+    ctx.state.save()
+    remote, s3 = start_fan(ctx, monkeypatch, tmp_path)
+    s3.objects[f"{BASE}j20250101-000000-dead/heartbeat"] = str(int(time.time()) - 3600)
+    Clock(monkeypatch, lambda n, clock: [finish(s3, j) for j in fan_jobs(ctx) if "dead" not in j])
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 0
+    assert remote.stopped
+
+
+def test_stop_when_done_keeps_waiting_for_an_other_job_with_a_fresh_heartbeat(ctx, monkeypatch, tmp_path):
+    add_job(ctx, "j20250101-000000-busy", session="sess-fan-aaaaaa")
+    ctx.state.jobs[-1].started = time.time() - 7200
+    ctx.state.save()
+    remote, s3 = start_fan(ctx, monkeypatch, tmp_path)
+    s3.objects[f"{BASE}j20250101-000000-busy/heartbeat"] = str(int(time.time()) - 5)
+    Clock(monkeypatch, lambda n, clock: [finish(s3, j) for j in fan_jobs(ctx) if "busy" not in j])
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 0
+    assert not remote.stopped
+
+
+def test_stop_when_done_gives_up_on_a_job_whose_heartbeat_is_long_stale(ctx, monkeypatch, tmp_path, capsys):
+    remote, _ = start_fan(ctx, monkeypatch, tmp_path)
+    clock = Clock(monkeypatch)
+    record = ctx.record
+
+    def record_as_started_two_hours_ago(*args):
+        record(*args)
+        ctx.state.jobs[-1].started = time.time() - 7200  # never produced a heartbeat
+
+    monkeypatch.setattr(ctx, "record", record_as_started_two_hours_ago)
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 1
+    assert clock.sleeps == []  # gave up at the first poll, not after 480 minutes
+    assert not remote.stopped
+    err = capsys.readouterr().err
+    assert "looks dead" in err and "kr stop --session sess-fan-aaaaaa" in err
+
+
+def test_ctrl_c_while_starting_records_the_jobs_that_did_start(ctx, monkeypatch, tmp_path, capsys):
+    remote, _ = start_fan(ctx, monkeypatch, tmp_path)
+
+    def start_then_interrupt(remote_, jobs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(c, "_start_many", start_then_interrupt)
+    remote.json_replies = [[{"id": "x"}]]
+    monkeypatch.setattr(c, "_job_states", lambda ctx_, r, ids: {ids[0]: "started", **dict.fromkeys(ids[1:], "absent")})
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False) == 130
+    assert len(State.load().jobs) == 1 and not remote.stopped
+    err = capsys.readouterr().err
+    assert "Started 1 of 2 jobs" in err and "kr stop --session sess-fan-aaaaaa" in err
+
+
+def test_ctrl_c_while_waking_the_session_prints_how_to_stop(ctx, monkeypatch, tmp_path, capsys):
+    remote, _ = start_fan(ctx, monkeypatch, tmp_path)
+    remote.wake = lambda: (_ for _ in ()).throw(KeyboardInterrupt)
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 130
+    assert State.load().jobs == []
+    assert "kr stop --session sess-fan-aaaaaa" in capsys.readouterr().err
 
 
 def test_stop_when_done_reads_only_exit_code_files_and_starts_no_extra_session(ctx, monkeypatch, tmp_path):

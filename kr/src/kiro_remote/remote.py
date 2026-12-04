@@ -122,9 +122,11 @@ class ReplayGuard:
     def __init__(self):
         self.raw = ""
         self._held: str | None = None  # text since the reconnect, until the overlap is decided
+        self.epoch = 0  # counts reconnects, so the reader can restart its byte decoder once per reconnect
 
     def reconnected(self) -> None:
         self._held = ""
+        self.epoch += 1
 
     def feed(self, text: str) -> str:
         if self._held is None:
@@ -187,6 +189,8 @@ def heredoc(path: str, data: bytes) -> str:
 class OutputFilter:
     """Drops shell noise before the begin marker and stops at the exit-status marker."""
 
+    STREAM_CAPTURE_LIMIT = 256 * 1024  # characters kept in .text while on_text is streaming the output
+
     def __init__(self, on_text: Callable[[str], None] | None, token: str | None = None):
         self.on_text = on_text
         self.token = token or new_token()
@@ -197,6 +201,7 @@ class OutputFilter:
         self.held_cr = ""
         self.pending = ""
         self.captured: list[str] = []
+        self._captured_size = 0
         self.rc: int | None = None
 
     def feed(self, text: str) -> bool:
@@ -233,8 +238,12 @@ class OutputFilter:
         if not text:
             return
         self.captured.append(text)
+        self._captured_size += len(text)
         if self.on_text:
             self.on_text(text)
+            # Streaming callers (kr logs --follow) never read the text: keep only a tail.
+            while self._captured_size > self.STREAM_CAPTURE_LIMIT and len(self.captured) > 1:
+                self._captured_size -= len(self.captured.pop(0))
 
     @property
     def text(self) -> str:
@@ -377,13 +386,15 @@ class Remote:
                     begun: asyncio.Event, channels) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         probe = ready_marker(flt.token)
+        epoch = guard.epoch
         seen = ""  # output before the ready probe was answered
         async for frame in shell:
             if frame.channel in (channels.STATUS, channels.CLOSE):
                 return
             if frame.channel not in (channels.STDOUT, channels.STDERR):
                 continue
-            if guard._held is not None:
+            if guard.epoch != epoch:  # once per reconnect: the replay restarts at a new byte offset
+                epoch = guard.epoch
                 decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             text = guard.feed(decoder.decode(frame.payload))
             if not ready.is_set():

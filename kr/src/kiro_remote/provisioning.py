@@ -23,6 +23,7 @@ from importlib import resources
 from pathlib import Path
 
 import boto3
+from botocore.exceptions import ClientError
 
 from .aws import make_session
 from .config import Config, KrError, config_dir, progress_stream
@@ -124,6 +125,25 @@ def describe_image(session: boto3.Session, uri: str) -> str:
         return tag
     git_tags = sorted(t for t in tags if t.startswith("git-"))
     return f"{tag} ({', '.join(git_tags)})" if git_tags else tag
+
+
+def verify_image_exists(session: boto3.Session, uri: str) -> None:
+    """Raise KrError unless the image tag in `uri` exists in its ECR repository. Real errors
+    (no permission, wrong Region, network) are reported as such, not read as "tag missing"."""
+    repo_uri, _, tag = uri.rpartition(":")
+    try:
+        repo = repo_uri.split("/", 1)[1]
+        session.client("ecr").describe_images(repositoryName=repo, imageIds=[{"imageTag": tag}])
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code", "")
+        if code == "ImageNotFoundException":
+            raise KrError(f"Image tag '{tag}' doesn't exist in the registry ({repo_uri}). "
+                          "Nothing was changed. Check the tag with `kr doctor` or ask your lead.") from None
+        if code == "RepositoryNotFoundException":
+            raise KrError(f"The image repository '{repo}' doesn't exist. Nothing was changed.") from None
+        raise KrError(f"Couldn't check image tag '{tag}' in the registry: {error}. Nothing was changed.") from None
+    except IndexError:
+        raise KrError(f"'{uri}' isn't an image URI kr can check. Nothing was changed.") from None
 
 
 def sanitize_name(raw: str) -> str:
@@ -397,10 +417,17 @@ def steering_digest(hashes: dict[str, str]) -> str:
     return whole.hexdigest()[:8]
 
 
-def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None) -> int:
+def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None,
+                      allow_dirty: bool = False) -> int:
+    src = _find_image_source(source)
+    git_tag = git_image_tag(src)
+    if git_tag and git_tag.endswith("-dirty") and not allow_dirty:
+        # A build-N image moves `latest` for every developer, so it must come from committed code.
+        raise KrError("The image source has uncommitted changes, so this build would publish code that is "
+                      "in no commit and move the latest image for every developer. Commit or stash first, "
+                      "or pass allow_dirty (kr admin build-image --allow-dirty). Nothing was built.")
     session = _admin_session(profile, region)
     outputs = stack_outputs(session, base_stack(prefix))
-    src = _find_image_source(source)
     hashes = steering_hashes(src)
     say(f"Packaging {src} ({len(hashes)} steering files):")
     for name, digest in hashes.items():
@@ -417,7 +444,6 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
         tmp.unlink(missing_ok=True)
     say(f"Uploaded {files} files. Building on CodeBuild (arm64), usually 2 to 3 minutes...")
 
-    git_tag = git_image_tag(src)
     if git_tag is None:
         say("Note: the image source isn't in a git repository, so the image gets no git tag.")
     else:
@@ -499,8 +525,37 @@ def _ask_secret(prompt: str) -> str:
     return value
 
 
-def store_keys(session: boto3.Session, names: Names, kiro_key: str | None, github_token: str | None) -> None:
+def _check_provider_is_yours(control, session: boto3.Session, names: Names, provider: str, takeover: bool) -> bool:
+    """True when the provider exists and may be updated, False when it doesn't exist. Raises KrError
+    when it belongs to someone else or its owner can't be read (fails closed)."""
+    try:
+        existing = control.get_api_key_credential_provider(name=provider)
+    except control.exceptions.ResourceNotFoundException:
+        return False
+    if takeover:
+        return True
+    try:
+        tags = control.list_tags_for_resource(resourceArn=existing["credentialProviderArn"]).get("tags") or {}
+    except Exception as error:  # noqa: BLE001 - unknown owner: don't overwrite
+        raise KrError(f"Couldn't check who owns the existing key provider {provider} ({error}). "
+                      "Nothing was changed.") from None
+    owner, identity = tags.get("Owner"), tags.get(IDENTITY_TAG)
+    if identity is not None and identity != identity_name(session):
+        raise KrError(f"The key provider {provider} belongs to another person ({identity}). "
+                      "Pick a different name with --name. Nothing was changed.")
+    if identity is None and owner != names.developer:
+        raise KrError(f"The key provider {provider} has no owner record for '{names.developer}'. "
+                      "Pick a different name with --name. Nothing was changed.")
+    return True
+
+
+def store_keys(session: boto3.Session, names: Names, kiro_key: str | None, github_token: str | None,
+               takeover: bool = False) -> None:
     control = session.client("bedrock-agentcore-control")
+    wanted = [(p, v) for p, v in ((names.kiro_provider, kiro_key), (names.github_provider, github_token))
+              if v is not None]
+    # Ownership of every provider is checked before anything is written.
+    exists = {p: _check_provider_is_yours(control, session, names, p, takeover) for p, _ in wanted}
     try:
         control.create_workload_identity(name=names.workload, tags={"Project": names.prefix, "Owner": names.developer})
     except control.exceptions.ConflictException:
@@ -508,16 +563,14 @@ def store_keys(session: boto3.Session, names: Names, kiro_key: str | None, githu
     except control.exceptions.ValidationException as error:
         if "already exists" not in str(error).lower():
             raise
-    for provider, value in ((names.kiro_provider, kiro_key), (names.github_provider, github_token)):
-        if value is None:
-            continue
-        try:
-            control.get_api_key_credential_provider(name=provider)
+    for provider, value in wanted:
+        if exists[provider]:
             control.update_api_key_credential_provider(name=provider, apiKey=value)
             say(f"  Updated {provider}")
-        except control.exceptions.ResourceNotFoundException:
-            control.create_api_key_credential_provider(name=provider, apiKey=value,
-                                                       tags={"Project": names.prefix, "Owner": names.developer})
+        else:
+            control.create_api_key_credential_provider(
+                name=provider, apiKey=value,
+                tags={"Project": names.prefix, "Owner": names.developer, IDENTITY_TAG: identity_name(session)})
             say(f"  Stored {provider}")
 
 
@@ -661,7 +714,7 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
 
     kiro_key, github_token, login, _ = _prompt_keys(None)
     say("Storing keys...")
-    store_keys(session, names, kiro_key, github_token)
+    store_keys(session, names, kiro_key, github_token, takeover)
     del kiro_key, github_token
 
     git_name = _git_config("user.name") or login
@@ -687,8 +740,12 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
         from .doctor import run_doctor
 
         say("\nChecking everything works...")
-        run_doctor(quick=False)
+        failed = run_doctor(quick=False)
         ensure_log_retention(session, outputs["RuntimeArn"])  # the group exists once a session has run
+        if failed:
+            say("\nYour runtime was deployed and your settings are saved, but the health check failed. "
+                "Fix what it reported, then run `kr doctor` again.")
+            return 1
     say("\nYou're set up. Try, from a git repository:")
     say('  kr exec "npm test"        run a command on your current changes')
     say('  kr run "Fix the bug..."   give Kiro a task; it pushes a branch to your fork')
@@ -714,6 +771,7 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
     image = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
     if image_tag:  # roll back (or forward) to a specific build instead of the latest
         image = pinned_image_uri(image, image_tag)
+        verify_image_exists(session, image)
     else:  # the published image is the target; never silently move to an older build than the running one
         running, target = build_number(_stack_parameters(session, names.stack).get("ImageUri")), build_number(image)
         if running is not None and target is not None and target < running:
@@ -757,10 +815,24 @@ def _delete_prefix(s3, bucket: str, prefix: str) -> tuple[int, list[str]]:
     return deleted, errors
 
 
-def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, yes: bool) -> int:
+def _check_stack_is_yours(session: boto3.Session, names: Names) -> None:
+    """Refuse to delete a stack whose KrIdentity tag names someone else. An untagged stack (made before
+    the tag existed) is accepted because the local settings are all there is to go on."""
+    if not _stack_status(session.client("cloudformation"), names.stack):
+        return
+    owner = _stack_tags(session, names.stack).get(IDENTITY_TAG)
+    if owner and owner != identity_name(session):
+        raise KrError(f"Stack {names.stack} belongs to another person ({owner}), not to you. Nothing was "
+                      "deleted. If your settings are out of date, fix or remove them; if you were that "
+                      "person under an old login name, run `kr onboard --takeover` first.")
+
+
+def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, yes: bool,
+                 force_files: bool = False) -> int:
     cfg = Config.load()
     session = make_session(profile or cfg.profile, region or cfg.region)
     names = Names(cfg.prefix, cfg.developer)
+    _check_stack_is_yours(session, names)  # a stale or edited config.json must not reach someone else's stack
     say(f"This deletes {cfg.developer}'s runtime, IAM role and Token Vault keys"
         + (", and all their files on the shared storage." if delete_files else ". Files on the shared storage are kept."))
     if not yes and input(f"Type '{cfg.developer}' to confirm: ").strip() != cfg.developer:
@@ -770,12 +842,14 @@ def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, ye
     # local is removed unless everything worked, so the same command can be run again.
     problems: list[str] = []
 
-    def attempt(what: str, action: Callable[[], None]) -> None:
+    def attempt(what: str, action: Callable[[], None]) -> bool:
         try:
             action()
+            return True
         except Exception as error:  # noqa: BLE001 - report and carry on with the other steps
             problems.append(f"{what}: {error}")
             say(f"  FAILED {what}: {error}")
+            return False
 
     cf = session.client("cloudformation")
     control = session.client("bedrock-agentcore-control")
@@ -812,7 +886,7 @@ def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, ye
             say(f"  Couldn't delete log group {group} ({error}). Delete it yourself if you want it gone: "
                 f"aws logs delete-log-group --log-group-name {group}")
 
-    attempt(f"stack {names.stack}", delete_stack)
+    stack_deleted = attempt(f"stack {names.stack}", delete_stack)
     attempt("runtime log group", delete_log_group)
     for provider in (names.kiro_provider, names.github_provider):
         attempt(provider, lambda provider=provider: delete_identity(provider, "provider"))
@@ -820,7 +894,11 @@ def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, ye
     # AgentCore also creates a workload identity for the runtime itself, named after its ID.
     attempt("runtime workload identity",
             lambda: delete_identity(cfg.runtime_arn.rsplit("/", 1)[-1], "identity"))
-    if delete_files:
+    if delete_files and not stack_deleted and not force_files:
+        # The runtime may still be running and writing to this storage; the files are the only copy.
+        say(f"  Kept the files under agents/users/{cfg.developer}/ and exchange/{cfg.developer}/ because "
+            f"stack {names.stack} was not deleted. Run `kr offboard --delete-files` again once it is gone.")
+    elif delete_files:
         s3 = session.client("s3")
         for prefix in (f"agents/users/{cfg.developer}/", f"exchange/{cfg.developer}/"):
             def purge(prefix: str = prefix) -> None:

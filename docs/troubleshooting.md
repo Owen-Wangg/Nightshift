@@ -6,6 +6,7 @@ Start with `kr doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL
 
 - [kr doctor output](#kr-doctor-output)
 - [Common errors](#common-errors)
+- [Job exit codes](#job-exit-codes)
 - [Still stuck](#still-stuck)
 
 ## kr doctor output
@@ -55,14 +56,32 @@ Start with `kr doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL
 | A job ended with exit code 5 | The agent left commits that are not on your fork. `kr logs` names the branch: an `agent/*` branch must be on `origin` under exactly that name and at the same commit (a push to `team/agent/foo` does not count), and commits on any other branch or a detached HEAD must be contained in some `origin` ref. The runner also pushes them to a safety branch (`agent/<topic>-wip` or `agent/safety-<job-id>`, see `result.json` and the `work preserved` log line), so they are on your fork unless the log says `could not preserve the work`. Run `kr resume <job>` and ask the agent to push, or `kr fetch` the work before the session ends. A `warning: the workspace has uncommitted changes` line is only a warning and does not change the exit code. |
 | `kr fetch` or `kr-remote workdir` says the workspace was reused by job X | `kr exec` jobs share one workspace per repository. A newer job (X) replaced the files of the job you asked about. Fetch from job X, or from files saved under `/mnt/s3files` by absolute path. |
 | A job ended with exit code 124 or 143 | 124: the time limit was reached. 143: the job received SIGTERM (for example when the session was stopped). In both cases the whole process group, including child processes, is stopped (SIGTERM, then SIGKILL after 5 s). |
-| A job ended with exit code 4 | `kiro-cli` could not find the `kr-guard` agent (`agent "kr-guard" not found`). The job did not run unguarded. The image's `/opt/kr/guard` or `~/.kiro/agents` is broken. Ask a lead to run `kr admin build-image`, then `kr upgrade`. |
+| A job ended with exit code 4 | Two causes, told apart by `kr logs`. (1) `kr-remote` ended the job because a workspace it needs is gone: `workspace is gone`, `workspace was reused by job X` or `has no workspace on this session`. A `kr resume` of a job whose session ended can't rebuild the workspace, or a newer `kr exec` job replaced it. Start a new `kr run` that names the branch to continue on, or fetch saved files from `/mnt/s3files` by absolute path. (2) `kiro-cli` could not find the `kr-guard` agent (`agent "kr-guard" not found`). The job did not run unguarded. The image's `/opt/kr/guard` or `~/.kiro/agents` is broken. Ask a lead to run `kr admin build-image`, then `kr upgrade`. |
 | A job ended with exit code 6 | `run.sh` refused to start the guard. The `[guard] ERROR` line in `kr logs` says why: the hook script `/opt/kr/guard/hooks/run-guard.sh` is missing or not executable (rebuild the image as for exit code 4), or the repository contains `.kiro/agents/kr-guard.json` (or `.kiro/agents/general-task-execution.json`), which would replace the guard. Remove that file from the branch and start the job again. |
-| A job ended after 8 hours | Jobs have an 8-hour limit (`KR_JOB_TIMEOUT`). Split the work. |
+| A job ended after 8 hours | Jobs have an 8-hour limit (`KR_JOB_TIMEOUT`, not yet settable through the runtime). Split the work. |
 | Output is missing after the connection dropped | Run `kr logs <job>`. Output is read in numbered, checksummed blocks, and missing blocks are requested again. This needs an image built with that feature: ask a lead to run `kr admin build-image`, then run `kr upgrade`. |
 | `aws` or `cdk` calls inside a session fail with `UnauthorizedOperation` or `AccessDenied` | Expected with the default `--aws-access none`. See [AWS access in the session](user-guide.md#aws-access-in-the-session). |
 | `exec format error` during an image build | The image is arm64. Use `kr admin build-image`, which builds on an arm64 CodeBuild machine. For a local build on another architecture, run `docker run --rm --privileged multiarch/qemu-user-static --reset -p yes` first. |
 | `kr exec "..."` gets the command wrong on Windows | Windows PowerShell 5.1 mangles double quotes inside an argument to a native program. Use single quotes inside the command (`kr exec "echo 'a b'"`), or use PowerShell 7 or `cmd`. |
 | PowerShell shows `NativeCommandError` and `$?` is false although `kr` worked | PowerShell 5.1 treats any native stderr text as an error when stderr is redirected. On Windows, `kr` therefore prints progress lines (`Job ...`, `Uploaded ...`) to stdout. Errors still go to stderr with exit code 2. Set `KR_PROGRESS=stderr` to move progress back, for example to keep it out of `kr sh` output you pipe. |
+
+## Job exit codes
+
+The code is in `kr status` and ends `kr logs`. `kiro/kr-remote` and `kiro/run.sh` produce these:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The job finished and, for `kr run` and `kr resume`, its commits are on your fork. |
+| 1 | Default before the job finishes; also what the agent or command itself returned. `kr exec` jobs return the command's own code. |
+| 2 | `kr-remote` could not run the job (for example an invalid repository, a branch that does not exist, your fork not reachable, `could not fetch`) or hit an unexpected error. The `error:` line in `kr logs` says which. |
+| 3 | `run.sh`: no Kiro API key could be fetched from Token Vault and the job has no terminal. Run `kr keys`, then `kr doctor`. |
+| 4 | A workspace is gone or reused (see the exit code 4 row above), or `kiro-cli` could not find the `kr-guard` agent. |
+| 5 | The agent left commits that are not on your fork. See the exit code 5 row above. |
+| 6 | `run.sh` refused to start the guard. See the exit code 6 row above. |
+| 124 | The 8-hour limit was reached. |
+| 128 + N | The job got signal N, for example 143 for SIGTERM. |
+
+Any other code is the agent's or the command's own. Saving work to a safety branch and writing `result.json` never changes the code.
 
 ## Still stuck
 

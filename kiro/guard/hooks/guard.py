@@ -33,17 +33,24 @@ PATH_KEYS = ("path", "file_path", "filePath", "filename", "file", "paths",
 SHELL_TOOLS = {"execute_bash", "shell", "bash", "execute_command"}
 GIT_OPTS_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
                      "--exec-path", "--super-prefix", "--config-env"}
-INTERPRETERS = {"python", "python3", "python3.9", "python3.12", "node", "perl",
-                "ruby", "php", "lua", "deno", "bun"}
+# python3.11, python3, node20, perl5.36 and the like all count as interpreters.
+INTERPRETER_RE = re.compile(r"(python|pypy|node|nodejs|perl|ruby|php|lua|luajit|deno|bun)[0-9.]*")
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 GIT_WRITE_SUBS = {"checkout", "restore", "apply", "am", "rm", "mv", "stash",
                   "reset", "clean", "switch", "pull"}
 FILE_MUTATORS = {"rm", "unlink", "shred", "truncate", "chmod", "chown", "install",
                  "rsync", "ln", "mv", "cp", "dd", "patch", "ed", "ex", "vi", "vim",
-                 "nano", "emacs", "split", "csplit", "touch"}
+                 "nano", "emacs", "split", "csplit", "touch", "link", "mkfifo", "mknod",
+                 "fallocate", "rename", "trash", "trash-put", "sponge"}
+# Long options that name a destination path: their =VALUE is checked like a positional.
+# Short options with an attached value (-t DIR, -oFILE, -CDIR, -dDIR) are handled the same way.
+VALUE_SHORT_OPTS = {"cp": "t", "mv": "t", "install": "t", "ln": "t", "curl": "o", "wget": "O",
+                    "tar": "C", "unzip": "d"}
 # Commands that write where their arguments point but only read a test file. They are checked
 # against kr's own files only, so `tar czf out.tgz tests/` still works with --protect-tests.
 SELF_ONLY_MUTATORS = {"mkdir", "rmdir", "curl", "wget", "tar", "unzip"}
+# Commands a job must not run from its shell: the GitHub token helper, git credential and AWS data calls.
+AWS_BLOCKED_SERVICES = {"secretsmanager", "bedrock-agentcore"}
 # Reserved words that may start a command position. They are dropped before the command is read.
 RESERVED = {"{", "}", "if", "then", "else", "elif", "fi", "while", "until", "do", "done",
             "!", "esac", "coproc", "function"}
@@ -59,10 +66,20 @@ SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|/opt/kr\b|(?<![\w.~
                        r"|\.gitconfig|\.git/(?:config|hooks)\b|\.config/git\b")
 DOT_DIR = re.compile(r"(?<![\w.])\.[A-Za-z_]")
 
-# git configuration that can hide a push, redirect it, or run code around it.
-BAD_CONFIG_KEYS = re.compile(
-    r"^(alias\..+|include\..+|includeif\..+|remote\..+\.(push|pushurl)|push\..+"
-    r"|core\.hookspath|branch\..+\.merge)$")
+# git configuration is an allowlist: only these harmless keys may be written (git config) or
+# set on the command line (git -c). Everything else can hide or redirect a push, or run code
+# (alias.*, include*, core.hooksPath/fsmonitor/sshCommand/editor/pager/worktree, credential.*,
+# url.*.insteadOf/pushInsteadOf, remote.*.url/push/pushurl, remote.pushDefault,
+# branch.*.pushRemote/merge, diff.external, filter.*, sequence.editor, gpg.program, ...).
+SAFE_CONFIG_KEYS = re.compile(
+    r"^(user\.(name|email|signingkey|useconfigonly)"
+    r"|core\.(autocrlf|safecrlf|filemode|ignorecase|quotepath|longpaths|whitespace|eol|precomposeunicode"
+    r"|abbrev|commentchar|symlinks|trustctime|untrackedcache)"
+    r"|color\..+|advice\..+|status\..+|log\..+|format\..+|column\..+|help\.autocorrect"
+    r"|init\.defaultbranch|pull\.(rebase|ff)|fetch\.(prune|prunetags|parallel)|merge\.(ff|conflictstyle)"
+    r"|rebase\.(autostash|autosquash)|rerere\.enabled|commit\.(gpgsign|verbose)|tag\.(sort|gpgsign)"
+    r"|diff\.(algorithm|renames|colormoved|context)|apply\.whitespace|gc\.auto|safe\.directory"
+    r"|branch\.sort|branch\.[^.]+\.description|branch\.autosetup(merge|rebase)|i18n\..+)$")
 BAD_GIT_ENV = re.compile(
     r"^(export\s+|declare\s+(-x\s+)?)?(GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
     r"|GIT_EXEC_PATH|GIT_CONFIG)(=|$)")
@@ -72,7 +89,7 @@ GIT_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch",
                          "--get-colorbool"}
 GIT_CONFIG_WRITE_SUBS = {"set", "unset"}
 GIT_CONFIG_WRITE_FLAGS = {"--add", "--unset", "--unset-all", "--replace-all"}
-GIT_CONFIG_FILE_OPTS = {"-f", "--file", "--blob", "--type", "--default"}
+GIT_CONFIG_FILE_OPTS = {"-f", "--file", "--blob", "-t", "--type", "--default"}
 
 
 def protect_tests():
@@ -118,6 +135,15 @@ def is_workflow_path(p):
     return n.startswith(".github/workflows") or "/.github/workflows" in n
 
 
+def is_github_dir(p):
+    """The .github directory itself (rm -rf .github, mv .github x); its files other than workflows stay editable."""
+    n = os.path.normpath(p).replace("\\", "/")
+    return n == ".github" or n.endswith("/.github")
+
+
+KIRO_PROJECT_DIRS = {"settings", "hooks", "steering", "agents"}
+
+
 def is_self_path(p):
     """kr's own files: ~/.kiro (except runtime state), /app, /opt/kr, git config files."""
     n = os.path.normpath(p)
@@ -136,6 +162,12 @@ def is_self_path(p):
             if n == h + "/" + f or n.startswith(h + "/" + f + "/"):
                 return True
     parts = n.split("/")
+    # A repository's own .kiro configuration (MCP servers, hooks, steering, agents) is read by
+    # kiro-cli at the next start, so a job must not plant files there.
+    if ".kiro" in parts:
+        rest = parts[parts.index(".kiro") + 1:]
+        if rest and (rest[0] in KIRO_PROJECT_DIRS or rest[-1] == "mcp.json" or (len(rest) == 1 and rest[0] == "settings")):
+            return True
     if ".git" in parts:
         rest = parts[parts.index(".git") + 1:]
         if rest and (rest[0] == "hooks" or rest[-1] in ("config", "config.worktree")):
@@ -148,21 +180,27 @@ def resolve(p, cwd):
     return os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))
 
 
-def expand_home(raw):
-    for h in sorted(home_dirs()):
-        raw = raw.replace("${HOME}", h).replace("$HOME", h)
-    return raw
-
-
-def dynamic_target_is_risky():
+def dynamic_target_is_risky(target=""):
     """A write target only known at run time. Strict mode always blocks it; otherwise only when
     the command shows a dot-directory (.github, .kiro, .git), github, or a protected name."""
     text = COMMAND["text"]
     if COMMAND["lenient"]:
-        # Inside a script file: ordinary build scripts write to variable paths all the time.
-        return mentions_protected_name(text) or ".github" in text
+        # Inside a script file: ordinary build scripts write to variable paths all the time, and
+        # the script text (a test suite, a CI helper) names protected paths on purpose. Judge the target only.
+        return mentions_protected_name(target) or ".github" in target or bool(DOT_DIR.search(target))
     return (protect_tests() or looks_protected(text) or bool(DOT_DIR.search(text))
             or "github" in text.lower())
+
+
+class UnknownCwd(str):
+    """The working directory after a `cd` whose target cannot be resolved ($(...), $VAR, cd -).
+    The string value is the last known directory, which relative paths must not be trusted against."""
+
+
+def expand_home(raw):
+    for h in sorted(home_dirs()):
+        raw = raw.replace("${HOME}", h).replace("$HOME", h)
+    return raw
 
 
 def check_path(raw, cwd, why, self_only=False):
@@ -170,8 +208,15 @@ def check_path(raw, cwd, why, self_only=False):
     if not isinstance(raw, str) or not raw:
         return
     raw = expand_home(raw)
+    relative = not (os.path.isabs(raw) or raw.startswith("~"))
+    if isinstance(cwd, UnknownCwd) and relative and not re.search(r"[$`]", raw):
+        # The directory is only known at run time, so this path is a dynamic target too.
+        # Scripts read from disk (lenient) cd to variable directories all the time.
+        if dynamic_target_is_risky(raw) and not COMMAND["lenient"]:
+            block("%s: relative path %r follows a cd whose target cannot be resolved" % (why, raw))
+        return
     if re.search(r"[$`]", raw):
-        if dynamic_target_is_risky():
+        if dynamic_target_is_risky(raw):
             block("%s: write target %r uses shell expansion that cannot be resolved" % (why, raw))
         return
     full = resolve(raw, cwd)
@@ -181,11 +226,13 @@ def check_path(raw, cwd, why, self_only=False):
         for cand in {m, os.path.realpath(m)}:
             if is_self_path(cand):
                 block("%s: %s is a kr-managed path (launcher, guard, agent files, git config)" % (why, raw))
-    if self_only:
-        return
     for cand in {full, os.path.realpath(full)}:
         if is_workflow_path(cand):
             block("%s: %s is under .github/workflows (CI config is read-only for agents)" % (why, raw))
+        if is_github_dir(cand):
+            block("%s: %s is the .github directory, which holds the workflows (CI config is read-only for agents)" % (why, raw))
+    if self_only:
+        return
     for m in matches or [full]:
         for cand in {m, os.path.realpath(m)}:
             if protect_tests() and is_test_path(cand) and os.path.isfile(cand):
@@ -205,8 +252,11 @@ def git_out(args, cwd):
 
 
 def check_config_key(key, via):
-    if BAD_CONFIG_KEYS.match(key.strip().lower()):
-        block("git config key %r (alias, include, push target, hooks or merge branch) is not allowed %s" % (key, via))
+    if COMMAND["lenient"] and re.search(r"[$`]", key):
+        return  # a script file run from disk: a variable key cannot be resolved, aliases are still checked when used
+    if not SAFE_CONFIG_KEYS.match(key.strip().lower()):
+        block("git config key %r is not on the allowlist of harmless keys (it could change aliases, "
+              "push targets, remotes, hooks, credentials or run a program) %s" % (key, via))
 
 
 def git_subcommand(tokens, cwd):
@@ -228,6 +278,15 @@ def git_subcommand(tokens, cwd):
     return tokens[i], tokens[i + 1:], gcwd
 
 
+def normalize_ref(dst):
+    """heads/main, refs/heads/main, refs//heads/./main and main all name the branch main."""
+    s = "/".join(p for p in dst.split("/") if p not in ("", "."))
+    for prefix in ("refs/heads/", "heads/"):
+        if s.startswith(prefix):
+            return s[len(prefix):]
+    return s
+
+
 def refspec_dst(r, current):
     """Destination branch of one push refspec, after the force/delete/wildcard checks."""
     if r.startswith("+"):
@@ -239,7 +298,7 @@ def refspec_dst(r, current):
         block("git push deleting remote ref %r is not allowed" % dst)
     if dst in ("HEAD", "@"):
         dst = current
-    dst = re.sub(r"^refs/heads/", "", dst)
+    dst = normalize_ref(dst)
     if dst.lower() in PROTECTED_BRANCHES:
         block("git push to protected branch %r is not allowed (main/master/develop)" % dst)
     if not dst or dst == "HEAD":
@@ -251,6 +310,10 @@ def check_push(args, gcwd, indirect=False):
     if indirect:
         block("git push run through xargs or find -exec is not allowed (the arguments cannot be checked)")
     force, positional, repo, i = False, [], None, 0
+    for a in args:
+        if not COMMAND["lenient"] and (re.search(r"[$`]", a) or re.search(r"\{[^{}]*(,|\.\.)[^{}]*\}", a)):
+            block("git push argument %r uses a variable, substitution or brace expansion, so the target "
+                  "branch cannot be checked (name the branch literally)" % a)
     while i < len(args):
         a = args[i]
         i += 1
@@ -336,6 +399,12 @@ def check_git(tokens, cwd, indirect=False):
     sub, args, gcwd = git_subcommand(tokens, cwd)
     if not sub:
         return
+    if re.search(r"[$`]", sub) and not COMMAND["lenient"]:
+        block("git subcommand %r is built by expansion and cannot be analysed" % sub)
+    if sub == "credential" or sub.startswith("credential-"):
+        block("git credential (GitHub token helper) cannot be run from the agent shell")
+    if sub == "remote" and not COMMAND["lenient"] and args and args[0] in ("add", "set-url", "rename", "set-branches", "remove", "rm"):
+        block("git remote %s could redirect pushes to another repository and is not allowed" % args[0])
     if sub == "push":
         check_push(args, gcwd, indirect)
         return
@@ -696,16 +765,24 @@ def shell_invocation(args):
         else:
             break
     rest = args[i:]
+    if rest and is_stdin_path(rest[0]):
+        return "stdin", None  # `sh /dev/stdin` and `sh /dev/fd/0` read the pipe like a bare shell
     return ("file", rest[0]) if rest else ("stdin", None)
+
+
+def is_stdin_path(path):
+    return path in ("-", "/dev/stdin") or re.fullmatch(r"/(dev|proc/(self|\d+))/fd/\d+", path) is not None
 
 
 def check_script_file(path, cwd, depth):
     """Run the same rules over a script the agent may have written."""
     if depth >= MAX_DEPTH:
         block("shell nesting is too deep to analyse")
+    if not COMMAND["lenient"] and ("<(" in path or ">(" in path or is_stdin_path(path)):
+        block("script %r is a process substitution or a pipe and cannot be checked" % path)
     full = resolve(expand_home(path), cwd)
     if re.search(r"[$`]", path):
-        if dynamic_target_is_risky():
+        if dynamic_target_is_risky(path):
             block("shell script %r is chosen at run time and cannot be checked" % path)
         return
     try:
@@ -748,7 +825,13 @@ def is_shell_script_file(path, cwd):
 # ---------------------------------------------------------------- one command
 def check_segment(seg, cwd, depth, indirect=False):
     """Checks one simple command. Returns the cwd for later segments."""
-    for t in seg:
+    for idx, t in enumerate(seg):
+        # In a script file the word may be an argument (a test suite's quoted command), so only
+        # assignments in command position count there.
+        if COMMAND["lenient"] and not all(not is_op(p) and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", p)
+                                                           or p in ("export", "env", "declare", "command"))
+                                          for p in seg[:idx]):
+            continue
         if not is_op(t) and BAD_GIT_ENV.match(t):
             block("git config environment variable %r is not allowed (it can inject aliases or hooks)" % t.split("=")[0])
     check_redirects(seg, cwd)
@@ -782,10 +865,24 @@ def check_segment(seg, cwd, depth, indirect=False):
         return cwd
     cmd, args = os.path.basename(seg[0]), seg[1:]
     plain = [a for a in args if not a.startswith("-")]
-    if cmd in ("cd", "pushd"):
-        if args and not re.search(r"[$`]", args[-1]):
-            return resolve(expand_home(args[-1]), cwd)
-        return cwd
+    if re.search(r"[$`]|<\(|>\(", seg[0]) and not COMMAND["lenient"]:
+        block("command word %r is built by expansion and cannot be analysed (name the command literally)" % seg[0])
+    if cmd.startswith("git-credential") or cmd == "git-credential-tokenvault":
+        block("the git credential helper (GitHub token) cannot be run from the agent shell")
+    if cmd == "aws" and AWS_BLOCKED_SERVICES.intersection(args):
+        block("aws secretsmanager and bedrock-agentcore calls are not allowed from the agent shell")
+    if cmd in ("cd", "pushd", "popd"):
+        targets = [a for a in args if not a.startswith("-") or a == "-"]
+        if cmd == "popd":
+            return UnknownCwd(cwd)
+        if not targets:  # bare cd goes to $HOME (pushd without an argument swaps directories)
+            return UnknownCwd(cwd) if cmd == "pushd" else os.path.expanduser("~")
+        target = expand_home(targets[-1])
+        if re.search(r"[$`]", target) or target == "-" or "<(" in target:
+            return UnknownCwd(cwd)
+        if isinstance(cwd, UnknownCwd) and not os.path.isabs(target) and not target.startswith("~"):
+            return cwd
+        return resolve(target, cwd)
     if cmd == "git":
         for a in assigns:
             if a.split("=", 1)[0] in GIT_CONTEXT_ENV:
@@ -816,7 +913,7 @@ def check_segment(seg, cwd, depth, indirect=False):
     elif cmd in ("source", "."):
         if args:
             check_script_file(args[0], cwd, depth)
-    elif cmd in INTERPRETERS and any(
+    elif INTERPRETER_RE.fullmatch(cmd) and any(
             a in ("-c", "-e", "-E", "-p", "--eval", "-r") or re.fullmatch(r"-[a-zA-Z]*[ce]", a) for a in args):
         code = " ".join(args)
         dynamic = re.search(r"[$`]|glob|rglob|walk|listdir|os\.system|subprocess|exec|import", code)
@@ -832,18 +929,17 @@ def check_segment(seg, cwd, depth, indirect=False):
         for a in plain:
             check_path(a, cwd, "shell in-place edit (%s)" % cmd)
     elif cmd in FILE_MUTATORS:
-        for a in args:
-            if a.startswith("of="):
-                a = a[3:]
-            elif a.startswith("-"):
-                continue
+        paths = option_paths(cmd, args)
+        symbolic = any(x == "--symbolic" or re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", x) for x in args)
+        if cmd == "ln" and symbolic and paths and not any(x.startswith("-t") or x.startswith("--target-directory") for x in args):
+            paths = paths[-1:]  # a symlink's target is only read; the link name is what gets written
+        for a in paths:
             check_path(a, cwd, "shell " + cmd)
         if cmd in ("cp", "mv", "install") and plain:
             COMMAND["written"].add(resolve(expand_home(plain[-1]), cwd))
     elif cmd in SELF_ONLY_MUTATORS:
-        for a in args:
-            if not a.startswith("-"):
-                check_path(a, cwd, "shell " + cmd, self_only=True)
+        for a in option_paths(cmd, args):
+            check_path(a, cwd, "shell " + cmd, self_only=True)
     elif cmd == "find":
         run = [a for a in args if a in ("-exec", "-execdir", "-ok", "-okdir")]
         if run or "-delete" in args:
@@ -866,6 +962,25 @@ def check_segment(seg, cwd, depth, indirect=False):
     elif is_script_command(cmd, seg[0], cwd):
         check_script_file(seg[0], cwd, depth)
     return cwd
+
+
+def option_paths(cmd, args):
+    """Path-like words of a mutator's arguments: positionals, dd's of=, a long option's =VALUE
+    (cp --target-directory=DIR) and a short option's attached value (cp -tDIR, tar -CDIR)."""
+    out = []
+    short = VALUE_SHORT_OPTS.get(cmd)
+    for a in args:
+        if a.startswith("of="):
+            out.append(a[3:])
+        elif a.startswith("--"):
+            if "=" in a:
+                out.append(a.split("=", 1)[1])
+        elif a.startswith("-") and len(a) > 1:
+            if short and re.fullmatch(r"-[A-Za-z]*" + short + r".+", a) and not re.fullmatch(r"-[A-Za-z]+", a):
+                out.append(a.split(short, 1)[1])
+        else:
+            out.append(a)
+    return out
 
 
 def is_script_command(cmd, word, cwd):

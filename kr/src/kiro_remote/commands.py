@@ -33,6 +33,7 @@ from .gitlocal import (
     snapshot_bundle,
 )
 from .remote import MAX_STDIN, Remote, new_session_id
+from .sessions import within_lifetime
 
 EXIT_MARKER = "__KR_EXIT__"  # runtimes before framed logs
 BLOCK_MARKER = "__KR_BLK__"
@@ -74,7 +75,10 @@ class Context:
         fresh = self.state.session_is_fresh(self.cfg.idle_timeout)
         if preferred is None and fresh:
             preferred = self.state.session
-        if preferred and fresh and preferred == self.state.session:
+        # A session running a job stays up without kr touching it, so kr's own idle time can't rule it out;
+        # only the 8 hour cap does (the same rule as `kr sessions`).
+        if preferred and (preferred == self.state.session and fresh
+                          or within_lifetime(self.state, preferred, time.time())):
             yield self.remote(preferred)
             return
         temporary = self.remote(new_session_id(self.cfg.developer))
@@ -103,15 +107,15 @@ class Context:
     def job_session(self, session_id: str):
         """The session a job ran in, for things on its local disk (workspace, conversation).
 
-        If that session isn't the live current one, touching it starts a new microVM
-        with an empty disk; stop it again when the lookup fails so it doesn't idle.
+        Touching a session that has ended starts a new, empty microVM. That one is stopped again when the
+        lookup fails, but only when the session is past the 8 hour cap and so cannot be running other jobs.
+        A session that may still be up is never stopped here: kr cannot tell it from one holding jobs.
         """
-        live = session_id == self.state.session and self.state.session_is_fresh(self.cfg.idle_timeout)
         remote = self.remote(session_id)
         try:
             yield remote
         except KrError:
-            if not live:
+            if not within_lifetime(self.state, session_id, time.time()):
                 with contextlib.suppress(Exception):
                     remote.stop()
             raise
@@ -418,6 +422,15 @@ DEFAULT_MAX_FAN_JOBS = 8
 _FAN_ROLE_PREFIX = re.compile(r"^(" + "|".join(ROLE_CHOICES) + r"):\s*", re.IGNORECASE)
 
 
+def _read_stdin_text() -> str:
+    """Standard input as UTF-8 text. Only stdout and stderr are switched to UTF-8 on Windows, so stdin is read
+    as bytes (the console code page would garble non-ASCII prompts) and a byte order mark is dropped."""
+    raw = getattr(sys.stdin, "buffer", None)
+    if raw is None:
+        return sys.stdin.read().lstrip("\ufeff")
+    return raw.read().decode("utf-8-sig")
+
+
 def read_fan_entries(prompt_file: str, max_jobs: int) -> list[tuple[str | None, str]]:
     """One (role, prompt) per line. A line may start with '<role>:' to set its role; the prefix is stripped.
 
@@ -427,8 +440,7 @@ def read_fan_entries(prompt_file: str, max_jobs: int) -> list[tuple[str | None, 
         raise KrError("--max-jobs must be at least 1.")
     try:
         # utf-8-sig drops the byte order mark that Windows PowerShell 5.1 writes with Set-Content -Encoding utf8.
-        text = (sys.stdin.read().lstrip("\ufeff") if prompt_file == "-"
-                else Path(prompt_file).read_text(encoding="utf-8-sig"))
+        text = _read_stdin_text() if prompt_file == "-" else Path(prompt_file).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as error:
         raise KrError(f"Can't read {prompt_file}: {error}") from error
     lines = text.splitlines()
@@ -514,8 +526,11 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     failures: list[str] = []
     unconfirmed: list[str] = []
     problem: KrError | None = None
+    interrupted = False
+    starting = False  # True once the runtime may have started jobs
     try:
         remote.wake()
+        starting = True
         results: list[dict] | None
         one_by_one = False
         try:
@@ -563,6 +578,12 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                     started.append(job_id)
                 else:
                     failures.append(f"{job_id}: {result.get('error') or result.get('reason') or 'unknown error'}")
+    except KeyboardInterrupt:
+        # Jobs the runtime already started must stay findable: ask it which ones exist and record them.
+        interrupted = True
+        say("\nInterrupted.")
+        if starting:
+            _record_started_after_interrupt(ctx, remote, repo.slug, jobs, started, unconfirmed)
     finally:
         if started or unconfirmed:
             say(f"Started {len(started)} of {len(prompts)} jobs:")
@@ -575,6 +596,10 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                 say("kr waits for these jobs and then stops the session (Ctrl+C stops waiting; the session keeps running).")
             else:
                 say("These jobs keep the session running (and billing). When they finish: kr stop")
+    if interrupted:
+        say("Jobs that did start keep running (check `kr status`). End the session with: "
+            f"kr stop --session {remote.session_id}")
+        return 130
     code = 0
     if stop_when_done:
         if unconfirmed:
@@ -590,8 +615,30 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     return code
 
 
+def _record_started_after_interrupt(ctx: Context, remote: Remote, slug: str, jobs: list[tuple[str, dict]],
+                                    started: list[str], unconfirmed: list[str]) -> None:
+    """Ctrl+C while starting: record every job that may exist. A second Ctrl+C skips the lookup, and
+    then every job not yet recorded counts as unconfirmed."""
+    known = set(started) | set(unconfirmed)
+    open_ids = [job_id for job_id, _ in jobs if job_id not in known]
+    try:
+        states = _job_states(ctx, remote, open_ids)
+    except KeyboardInterrupt:
+        states = dict.fromkeys(open_ids, "unknown")
+    recorded = {job.id for job in ctx.state.jobs}
+    for job_id, spec in jobs:
+        if job_id in known or (states.get(job_id) == "absent" and job_id not in recorded):
+            continue
+        sure = states.get(job_id) == "started"
+        if job_id not in recorded:
+            ctx.record(job_id, remote.session_id, "run", slug, spec["prompt"] if sure else "[unconfirmed] " + spec["prompt"])
+        (started if sure else unconfirmed).append(job_id)
+
+
 FAN_TIMEOUT_MINUTES = 8 * 60  # the job time limit of kr-remote
 FAN_POLL_SECONDS = 30
+FAN_GRACE_SECONDS = 20  # after the last exit_code: the final log lines can still be on their way to S3
+FAN_DEAD_SECONDS = 10 * HEARTBEAT_STALE_SECONDS  # no exit_code and no heartbeat for this long: the job is dead
 FAN_MAX_READ_ERRORS = 5  # consecutive polls that fail to read S3 before kr stops waiting
 
 
@@ -599,6 +646,21 @@ def _exit_code_present(ctx: Context, job_id: str) -> bool:
     """True once the job's exit_code is in S3 (the same read `kr status` uses). S3 errors are raised."""
     code = _s3_text(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id) + "exit_code")
     return bool(code and code.strip())
+
+
+def _heartbeat_stale(ctx: Context, job_id: str, started: float) -> bool:
+    """True when a job without exit_code has shown no heartbeat for FAN_DEAD_SECONDS (the `kr status` "stale"
+    rule, with a longer limit because the S3 copy lags). started is when kr recorded the job; a job with no
+    heartbeat yet counts from then. S3 errors are raised."""
+    now = time.time()
+    if started and now - started < FAN_DEAD_SECONDS:
+        return False
+    try:
+        beat = int((_s3_text(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id) + "heartbeat") or "0").strip())
+    except ValueError:
+        beat = 0
+    reference = beat or started
+    return bool(reference) and now - reference >= FAN_DEAD_SECONDS
 
 
 def _leave_running(session_id: str, why: str) -> None:
@@ -614,6 +676,8 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     """
     sid = remote.session_id
     pending = list(job_ids)
+    dead: list[str] = []
+    began = {job.id: job.started for job in ctx.state.jobs}
     deadline = time.monotonic() + timeout_minutes * 60
     errors = 0
     say(f"Waiting for {len(pending)} job(s); checking S3 every {FAN_POLL_SECONDS} s, for up to "
@@ -621,7 +685,17 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     try:
         while pending:
             try:
-                pending = [job_id for job_id in pending if not _exit_code_present(ctx, job_id)]
+                alive = []
+                for job_id in pending:
+                    if _exit_code_present(ctx, job_id):
+                        continue
+                    if _heartbeat_stale(ctx, job_id, began.get(job_id, 0.0)):
+                        dead.append(job_id)
+                        say(f"Job {job_id[-4:]} has no exit code and no heartbeat for {FAN_DEAD_SECONDS // 60} min; "
+                            "it looks dead, so kr stops waiting for it.")
+                    else:
+                        alive.append(job_id)
+                pending = alive
                 errors = 0
             except (BotoCoreError, ClientError) as error:
                 errors += 1
@@ -636,18 +710,24 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
                 _leave_running(sid, f"Timed out after {timeout_minutes:g} min with {len(pending)} job(s) not finished.")
                 return 1
             time.sleep(min(FAN_POLL_SECONDS, remaining))
+        if len(dead) < len(job_ids):
+            time.sleep(FAN_GRACE_SECONDS)  # the last log lines can arrive in S3 a little after exit_code
         # Other jobs on this session (an earlier kr run, kr exec ...) must not be killed with it.
-        others = [job.id for job in State.load().jobs if job.session == sid and job.id not in job_ids]
+        others = [job for job in State.load().jobs if job.session == sid and job.id not in job_ids]
         running = []
-        for job_id in others:
+        for job in others:
             try:
-                if not _exit_code_present(ctx, job_id):
-                    running.append(job_id)
+                if not _exit_code_present(ctx, job.id) and not _heartbeat_stale(ctx, job.id, job.started):
+                    running.append(job.id)
             except (BotoCoreError, ClientError):
-                running.append(job_id)  # can't tell: assume it runs
+                running.append(job.id)  # can't tell: assume it runs
         if running:
             _leave_running(sid, f"Another job on this session may still be running ({', '.join(running[-3:])}).")
-            return 0
+            return 1 if dead else 0
+        if dead:
+            _leave_running(sid, f"{len(dead)} job(s) look dead ({', '.join(job_id[-4:] for job_id in dead)}); "
+                           "check them with `kr logs JOB`.")
+            return 1
     except KeyboardInterrupt:
         say("")
         _leave_running(sid, "Stopped waiting.")
@@ -826,25 +906,52 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
 # ------------------------------------------------------------------ logs / status / fetch
 
 
-def _s3_text(s3, bucket: str, key: str) -> str | None:
-    """An object's text, or None when it doesn't exist. Any other error (AccessDenied, network) is raised."""
+def _s3_get(s3, bucket: str, key: str) -> tuple[str | None, float | None]:
+    """An object's text and its last-modified time (epoch seconds), or (None, None) when it doesn't exist.
+    Any other error (AccessDenied, network) is raised."""
     try:
-        return s3.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8", errors="replace")
+        response = s3.get_object(Bucket=bucket, Key=key)
+        text = response["Body"].read().decode("utf-8", errors="replace")
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
-            return None
+            return None, None
         raise
+    modified = response.get("LastModified")
+    return text, modified.timestamp() if hasattr(modified, "timestamp") else None
+
+
+def _s3_text(s3, bucket: str, key: str) -> str | None:
+    """An object's text, or None when it doesn't exist. Any other error (AccessDenied, network) is raised."""
+    return _s3_get(s3, bucket, key)[0]
+
+
+LOG_SETTLE_WINDOW = 60  # seconds after the exit code within which the synced log may still be growing
+LOG_SETTLE_SECONDS = 3
+LOG_SETTLE_ROUNDS = 3
 
 
 def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
-    """Print a finished job's log straight from S3. None means: use the session path instead."""
+    """Print a finished job's log straight from S3. None means: use the session path instead.
+
+    The log is synced separately from `exit_code`, so right after the job ended the copy can still be
+    missing its last lines. In that case wait until two reads agree.
+    """
     bucket, prefix = ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id)
+    settled = True
     try:
         s3 = ctx.s3()
-        code = _s3_text(s3, bucket, prefix + "exit_code")
+        code, finished = _s3_get(s3, bucket, prefix + "exit_code")
         if code is None or not code.strip():
             return None  # no exit code yet: the job is running (or its copy isn't synced); follow it live
         log = _s3_text(s3, bucket, prefix + "output.log")
+        if log is not None and finished is not None and time.time() - finished < LOG_SETTLE_WINDOW:
+            for _ in range(LOG_SETTLE_ROUNDS):
+                time.sleep(LOG_SETTLE_SECONDS)
+                again = _s3_text(s3, bucket, prefix + "output.log")
+                settled = again == log
+                log = again if again is not None else log
+                if settled:
+                    break
     except (BotoCoreError, ClientError) as error:
         say(f"Couldn't read the log from S3 ({error}); asking the session instead.")
         return None
@@ -853,6 +960,9 @@ def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
         return None
     sys.stdout.write(log)
     sys.stdout.flush()
+    if not settled:
+        say(f"\nThe job just ended and its log was still being copied to S3, so the end may be missing. "
+            f"Run kr logs {job_id[-4:]} again in a minute.")
     return exit_status(code.strip())
 
 
@@ -1039,7 +1149,12 @@ def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -
     if not target:
         say("No current session.")
         return 0
-    stopped = ctx.remote(target).stop()
+    try:
+        stopped = ctx.remote(target).stop()
+    except (BotoCoreError, ClientError) as error:
+        say(f"Couldn't stop session ...{target[-6:]}: {error}\n"
+            f"It is still listed. It ends at the idle timeout, or retry: kr stop --session {target}")
+        return 1
     say(f"Stopped session ...{target[-6:]}." if stopped else f"Session ...{target[-6:]} had already ended.")
     say("Job logs and pushed branches are kept; workspaces on that session's disk are gone.")
     ctx.state.forget_session(target)

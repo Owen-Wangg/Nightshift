@@ -61,9 +61,16 @@ RUN useradd -m -d /home/agent -u 1000 agent
 # Kiro CLI (installed as agent user so it lands in ~/.local/bin). Fail the build if it doesn't install.
 USER agent
 ENV HOME=/home/agent
-# The installer checks the package's SHA-256 itself; --version stops it from taking whatever is newest.
+# --version pins the release. The installer checks the package's SHA-256, but it reads the
+# expected value from the vendor's release manifest on the same host, so that guards against
+# a damaged download, not a compromised vendor. No signature or fixed checksum is published for
+# the installer script or the package, so neither is verified here beyond TLS. The script is
+# downloaded to a file first: with a pipe, a failed download would hand an empty script to
+# bash, which exits 0.
 ARG KIRO_CLI_VERSION=3.8.1
-RUN curl -fsSL https://cli.kiro.dev/install | bash -s -- --version "${KIRO_CLI_VERSION}" \
+RUN curl -fsSL -o /tmp/kiro-install.sh https://cli.kiro.dev/install \
+    && bash /tmp/kiro-install.sh --version "${KIRO_CLI_VERSION}" \
+    && rm -f /tmp/kiro-install.sh \
     && test -x /home/agent/.local/bin/kiro-cli
 # Chromium for playwright-cli (Google Chrome has no Linux arm64 build), cached in ~/.cache/ms-playwright.
 RUN playwright-cli install-browser chromium

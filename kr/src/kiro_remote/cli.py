@@ -252,9 +252,9 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     # Windows consoles default to a legacy code page; job output (progress bars, emoji) would crash print().
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace")  # no-op for non-text streams
     parser = _parser()
     args, extra = parser.parse_known_args(argv)
     if extra:

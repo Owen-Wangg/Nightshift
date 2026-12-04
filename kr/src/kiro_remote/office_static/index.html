@@ -267,8 +267,11 @@ const SLOTS = [];
 function addSlot(pool, x, y, w, desk) { SLOTS.push({ pool, x, y, w, desk: desk !== false, occ: null }); }
 addSlot('ceo', 88, 208, 70);
 for (let i = 0; i < 7; i++) addSlot('board', 214 + i * 38, 196, 38);
-[312, 357, 402].forEach(y => [58, 160, 262, 364, 466].forEach(x => addSlot('dev', x, y, 40)));
-[58, 160, 262, 364, 466].forEach(x => addSlot('hot', x, 447, 36));
+// Desk rows are 45 px apart. A desk overlay (label, status icon, interns) sits side by side in the band
+// DESK_OVERLAY.top..bottom below the slot's y, so it must stay shorter than that pitch.
+const DESK_ROWS = [312, 357, 402, 447], DESK_OVERLAY = { top: 10, bottom: 32 };
+DESK_ROWS.slice(0, 3).forEach(y => [58, 160, 262, 364, 466].forEach(x => addSlot('dev', x, y, 40)));
+[58, 160, 262, 364, 466].forEach(x => addSlot('hot', x, DESK_ROWS[3], 36));
 [546, 628, 710].forEach(x => addSlot('qa', x, 212, 54));
 addSlot('research', 650, 338, 46); addSlot('research', 744, 338, 46);
 addSlot('ops', 650, 452, 48); addSlot('ops', 744, 452, 48);
@@ -364,7 +367,7 @@ function paintBackground() {
   rc(480, 130, 320, 140, '#d5dde2');
   for (let y = 130; y < 270; y += 8) for (let x = 480 + ((y / 8) % 2) * 8; x < 800; x += 16) rc(x, y, 8, 8, '#c4ced5');
   // dev floor mats
-  [312, 357, 402, 447].forEach(y => [58, 160, 262, 364, 466].forEach(x => rc(x - 46, y - 14, 92, 36, '#00000012')));
+  DESK_ROWS.forEach(y => [58, 160, 262, 364, 466].forEach(x => rc(x - 46, y - 14, 92, 36, '#00000012')));
   rc(0, 272, 530, 3, '#00000020');
   // library carpet
   rc(590, 270, 210, 106, '#2f5a45'); for (let y = 270; y < 376; y += 4) rc(590, y, 210, 1, '#00000014');
@@ -535,9 +538,9 @@ function drawIntern(x, y, col, t, ph) {
   R(x - 4, y - 8 + b, 1, 3, col); R(x + 3, y - 8 + b, 1, 3, col);
 }
 
-function drawIndicators(c, t) {
-  const job = c.job, act = job.activity, x = Math.round(c.x), y = Math.round(c.y);
-  const top = y - 30;
+function drawIndicators(c, t, dx, atTop) {   // dx and atTop move the icons beside a desk label
+  const job = c.job, act = job.activity, x = Math.round(c.x) + (dx || 0), y = Math.round(c.y);
+  const top = atTop === undefined ? y - 30 : atTop;
   if (act === 'thinking' && job.state !== 'finished') {
     R(x + 5, top - 4, 17, 8, '#fff'); R(x + 3, top + 4, 2, 2, '#fff');
     const n = REDUCED ? 3 : (Math.floor(t * 2.5) % 4);
@@ -585,12 +588,14 @@ function drawOverlay(c, t, idx) {
   R(x - w / 2, base, w, 8, selected === c.id ? '#ffd58a' : '#1b1620cc');
   R(x - w / 2, base, 2, 8, ROLE_COL[normRole(c.job.role)]);
   T(label, x + 1, base + 4.3, selected === c.id ? '#1b1620' : '#f2ead8', 5.5);
-  drawIndicators(c, t);
+  const sideBySide = !!(c.slot && c.slot.desk && (c.slot.pool === 'dev' || c.slot.pool === 'hot'));
+  if (sideBySide) drawIndicators(c, t, Math.ceil(w / 2) + 9, base + 4);   // right of the label
+  else drawIndicators(c, t);
   // interns
   const n = c.job.subagents | 0;
   if (n > 0 && !c.leaving) {
-    const shown = Math.min(n, 3), iy = base + 20;
-    const ox = x - 9 + 0;
+    const shown = Math.min(n, 3), iy = base + (sideBySide ? 14 : 20);
+    const ox = sideBySide ? x - Math.ceil(w / 2) - 36 : x - 9;   // left of the label at a desk
     for (let i = 0; i < shown; i++) drawIntern(ox + i * 9, iy, hsl((c.L.hue2 + i * 70) % 360, 55, 50), t, i * 1.7 + c.ph);
     if (n > 3) T('+' + (n - 3), ox + 3 * 9 + 2, iy - 5, '#fff', 6);
   }
@@ -653,7 +658,10 @@ function updateHeader() {
   const a = $('age');
   a.textContent = lastOk ? 'updated ' + Math.max(0, Math.floor((Date.now() - lastOk) / 1000)) + 's ago' : 'waiting for data';
   const b = $('banner');
-  if (apiError) { b.style.display = 'block'; b.textContent = 'API error: ' + apiError; } else b.style.display = 'none';
+  const msg = apiError ? 'API error: ' + apiError : '';   // rewriting a role=alert node makes screen readers repeat it
+  if (b.textContent !== msg) b.textContent = msg;
+  const shown = msg ? 'block' : 'none';
+  if (b.style.display !== shown) b.style.display = shown;
 }
 function pollJobs() {
   if (document.hidden) return;   // no S3 reads for a background tab; it polls again when shown
@@ -667,7 +675,7 @@ function pollJobs() {
   }).catch(e => { apiError = String(e && e.message || e); }).then(() => { updateHeader(); });
 }
 
-const term = $('term'); let logNode = null, logLen = 0, logOff = -1, logTimer = 0, logFor = null, stick = true, logGen = 0;
+const term = $('term'); let logNode = null, logLen = 0, logOff = -1, logTimer = 0, logBusy = null, logFor = null, stick = true, logGen = 0;
 term.addEventListener('scroll', () => { stick = term.scrollTop + term.clientHeight >= term.scrollHeight - 8; });
 function shortOf(job) { return /^[0-9a-f]{4}$/.test(job.short) ? job.short : job.id; }
 function row(dl, k, v) { const dt = document.createElement('dt'); dt.textContent = k; const dd = document.createElement('dd'); dd.textContent = v; dl.appendChild(dt); dl.appendChild(dd); }
@@ -706,10 +714,13 @@ function appendLog(text) {   // one text node and a running length: no textConte
 }
 function pollLog(gen) {
   if (gen !== logGen || !logFor) return;
+  if (logBusy === gen) return;   // a request for this log is still in flight; its reply schedules the next poll
   if (document.hidden) { logTimer = setTimeout(() => pollLog(gen), 2000); return; }
+  logBusy = gen;
   let p;
   try { p = api('/api/jobs/' + encodeURIComponent(logFor) + '/log?offset=' + logOff); } catch (e) { p = Promise.reject(e); }
   p.then(d => {
+    if (logBusy === gen) logBusy = null;
     if (gen !== logGen) return;
     if (d.text) {
       appendLog(String(d.text));
@@ -719,6 +730,7 @@ function pollLog(gen) {
     $('termInfo').textContent = d.done ? 'log complete' : 'live, refreshing every 2 s';
     if (!d.done) logTimer = setTimeout(() => pollLog(gen), 2000);
   }).catch(e => {
+    if (logBusy === gen) logBusy = null;
     if (gen !== logGen) return;
     $('termInfo').textContent = 'log error: ' + String(e && e.message || e);
     logTimer = setTimeout(() => pollLog(gen), 4000);
@@ -777,6 +789,7 @@ function pinState(j) {
   return [j.state === 'stale' ? 'stale' : 'running', 's-prog'];
 }
 function renderBoards() {
+  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
   const jobs = Array.from(jobsById.values());
   const by = { prog: [], block: [], done: [], fail: [] };
   jobs.forEach(j => by[bucket(j)].push(j));
@@ -793,6 +806,7 @@ function renderBoards() {
       const id = document.createElement('b'); id.textContent = shortOf(j) + (j.role_source === 'inferred' ? '?' : '') + (j.error ? ' !' : '');
       const sm = document.createElement('span'); sm.textContent = String(j.summary || '').slice(0, 60);
       b.title = role + ' ' + shortOf(j) + ': ' + String(j.summary || '') + (j.error ? ' (' + String(j.error) + ')' : '');
+      b.dataset.focusKey = 'note:' + j.id;
       b.setAttribute('aria-pressed', selected === j.id ? 'true' : 'false');
       b.appendChild(id); b.appendChild(sm);
       b.addEventListener('click', () => select(j.id));
@@ -810,6 +824,7 @@ function renderBoards() {
     const br = document.createElement('div'); br.className = 'br'; br.textContent = j.branch; br.title = j.branch;
     const meta = document.createElement('div'); meta.className = 'meta';
     const idb = document.createElement('button'); idb.type = 'button'; idb.textContent = shortOf(j); idb.title = 'Open job panel';
+    idb.dataset.focusKey = 'pin:' + j.id;
     idb.addEventListener('click', () => select(j.id));
     const st = document.createElement('span'); st.textContent = label;
     meta.appendChild(idb); meta.appendChild(st);
@@ -824,6 +839,10 @@ function renderBoards() {
     pr.appendChild(card);
   });
   pr.scrollTop = keep;
+  if (focused) {   // the buttons were rebuilt: give focus back to the same job's button
+    const again = Array.from(document.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === focused);
+    if (again && document.activeElement !== again) again.focus({ preventScroll: true });
+  }
 }
 
 /* ------------------------------------------------------------ layout: integer scale where possible */

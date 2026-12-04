@@ -44,6 +44,8 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
     profile = os.environ.get("AWS_PROFILE") or profile or "default"
     if isinstance(error, be.ProfileNotFound):
         return f"AWS profile '{profile}' not found. Set it with `kr onboard --profile` or $AWS_PROFILE."
+    if isinstance(error, be.NoRegionError):
+        return "No AWS region is set. Set it with `kr onboard --region` or $AWS_REGION."
     login_errors = (be.TokenRetrievalError, be.SSOTokenLoadError, be.UnauthorizedSSOTokenError,
                     be.SSOError, be.NoCredentialsError, be.LoginError)
     text = str(error).lower()

@@ -152,20 +152,28 @@ async def attach(client, runtime_arn: str, session_id: str, command: str,
                         size = new
                         await shell.resize(size.columns, size.lines)
 
-            tasks = [asyncio.create_task(pump_input()), asyncio.create_task(watch_resize())]
-            out = sys.stdout.buffer
-            try:
+            async def relay_output():
+                out = sys.stdout.buffer
                 async for frame in shell:
                     if frame.channel in (ShellChannel.STDOUT, ShellChannel.STDERR):
                         out.write(frame.payload)
                         out.flush()
                     elif frame.channel in (ShellChannel.STATUS, ShellChannel.CLOSE):
-                        break
+                        return
+
+            tasks = [asyncio.create_task(pump_input()), asyncio.create_task(watch_resize())]
+            relay = asyncio.create_task(relay_output())
+            try:
+                # The pumps never finish on their own, so one that is done has failed: stop at once
+                # instead of waiting for output that can no longer be answered.
+                await asyncio.wait([relay, *tasks], return_when=asyncio.FIRST_COMPLETED)
             finally:
-                for task in tasks:
+                for task in (relay, *tasks):
                     task.cancel()
-                # A failed keyboard or resize task would otherwise leave you typing into nothing.
-                failures = [t.exception() for t in tasks if t.done() and not t.cancelled() and t.exception()]
+                await asyncio.gather(relay, *tasks, return_exceptions=True)
+            failures = [t.exception() for t in tasks if t.done() and not t.cancelled() and t.exception()]
+            if not failures and relay.done() and not relay.cancelled() and relay.exception():
+                raise relay.exception()
     finally:
         await shell_cm.__aexit__(*sys.exc_info())
     print()

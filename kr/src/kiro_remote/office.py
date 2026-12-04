@@ -28,6 +28,7 @@ from .config import KrError
 
 MAX_JOBS = 30
 TAIL_BYTES = 16 * 1024
+HEAD_BYTES = 8 * 1024  # the start of a long log, read once per job for a branch or link printed early
 MAX_LOG_BYTES = 64 * 1024
 JOBS_CACHE_SECONDS = 5.0
 FINISHED_CACHE_SECONDS = 60.0
@@ -237,6 +238,7 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     tail = _tail_lines(data, start)
     info = classify(tail)
     text = "\n".join(tail)
+    head = _head_text(s3, bucket, prefix, start, meta)
     if state == "finished":
         info["activity"] = "done" if exit_code == 0 else "failed"
     repo = spec.get("repo")
@@ -248,7 +250,23 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
             else "run", "repo": repo.get("slug") if isinstance(repo, dict) else None,
             "summary": _first_line(full)[:SUMMARY_CHARS], "prompt": full[:PROMPT_CHARS],
             "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info,
-            "branch": parse_branch(text, slugs), "links": parse_links(text, slugs)}
+            "branch": parse_branch(text, slugs) or (parse_branch(head, slugs) if head else None),
+            "links": _merge_links(parse_links(text, slugs), parse_links(head, slugs) if head else None)}
+
+
+def _head_text(s3, bucket: str, prefix: str, tail_start: int, meta: dict) -> str:
+    """The first HEAD_BYTES of a log whose tail read began later, else "". Read once and kept in meta."""
+    if tail_start <= 0:
+        return ""  # the tail already covers the whole log
+    if "head" not in meta:
+        data, _, _ = _ranged(s3, bucket, prefix + "output.log", f"bytes=0-{HEAD_BYTES - 1}")
+        meta["head"] = data.decode("utf-8", errors="replace")
+    return meta["head"]
+
+
+def _merge_links(tail: dict, head: dict | None) -> dict:
+    """Links from the tail win (they are the latest); the head fills in what the tail does not show."""
+    return {key: tail[key] or (head or {}).get(key) for key in tail}
 
 
 def _first_line(text: str) -> str:
@@ -279,7 +297,9 @@ class OfficeData:
         prefixes: list[str] = []
         for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=base, Delimiter="/"):
             prefixes += [entry["Prefix"] for entry in page.get("CommonPrefixes", [])]
-        newest = sorted(prefixes, reverse=True)[:MAX_JOBS]  # job IDs start with a UTC timestamp
+        # job IDs start with a UTC timestamp; other folders (such as latest/) must not take a place
+        ids = [p for p in prefixes if JOB_ID.fullmatch(p.rstrip("/").rsplit("/", 1)[-1])]
+        newest = sorted(ids, reverse=True)[:MAX_JOBS]
         now, tick = time.time(), self.clock()
 
         def one(prefix: str) -> dict:

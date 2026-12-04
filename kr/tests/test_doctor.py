@@ -465,3 +465,13 @@ def test_a_runtime_pinned_to_a_git_tag_is_reported_as_pinned(env, capsys):
     assert run() == 0
     out = capsys.readouterr().out
     assert "; pinned (published image: " in out and "newer one available" not in out
+
+
+def test_same_build_number_in_another_repository_is_not_latest(env, capsys):
+    other = "123.dkr.ecr.ca-central-1.amazonaws.com/someone-else:build-5"
+    env["clients"]["bedrock-agentcore-control"] = Stub(get_agent_runtime=runtime_reply(image=other))
+    env["clients"]["ecr"] = Stub(describe_images=RuntimeError("no"))
+    assert run() == 0
+    out = capsys.readouterr().out
+    assert "pinned" in out
+    assert "(latest)" not in out

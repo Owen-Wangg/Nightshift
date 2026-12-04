@@ -56,12 +56,28 @@ How it is set up (`kiro/Dockerfile`, `kiro/run.sh`, `kiro/guard/`):
 - The guard files are copied to `/opt/kr/guard` in the image, owned by root and not writable by the `agent` user, so a job cannot edit the hook. The launcher files in `/app` are root-owned too (0755, `healthcheck.py` 0644), and the build fails if anything under `/app` or `/opt/kr` is group- or world-writable or owned by `agent`.
 - `run.sh` copies the agent JSON files into `~/.kiro/agents` at every launch (mode 0444), so a tampered copy does not survive to the next job.
 - `--agent kr-guard` is explicit. If the agent is missing, `kiro-cli` exits 4 instead of running unguarded.
-- `run.sh` exits 6 if the hook script is missing or not executable (`kiro-cli` would otherwise treat a missing hook as "allow"), or if the repository contains `.kiro/agents/kr-guard.json` (or another shipped agent name), which would replace the guard.
+- `run.sh` exits 6 if the hook script is missing or not executable (`kiro-cli` would otherwise treat a missing hook as "allow").
+- Before `chat` and `resume` jobs, `run.sh` moves the repository's `.kiro/settings` (MCP servers), `.kiro/hooks` and `.kiro/agents` to `~/.kr-quarantine/` and logs one line; `.kiro/steering` is kept. A symbolic link as `.kiro` exits 6.
 - An agent named `general-task-execution` with the same hook is installed too, because the built-in one is not found under `--agent kr-guard`. Tested: with it, a sub-agent write to a protected file was blocked by the hook; without it, `invoke_sub_agent` returned "not found in registry".
 
 **Limits.** The guard is defense in depth, not a hard control. It is a heuristic parser of tool calls and shell text, and a determined agent (or a prompt-injected one) can get around it: a script in a language the guard does not read, obfuscated shell, `git checkout .` and other bulk operations, a push through a different tool or the GitHub API, or an `--agent`-less `kiro-cli` started from `kr attach`. The guard does not apply to interactive sessions. The controls that hold are file permissions and server-side branch protection on the fork and upstream. The image copies `/app` (the launcher, `kr-remote`, the credential helper, the health check) and `/opt/kr` (the guard and kr's Python environment) as root with modes 0755/0644, and the Docker build fails if anything under them is writable by group or others or owned by `agent`. `~/.kiro/agents` belongs to the agent user, so the guard's block on writes there (and the 0444 mode `run.sh` gives the installed files) is only a heuristic: `run.sh` copies the files again at the next launch. Turn on branch protection for `main`, `master` and `develop`, and scope GitHub tokens to the forks the agent pushes to. Details and test results: `kiro/guard/README.md` and `docs/research/guard-redteam.md`.
 
 **`KIRO_API_KEY` is visible to every tool process.** `run.sh` fetches the key from Token Vault into memory and exports it, and `kiro-cli` 3.8.1 reads it from that environment variable. The `kiro-cli login` and `kiro-cli chat` help pages list no other way to give it a key (no file, stdin or descriptor option), and `strings` on the binary finds `KIRO_API_KEY` only as an environment variable. So the shell commands the agent runs inherit it (`env`, `printenv`, `/proc/<pid>/environ` of the same user show it), and a prompt-injected agent could print or send it. Whether `kiro-cli` removes the variable from its tool subprocesses was not tested (it needs a real key). The guard does not try to hide it. What limits the damage: the key belongs to the developer and `kr keys` replaces it in Token Vault; it is not written to disk or to git; each job fetches a fresh copy. Rotate it if a job handled untrusted input and could have leaked it.
+
+## Residual risk: secrets reachable from inside the runtime
+
+A prompt-injected or misbehaving agent has the same access to secrets as the job it runs in. The guard does not prevent this.
+
+- **The GitHub token can be fetched by any process in the runtime.** `git` gets it from the credential helper `/app/git-credential-tokenvault`, registered system-wide, and the helper calls Token Vault with the runtime role each time. Any command the agent runs can do the same, for example `git credential fill` with `host=github.com` and `protocol=https` on stdin, and then print or send the token. The helper never writes it to disk, but that does not keep a process from asking for it.
+- **The runtime role can read both secrets.** The `developer.yaml` role allows `bedrock-agentcore:GetResourceApiKey` on the developer's `-kiro` and `-github` providers and `secretsmanager:GetSecretValue` on the two Token Vault secrets behind them (statements `OwnIdentity` and `OwnTokenVaultSecrets`). The agent's AWS credentials are enough to read both values directly, without the helper or `KIRO_API_KEY`, whatever `--aws-access` is set to. The scoping keeps other developers' secrets out of reach, not the agent's own.
+- **Outbound traffic is open** (see "Recommended, not configured by kr"), so nothing blocks a leaked value from leaving.
+
+What limits the damage:
+
+- Use a fine-grained GitHub token limited to the forks the agent pushes to, with only the permissions it needs, and a short expiry (for example 30 days). `kr doctor` warns 14 days before expiry. A token that only reaches the fork cannot touch the upstream repository.
+- Keep branch protection on `main`, `master` and `develop` of the fork, so a leaked token cannot rewrite them.
+- Rotate with `kr keys` (and revoke the old values at GitHub and where the Kiro key was issued) after any job that handled untrusted input, such as a prompt or repository you did not write. See [Rotate Token Vault secrets](#rotate-token-vault-secrets).
+- Run jobs on repositories and prompts you trust, and review the work before merging.
 
 ## AWS access in the session
 

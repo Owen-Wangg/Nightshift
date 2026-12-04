@@ -40,6 +40,23 @@ def probably_alive(record: SessionRecord, idle_timeout: int, now: float) -> bool
     return now - record.last_used < idle_timeout - 60 and now - record.started < SESSION_MAX_SECONDS
 
 
+def session_started(state: State, session_id: str) -> float | None:
+    """When kr first saw this session: its record, or else the oldest job recorded on it. None: no evidence."""
+    times = [record.started for record in state.sessions if record.id == session_id and record.started > 0]
+    times += [job.started for job in state.jobs if job.session == session_id and job.started > 0]
+    return min(times) if times else None
+
+
+def within_lifetime(state: State, session_id: str, now: float) -> bool:
+    """True if the session may still be up: it started less than 8 hours ago, however long since kr used it.
+
+    A session running a job stays up through the runtime's health check, so kr's own idle time says nothing
+    about it. Only the 8 hour cap ends it for sure. With no evidence at all, it counts as ended.
+    """
+    started = session_started(state, session_id)
+    return started is not None and now - started < SESSION_MAX_SECONDS
+
+
 def describe(records: list[SessionRecord], current: str | None, idle_timeout: int, now: float) -> list[str]:
     """Table lines, newest use first."""
     lines = [f"{'':1} {'SESSION':<40} {'MODE':<5} {'AGE':>6} {'IDLE':>6}  STATE"]

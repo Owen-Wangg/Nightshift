@@ -318,3 +318,43 @@ def test_windows_console_reads_again_when_only_a_high_surrogate_arrived():
     win = windows_console(kernel)
     kernel.reads = ["\ud83d", "\ude00"]
     assert win.read() == "\U0001F600".encode()
+
+
+def test_attach_fails_promptly_when_input_fails_and_no_output_arrives(monkeypatch):
+    class SilentShell(FakeShell):
+        async def _iterate(self):
+            await asyncio.sleep(30)  # the remote end says nothing, so only the pump can end this
+            yield frame(0)
+
+    fake = FakeConsole([b"x"])
+    monkeypatch.setattr(console, "raw_console", lambda: fake)
+
+    async def run():
+        with pytest.raises(KrError, match="terminal connection failed: socket closed"):
+            await asyncio.wait_for(console.attach(FakeClient(SilentShell([])), "arn", "s", "cmd"), 5)
+
+    asyncio.run(run())
+    assert fake.exited  # the terminal was restored
+
+
+def test_attach_fails_promptly_when_the_resize_fails(monkeypatch):
+    class SilentShell(FakeShell):
+        async def resize(self, cols, rows):
+            self.resizes.append((cols, rows))
+            if len(self.resizes) > 1:
+                raise RuntimeError("resize refused")
+
+        async def _iterate(self):
+            await asyncio.sleep(30)
+            yield frame(0)
+
+    sizes = iter([os.terminal_size((80, 24))] + [os.terminal_size((90, 30))] * 1000)
+    monkeypatch.setattr(console.shutil, "get_terminal_size", lambda: next(sizes))
+    monkeypatch.setattr(console, "raw_console", FakeConsole)
+
+    async def run():
+        with pytest.raises(KrError, match="resize refused"):
+            await asyncio.wait_for(console.attach(FakeClient(SilentShell([])), "arn", "s", "cmd",
+                                                  resize_poll=0.01), 5)
+
+    asyncio.run(run())

@@ -103,7 +103,11 @@ def run_doctor(quick: bool) -> int:
         if runtime_image and runtime_image != latest:
             mine, published = build_number(runtime_image), build_number(latest)
             shown = f"Image: {describe_image(session, runtime_image)}"
-            if mine is not None and published is not None and published > mine:
+            if mine is not None and published is not None and runtime_image.rpartition(":")[0] != latest.rpartition(":")[0]:
+                # Build numbers of different repositories can't be compared.
+                _report("info", f"{shown}; pinned (published image: {describe_image(session, latest)})",
+                        "`kr upgrade` moves it to the published image.")
+            elif mine is not None and published is not None and published > mine:
                 _report("warn", f"{shown}; newer one available ({describe_image(session, latest)})", "kr upgrade")
             elif mine is not None and published is not None and published < mine:
                 _report("info", f"{shown}; ahead of the published image ({describe_image(session, latest)})",

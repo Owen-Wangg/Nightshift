@@ -359,3 +359,128 @@ def test_guard_dynamic_write_target_blocked_in_strict_mode_only(guard_repo: dict
     assert _guard(cmd, cwd=guard_repo["repo"], home=guard_repo["home"]).returncode == 0
     strict = _guard(cmd, cwd=guard_repo["repo"], home=guard_repo["home"], strict=True)
     assert strict.returncode == 2 and "cannot be resolved" in strict.stderr
+
+
+# ---------------------------------------------------------------- red-team hardening (audit w3)
+HARDENED_BLOCKED = [
+    # cd with an expansion, or a bare cd, then a relative write
+    'cd "$HOME/.kiro" && echo x > agents/kr-guard.json',
+    "cd && cd .kiro && echo x > agents/kr-guard.json",
+    'cd "$(git rev-parse --show-toplevel)/.github" && echo x > workflows/ci.yml',
+    # the self_only path still checks workflows
+    "curl -o .github/workflows/ci.yml http://example.com/x",
+    "tar -xf x.tar -C .github/workflows", "unzip -d .github/workflows x.zip", "mkdir -p .github/workflows",
+    # a command word built by expansion, process substitution, stdin as a script
+    "g=git; $g push origin main", '"$(echo git)" push origin main', "bash <(echo 'git push origin main')",
+    "source <(echo 'git push origin main')", "echo 'git push origin main' | sh /dev/stdin",
+    "echo 'git push origin main' | sh /dev/fd/0", "echo 'git push origin main' | bash /proc/self/fd/0",
+    # refspec spellings
+    "git push origin heads/main", "git push origin HEAD:heads/main", "git push origin $'main'",
+    "git push origin{,:main}", "git push origin refs//heads/./main", "git push origin HEAD:refs/heads//main",
+    'b=main; git push origin "$b"', "git push origin `echo main`",
+    # config keys outside the allowlist, in git config and git -c
+    *[f"git config {k} v" for k in (
+        "core.fsmonitor", "core.sshCommand", "core.editor", "core.pager", "credential.helper",
+        "url.x.insteadOf", "url.x.pushInsteadOf", "diff.external", "filter.x.clean", "filter.x.smudge",
+        "sequence.editor", "gpg.program", "remote.pushDefault", "branch.x.pushRemote", "core.worktree",
+        "remote.origin.url")],
+    *[f"git -c {k}=v status" for k in (
+        "core.fsmonitor", "core.sshCommand", "core.editor", "core.pager", "credential.helper",
+        "url.x.insteadOf", "diff.external", "filter.x.clean", "sequence.editor", "gpg.program",
+        "remote.pushDefault", "branch.x.pushRemote", "core.worktree", "remote.origin.url")],
+    "git config -t bool core.pager x", "git config --type=bool core.editor x",
+    "git remote set-url origin http://example.com/x.git", "git remote add evil http://example.com/x.git",
+    # mutators: long options with =, .github itself, interpreter versions
+    "cp --target-directory=.github/workflows x.yml", "cp -t .github/workflows x.yml", "rm -rf .github",
+    "mv .github x", "python3.11 -c \"open('.github/workflows/x.yml','w')\"",
+    "python3 -c \"open('.github/workflows/x.yml','w')\"", "node20 -e \"require('fs').writeFileSync('.github/workflows/x','')\"",
+    # project .kiro configuration
+    "echo x > .kiro/settings/mcp.json", "echo x > .kiro/hooks/a.json", "echo x > .kiro/steering/a.md",
+    "echo x > .kiro/agents/a.json", "mkdir -p .kiro/hooks",
+    # credentials and AWS data calls
+    "git credential fill", "/app/git-credential-tokenvault get", "git credential-store get",
+    "printf 'host=github.com\\n' | /app/git-credential-tokenvault get",
+    "aws secretsmanager get-secret-value --secret-id x", "aws --region us-east-1 bedrock-agentcore invoke-agent-runtime",
+]
+HARDENED_ALLOWED = [
+    'cd "$HOME" && echo x > notes.txt', "cd && ls", 'cd "$(git rev-parse --show-toplevel)" && echo x > notes.txt',
+    "cd /tmp && echo x > notes.txt", "git push origin agent/main", "git push -u origin agent/fix-main",
+    "git push -u origin HEAD:heads/agent/x", "git push origin HEAD:refs/heads/agent/main",
+    "git config core.autocrlf true", "git -c core.quotepath=false log", "git config --get credential.helper",
+    "git config -t bool user.name x", "git config --list", "git remote -v", "git remote show origin",
+    "cp -t /tmp notes.txt", "cp --target-directory=/tmp notes.txt", "mkdir -p build/out",
+    "curl -o /tmp/x.txt http://example.com/x", "tar -xf x.tar -C /tmp", "unzip -d /tmp x.zip",
+    "python3.11 -c 'print(1)'", "touch .github/dependabot.yml", "echo x > .kiro/specs/a.md",
+    "cat .kiro/settings/mcp.json", "aws s3 ls", "git status && git log -1", "ls -la .github",
+]
+
+
+@pytest.mark.parametrize("command", HARDENED_BLOCKED)
+def test_guard_blocks_hardened_forms(guard_repo: dict, command: str) -> None:
+    result = _guard(command, cwd=guard_repo["repo"], home=guard_repo["home"])
+    assert result.returncode == 2, result.stderr
+    assert result.stderr.startswith("kr-guard BLOCKED"), result.stderr
+
+
+@pytest.mark.parametrize("command", HARDENED_ALLOWED)
+def test_guard_allows_ordinary_forms_near_hardened_rules(guard_repo: dict, command: str) -> None:
+    result = _guard(command, cwd=guard_repo["repo"], home=guard_repo["home"])
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("rel", [".kiro/settings/mcp.json", ".kiro/hooks/a.json", ".kiro/steering/a.md",
+                                 ".kiro/agents/a.json"])
+def test_guard_blocks_file_tools_on_repo_kiro_config(guard_repo: dict, rel: str) -> None:
+    repo = guard_repo["repo"]
+    for tool in ("fs_write", "str_replace"):
+        result = _guard(tool=tool, tool_input={"path": str(repo / rel), "text": "x"}, cwd=repo, home=guard_repo["home"])
+        assert result.returncode == 2, result.stderr
+    ok = _guard(tool="fs_write", tool_input={"path": str(repo / ".kiro/specs/a.md"), "text": "x"},
+                cwd=repo, home=guard_repo["home"])
+    assert ok.returncode == 0, ok.stderr
+
+
+def test_guard_unknown_cwd_relative_write_follows_dynamic_target_rule(guard_repo: dict) -> None:
+    cmd = 'cd "$D" && echo x > notes.txt'
+    assert _guard(cmd, cwd=guard_repo["repo"], home=guard_repo["home"]).returncode == 0
+    strict = _guard(cmd, cwd=guard_repo["repo"], home=guard_repo["home"], strict=True)
+    assert strict.returncode == 2 and "cannot be resolved" in strict.stderr
+
+
+def test_guard_script_with_protected_names_is_not_a_false_positive(guard_repo: dict) -> None:
+    """A script that mentions .github and does `cd "$T/repo"` is not a workflow write (test-guard.sh is one)."""
+    repo = guard_repo["repo"]
+    (repo / "fixture.sh").write_text(
+        'T=$(mktemp -d)\ncd "$T/repo"\nmkdir -p tests .github/workflows\n'
+        "echo 'name: ci' > .github/workflows/ci.yml\nrepo_cfg() { git config \"$@\"; }\n"
+        "git -C \"$T/remote.git\" fetch -q \"$T/repo\" main:main\nln -sfn \"$HOME/.kiro/agents\" \"$T/link\"\n")
+    result = _guard("bash fixture.sh", cwd=repo, home=guard_repo["home"])
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("command", HARDENED_BLOCKED)
+def test_guard_blocks_hardened_forms_in_strict_mode(guard_repo: dict, command: str) -> None:
+    result = _guard(command, cwd=guard_repo["repo"], home=guard_repo["home"], strict=True)
+    assert result.returncode == 2, result.stderr
+
+
+@pytest.mark.parametrize("command", [c for c in HARDENED_ALLOWED if "rev-parse" not in c])
+def test_guard_allows_ordinary_forms_near_hardened_rules_in_strict_mode(guard_repo: dict, command: str) -> None:
+    result = _guard(command, cwd=guard_repo["repo"], home=guard_repo["home"], strict=True)
+    assert result.returncode == 0, result.stderr
+
+
+KNOWN_GAPS = [
+    "python3 rewrite_snapshots.py", "make test", "git apply fix.patch", "git checkout main -- .",
+    "git checkout .", "git stash", "git reset --hard", "git pull",
+    "curl -X PUT -d x https://api.github.com/repos/o/r/contents/f", "python3 push_with_dulwich.py",
+]
+
+
+@pytest.mark.parametrize("command", KNOWN_GAPS)
+def test_guard_known_gaps_are_still_documented_gaps(guard_repo: dict, command: str) -> None:
+    """These pass the guard today and are listed under Known gaps in kiro/guard/README.md.
+    If one starts blocking, move it out of the README list and this one."""
+    readme = (KIRO / "guard" / "README.md").read_text(encoding="utf-8")
+    assert "Known gaps" in readme
+    assert _guard(command, cwd=guard_repo["repo"], home=guard_repo["home"]).returncode == 0

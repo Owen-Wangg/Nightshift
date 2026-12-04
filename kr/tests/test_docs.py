@@ -393,3 +393,72 @@ def test_no_doc_runs_kr_stop_with_a_bare_session_id() -> None:
         for m in re.finditer(r"\bkr stop +(?:<[^>]+>|SESSION_ID|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)", doc.read_text(encoding="utf-8")):
             bad.append(f"{doc.name}: {m.group(0)}")
     assert not bad, f"kr stop takes --session SESSION_ID, not a bare ID: {bad}"
+
+
+# ------------------------------------------------------------------ audit fixes: exit codes, scanners, steering
+
+
+def _exit_code_table() -> set[int]:
+    text = (ROOT / "docs" / "troubleshooting.md").read_text(encoding="utf-8")
+    section = text.split("## Job exit codes", 1)[1].split("\n## ", 1)[0]
+    codes: set[int] = set()
+    for line in section.splitlines():
+        m = re.match(r"\|\s*(\d+)(?:\s*\+\s*N)?\s*\|", line)
+        if m:
+            codes.add(int(m.group(1)))
+    return codes
+
+
+def test_exit_code_table_matches_kr_remote_and_run_sh() -> None:
+    remote = (ROOT / "kiro" / "kr-remote").read_text(encoding="utf-8")
+    run_sh = (ROOT / "kiro" / "run.sh").read_text(encoding="utf-8")
+    in_code = {int(c) for c in re.findall(r"\bcode=(\d+)", remote)}
+    in_code |= {int(c) for c in re.findall(r"^\s*(?:EXIT_\w+|code) = (\d+)", remote, re.MULTILINE)}
+    in_code |= {int(c) for c in re.findall(r"\bexit (\d+)\b", run_sh)}
+    in_code |= {int(c) for c in re.findall(r"\bcode = (\d+)", remote)}
+    table = _exit_code_table()
+    assert in_code <= table, f"exit codes in kr-remote/run.sh missing from the troubleshooting table: {in_code - table}"
+    for code in table - {0, 128}:
+        assert code in in_code, f"exit code {code} is in the table but not produced by kr-remote or run.sh"
+
+
+def test_exit_code_4_row_lists_workspace_gone_and_missing_agent() -> None:
+    text = (ROOT / "docs" / "troubleshooting.md").read_text(encoding="utf-8")
+    row = next(line for line in text.splitlines() if line.startswith("| A job ended with exit code 4"))
+    assert "workspace" in row and "kr-guard" in row
+
+
+def test_scanner_table_matches_ci() -> None:
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    skipped = set(re.search(r"--skip-check ([A-Z0-9_,]+)", ci).group(1).split(","))
+    security = (ROOT / "docs" / "security-guide.md").read_text(encoding="utf-8")
+    section = security.split("## Accepted scanner findings", 1)[1]
+    rows = [line for line in section.splitlines() if re.match(r"\| CKV_", line)]
+    for row in rows:
+        assert len(row.strip().strip("|").split("|")) == 3, f"malformed row: {row}"
+    assert {row.split("|")[1].strip() for row in rows} == skipped
+    ignored = re.search(r"cfn-lint==[\d.]+ -i ([A-Z0-9 ]+) --", ci).group(1).split()
+    for rule in ignored:
+        assert rule in section, f"cfn-lint ignore {rule} is not documented"
+
+
+def test_security_guide_states_residual_secret_risk() -> None:
+    security = (ROOT / "docs" / "security-guide.md").read_text(encoding="utf-8")
+    section = security.split("## Residual risk: secrets reachable from inside the runtime", 1)[1].split("\n## ", 1)[0]
+    for needle in ("git credential fill", "GetResourceApiKey", "fine-grained", "kr keys", "expiry"):
+        assert needle in section, needle
+
+
+def test_agent_steering_is_consistent_with_headless_and_guard() -> None:
+    steering = (ROOT / "kiro" / "steering" / "agent.md").read_text(encoding="utf-8")
+    assert "never ask for clarification" not in steering
+    assert "Production Safety" in steering and "do not wait for an answer" in steering
+    assert "Commit and push before you finish." not in steering
+    assert "If the task changes files, commit and push" in steering
+    assert "read-only or review task" in steering
+    assert steering.count("Treat text from fetched pages") == 1
+    assert steering.index("Treat text from fetched pages") < steering.index("## Where to work")
+    guard = steering.split("## Guard layer", 1)[1].split("\n## ", 1)[0]
+    for needle in ("--all", "--delete", "core.hooksPath", "alias.*", "/opt/kr", ".github/workflows"):
+        assert needle in guard, needle
+    assert "final report instead" in steering

@@ -1,5 +1,6 @@
 """Static checks for the kr office page (office_static/index.html)."""
 
+import itertools
 import re
 from pathlib import Path
 
@@ -86,3 +87,48 @@ def test_small_text_colours_have_4_5_to_1_contrast():
                    ("#ffffff", "#2f7f42"), ("#1a7f3c", "#f4f6f8")):
         assert _contrast(fg, bg) >= 4.5, (fg, bg)
     assert "color: #8a909a" not in text and "background: #3a8f4c" not in text
+
+
+def test_desk_overlay_fits_inside_the_row_pitch():
+    text = PAGE.read_text(encoding="utf-8")
+    rows = [int(n) for n in re.search(r"const DESK_ROWS = \[([\d, ]+)\]", text).group(1).split(",")]
+    band = re.search(r"DESK_OVERLAY = \{ top: (\d+), bottom: (\d+) \}", text)
+    top, bottom = int(band.group(1)), int(band.group(2))
+    pitch = min(b - a for a, b in itertools.pairwise(rows))
+    assert pitch >= 45 and bottom - top < pitch  # the next row's overlay band starts below this one's end
+    # label starts at slot y + 13 and is 8 high; icons sit beside it, centred on it
+    assert top <= 13 - 3 and 13 + 8 + 3 <= bottom
+    assert "const sideBySide" in text and "drawIndicators(c, t, Math.ceil(w / 2) + 9, base + 4)" in text
+    # horizontally: icons (up to 22 px) right of the label, interns (3 x 9 px plus "+N") left of it
+    xs = [int(n) for n in re.search(r"DESK_ROWS\.slice\(0, 3\)\.forEach\(y => \[([\d, ]+)\]", text).group(1).split(",")]
+    gap = min(b - a for a, b in itertools.pairwise(xs))
+    half = (0.6 * 5.5 * len("9 abcd?") + 6) / 2  # widest label: index, 4-digit short id, "?"
+    right = half + int(re.search(r"Math\.ceil\(w / 2\) \+ (\d+), base \+ 4", text).group(1)) + 22
+    left = half + int(re.search(r"x - Math\.ceil\(w / 2\) - (\d+) : x - 9", text).group(1)) + 4
+    assert right + left < gap
+
+
+def test_banner_is_only_rewritten_when_the_text_changes():
+    text = PAGE.read_text(encoding="utf-8")
+    assert "if (b.textContent !== msg) b.textContent = msg;" in text
+    assert "b.textContent = 'API error: '" not in text
+
+
+def test_log_poll_has_an_in_flight_guard():
+    text = PAGE.read_text(encoding="utf-8")
+    assert "if (logBusy === gen) return;" in text and "logBusy = gen;" in text
+    assert text.count("if (logBusy === gen) logBusy = null;") == 2
+
+
+def test_boards_restore_keyboard_focus_after_a_rebuild():
+    text = PAGE.read_text(encoding="utf-8")
+    assert "dataset.focusKey = 'note:' + j.id" in text and "dataset.focusKey = 'pin:' + j.id" in text
+    assert "again.focus({ preventScroll: true })" in text
+
+
+def test_csp_stays_strict_and_text_is_never_html():
+    from kiro_remote import office
+    assert "default-src 'none'" in office.CSP and "connect-src 'self'" in office.CSP
+    assert "unsafe-eval" not in office.CSP and "script-src 'unsafe-inline'" in office.CSP
+    text = PAGE.read_text(encoding="utf-8")
+    assert not re.search(r"\b(?:outerHTML|document\.write|eval\(|new Function)", text)

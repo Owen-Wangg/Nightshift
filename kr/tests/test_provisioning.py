@@ -584,8 +584,11 @@ def control_client():
 
 def test_store_keys_creates_missing_providers_and_updates_existing_ones(capsys):
     control = control_client()
-    control.get_api_key_credential_provider.side_effect = [None, control.exceptions.ResourceNotFoundException()]
-    p.store_keys(session_with(**{"bedrock-agentcore-control": control}), NAMES, "kiro-key", "gh-token")
+    control.get_api_key_credential_provider.side_effect = [
+        {"credentialProviderArn": "arn:p"}, control.exceptions.ResourceNotFoundException()]
+    control.list_tags_for_resource.return_value = {"tags": {"Owner": "jane-doe", p.IDENTITY_TAG: "jane-doe"}}
+    p.store_keys(session_with(sts=sts_as("jane-doe"), **{"bedrock-agentcore-control": control}), NAMES,
+                 "kiro-key", "gh-token")
     control.update_api_key_credential_provider.assert_called_once_with(name="kr-jane-doe-kiro", apiKey="kiro-key")
     assert control.create_api_key_credential_provider.call_args.kwargs["name"] == "kr-jane-doe-github"
     err = capsys.readouterr().err
@@ -692,7 +695,7 @@ def onboarding(monkeypatch, tmp_path):
     monkeypatch.setattr(p, "make_session", lambda *a: session)
     monkeypatch.setattr(p, "stack_outputs", lambda *a: {"BucketName": "bkt"})
     monkeypatch.setattr(p, "_prompt_keys", lambda hint: ("kiro", "gh", "jane", None))
-    monkeypatch.setattr(p, "store_keys", lambda *a: done["stored"].append(a[2:]))
+    monkeypatch.setattr(p, "store_keys", lambda *a: done["stored"].append(a[2:4]))
     monkeypatch.setattr(p, "_git_config", lambda key: None)
     monkeypatch.setattr(p, "ensure_log_retention", lambda *a: done.__setitem__("retention", done["retention"] + 1))
     monkeypatch.setattr(p, "deploy_stack", lambda session, stack, template, params, tags, **kw:
@@ -775,7 +778,7 @@ def upgrade_setup(monkeypatch, tmp_path):
     ssm.get_parameter.return_value = {"Parameter": {"Value": "img:build-4"}}
     seen = {}
     monkeypatch.setattr(p, "make_session", lambda profile, region: seen.update(args=(profile, region)) or
-                        session_with(ssm=ssm))
+                        session_with(ssm=ssm, ecr=MagicMock()))
     monkeypatch.setattr(p, "_deploy_developer", lambda session, names, changes: seen.update(changes=changes, names=names))
     monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"ImageUri": "img:build-3"})
     return seen, ssm
@@ -1296,7 +1299,7 @@ def test_steering_files_are_hashed_into_the_git_tag_and_listed(tmp_path, monkeyp
     def build() -> str:
         session = build_session([{"currentPhase": "COMPLETED", "buildStatus": "SUCCEEDED", "buildNumber": 7}])
         monkeypatch.setattr(p, "make_session", lambda *a: session)
-        p.admin_build_image(None, None, "kr", str(src))
+        p.admin_build_image(None, None, "kr", str(src), allow_dirty=True)
         return session.client("codebuild").start_build.call_args.kwargs["environmentVariablesOverride"][0]["value"]
 
     first = build()
@@ -1342,10 +1345,11 @@ def test_upgrade_refuses_to_move_to_a_lower_build(monkeypatch, tmp_path):
 
 
 def test_upgrade_moves_to_a_lower_build_when_asked_with_image(monkeypatch, tmp_path):
-    seen, _ = upgrade_setup(monkeypatch, tmp_path)
-    monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"ImageUri": "img:build-19"})
+    seen, ssm = upgrade_setup(monkeypatch, tmp_path)
+    ssm.get_parameter.return_value = {"Parameter": {"Value": "1.dkr.ecr/kr-agent:build-9"}}
+    monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"ImageUri": "1.dkr.ecr/kr-agent:build-19"})
     assert p.cmd_upgrade(None, None, image_tag="build-4") == 0
-    assert seen["changes"] == {"ImageUri": "img:build-4"}
+    assert seen["changes"] == {"ImageUri": "1.dkr.ecr/kr-agent:build-4"}
 
 
 def test_upgrade_moves_a_pinned_runtime_to_the_published_build(monkeypatch, tmp_path):
@@ -1447,7 +1451,7 @@ def test_trust_policies_name_the_source_arn_where_it_is_known():
         block = base.split(f"Service: {service}.amazonaws.com")[1].split("Policies:")[0]
         assert "aws:SourceAccount" in block and "ArnLike" in block and "aws:SourceArn" in block, service
     block = developer.split("Service: bedrock-agentcore.amazonaws.com")[1].split("ManagedPolicyArns")[0]
-    assert "ArnLike" in block and ":bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*" in block
+    assert "ArnLike" in block and ":bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${RuntimeName}-*" in block
     assert "project/${Prefix}-agent-image" in base and "file-system/*" in base and "vpc-flow-log/*" in base
 
 
@@ -1483,3 +1487,175 @@ def test_image_tags_are_immutable_except_latest_and_dirty_builds():
     filters = text.split("ImageTagMutabilityExclusionFilters:")[1].split("ImageScanningConfiguration")[0]
     assert "ImageTagMutabilityExclusionFilterValue: latest" in filters and '"git-*-dirty"' in filters
     assert "build-" not in filters
+
+
+# ------------------------------------------------------------------ audit fixes
+
+
+def test_offboard_keeps_the_files_when_the_stack_could_not_be_deleted(monkeypatch, tmp_path, capsys):
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    cf.get_waiter = lambda name: types.SimpleNamespace(wait=MagicMock(side_effect=RuntimeError("DELETE_FAILED")))
+    _, s3, _ = offboard_setup(monkeypatch, tmp_path, cf)
+    assert p.cmd_offboard(None, None, True, True) == 1
+    s3.get_paginator.assert_not_called()
+    s3.delete_objects.assert_not_called()
+    assert "Kept the files" in capsys.readouterr().err
+    assert (tmp_path / "config.json").exists()
+
+
+def test_offboard_can_force_the_file_purge_after_a_failed_stack_delete(monkeypatch, tmp_path):
+    cf = FakeCloudFormation("CREATE_COMPLETE")
+    cf.get_waiter = lambda name: types.SimpleNamespace(wait=MagicMock(side_effect=RuntimeError("DELETE_FAILED")))
+    _, s3, _ = offboard_setup(monkeypatch, tmp_path, cf)
+    s3.get_paginator.return_value.paginate.return_value = []
+    assert p.cmd_offboard(None, None, True, True, force_files=True) == 1
+    assert s3.get_paginator.call_count == 2
+
+
+def test_offboard_refuses_a_stack_that_belongs_to_someone_else(monkeypatch, tmp_path):
+    cf = FakeCloudFormation("CREATE_COMPLETE", tags={p.IDENTITY_TAG: "other-person"})
+    control, s3, logs = offboard_setup(monkeypatch, tmp_path, cf)
+    clients = {"cloudformation": cf, "s3": s3, "logs": logs, "sts": sts_as("jane-doe"),
+               "bedrock-agentcore-control": control}
+    monkeypatch.setattr(p, "make_session", lambda *a: session_with(**clients))
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda prompt: asked.append(prompt) or "jane-doe")
+    with pytest.raises(KrError, match="belongs to another person"):
+        p.cmd_offboard(None, None, True, False)
+    assert asked == [] and not any(name == "delete_stack" for name, _ in cf.calls)
+    control.delete_api_key_credential_provider.assert_not_called()
+    control.delete_workload_identity.assert_not_called()
+    s3.get_paginator.assert_not_called()
+    assert (tmp_path / "config.json").exists()
+
+
+def test_offboard_goes_ahead_when_the_stack_tag_is_yours(monkeypatch, tmp_path):
+    cf = FakeCloudFormation("CREATE_COMPLETE", tags={p.IDENTITY_TAG: "jane-doe"})
+    control, s3, logs = offboard_setup(monkeypatch, tmp_path, cf)
+    clients = {"cloudformation": cf, "s3": s3, "logs": logs, "sts": sts_as("jane-doe"),
+               "bedrock-agentcore-control": control}
+    monkeypatch.setattr(p, "make_session", lambda *a: session_with(**clients))
+    assert p.cmd_offboard(None, None, False, True) == 0
+    assert cf.calls[0][0] == "delete_stack"
+
+
+def _keys_session(control, who="jane-doe"):
+    return session_with(sts=sts_as(who), **{"bedrock-agentcore-control": control})
+
+
+def test_store_keys_does_not_overwrite_a_provider_owned_by_someone_else():
+    control = control_client()
+    control.get_api_key_credential_provider.return_value = {"credentialProviderArn": "arn:p"}
+    control.list_tags_for_resource.return_value = {"tags": {"Owner": "jane-doe", p.IDENTITY_TAG: "Jane.Doe"}}
+    with pytest.raises(KrError, match="belongs to another person"):
+        p.store_keys(_keys_session(control), NAMES, "kiro-key", "gh-token")
+    control.update_api_key_credential_provider.assert_not_called()
+    control.create_api_key_credential_provider.assert_not_called()
+    p.store_keys(_keys_session(control), NAMES, "kiro-key", "gh-token", takeover=True)
+    assert control.update_api_key_credential_provider.call_count == 2
+
+
+def test_store_keys_checks_every_provider_before_writing_any():
+    control = control_client()
+    control.get_api_key_credential_provider.side_effect = [
+        control.exceptions.ResourceNotFoundException(), {"credentialProviderArn": "arn:p"}]
+    control.list_tags_for_resource.return_value = {"tags": {"Owner": "someone-else"}}
+    with pytest.raises(KrError, match="no owner record"):
+        p.store_keys(_keys_session(control), NAMES, "kiro-key", "gh-token")
+    control.create_api_key_credential_provider.assert_not_called()
+
+
+def test_store_keys_fails_closed_when_the_owner_cannot_be_read():
+    control = control_client()
+    control.get_api_key_credential_provider.return_value = {"credentialProviderArn": "arn:p"}
+    control.list_tags_for_resource.side_effect = RuntimeError("AccessDenied")
+    with pytest.raises(KrError, match="Couldn't check who owns"):
+        p.store_keys(_keys_session(control), NAMES, "kiro-key", None)
+    control.update_api_key_credential_provider.assert_not_called()
+
+
+def test_store_keys_updates_a_provider_made_before_the_identity_tag_by_the_same_developer():
+    control = control_client()
+    control.get_api_key_credential_provider.return_value = {"credentialProviderArn": "arn:p"}
+    control.list_tags_for_resource.return_value = {"tags": {"Project": "kr", "Owner": "jane-doe"}}
+    p.store_keys(_keys_session(control), NAMES, "kiro-key", None)
+    control.update_api_key_credential_provider.assert_called_once()
+
+
+def test_new_providers_are_tagged_with_the_creating_identity():
+    control = control_client()
+    control.get_api_key_credential_provider.side_effect = control.exceptions.ResourceNotFoundException()
+    p.store_keys(_keys_session(control, "Jane.Doe"), NAMES, "kiro-key", None)
+    assert control.create_api_key_credential_provider.call_args.kwargs["tags"][p.IDENTITY_TAG] == "Jane.Doe"
+
+
+def test_onboard_reports_a_failed_health_check_and_exits_non_zero(onboarding, monkeypatch, capsys):
+    from kiro_remote import doctor
+
+    monkeypatch.setattr(doctor, "run_doctor", lambda quick: 1)
+    assert p.cmd_onboard(None, None, "kr", None, 1024, 600, True) == 1
+    err = capsys.readouterr().err
+    assert "health check failed" in err and "You're set up" not in err
+    assert Config.load().developer == "jane-doe"  # the stack exists, so the settings are kept
+
+
+def test_onboard_says_set_up_when_the_health_check_passes(onboarding, monkeypatch, capsys):
+    from kiro_remote import doctor
+
+    monkeypatch.setattr(doctor, "run_doctor", lambda quick: 0)
+    assert p.cmd_onboard(None, None, "kr", None, 1024, 600, True) == 0
+    assert "You're set up" in capsys.readouterr().err
+
+
+def _ecr_error(code):
+    return ClientError({"Error": {"Code": code, "Message": "m"}}, "DescribeImages")
+
+
+def test_upgrade_image_must_exist_in_the_registry(monkeypatch, tmp_path):
+    seen, _ = upgrade_setup(monkeypatch, tmp_path)
+    ecr = MagicMock()
+    ecr.describe_images.side_effect = _ecr_error("ImageNotFoundException")
+    monkeypatch.setattr(p, "make_session", lambda *a: session_with(ssm=MagicMock(**{
+        "get_parameter.return_value": {"Parameter": {"Value": "1.dkr.ecr/kr-agent:build-4"}}}), ecr=ecr))
+    with pytest.raises(KrError, match="doesn't exist in the registry"):
+        p.cmd_upgrade(None, None, image_tag="build-99")
+    assert "changes" not in seen
+
+
+def test_registry_errors_are_reported_not_read_as_a_missing_tag():
+    ecr = MagicMock()
+    ecr.describe_images.side_effect = _ecr_error("AccessDeniedException")
+    with pytest.raises(KrError, match="Couldn't check image tag 'build-4'"):
+        p.verify_image_exists(session_with(ecr=ecr), "1.dkr.ecr/kr-agent:build-4")
+    ecr.describe_images.side_effect = None
+    p.verify_image_exists(session_with(ecr=ecr), "1.dkr.ecr/kr-agent:build-4")
+    assert ecr.describe_images.call_args.kwargs == {"repositoryName": "kr-agent", "imageIds": [{"imageTag": "build-4"}]}
+
+
+def test_build_image_refuses_a_dirty_tree_before_building(tmp_path, monkeypatch):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "cfg"))
+    src = tmp_path / "kiro"
+    src.mkdir()
+    _git_repo(src, dirty=True)
+    session = build_session([])
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    monkeypatch.setattr(p, "stack_outputs", lambda *a: pytest.fail("must refuse before any AWS call"))
+    with pytest.raises(KrError, match="uncommitted changes"):
+        p.admin_build_image(None, None, "kr", str(src))
+    session.client("codebuild").start_build.assert_not_called()
+    session.client("ssm").put_parameter.assert_not_called()
+
+
+def test_build_image_on_a_dirty_tree_keeps_the_dirty_tag_when_allowed(tmp_path, monkeypatch):
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(p.time, "sleep", lambda s: None)
+    monkeypatch.setattr(p, "stack_outputs", lambda *a: {"BucketName": "bkt", "ImageBuildProject": "proj",
+                                                         "ImageRepositoryUri": "1.dkr.ecr/kr"})
+    src = tmp_path / "kiro"
+    src.mkdir()
+    _git_repo(src, dirty=True)
+    session = build_session([{"currentPhase": "COMPLETED", "buildStatus": "SUCCEEDED", "buildNumber": 7}])
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    assert p.admin_build_image(None, None, "kr", str(src), allow_dirty=True) == 0
+    env = session.client("codebuild").start_build.call_args.kwargs["environmentVariablesOverride"][0]["value"]
+    assert env.endswith("-dirty")

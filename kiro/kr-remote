@@ -27,6 +27,7 @@ Runs on the system Python 3.9 through /opt/kr (a virtual environment with boto3)
 import argparse
 import base64
 import errno
+import fnmatch
 import fcntl
 import json
 import os
@@ -65,6 +66,8 @@ STATE_DIR = "kiro-state"  # in the job folder: the part of Kiro's data folder th
 KIRO_STATE_PATHS = ("sessions", "session-index", "session-relationships")
 STATE_MAX_BYTES = 200 * 1024 * 1024  # a job's saved conversation state stops growing here
 PUSH_TIMEOUT_SECONDS = 120  # for the safety branch push
+GIT_TIMEOUT_SECONDS = 60  # every other git call of the runner (git_safe, git_read)
+SHUTDOWN_BUDGET_SECONDS = 600  # the whole end-of-job path (push check, safety push, result.json, state copy)
 # A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
 JOB_TIMEOUT_SECONDS = int(os.environ.get("KR_JOB_TIMEOUT", str(8 * 3600)))
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
@@ -163,7 +166,7 @@ def job_process_alive(d: Path, job_id: str) -> bool:
 
 def job_state(job_id: str) -> str:
     d = job_dir(job_id)
-    code = read_text(d / "exit_code")
+    code = read_text(d / "exit_code") or read_text(exit_fallback_file(job_id))  # the fallback: see write_exit_code
     if code:
         return f"finished:{code}"
     beat_file = d / "heartbeat"
@@ -548,8 +551,22 @@ def prepare(job_id: str, spec: dict, log):
     return workdir, lock
 
 
+_shutdown_deadline: Optional[float] = None  # time.monotonic() value; set by save_results for its whole run
+
+
+def shutdown_time_left() -> Optional[float]:
+    """Seconds left of the shutdown budget, or None when no budget is running."""
+    return None if _shutdown_deadline is None else _shutdown_deadline - time.monotonic()
+
+
 def git_safe(*args: str, cwd: Path, env: Optional[dict] = None, timeout: int = 60) -> subprocess.CompletedProcess:
-    """Run git for the work-saving step: never raises, and a hung git (a push) ends after `timeout`."""
+    """Run git for the work-saving step: never raises, and a hung git (a push) ends after `timeout`
+    (or earlier, when the shutdown budget is nearly used up: then the call fails at once, like a timeout)."""
+    left = shutdown_time_left()
+    if left is not None:
+        if left <= 0:
+            return subprocess.CompletedProcess(args, 124, "", f"git {args[0]} skipped: shutdown budget used up")
+        timeout = max(1, min(timeout, int(left) + 1))
     try:
         return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False,
                               env=env, timeout=timeout)
@@ -559,10 +576,37 @@ def git_safe(*args: str, cwd: Path, env: Optional[dict] = None, timeout: int = 6
         return subprocess.CompletedProcess(args, 127, "", str(error))
 
 
-def safety_commit(workdir: Path, job_id: str, head: str) -> str:
-    """Commit everything in the working tree (respecting .gitignore) on top of HEAD without touching the
-    index, the working tree or any branch: a private index file, write-tree and commit-tree. Returns the sha,
-    or raises JobError."""
+SAFETY_MAX_FILE_BYTES = 5 * 1024 * 1024  # an untracked file bigger than this is not put on the safety branch
+SAFETY_SKIP_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_dsa*", "id_ecdsa*",
+                     "id_ed25519*", "credentials*", ".netrc")
+SAFETY_KEEP_NAMES = (".env.example", ".env.sample", ".env.template")  # not secrets, though they match .env.*
+SAFETY_SKIP_DIRS = KEEP_ON_CLEAN + ("__pycache__", ".tox", ".mypy_cache", ".ruff_cache", ".pytest_cache")
+SAFETY_SKIPPED_LIMIT = 100  # result.json lists at most this many skipped paths
+
+
+def safety_skip_reason(path: str, workdir: Path) -> str:
+    """Why an untracked file stays off the safety branch (it is pushed to the fork): "" when it may go."""
+    parts = path.split("/")
+    for part in parts[:-1]:
+        if part in SAFETY_SKIP_DIRS:
+            return f"inside {part}/"
+    name = parts[-1].lower()
+    if name not in SAFETY_KEEP_NAMES and any(fnmatch.fnmatchcase(name, pat) for pat in SAFETY_SKIP_NAMES):
+        return "looks like a secret"
+    try:
+        if (workdir / path).lstat().st_size > SAFETY_MAX_FILE_BYTES:
+            return f"over {SAFETY_MAX_FILE_BYTES // (1024 * 1024)} MB"
+    except OSError:
+        return "unreadable"
+    return ""
+
+
+def safety_commit(workdir: Path, job_id: str, head: str, skipped: Optional[List[dict]] = None) -> str:
+    """Commit the working tree (respecting .gitignore) on top of HEAD without touching the index, the working
+    tree or any branch: a private index file, write-tree and commit-tree. Changes to tracked files are all
+    included; new untracked files are included unless safety_skip_reason says no (secrets, big files,
+    dependency folders), and those are appended to `skipped` as {"path", "reason"}. Returns the sha, or raises
+    JobError."""
     gitdir = git_safe("rev-parse", "--absolute-git-dir", cwd=workdir).stdout.strip()
     if not gitdir:
         raise JobError("not a git workspace")
@@ -572,10 +616,26 @@ def safety_commit(workdir: Path, job_id: str, head: str) -> str:
                        ("GIT_AUTHOR_EMAIL", "kr@localhost"), ("GIT_COMMITTER_EMAIL", "kr@localhost")):
         env.setdefault(var, value)
     try:
-        for args in (("read-tree", head), ("add", "-A", "--", ".")):
+        for args in (("read-tree", head), ("add", "-u")):
             step = git_safe(*args, cwd=workdir, env=env)
             if step.returncode != 0:
                 raise JobError(f"git {args[0]} failed: {step.stderr.strip()}")
+        listed = git_safe("ls-files", "-z", "--others", "--exclude-standard", cwd=workdir, env=env)
+        if listed.returncode != 0:
+            raise JobError(f"git ls-files failed: {listed.stderr.strip()}")
+        wanted = []
+        for path in filter(None, listed.stdout.split("\0")):
+            reason = safety_skip_reason(path, workdir)
+            if reason:
+                if skipped is not None:
+                    skipped.append({"path": path, "reason": reason})
+            else:
+                wanted.append(path)
+        literal = dict(env, GIT_LITERAL_PATHSPECS="1")
+        for i in range(0, len(wanted), 200):
+            step = git_safe("add", "--", *wanted[i:i + 200], cwd=workdir, env=literal)
+            if step.returncode != 0:
+                raise JobError(f"git add failed: {step.stderr.strip()}")
         tree = git_safe("write-tree", cwd=workdir, env=env)
         if tree.returncode != 0:
             raise JobError(f"git write-tree failed: {tree.stderr.strip()}")
@@ -649,10 +709,11 @@ def preserve_work(workdir: Path, job_id: str, problems: List[str], log) -> dict:
     record["dirty"] = dirty
     reasons: List[str] = []
     targets: List[tuple] = []  # (sha, branch name)
+    skipped: List[dict] = []
     try:
         primary = ""
         if dirty:
-            primary = safety_commit(workdir, job_id, head)
+            primary = safety_commit(workdir, job_id, head, skipped)
         if not primary and (head_branch in problems or "HEAD (detached)" in problems):
             primary = head
         if primary:
@@ -667,6 +728,11 @@ def preserve_work(workdir: Path, job_id: str, problems: List[str], log) -> dict:
             targets.append((tip, f"agent/safety-{job_id}-{len(targets) + 1}"))
     except JobError as error:
         reasons.append(str(error))
+    if skipped:
+        record["skipped"] = skipped[:SAFETY_SKIPPED_LIMIT]
+        record["skipped_total"] = len(skipped)
+        log(f"{len(skipped)} untracked files were not put on the safety branch (secrets, big files, "
+            f"dependency folders); see {RESULT_FILE}")
     pushed = []
     for sha, name in targets:
         reason = push_checked(workdir, sha, name)
@@ -746,60 +812,134 @@ def restore_workspace(previous: str, workdir: Path, spec: dict, log) -> None:
     spec["_restored"] = f"upstream/{base} ({sha[:12]}); the earlier job left no saved work"
 
 
-def save_kiro_state(d: Path, since: float, log) -> int:
-    """Copy the Kiro conversation files this job wrote into the job folder on shared storage, so `kr resume`
-    works after the session ends. Returns the number of files saved. Never raises."""
+STATE_COMPLETE = "state-complete"  # in kiro-state/: written last by a finished save
+STATE_INCOMPLETE = "state-incomplete"  # in kiro-state/: written first, removed when the save finished
+
+
+def state_entries() -> set:
+    """(folder, name) of every top-level entry in Kiro's conversation folders; one entry is one session's files."""
+    found = set()
+    root = kiro_dir()
+    for name in KIRO_STATE_PATHS:
+        try:
+            found.update((name, entry) for entry in os.listdir(str(root / name)))
+        except OSError:
+            pass
+    return found
+
+
+def save_kiro_state(d: Path, since: float, log, baseline: Optional[set] = None, carried: Optional[set] = None) -> int:
+    """Copy this job's Kiro conversation files into the job folder on shared storage, so `kr resume` works
+    after the session ends. Returns the number of files saved. Never raises.
+
+    With `baseline` (state_entries() from before kiro-cli started), only the sessions this job created or
+    carried over from the job it resumed (`carried`) are saved, and all their files, so every job's folder is
+    self-contained and a chain of resumes loses nothing. Sessions of other jobs on the same microVM that
+    started during this job cannot be told apart and are saved too. Without `baseline`, every file that
+    changed since `since` is saved. The copy stays on shared storage for JOB_KEEP_DAYS days (prune_old_jobs)
+    and holds conversation text: treat it like the job's output.log. A state-complete marker is written last;
+    a save cut short by the shutdown budget leaves state-incomplete instead (files skipped for the size limit
+    do not count as cut short)."""
     saved = total = 0
     root = kiro_dir()
+    wanted = None if baseline is None else (state_entries() - baseline) | set(carried or ())
+    state = d / STATE_DIR
+    stopped = False
     for name in KIRO_STATE_PATHS:
         for base, dirs, files in os.walk(str(root / name)):
             dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
             for file in files:
                 src = Path(base) / file
                 try:
+                    rel = src.relative_to(root)
+                    if wanted is not None and (name, rel.parts[1]) not in wanted:
+                        continue
+                    left = shutdown_time_left()
+                    if left is not None and left <= 0:
+                        if not stopped:
+                            log("warning: the shutdown time budget is used up; the conversation state is incomplete")
+                        stopped = True
+                        continue
                     info = src.lstat()
-                    if not stat.S_ISREG(info.st_mode) or info.st_mtime < since - 2:
+                    if not stat.S_ISREG(info.st_mode) or (wanted is None and info.st_mtime < since - 2):
                         continue
                     if total + info.st_size > STATE_MAX_BYTES:
                         log(f"warning: the conversation state is over {STATE_MAX_BYTES // (1024 * 1024)} MB; "
-                            f"not saving {src.relative_to(root)}")
+                            f"not saving {rel}")
                         continue
-                    dst = d / STATE_DIR / src.relative_to(root)
+                    dst = state / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
+                    if not saved:
+                        (state / STATE_INCOMPLETE).write_text(str(int(time.time())))
+                        try:
+                            (state / STATE_COMPLETE).unlink()
+                        except OSError:
+                            pass
                     tmp = dst.with_name(dst.name + ".tmp")
-                    shutil.copyfile(str(src), str(tmp))
+                    shutil.copy2(str(src), str(tmp))
                     os.replace(str(tmp), str(dst))
                     total += info.st_size
                     saved += 1
                 except OSError as error:
                     log(f"warning: could not save {file}: {error}")
+    if saved and not stopped:
+        try:
+            (state / STATE_COMPLETE).write_text(str(int(time.time())))
+            (state / STATE_INCOMPLETE).unlink()
+        except OSError as error:
+            log(f"warning: could not mark the conversation state complete: {error}")
     return saved
 
 
-def restore_kiro_state(previous: str, log) -> int:
-    """Copy a job's saved conversation state back into Kiro's data folder before kiro-cli starts. Files that
-    already exist are kept, so a live session's own (newer) state wins. Returns the number of files restored."""
-    src_root = JOBS_DIR / previous / STATE_DIR
+def state_chain(previous: str) -> List[str]:
+    """`previous` and the jobs it resumed, newest first (older saves may not be self-contained)."""
+    chain: List[str] = []
+    while previous and previous not in chain and len(chain) < 50 and JOB_ID_PATTERN.match(previous):
+        chain.append(previous)
+        try:
+            spec = json.loads(read_text(JOBS_DIR / previous / "spec.json") or "{}")
+        except ValueError:
+            break
+        previous = str(spec.get("resume_job") or "") if isinstance(spec, dict) else ""
+    return chain
+
+
+def restore_kiro_state(previous: str, log, carried: Optional[set] = None) -> int:
+    """Copy a job's saved conversation state back into Kiro's data folder before kiro-cli starts, then the
+    state of the jobs it resumed (newest first). A saved file replaces an existing one only when it is newer
+    (mtime), so a live session's own newer state wins. A job whose save did not finish (state-incomplete and
+    no state-complete) is skipped; jobs saved before the markers existed have neither and are restored.
+    `carried` receives the (folder, session) entries seen, for save_kiro_state. Returns the files restored."""
     dest_root = kiro_dir()
     restored = 0
-    for name in KIRO_STATE_PATHS:
-        for base, dirs, files in os.walk(str(src_root / name)):
-            dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
-            for file in files:
-                src = Path(base) / file
-                if file.endswith(".tmp") or src.is_symlink():
-                    continue
-                dst = dest_root / src.relative_to(src_root)
-                try:
-                    if dst.exists() or dst.is_symlink():
+    for job in state_chain(previous):
+        src_root = JOBS_DIR / job / STATE_DIR
+        if (src_root / STATE_INCOMPLETE).exists() and not (src_root / STATE_COMPLETE).exists():
+            log(f"warning: the conversation state saved by job {job} is incomplete; not restoring it")
+            continue
+        count = 0
+        for name in KIRO_STATE_PATHS:
+            for base, dirs, files in os.walk(str(src_root / name)):
+                dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
+                for file in files:
+                    src = Path(base) / file
+                    if file.endswith(".tmp") or src.is_symlink():
                         continue
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(str(src), str(dst))
-                    restored += 1
-                except OSError as error:
-                    log(f"warning: could not restore {file}: {error}")
-    if restored:
-        log(f"restored {restored} Kiro conversation files saved by job {previous}")
+                    rel = src.relative_to(src_root)
+                    dst = dest_root / rel
+                    try:
+                        if carried is not None:
+                            carried.add((name, rel.parts[1]))
+                        if dst.is_symlink() or (dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime):
+                            continue
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(src), str(dst))
+                        count += 1
+                    except OSError as error:
+                        log(f"warning: could not restore {file}: {error}")
+        restored += count
+        if count:
+            log(f"restored {count} Kiro conversation files saved by job {job}")
     return restored
 
 
@@ -808,6 +948,42 @@ def write_atomic(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text)
     os.replace(str(tmp), str(path))
+
+
+EXIT_WRITE_BACKOFF = (0, 1, 2, 4, 8)  # seconds waited before each try of writing exit_code
+
+
+def exit_fallback_file(job_id: str) -> Path:
+    """Where the exit code goes when shared storage refuses it; on this microVM's disk, next to MARKER_DIR (not
+    inside it: healthcheck.py counts the files there as running jobs)."""
+    return MARKER_DIR.with_name(MARKER_DIR.name + "-exit") / job_id
+
+
+def write_exit_code(d: Path, job_id: str, code: int, log) -> bool:
+    """Write the job's exit_code, retrying with backoff (stalled shared storage). If every try fails, keep a
+    copy on the local disk, which job_state reads while this microVM lives. Returns True when the shared file
+    was written. Never raises OSError."""
+    last: Optional[OSError] = None
+    for wait in EXIT_WRITE_BACKOFF:
+        if wait:
+            time.sleep(wait)
+        try:
+            write_atomic(d / "exit_code", str(code))
+            return True
+        except OSError as error:
+            last = error
+    try:
+        fallback = exit_fallback_file(job_id)
+        fallback.parent.mkdir(parents=True, exist_ok=True)
+        fallback.write_text(str(code))
+        where = f"kept in {fallback}"
+    except OSError:
+        where = "and the local copy failed too"
+    try:
+        log(f"error: could not write exit_code ({last}); {where}")
+    except OSError:
+        pass
+    return False
 
 
 def heartbeat(path: Path, stop: threading.Event, log=None) -> None:
@@ -845,10 +1021,9 @@ def _raise_terminated(signum, _frame) -> None:
 
 
 def git_read(*args: str, cwd: Path) -> subprocess.CompletedProcess:
-    """Like git(check=False) for the push check, without going through subprocess.run."""
-    proc = subprocess.Popen(["git", *args], cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    out, err = proc.communicate()
-    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+    """Like git(check=False) for the push check. Never raises and never blocks for good: a git that does not
+    answer within GIT_TIMEOUT_SECONDS counts as a failure (return code 124), as in git_safe."""
+    return git_safe(*args, cwd=cwd, timeout=GIT_TIMEOUT_SECONDS)
 
 
 def kill_process_group(proc: subprocess.Popen) -> None:
@@ -902,19 +1077,31 @@ def run_job_process(cmd: List[str], timeout: float, **kwargs) -> int:
 def unpushed_work(workdir: Path, start: str, log) -> List[str]:
     """Describe work that exists only in this workspace; an empty list means everything is on origin.
 
-    Checks every local branch (and a detached HEAD) for commits after `start`. An agent/* branch must be
+    Checks the branches this workspace checked out (and a detached HEAD) for commits after `start`. An agent/* branch must be
     on origin under exactly that name at the same commit; any other branch must be contained in some
-    origin ref. Uncommitted changes are only logged as a warning.
+    origin ref. Uncommitted changes are only logged as a warning. When origin cannot be asked (ls-remote
+    fails or times out), every branch that is ahead is returned.
     """
     problems: List[str] = []
     status = git_read("status", "--porcelain", cwd=workdir)
     if status.returncode == 0 and status.stdout.strip():
         log("warning: the workspace has uncommitted changes that are not part of any branch or push")
+    # The job worktrees share one bare repository, so refs/heads/ also holds the branches of other jobs that
+    # run at the same time. Only look at branches this worktree checked out (its own HEAD reflog is per
+    # worktree), so another job's unpushed branch is never reported or "saved" as this job's work.
+    mine = set()
+    current = git_read("symbolic-ref", "-q", "--short", "HEAD", cwd=workdir)
+    if current.returncode == 0 and current.stdout.strip():
+        mine.add(current.stdout.strip())
+    for subject in git_read("reflog", "show", "--format=%gs", "HEAD", cwd=workdir).stdout.splitlines():
+        match = re.match(r"checkout: moving from (\S+) to (\S+)$", subject)
+        if match:
+            mine.update(match.groups())
     tips = {}
     for line in git_read("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/",
                          cwd=workdir).stdout.splitlines():
         name, _, sha = line.rpartition(" ")
-        if name:
+        if name and name in mine:
             tips[name] = sha
     if git_read("symbolic-ref", "-q", "HEAD", cwd=workdir).returncode != 0:
         head = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
@@ -923,14 +1110,16 @@ def unpushed_work(workdir: Path, start: str, log) -> List[str]:
     ahead = {}
     for name, sha in tips.items():
         count = git_read("rev-list", "--count", f"{start}..{sha}", cwd=workdir).stdout.strip()
-        if count.isdigit() and int(count) > 0:
+        if not count.isdigit() or int(count) > 0:  # unknown counts as ahead: never hide work
             ahead[name] = sha
     if not ahead:
         return problems
     remote = git_read("ls-remote", "origin", cwd=workdir)
     if remote.returncode != 0:
-        log(f"couldn't check whether the work was pushed: {remote.stderr.strip()}")
-        return problems
+        # Unknown is not "pushed": every branch that is ahead is reported, so preserve_work still pushes it.
+        log(f"couldn't check whether the work was pushed ({remote.stderr.strip()}); "
+            "treating every branch with new commits as not pushed")
+        return list(ahead)
     remote_refs = {}
     for line in remote.stdout.splitlines():
         sha, _, ref = line.partition("\t")
@@ -987,9 +1176,21 @@ def check_workspace_owner(workdir: Path, job_id: str) -> None:
 
 
 def save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, problems, code: int,
-                 began: float, log) -> None:
+                 began: float, log, baseline: Optional[set] = None, carried: Optional[set] = None) -> None:
     """At the end of every job: save unsaved work to a safety branch, write result.json, and copy the
-    conversation state to the job folder. Each step is independent; a failure of one is logged, not raised."""
+    conversation state to the job folder. Each step is independent; a failure of one is logged, not raised.
+    The whole path has one budget, SHUTDOWN_BUDGET_SECONDS: when it is used up, git calls fail at once and
+    the state copy stops, so the caller can still write exit_code."""
+    global _shutdown_deadline
+    _shutdown_deadline = time.monotonic() + SHUTDOWN_BUDGET_SECONDS
+    try:
+        _save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log, baseline, carried)
+    finally:
+        _shutdown_deadline = None
+
+
+def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, problems, code: int,
+                  began: float, log, baseline: Optional[set], carried: Optional[set]) -> None:
     record = {"job": job_id, "mode": spec.get("mode"), "exit_code": code, "status": "skipped",
               "reason": "no git workspace for this job"}
     if workdir is not None and start_commit:
@@ -1008,7 +1209,7 @@ def save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, p
     except OSError as error:
         log(f"couldn't write {RESULT_FILE}: {error}")
     if spec.get("mode") in ("run", "resume"):
-        count = save_kiro_state(d, began, log)
+        count = save_kiro_state(d, began, log, baseline, carried)
         if count:
             log(f"saved {count} Kiro conversation files for kr resume")
 
@@ -1018,18 +1219,14 @@ def cmd_run(job_id: str) -> int:
     d = job_dir(job_id)
     spec = json.loads((d / "spec.json").read_text())
     stop = threading.Event()
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, _raise_terminated)
-    try:
-        (d / "pid").write_text(f"{os.getpid()} {boot_id()}")
-    except OSError:
-        pass  # the heartbeat still works; only the stalled-storage fallback is lost
     code = 1
     lock = None
     workdir = None
     start_commit = ""
     problems = None  # the push check's findings; None until it has run
     began = time.time()
+    baseline = None  # Kiro's conversation entries before the agent starts (see save_kiro_state)
+    carried: set = set()
     with open(d / "output.log", "ab", buffering=0) as out:
         def log(message: str) -> None:
             out.write(f"[kr] {message}\n".encode())
@@ -1037,6 +1234,15 @@ def cmd_run(job_id: str) -> int:
         threading.Thread(target=heartbeat, args=(d / "heartbeat", stop, log), daemon=True).start()
 
         try:
+            # The first statement of the try that ends in the exit_code write: a SIGTERM or SIGHUP from here on
+            # becomes Terminated inside it. (Before this point the default action ends the process, and
+            # a job that never started has nothing to save.)
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(signum, _raise_terminated)
+            try:
+                (d / "pid").write_text(f"{os.getpid()} {boot_id()}")
+            except OSError:
+                pass  # the heartbeat still works; only the stalled-storage fallback is lost
             workdir, lock = prepare(job_id, spec, log)
             (d / "workdir").write_text(str(workdir))
             if spec["mode"] == "exec":
@@ -1056,8 +1262,10 @@ def cmd_run(job_id: str) -> int:
                 env["KR_GUARD_PROTECT_TESTS"] = "1"
             model = ["--model", spec["model"]] if spec.get("model") else []
             restored = 0
+            if spec["mode"] in ("run", "resume"):
+                baseline = state_entries()
             if spec["mode"] == "resume":
-                restored = restore_kiro_state(spec["resume_job"], log)  # before kiro-cli starts
+                restored = restore_kiro_state(spec["resume_job"], log, carried)  # before kiro-cli starts
             if spec["mode"] == "exec":
                 log(f"$ {spec['command']}")
                 cmd = ["bash", "-c", spec["command"]]
@@ -1102,15 +1310,19 @@ def cmd_run(job_id: str) -> int:
         finally:
             # A signal here would skip the exit code and leave the job "stopped" for good.
             for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                try:
-                    signal.signal(signum, signal.SIG_IGN)
-                except (ValueError, OSError):
-                    pass
+                for _attempt in range(3):  # a signal arriving right now raises Terminated: try again
+                    try:
+                        signal.signal(signum, signal.SIG_IGN)
+                        break
+                    except Terminated:
+                        continue
+                    except (ValueError, OSError):
+                        break
             # Save the work while the heartbeat still runs (a push can take a while), before the exit code
             # marks the job finished. It never changes the exit code (see EXIT_NOT_PUSHED above).
             try:
-                save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log)
-            except (Exception, Terminated) as error:
+                save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log, baseline, carried)
+            except BaseException as error:  # whatever happens here, exit_code must still be written
                 try:
                     log(f"couldn't save the job's results: {error!r}")
                 except OSError:
@@ -1119,7 +1331,7 @@ def cmd_run(job_id: str) -> int:
             # Atomic: a reader that saw "1" of "124" would report the job as finished with the wrong code.
             # Written first: nothing after it may keep the job from being recorded as finished.
             try:
-                write_atomic(d / "exit_code", str(code))
+                write_exit_code(d, job_id, code, log)
             finally:
                 try:
                     log(f"finished with exit code {code}")

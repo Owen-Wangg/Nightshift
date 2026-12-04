@@ -68,6 +68,17 @@ Resources:
             ExpirationInDays: 7
             NoncurrentVersionExpiration:
               NoncurrentDays: 1
+          # Job folders live at agents/users/<developer>/jobs/<job-id>/. S3 prefix rules match only the start
+          # of a key, so one rule covers everything under agents/users/. kr-remote prunes job folders after
+          # JOB_KEEP_DAYS = 30 on each `start`; this rule is the backstop for developers who stop using kr
+          # (nothing prunes then), and keeps 5 more days than kr-remote so kr-remote normally deletes first.
+          # It also expires other files saved under /mnt/s3files after 35 days.
+          - Id: expire-job-folders
+            Status: Enabled
+            Prefix: agents/users/
+            ExpirationInDays: 35
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
           - Id: expire-old-versions
             Status: Enabled
             NoncurrentVersionExpiration:
@@ -302,19 +313,27 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: BucketData
+              # The file system mounts only the agents/ prefix (FileSystem.Prefix), so object access stops
+              # there: exchange/ and build/ are not reachable through this role. Listing stays on the bucket
+              # because the documented S3 Files policy lists without a prefix condition (names only).
+              # s3:DeleteObject* is narrowed to s3:DeleteObject: a file delete on the mount only needs a delete
+              # marker, and the lifecycle rules expire old versions. Not verified against a live mount: if
+              # deletes on the mount fail to sync, add s3:DeleteObjectVersion on agents/* first.
+              - Sid: BucketList
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketVersions
+                  - s3:GetBucketLocation
+                Resource: !GetAtt Bucket.Arn
+              - Sid: AgentsObjects
                 Effect: Allow
                 Action:
                   - s3:GetObject*
                   - s3:PutObject*
-                  - s3:DeleteObject*
+                  - s3:DeleteObject
                   - s3:AbortMultipartUpload
-                  - s3:ListBucket
-                  - s3:ListBucketVersions
-                  - s3:GetBucketLocation
-                Resource:
-                  - !GetAtt Bucket.Arn
-                  - !Sub "${Bucket.Arn}/*"
+                Resource: !Sub "${Bucket.Arn}/agents/*"
               - Sid: EventBridgeManage
                 Effect: Allow
                 Action:

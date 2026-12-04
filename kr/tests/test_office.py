@@ -189,6 +189,42 @@ def test_jobs_returns_at_most_30_newest(server, s3):
     assert ids[0] == "j20261203-220034-abcd"
 
 
+def test_jobs_ignores_folders_that_are_not_job_ids(server, s3):
+    finished_job(s3, J1, "0")
+    s3.put("latest", "spec.json", "{}")
+    s3.put("zzz-notes", "spec.json", "{}")
+    for n in range(30):
+        finished_job(s3, f"j20261203-2200{n:02d}-abcd", "0")
+    ids = [j["id"] for j in api(server, "/api/jobs")[2]["jobs"]]
+    assert "latest" not in ids and "zzz-notes" not in ids and len(ids) == 30
+    assert J1 in ids
+
+
+def test_branch_and_pr_link_printed_early_survive_a_long_log(server, s3):
+    early = ("kr: pushed refs/heads/agent/early-fix\n"
+             "https://github.com/o/r/pull/7\n")
+    finished_job(s3, J1, "0", log=early + ("filler line\n" * 3000) + "last line\n")
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["branch"] == "agent/early-fix" and job["links"]["pr"] == "https://github.com/o/r/pull/7"
+    assert job["last_line"] == "last line"
+    head_reads = [r for k, r in s3.gets if k == key(J1, "output.log") and r == f"bytes=0-{office.HEAD_BYTES - 1}"]
+    api(server, "/api/jobs")
+    assert len(head_reads) == 1  # small ranged read, and only once per job
+
+
+def test_tail_links_win_over_head_links(server, s3):
+    log = ("https://github.com/o/r/pull/1\n" + "x\n" * 9000 + "https://github.com/o/r/pull/2\n")
+    finished_job(s3, J1, "0", log=log)
+    assert api(server, "/api/jobs")[2]["jobs"][0]["links"]["pr"] == "https://github.com/o/r/pull/2"
+
+
+def test_short_log_needs_no_head_read(server, s3):
+    finished_job(s3, J1, "0", log="https://github.com/o/r/pull/3\n")
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["links"]["pr"] == "https://github.com/o/r/pull/3"
+    assert all(r != f"bytes=0-{office.HEAD_BYTES - 1}" for _, r in s3.gets)
+
+
 def test_failed_stale_blocked_and_role_defaults(server, s3):
     finished_job(s3, J1, "2", spec={"mode": "run", "prompt": "p", "role": "judge"})
     s3.put(J2, "spec.json", json.dumps({"mode": "run", "prompt": "p", "role": "wizard"}))

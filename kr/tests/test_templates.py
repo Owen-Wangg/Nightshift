@@ -1,0 +1,106 @@
+"""Properties of the CloudFormation templates that were changed by the IAM and cost audit."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+TEMPLATES = Path(__file__).resolve().parents[1] / "src" / "kiro_remote" / "templates"
+
+
+class _Loader(yaml.SafeLoader):
+    pass
+
+
+def _tag(loader, suffix, node):
+    suffix = suffix if suffix == "Ref" else f"Fn::{suffix}"
+    if isinstance(node, yaml.ScalarNode):
+        return {suffix: loader.construct_scalar(node)}
+    if isinstance(node, yaml.SequenceNode):
+        return {suffix: loader.construct_sequence(node, deep=True)}
+    return {suffix: loader.construct_mapping(node, deep=True)}
+
+
+_Loader.add_multi_constructor("!", _tag)
+
+
+def _load(name):
+    return yaml.load((TEMPLATES / name).read_text(encoding="utf-8"), Loader=_Loader)
+
+
+@pytest.fixture(name="base", scope="module")
+def _base():
+    return _load("base.yaml")["Resources"]
+
+
+@pytest.fixture(name="dev", scope="module")
+def _dev():
+    return _load("developer.yaml")
+
+
+def _statements(role, policy_name=None):
+    policies = role["Properties"]["Policies"]
+    return {s["Sid"]: s for p in policies for s in p["PolicyDocument"]["Statement"]}
+
+
+def test_runtime_trust_is_limited_to_this_runtime_name(dev):
+    role = dev["Resources"]["RuntimeRole"]
+    condition = role["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]["Condition"]
+    assert "aws:SourceAccount" in condition["StringEquals"]
+    arn = condition["ArnLike"]["aws:SourceArn"]["Fn::Sub"]
+    assert ":runtime/${RuntimeName}-*" in arn
+    assert not arn.endswith(":*")
+
+
+def test_s3_files_role_is_limited_to_agents_prefix(base):
+    statements = _statements(base["S3FilesRole"])
+    objects = statements["AgentsObjects"]
+    assert objects["Resource"] == {"Fn::Sub": "${Bucket.Arn}/agents/*"}
+    assert not any(a.startswith("s3:DeleteObject*") or a == "s3:DeleteObjectVersion" for a in objects["Action"])
+    assert "s3:DeleteObject" in objects["Action"]
+    for statement in statements.values():
+        if statement["Effect"] != "Allow" or not any(a.startswith("s3:") for a in statement["Action"]):
+            continue
+        if statement is statements["BucketList"]:
+            assert set(statement["Action"]) <= {"s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation"}
+            continue
+        assert statement["Resource"] == {"Fn::Sub": "${Bucket.Arn}/agents/*"}
+
+
+def test_lifecycle_expires_job_folders_and_aborts_multipart_uploads(base):
+    rules = {r["Id"]: r for r in base["Bucket"]["Properties"]["LifecycleConfiguration"]["Rules"]}
+    jobs = rules["expire-job-folders"]
+    assert jobs["Status"] == "Enabled"
+    assert jobs["Prefix"] == "agents/users/"
+    assert jobs["ExpirationInDays"] >= 30  # kr-remote prunes after JOB_KEEP_DAYS = 30
+    assert jobs["AbortIncompleteMultipartUpload"]["DaysAfterInitiation"] <= 7
+    assert rules["expire-old-versions"]["AbortIncompleteMultipartUpload"]["DaysAfterInitiation"] <= 7
+
+
+def test_hourly_cost_alarm_next_to_the_daily_one(dev):
+    resources = dev["Resources"]
+    daily, hourly = resources["RuntimeActivityAlarm"]["Properties"], resources["RuntimeActivityHourlyAlarm"]["Properties"]
+    assert daily["Period"] == 86400
+    assert hourly["Period"] == 3600
+    assert hourly["MetricName"] == daily["MetricName"]
+    assert hourly["Dimensions"] == daily["Dimensions"]
+    assert hourly["Threshold"] == {"Ref": "ActivityAlarmHourlyGbHours"}
+    assert hourly["AlarmActions"] == daily["AlarmActions"]
+    assert resources["RuntimeActivityHourlyAlarm"]["Condition"] == "CostGuardrails"
+    assert dev["Parameters"]["ActivityAlarmHourlyGbHours"]["Default"] > 0
+
+
+def test_job_timeout_is_below_the_session_lifetime(dev):
+    environment = dev["Resources"]["Runtime"]["Properties"]["EnvironmentVariables"]
+    assert environment["KR_JOB_TIMEOUT"] == {"Ref": "JobTimeoutSeconds"}
+    parameters = dev["Parameters"]
+    assert parameters["JobTimeoutSeconds"]["Default"] <= parameters["MaxLifetimeSeconds"]["Default"] - 1800
+
+
+def test_runtime_secret_access_stays_on_the_developers_own_secrets(dev):
+    statements = _statements(dev["Resources"]["RuntimeRole"])
+    resources = statements["OwnTokenVaultSecrets"]["Resource"]
+    assert len(resources) == 2
+    assert all("${Prefix}-${DeveloperName}-" in r["Fn::Sub"] and r["Fn::Sub"].endswith("-????????-??????") for r in resources)
