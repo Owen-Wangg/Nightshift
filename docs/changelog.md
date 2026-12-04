@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 
 ## Unreleased
 
+### Added (kr merge)
+- `kr merge [--base main] [--into agent/integration-NAME | integration/NAME] [--test CMD] [--resolve] [--repo OWNER/NAME] BRANCH_OR_GLOB...` merges many branches of your fork into one integration branch with a deterministic script (`merge_remote.py`) run by one `kr exec` style job, with no LLM. It prechecks every pair with `git merge-tree --write-tree` (trial merges on git older than 2.38), merges conflict-free branches first with `--no-ff`, reports all conflicting pairs and files at once, union-merges Markdown under `docs/` and CHANGELOG-like files, never guesses on other files, keeps `core.autocrlf=false`, writes UTF-8 without BOM, refuses to commit conflict markers outside test fixtures, runs `--test` and pushes only the integration branch when it passes. It prints `KR_MERGE_RESULT {json}`. New exit codes: 7 conflicts left, 8 conflict markers refused, 9 tests failed. `--resolve` starts one `kr run` agent on the branch when conflicts remain. See [kr merge](merge.md).
+### Changed (kr flow integrate)
+- The integrate step of `kr flow` is now the same script (a `kr exec` job) instead of a `ceo` agent job, with the same `KR_INTEGRATE_DONE_<nonce>` and `KR_INTEGRATE_CONFLICT_<nonce>` lines. New flag `kr flow --resolve` keeps the old agent job for flows that need conflicts resolved.
+
 ### Changed (CI)
 - The Windows and macOS test jobs in `.github/workflows/ci.yml` run only in UBC-CIC/Kiro-AgentCore. Forks run the two Linux test jobs: on a private fork GitHub bills Windows minutes at 2x and macOS minutes at 10x against the fork owner's quota. The matrix is chosen with an expression on `github.repository`.
 

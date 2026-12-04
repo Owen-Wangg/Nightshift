@@ -1,0 +1,74 @@
+# kr merge
+
+`kr merge` merges many `agent/*` branches of your fork into one integration branch, tests it and pushes that one branch. No agent is involved: it is one `kr exec` style job that runs a fixed script on the AgentCore VM, so the result is the same every time and it takes seconds, not an LLM's minutes. It replaces merging by hand on a laptop (CRLF and encoding damage, conflicts settled one at a time, a bad commit pushed) and it is also the integrate step of [`kr flow`](flow.md).
+
+```text
+kr merge [--base main] [--into agent/integration-NAME | integration/NAME] [--test CMD] [--resolve]
+         [--repo OWNER/NAME] [--new-session] BRANCH_OR_GLOB...
+```
+
+| Option | Meaning |
+| --- | --- |
+| `BRANCH_OR_GLOB...` | Branches of your fork. A name with `*`, `?` or `[` is a glob matched against the fork's branch list (`agent/office-*`), case-sensitive, and `*` also matches `/`. A glob that matches nothing, a branch that is not on the fork and a branch already contained in the base are reported as `skipped`. The base, the integration branch, `main`, `master` and `develop` are never merged, even when a glob matches them. At most 30 branches. |
+| `--base BRANCH` | Branch the integration branch starts from (default `main`). |
+| `--into NAME` | Integration branch. Must be `agent/integration-NAME` or `integration/NAME` (letters, digits, `.`, `_`, `-`). Default: `agent/integration-merge-<UTC date and time>`. It must not exist on the fork yet: kr merge never rewrites a branch. |
+| `--test CMD` | Command run (with `bash -c`, in a clean checkout of the merged branch) before anything is pushed. Without it no tests run, the branch is pushed untested and kr says so. The repository's own command is not guessed. The checkout is a fresh git worktree, so install dependencies in the command (`npm ci && npm test`). |
+| `--resolve` | If branches are left in conflict, start one `kr run` agent on the integration branch to resolve them (see below). |
+| `--repo OWNER/NAME` | The repository (default: the one you are in). Branches are read from and pushed to your fork, or to the repository itself when you own it. |
+
+Like `kr exec`, it must run inside a clone: kr uploads your local changes to the VM as the job's workspace. The merge itself only uses the fork.
+
+## What the job does
+
+1. **Fetch.** Lists the fork's branches, expands the globs, and fetches the base and the branches. The VM's git version is checked for `git merge-tree --write-tree` (git 2.38 or newer). Older git falls back to trial merges in a throwaway worktree, with the same result.
+2. **Precheck.** Every pair of branches is merged in memory (`git merge-tree`) and every conflicting pair and file is recorded. Nothing is stopped at the first conflict.
+3. **Order.** Branches that conflict with nothing merge first. The order is by the number of pairs a branch conflicts in, then the number of files, then the pairs that only conflict in files the policy can union-merge, then the name. The branch with the most conflicts comes last.
+4. **Merge.** Each branch is merged with `git merge --no-ff` into a throwaway worktree. A conflict that the policy below cannot settle aborts that one merge, the branch is recorded as conflicted and the next branch is tried, so the report lists everything that is wrong in one run.
+5. **Test.** If every branch merged, `--test` runs.
+6. **Push.** Only if all branches merged and the tests passed (or none was given), `HEAD` is pushed to `refs/heads/<into>` without force and checked with `git ls-remote`. Nothing else is pushed, and the script refuses `main`, `master` and `develop` as the target.
+
+The last line of output is machine readable:
+
+```text
+KR_MERGE_RESULT {"base":"main","conflict_pairs":[...],"conflicted":[...],"head":"<sha>","into":"agent/integration-x","merged":[...],"order":[...],"pushed":true,"refused":[],"seconds":{"fetch":1.2,"precheck":0.4,"merge":0.9,"test":12.0,"push":1.1,"total":16.0},"skipped":[...],"status":"ok","test_exit":0,"version":1}
+```
+
+`status` is `ok`, `conflicts`, `refused`, `tests-failed` or `error` (with an `error` text). `merged`, `conflicted` (`branch`, `files`, `with`, `auto`), `refused` (`branch`, `files`) and `skipped` (`branch`, `reason`) are the per-branch outcomes, `conflict_pairs` has `a`, `b`, `files` and `auto` (the files the policy resolves), `test_exit` is `null` when the tests did not run, `head` is the integration head (`null` if the job failed before merging) and `seconds` holds the time of each step. kr prints a table from it and the compare link.
+
+## Conflict policy
+
+Small, fixed, and the same every time:
+
+- **Union merge** for Markdown under `docs/` and for CHANGELOG-like files (`CHANGELOG`, `CHANGES`, `HISTORY`, `NEWS`, `RELEASE_NOTES` with any extension, in any folder): both sides' lines are kept (`git merge-file --union`). It needs both sides to be regular UTF-8 text; a deleted file, a symbolic link or a binary file stays a conflict.
+- **Everything else is not guessed.** The branch stays unmerged and is listed with its files and the branches it conflicts with.
+
+## Safety rules
+
+- `core.autocrlf=false` and `core.safecrlf=false` are set for every git command, so line endings are never rewritten. Files kept as the branches wrote them; a file that the union merge writes is UTF-8 without a BOM (a BOM at the start of either side is dropped) and keeps its line endings.
+- Before each merge commit, and again over the whole result, kr checks the lines the merge adds for conflict markers (`<<<<<<<` or `>>>>>>>` at the start of a line). A branch that would bring one in is **refused** and not merged. Test files and fixtures (a `test`, `tests`, `spec`, `fixtures` or `testdata` folder, `test_*` files, `*.test.*`, `*.spec.*`, `*_test.*`) are exempt.
+- A failing test, a conflict that remains or a refused branch means no push, unless `--resolve` is given (below).
+- The job runs git with hooks disabled and in worktrees it removes afterwards. It leaves temporary refs `refs/kr-merge/*` only while it runs.
+
+## Exit codes
+
+`kr merge` exits with the job's exit code. These are new and are not used by any other kr job code:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Every branch merged, the tests passed (or none was given) and the branch is pushed. |
+| 7 | At least one branch is left in conflict. Without `--resolve` nothing is pushed. |
+| 8 | No conflict, but a merge would have committed conflict markers; the branch was refused. |
+| 9 | The tests failed on the merged branch. Nothing was pushed. |
+| 2 | The job could not run: the base is missing, the integration branch already exists, no branch matched, an unusable name, or git failed. The `error:` line says which. |
+
+Other codes are the usual [job exit codes](troubleshooting.md#job-exit-codes). Ctrl+C stops watching and exits 130; the job keeps running.
+
+## `--resolve`
+
+With `--resolve` the job also pushes the clean part of the integration branch (merged branches only, untested) when conflicts or refused branches remain. kr then starts **one** `kr run` agent on that branch. Its prompt holds the conflict report, the conflicting pairs and files, the summary of the job that wrote each conflicting branch (found through the `result.json` of your last 50 jobs; missing when kr cannot find it), the test command, and the instruction to merge the remaining branches, resolve, run the tests and push the same branch with `git push origin <into>`. The guard still applies to that agent. `kr merge` exits with the agent's exit code. Without `--resolve`, kr prints the report and exits 7 or 8.
+
+## Limits
+
+- The job log starts with the whole command (the compressed script, about 10 KB), as for any `kr exec` job.
+- The script is run with the VM's `python3` and `git`. It checks pairs of branches, not the final order of every possible merge, so a conflict between a branch and the base that moved on is found when that branch is merged (it is then listed with an empty `with`).
+- The tests run in a new worktree without `node_modules` or other untracked caches.

@@ -32,7 +32,7 @@ def check_module_is_served_and_registers(name: str) -> None:
         srv.shutdown()
         srv.server_close()
         thread.join(5)
-    html = STATIC.joinpath("index.html").read_text(encoding="utf-8")
+    html = office.render_index("tok", "n")
     assert len(re.findall(rf'src="/static/m-{name}\.js"', html)) == 1  # listed once, with the nonce
     node = shutil.which("node")
     if not node:

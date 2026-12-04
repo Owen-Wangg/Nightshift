@@ -1,3 +1,4 @@
+// kr-order: 280
 'use strict';
 // kr office module "phone": below about 700 px of width the tiny canvas is replaced by a list of the jobs (state, role, short id,
 // summary, run time). A tap or Enter opens the job panel. The filters are collapsed behind one "filters" button, and an
