@@ -599,7 +599,7 @@ def test_wait_for_batch_polls_until_done_and_times_out_on_a_stuck_job():
     started = {"x": f.Started("job-x"), "y": f.Started("job-y")}
     results = f.wait_for_batch(requests, started, store, sleep, lambda: clock["now"], poll=10, timeout=45)
     assert results["x"].exit_code == 0 and results["x"].job_id == "job-x"
-    assert results["y"].exit_code is None and "no exit code after 0 minutes" in results["y"].error
+    assert results["y"].exit_code is None and "no exit code after 0.75 minutes" in results["y"].error
     assert results["z"].error == "the job was not started"
     assert sleeps == [10, 10, 10, 10, 10]
 
@@ -1046,3 +1046,38 @@ def test_manifest_dict_is_not_mutated_by_validation():
     snapshot = copy.deepcopy(original)
     f.validate_manifest(original)
     assert original == snapshot
+
+
+def test_wait_for_batch_survives_transient_read_errors_but_not_persistent_ones():
+    class Flaky:
+        def __init__(self, fails):
+            self.fails = fails
+
+        def read(self, job_id):
+            if self.fails:
+                self.fails -= 1
+                raise KrError("throttled")
+            return f.JobResult(job_id, 0, "")
+
+    requests = [f.JobRequest("x", "work")]
+    started = {"x": f.Started("job-x")}
+    done = f.wait_for_batch(requests, started, Flaky(f.MAX_READ_ERRORS - 1), lambda s: None, lambda: 0.0, 1, 10)
+    assert done["x"].exit_code == 0
+    with pytest.raises(KrError):
+        f.wait_for_batch(requests, started, Flaky(f.MAX_READ_ERRORS), lambda s: None, lambda: 0.0, 1, 10)
+
+
+def test_s3_reader_turns_botocore_errors_into_kr_errors():
+    from botocore.exceptions import EndpointConnectionError
+
+    class Broken:
+        def get_object(self, Bucket, Key):
+            raise EndpointConnectionError(endpoint_url="https://s3")
+
+    with pytest.raises(KrError):
+        f.S3Reader(Broken(), "b", "jane").read("j1")
+
+
+def test_owns_double_star_matches_zero_directories():
+    assert f.owns("src/**/*.py", "src/a.py") and f.owns("**/*.py", "a.py")
+    assert not f.owns("src/**/*.py", "lib/a.py")

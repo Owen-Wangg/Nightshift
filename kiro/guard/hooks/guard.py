@@ -25,7 +25,7 @@ TEST_FILE_GLOBS = ["test_*", "*_test.*", "*.test.*", "*.spec.*", "*Test.java",
 TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "e2e", "__mocks__"}
 # Tools that only read. Every other non-shell tool that carries a path is
 # treated as a write, so unknown edit tools are covered by default.
-READ_ONLY_TOOLS = {"read_file", "fs_read", "read", "grep", "glob",
+READ_ONLY_TOOLS = {"read_file", "fs_read", "read", "grep", "glob", "ls", "list_directory", "view", "stat",
                    "knowledge", "load_resource", "web_fetch", "invoke_sub_agent",
                    "update_session_information"}
 # The code tool reads, except for these operations, which can rewrite a file.
@@ -43,7 +43,7 @@ GIT_WRITE_SUBS = {"checkout", "restore", "apply", "am", "rm", "mv", "stash",
 FILE_MUTATORS = {"rm", "unlink", "shred", "truncate", "chmod", "chown", "install",
                  "rsync", "ln", "mv", "cp", "dd", "patch", "ed", "ex", "vi", "vim",
                  "nano", "emacs", "split", "csplit", "touch", "link", "mkfifo", "mknod",
-                 "fallocate", "rename", "trash", "trash-put", "sponge"}
+                 "fallocate", "rename", "trash", "trash-put", "sponge", "rimraf"}
 # Long options that name a destination path: their =VALUE is checked like a positional.
 # Short options with an attached value (-t DIR, -oFILE, -CDIR, -dDIR) are handled the same way.
 VALUE_SHORT_OPTS = {"cp": "t", "mv": "t", "install": "t", "ln": "t", "curl": "o", "wget": "O",
@@ -57,6 +57,9 @@ AWS_BLOCKED_SERVICES = {"secretsmanager", "bedrock-agentcore"}
 RESERVED = {"{", "}", "if", "then", "else", "elif", "fi", "while", "until", "do", "done",
             "!", "esac", "coproc", "function"}
 MAX_DEPTH = 6
+# Package runners that start the command given after their own subcommand and options.
+RUNNERS = {"uv", "uvx", "npx", "bunx", "pnpm", "pnpx", "yarn", "npm", "poetry", "pipenv", "pdm", "hatch",
+           "rye", "bundle", "conda", "mamba", "micromamba", "pipx", "tox", "nox"}
 
 # kr's own files. A job must not change them: they hold the launcher, the guard and the agent files.
 KIRO_RUNTIME_DIRS = {"sessions", "logs", "session-index", "session-leases",
@@ -133,8 +136,8 @@ def is_test_path(p):
 
 
 def is_workflow_path(p):
-    n = os.path.normpath(p).replace("\\", "/")
-    return n.startswith(".github/workflows") or "/.github/workflows" in n
+    parts = os.path.normpath(p).replace("\\", "/").split("/")
+    return any(parts[i:i + 2] == [".github", "workflows"] for i in range(len(parts) - 1))
 
 
 def is_github_dir(p):
@@ -170,9 +173,13 @@ def is_self_path(p):
         rest = parts[parts.index(".kiro") + 1:]
         if rest and (rest[0] in KIRO_PROJECT_DIRS or rest[-1] == "mcp.json" or (len(rest) == 1 and rest[0] == "settings")):
             return True
-    if ".git" in parts:
-        rest = parts[parts.index(".git") + 1:]
-        if rest and (rest[0] == "hooks" or rest[-1] in ("config", "config.worktree")):
+    for gi in (i for i, x in enumerate(parts) if x == ".git"):
+        rest = parts[gi + 1:]
+        if not rest:
+            continue
+        if rest[0] == "hooks" or (rest[0] in ("config", "config.worktree") and len(rest) == 1):
+            return True
+        if rest[0] in ("modules", "worktrees") and (rest[-1] in ("config", "config.worktree") or "hooks" in rest):
             return True
     return False
 
@@ -190,8 +197,7 @@ def dynamic_target_is_risky(target=""):
         # Inside a script file: ordinary build scripts write to variable paths all the time, and
         # the script text (a test suite, a CI helper) names protected paths on purpose. Judge the target only.
         return mentions_protected_name(target) or ".github" in target or bool(DOT_DIR.search(target))
-    return (protect_tests() or looks_protected(text) or bool(DOT_DIR.search(text))
-            or "github" in text.lower())
+    return protect_tests() or looks_protected(text) or bool(DOT_DIR.search(text))
 
 
 class UnknownCwd(str):
@@ -205,11 +211,37 @@ def expand_home(raw):
     return raw
 
 
+def expand_braces(s, budget=None):
+    """Bash brace expansion of a,b lists. A range such as 1..3 is checked at both ends and as a wildcard."""
+    budget = [256] if budget is None else budget
+    m = re.search(r"\{([^{}]*)\}", s)
+    if not m or budget[0] <= 0:
+        return [s]
+    body = m.group(1)
+    if "," in body:
+        alts = body.split(",")
+    elif ".." in body:
+        alts = body.split("..")[:2] + ["*"]
+    else:
+        return expand_braces(s[:m.start()] + body + s[m.end():], budget)
+    out = []
+    for a in alts:
+        budget[0] -= 1
+        out.extend(expand_braces(s[:m.start()] + a + s[m.end():], budget))
+    return out
+
+
 def check_path(raw, cwd, why, self_only=False):
     """Block kr's own files, a workflow path, or (when protect_tests()) an existing test file."""
     if not isinstance(raw, str) or not raw:
         return
     raw = expand_home(raw)
+    if raw.startswith("file://"):
+        raw = raw[len("file://"):]
+    if re.search(r"\{[^{}]*(,|\.\.)[^{}]*\}", raw):
+        for alt in expand_braces(raw):
+            check_path(alt, cwd, why, self_only)
+        return
     relative = not (os.path.isabs(raw) or raw.startswith("~"))
     if isinstance(cwd, UnknownCwd) and relative and not re.search(r"[$`]", raw):
         # The directory is only known at run time, so this path is a dynamic target too.
@@ -309,6 +341,14 @@ def refspec_dst(r, current):
     return dst
 
 
+def _long_opt_in(opt, names):
+    """git accepts any unambiguous prefix of a long option, so --al means --all."""
+    if not opt.startswith("--"):
+        return False
+    name = opt.split("=", 1)[0]
+    return len(name) > 2 and any(n.startswith(name) for n in names)
+
+
 def check_push(args, gcwd, indirect=False):
     if indirect:
         block("git push run through xargs or find -exec is not allowed (the arguments cannot be checked)")
@@ -330,12 +370,21 @@ def check_push(args, gcwd, indirect=False):
             repo = a.split("=", 1)[1]
         elif a in ("-o", "--push-option", "--receive-pack", "--exec") and i < len(args):
             i += 1
-        elif a in ("--force", "--force-if-includes", "--mirror", "--prune") or a.startswith("--force-with-lease"):
+        elif _long_opt_in(a, ("--force", "--force-if-includes", "--mirror", "--prune", "--force-with-lease")):
             force = True
-        elif a in ("--all", "--delete", "-d"):
+        elif _long_opt_in(a, ("--all", "--delete")):
             block("git push %s is not allowed (can touch protected branches)" % a)
-        elif re.fullmatch(r"-[A-Za-z]+", a) and "f" in a[1:]:
-            force = True
+        elif re.fullmatch(r"-[A-Za-z]+", a):
+            # A bundle such as -ud or -fu. An o takes the rest of the word (or the next word) as its value.
+            for ch in a[1:]:
+                if ch == "o":
+                    if a.endswith("o"):
+                        i += 1
+                    break
+                if ch == "d":
+                    block("git push %s is not allowed (-d deletes a remote branch)" % a)
+                if ch == "f":
+                    force = True
         elif a.startswith("-"):
             continue
         else:
@@ -697,6 +746,27 @@ def check_redirects(seg, cwd):
             check_path(target, cwd, "shell redirect")
 
 
+def inplace_targets(cmd, args):
+    """File operands of an in-place edit: the script (inline, or the value of -e/-f) is not a file."""
+    out, i, have_script = [], 0, False
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a in ("-e", "-f", "--expression", "--file") or a.startswith(("--expression=", "--file=")):
+            have_script = True
+            i += 0 if "=" in a else 1
+        elif re.fullmatch(r"-[a-hj-zA-Z]*[ef]", a):
+            have_script = True
+            i += 1
+        elif a.startswith("-"):
+            continue
+        else:
+            out.append(a)
+    if not have_script and out and cmd in ("sed", "awk", "gawk"):
+        out = out[1:]  # the first operand is the inline script
+    return out
+
+
 def is_inplace(cmd, args):
     if cmd in ("awk", "gawk"):
         return "inplace" in args
@@ -937,6 +1007,16 @@ def check_segment(seg, cwd, depth, indirect=False):
         return resolve(target, cwd)
     if cmd in EXTRA_WRAPPERS:
         check_extra_wrapper(cmd, args, cwd, depth, indirect)
+    if INTERPRETER_RE.fullmatch(cmd) and not COMMAND["lenient"] and any(
+            is_op(t) and t.lstrip("0123456789") in ("<<", "<<-") for t in orig):
+        # The script comes from this segment's own heredoc: judge its body, not the rest of the command.
+        if any(mentions_protected_name(b) for b in COMMAND["heredocs"]):
+            block("heredoc script mentions test files, workflows or kr-managed paths")
+    if cmd in RUNNERS:
+        # uv run, npx, poetry run ...: the command to run follows. Check every later word as a command start.
+        for j in range(len(args)):
+            if not args[j].startswith("-") and not is_op(args[j]):
+                check_segment(args[j:], cwd, depth + 1, indirect)
     if cmd == "git":
         for a in assigns:
             if a.split("=", 1)[0] in GIT_CONTEXT_ENV:
@@ -970,7 +1050,8 @@ def check_segment(seg, cwd, depth, indirect=False):
     elif INTERPRETER_RE.fullmatch(cmd) and any(
             a in ("-c", "-e", "-E", "-p", "--eval", "-r") or re.fullmatch(r"-[a-zA-Z]*[ce]", a) for a in args):
         code = " ".join(args)
-        dynamic = re.search(r"[$`]|glob|rglob|walk|listdir|os\.system|subprocess|exec|import", code)
+        dynamic = re.search(r"[$`]|\bglob|rglob|walk|listdir|os\.system|subprocess|\bexec\b|__import__|importlib"
+                            r"|\b(shutil|pathlib|os)\b", code)
         # With --protect-tests any dynamic one-liner may reach a test file, so keep the strict rule.
         # Otherwise only workflows, kr's own files and pushes are protected: block dynamic code that hints at them.
         if mentions_protected_name(code) or (dynamic and (protect_tests() or looks_protected(code))):
@@ -980,7 +1061,7 @@ def check_segment(seg, cwd, depth, indirect=False):
             check_path(a, cwd, "shell tee")
             COMMAND["written"].add(resolve(expand_home(a), cwd))
     elif cmd in ("sed", "perl", "ruby", "awk", "gawk") and is_inplace(cmd, args):
-        for a in plain:
+        for a in inplace_targets(cmd, args):
             check_path(a, cwd, "shell in-place edit (%s)" % cmd)
     elif cmd in FILE_MUTATORS:
         paths = option_paths(cmd, args)
@@ -1103,8 +1184,6 @@ def check_command(cmd, cwd, depth=0, indirect=False):
     if not COMMAND["lenient"]:  # these text patterns would flag ordinary scripts (including this guard's tests)
         if re.search(r"base64\s+(-d|--decode)|\bxxd\s+-r", cmd) and re.search(r"\|\s*(ba|z|da|k)?sh\b|\|\s*python", cmd):
             block("decoded payload piped into an interpreter is not allowed")
-        if re.search(r"\b(python3?|node|perl|ruby|ba?sh)\b[^\n]*<<", cmd) and mentions_protected_name(cmd):
-            block("heredoc script mentions test files, workflows or kr-managed paths")
     subs, heredocs = [], []
     try:
         segs = split_segments(cmd, subs, heredocs)
@@ -1142,13 +1221,43 @@ def main():
     cwd = ev.get("cwd") or os.getcwd()
     if not tool or not isinstance(ti, dict):
         block("hook event has no tool_name/tool_input")
-    if tool in SHELL_TOOLS:
+    if isinstance(tool, str) and is_shell_call(tool, ti):
         cmd = ti.get("command")
         if not isinstance(cmd, str):
             block("shell tool call without a command string")
         check_command(cmd, ti.get("cwd") or cwd)
+        if tool.lower() not in SHELL_TOOLS:
+            # an edit tool may also carry a command verb ("create") next to its path
+            walk_paths(tool, ti, cwd)
         return
     check_tool(tool, ti, cwd, 0)
+
+
+PATH_KEY_RE = re.compile(r"path|file|uri|dest|target|dir|output|source", re.I)
+
+
+def is_shell_call(tool, ti):
+    """A shell tool under any name: a known name, a name that says shell, or any tool carrying a command string."""
+    t = tool.lower()
+    if t in READ_ONLY_TOOLS or t == "tool_call":
+        return False
+    return (t in SHELL_TOOLS or bool(re.search(r"bash|shell|exec|terminal|command", t))
+            or isinstance(ti.get("command"), str))
+
+
+def walk_paths(tool, v, cwd, key_ok=False, depth=0):
+    """Check every path-like string in a tool input, however deeply it is nested."""
+    if depth > 6:
+        block("tool input is nested too deeply to check")
+    if isinstance(v, str):
+        if key_ok:
+            check_path(v, cwd, "tool " + tool)
+    elif isinstance(v, list):
+        for x in v:
+            walk_paths(tool, x, cwd, key_ok, depth + 1)
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            walk_paths(tool, x, cwd, bool(PATH_KEY_RE.search(str(k))), depth + 1)
 
 
 def check_tool(tool, ti, cwd, depth):
@@ -1161,23 +1270,21 @@ def check_tool(tool, ti, cwd, depth):
         name = name.split("::")[-1]
         if name.startswith("subagent_"):
             return
-        if name in SHELL_TOOLS:
+        if is_shell_call(name, args):
             cmd = args.get("command")
             if not isinstance(cmd, str):
                 block("shell tool call without a command string")
             check_command(cmd, args.get("cwd") or cwd)
+            if name.lower() not in SHELL_TOOLS:
+                walk_paths(name, args, cwd)
             return
         check_tool(name, args, cwd, depth + 1)
         return
-    if tool in READ_ONLY_TOOLS:
+    if tool.lower() in READ_ONLY_TOOLS:
         return
     if tool == "code" and ti.get("operation") not in CODE_WRITE_OPS:
         return
-    for k in PATH_KEYS:
-        v = ti.get(k)
-        for x in (v if isinstance(v, list) else [v]):
-            if isinstance(x, str):
-                check_path(x, cwd, "tool " + tool)
+    walk_paths(tool, ti, cwd)
 
 
 if __name__ == "__main__":

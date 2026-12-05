@@ -11,7 +11,7 @@ Pinned image versions, from the `ARG`s in `kiro/Dockerfile` (`kr/tests/test_docs
 | Tool | Version | Source |
 | --- | --- | --- |
 | Node.js | 24.23.0 LTS | `NODE_VERSION`, SHA-256 verified |
-| TypeScript | 7.0.2 | `TYPESCRIPT_VERSION` |
+| TypeScript | 5.9.3 | `TYPESCRIPT_VERSION` |
 | ts-node | 10.9.2 | `TS_NODE_VERSION` |
 | AWS CDK CLI | 2.1149.0 | `AWS_CDK_VERSION` |
 | uv | 0.13.12 | `UV_VERSION`, SHA-256 verified |

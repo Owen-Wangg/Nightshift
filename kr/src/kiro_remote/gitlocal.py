@@ -56,14 +56,15 @@ def repo_spec(owner: str, name: str, github_user: str, fork_name: str | None = N
     return RepoSpec(slug=f"{owner}/{name}", upstream=https_url(owner, name), fork=fork)
 
 
-def _git(*args: str, cwd: Path | str | None = None, env: dict | None = None, check: bool = True) -> str:
+def _git(*args: str, cwd: Path | str | None = None, env: dict | None = None, check: bool = True,
+         strip: bool = True) -> str:
     if shutil.which("git") is None:
         raise KrError("git isn't installed or isn't on PATH.")
     result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True,
                             encoding="utf-8", errors="replace", check=False)
     if check and result.returncode != 0:
         raise KrError(f"git {' '.join(args[:2])} failed: {result.stderr.strip() or result.stdout.strip()}")
-    return result.stdout.strip()
+    return result.stdout.strip() if strip else result.stdout
 
 
 def repo_root(cwd: Path | str | None = None, hint: str = "") -> Path:
@@ -155,18 +156,18 @@ def _skip_untracked(root: Path, max_bytes: int, env: dict | None = None) -> list
     Run after `git add --all` on the temporary index, so a secret you staged is seen too.
     Files already in HEAD are not listed: they are sent as before.
     """
-    out = _git("diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z", cwd=root, env=env, check=False)
-    skipped = []
-    for rel in filter(None, out.split("\0")):
-        name = rel.rsplit("/", 1)[-1]
+    out = _git("diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z", cwd=root, env=env,
+               check=False, strip=False)
+    return [rel for rel in filter(None, out.split("\0")) if _should_skip(root, rel, max_bytes)]
+
+
+def _should_skip(root: Path, rel: str, max_bytes: int) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    try:
+        too_big = (root / rel).lstat().st_size > max_bytes  # a symlink is stored as a link, not its target
+    except OSError:
         too_big = False
-        try:
-            too_big = (root / rel).stat().st_size > max_bytes
-        except OSError:
-            pass
-        if (_SECRET_NAME.match(name) and not _SECRET_OK.match(name)) or too_big:
-            skipped.append(rel)
-    return skipped
+    return (bool(_SECRET_NAME.match(name)) and not _SECRET_OK.match(name)) or too_big
 
 
 def is_shallow(root: Path) -> bool:
@@ -202,14 +203,21 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
         if index.exists():
             shutil.copyfile(index, tmp_index)
         env["GIT_INDEX_FILE"] = str(tmp_index)
-        _git("add", "--all", cwd=root, env=env)
-        skipped = _skip_untracked(root, max_untracked_bytes, env)
+        # Stage tracked changes, then only the untracked files that pass the filter, so secrets
+        # and huge files are never written to the object store.
+        _git("add", "--update", cwd=root, env=env)
+        untracked = _git("ls-files", "--others", "--exclude-standard", "-z", cwd=root, strip=False)
+        skipped = [rel for rel in filter(None, untracked.split("\0")) if _should_skip(root, rel, max_untracked_bytes)]
+        wanted = [rel for rel in filter(None, untracked.split("\0")) if rel not in set(skipped)]
+        for i in range(0, len(wanted), 100):
+            _git("--literal-pathspecs", "add", "--", *wanted[i:i + 100], cwd=root, env=env)
+        skipped += _skip_untracked(root, max_untracked_bytes, env)  # staged secrets
         for i in range(0, len(skipped), 100):
             _git("--literal-pathspecs", "rm", "--cached", "-q", "--ignore-unmatch", "--", *skipped[i:i + 100], cwd=root, env=env)
         tree = _git("write-tree", cwd=root, env=env)
         head = _git("rev-parse", "--verify", "--quiet", "HEAD", cwd=root, check=False)
         parents = ["-p", head] if head and kind != "files" else []
-        commit = _git("commit-tree", tree, *parents, "-m", "kr exec snapshot", cwd=root, env=env)
+        commit = _git("commit-tree", "--no-gpg-sign", tree, *parents, "-m", "kr exec snapshot", cwd=root, env=env)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -222,6 +230,7 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
         if kind == "changes":
             args += ["--not", "--remotes"]
         _git(*args, cwd=root)
+        bundle.chmod(0o600)  # it holds your uncommitted code: keep it private
     except BaseException:
         bundle.unlink(missing_ok=True)  # don't leave a partial bundle in the temp folder
         raise

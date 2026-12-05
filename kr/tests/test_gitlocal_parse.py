@@ -111,3 +111,29 @@ def test_snapshot_skips_staged_secrets_and_more_credential_names(repo):
         snap.path.unlink()
     assert files == {"a.txt"}
     assert len(snap.skipped) == 6
+
+
+def test_snapshot_never_stores_skipped_files_in_the_object_store(repo):
+    (repo / ".env").write_text("super-secret-value")
+    (repo / "ok.txt").write_text("fine")
+    snap = snapshot_bundle(repo, "history")
+    snap.path.unlink()
+    blob = subprocess.run(["git", "hash-object", ".env"], cwd=repo, capture_output=True, text=True,
+                          check=True).stdout.strip()
+    assert subprocess.run(["git", "cat-file", "-e", blob], cwd=repo, capture_output=True, check=False).returncode != 0
+
+
+def test_snapshot_bundle_is_private(repo):
+    snap = snapshot_bundle(repo, "history")
+    try:
+        assert snap.path.stat().st_mode & 0o077 == 0
+    finally:
+        snap.path.unlink()
+
+
+def test_snapshot_ignores_gpgsign_config(repo):
+    git(repo, "config", "commit.gpgsign", "true")
+    git(repo, "config", "gpg.program", "/nonexistent")
+    snap = snapshot_bundle(repo, "history")
+    snap.path.unlink()
+    assert snap.commit

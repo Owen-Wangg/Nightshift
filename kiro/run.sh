@@ -73,6 +73,8 @@ try:
         workloadIdentityToken=token,
         resourceCredentialProviderName=os.environ['KR_PROVIDER']
     )['apiKey']
+    if not key:
+        raise RuntimeError('empty apiKey')
     print(key, end='')
 except BaseException as e:
     print(f'[identity] Failed to fetch key: {type(e).__name__}: {e}', file=sys.stderr)
@@ -103,7 +105,8 @@ check_github_token() {
     echo "[github] WARNING: could not reach api.github.com to check the token (curl failed); expiry not checked"
     return 0
   fi
-  status="$(printf '%s\n' "$response" | sed -n '1s/^HTTP[^ ]* \([0-9]*\).*/\1/p')"
+  # Behind a proxy the first status line is "200 Connection established"; the last one is the answer.
+  status="$(printf '%s\n' "$response" | grep -i '^HTTP/' | tail -1 | sed -n 's/^HTTP[^ ]* \([0-9]*\).*/\1/p')"
   if [ "$status" = "401" ]; then
     echo "[github] ERROR: GitHub rejected the token (HTTP 401): it is expired or revoked. Rotate it with: kr keys." >&2
     exit 4
@@ -232,6 +235,20 @@ if [ "$ACTION" = "interactive" ]; then
 fi
 shift 2>/dev/null || true
 PROMPT="$*"
+case "$ACTION" in
+  chat|resume)
+    if [ -z "$PROMPT" ]; then
+      echo "[args] a prompt is required for $ACTION" >&2
+      exit 2
+    fi
+    # Without a real job directory the guard setup would treat $HOME/.kiro as repository config.
+    if [ -z "${KIRO_WORKDIR:-}" ] || [ ! -d "$KIRO_WORKDIR" ] \
+       || [ "$(cd "$KIRO_WORKDIR" && pwd -P)" = "$(cd "$HOME" && pwd -P)" ]; then
+      echo "[args] $ACTION needs KIRO_WORKDIR set to an existing directory other than \$HOME" >&2
+      exit 2
+    fi
+    ;;
+esac
 
 # ── Fetch KIRO_API_KEY (every action except an explicit login) ──
 if [ "$ACTION" = "login" ]; then
@@ -246,17 +263,17 @@ if [ -n "$KIRO_API_KEY" ]; then
   echo "[auth] KIRO_API_KEY retrieved successfully (Pro+ headless mode)"
 elif [ "$ACTION" = "login" ]; then
   :
-elif [ -t 0 ]; then
+elif [ "$ACTION" = "interactive" ] && [ -t 0 ]; then
   echo "[auth] WARNING: Could not retrieve KIRO_API_KEY from Token Vault"
   echo "[auth] Falling back to device-flow login..."
 else
-  # A detached job has no terminal: device-flow login would wait for a person forever.
+  # A job (chat, resume, passthrough) or a detached session: device-flow login would wait for a person forever.
   echo "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: kr keys (then kr doctor)." >&2
   exit 3
 fi
 
 # kr sets KIRO_WORKDIR to the job's git worktree; Kiro keeps conversations per directory.
-cd "${KIRO_WORKDIR:-$HOME}"
+cd "${KIRO_WORKDIR:-$HOME}" || { echo "[args] cannot enter ${KIRO_WORKDIR:-$HOME}" >&2; exit 2; }
 
 # Commit as the developer when the runtime provides an identity.
 if [ -n "${GIT_USER_NAME:-}" ]; then

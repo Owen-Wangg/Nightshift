@@ -124,6 +124,44 @@ def test_image_builds_run_one_at_a_time(base):
     assert base["ImageBuild"]["Properties"]["ConcurrentBuildLimit"] == 1
 
 
+def test_nat_waits_for_the_internet_gateway_attachment(base):
+    assert base["NatGateway"]["DependsOn"] == "VPCGatewayAttachment"
+    assert base["NatEIP"]["DependsOn"] == "VPCGatewayAttachment"
+
+
+def test_vpc_cidr_must_be_a_slash_16():
+    import re
+
+    template = _load("base.yaml")
+    pattern = template["Parameters"]["VpcCidr"]["AllowedPattern"]
+    assert re.fullmatch(pattern, template["Parameters"]["VpcCidr"]["Default"])
+    assert re.fullmatch(pattern, "10.0.0.0/16")
+    assert not re.fullmatch(pattern, "10.0.0.0/20")
+    assert not re.fullmatch(pattern, "10.0.0.0/22")
+
+
+def test_flow_log_role_resource_is_the_group_arn_without_extra_suffix(base):
+    policy = base["FlowLogRole"]["Properties"]["Policies"][0]["PolicyDocument"]
+    assert policy["Statement"][0]["Resource"] == {"Fn::GetAtt": "FlowLogGroup.Arn"}
+
+
+def test_bucket_cleans_up_delete_markers_and_job_versions(base):
+    rules = {r["Id"]: r for r in base["Bucket"]["Properties"]["LifecycleConfiguration"]["Rules"]}
+    assert rules["remove-expired-delete-markers"]["ExpiredObjectDeleteMarker"] is True
+    assert rules["expire-job-folders"]["NoncurrentVersionExpiration"]["NoncurrentDays"] <= 2
+
+
+def test_s3_traffic_uses_a_gateway_endpoint_on_the_private_route_table(base):
+    props = base["S3GatewayEndpoint"]["Properties"]
+    assert props["VpcEndpointType"] == "Gateway"
+    assert props["RouteTableIds"] == [{"Ref": "PrivateRouteTable"}]
+
+
+def test_view_guard_denies_every_bucket_listing_action(dev):
+    guard = dev["Resources"]["AwsViewGuard"]["Properties"]["PolicyDocument"]["Statement"][0]
+    assert {"s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads"} <= set(guard["Action"])
+
+
 @pytest.mark.parametrize("name", ["base.yaml", "developer.yaml"])
 def test_arns_use_the_partition_pseudo_parameter(name):
     assert "arn:aws:" not in (TEMPLATES / name).read_text(encoding="utf-8")

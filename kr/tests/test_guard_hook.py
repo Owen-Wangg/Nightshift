@@ -73,6 +73,23 @@ BLOCKED = [
     "env",
     "echo $KIRO_API_KEY",
     "export -p",
+    # abbreviated long options and bundled -d
+    "git push --al origin",
+    "git push --mir origin",
+    "git push --forc origin agent/x",
+    "git push --force-w origin agent/x",
+    "git push --dele origin agent/x",
+    "git push -ud origin agent/x",
+    # package runners hand the real command on
+    "uv run python -c \"open('.github/workflows/a.yml','w')\"",
+    "uv run sed -i s/a/b/ .github/workflows/a.yml",
+    "npx rimraf .github/workflows",
+    "poetry run rm -rf .github/workflows",
+    # brace expansion in a path
+    "rm -rf .github/{workflows,x}",
+    "touch .gith{ub,}/workflows/a.yml",
+    # an interpreter heredoc that names a workflow
+    "python3 - <<EOF\nopen('.github/workflows/a.yml', 'w')\nEOF",
 ]
 
 
@@ -100,6 +117,18 @@ ALLOWED = [
     "git status --short",
     'files=(a b); set -- ${files[@]+"${files[@]}"}; ls',
     'echo "${HOME:-/tmp}" && echo ${x:-"y"}',
+    # a here-string or a heredoc that only documents CI is not a write
+    "python3 x.py <<< 'a'; echo /app/x",
+    "cat > ci-notes.md <<EOF\nthe .github/workflows files run on push\nEOF",
+    "bash <<EOF\necho the .github/workflows are CI\nEOF",
+    # routine work around GitHub and sed anchors
+    "git clone https://github.com/a/b $D && cd $D && touch foo",
+    "sed -i 's/foo$/bar/' .gitignore",
+    "uv run pytest -q",
+    "python3 -c 'import json;print(1)'",
+    "git push -u origin agent/x",
+    "git push --follow-tags origin agent/x",
+    "touch .github/workflows-notes.md",
 ]
 
 
@@ -130,6 +159,33 @@ def test_hook_parses_nested_quotes_inside_a_parameter_expansion(repo):
     script = repo / "args.sh"
     script.write_text('set -- ${a[@]+"${a[@]}"}\n# push\n', encoding="utf-8")
     assert _shell(repo, "bash -n args.sh").returncode == 0
+
+
+@posix_only
+def test_hook_checks_shell_tools_under_other_names_and_nested_paths(repo):
+    assert _run(repo, "Bash", {"command": "rm -rf .github/workflows"}).returncode == 2
+    assert _run(repo, "run_command", {"command": "git push --al origin"}).returncode == 2
+    assert _run(repo, "Bash", {"command": "ls"}).returncode == 0
+    assert _run(repo, "fs_write", {"files": ["/opt/kr/x"]}).returncode == 2
+    assert _run(repo, "fs_write", {"edits": [{"file_path": "/opt/kr/x"}]}).returncode == 2
+    assert _run(repo, "fs_write", {"uri": "file:///opt/kr/x"}).returncode == 2
+    assert _run(repo, "fs_write", {"command": "create", "path": "/opt/kr/x"}).returncode == 2
+    assert _run(repo, "fs_write", {"command": "create", "path": "src/a.py"}).returncode == 0
+
+
+@posix_only
+def test_hook_allows_read_only_listing_tools(repo):
+    for tool in ("ls", "list_directory", "Read", "Grep", "Glob", "view"):
+        result = _run(repo, tool, {"path": "~/.kiro/steering"})
+        assert result.returncode == 0, (tool, result.stderr)
+
+
+@posix_only
+def test_hook_workflow_siblings_and_git_branch_named_config(repo):
+    assert _shell(repo, "touch .github/workflows.bak").returncode == 0
+    assert _run(repo, "fs_write", {"path": ".git/refs/heads/config", "text": "x"}).returncode == 0
+    assert _run(repo, "fs_write", {"path": ".git/config", "text": "x"}).returncode == 2
+    assert _run(repo, "fs_write", {"path": ".git/modules/x/hooks/pre-push", "text": "x"}).returncode == 2
 
 
 @posix_only

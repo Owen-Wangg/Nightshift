@@ -1659,3 +1659,36 @@ def test_build_image_on_a_dirty_tree_keeps_the_dirty_tag_when_allowed(tmp_path, 
     assert p.admin_build_image(None, None, "kr", str(src), allow_dirty=True) == 0
     env = session.client("codebuild").start_build.call_args.kwargs["environmentVariablesOverride"][0]["value"]
     assert env.endswith("-dirty")
+
+
+def test_upgrade_does_not_delete_a_failed_stack_it_cannot_recreate():
+    cf = FakeCloudFormation("ROLLBACK_COMPLETE")
+    with pytest.raises(KrError, match="kr onboard"):
+        p.deploy_stack(session_with(cloudformation=cf), "s", "{}", {"DeveloperName": None, "ImageUri": "i"}, {})
+    assert cf.calls == []
+
+
+def test_takeover_retags_the_key_providers():
+    control = control_client()
+    control.get_api_key_credential_provider.return_value = {"credentialProviderArn": "arn:p"}
+    p.store_keys(_keys_session(control), NAMES, "kiro-key", "gh-token", takeover=True)
+    assert control.tag_resource.call_count == 2
+    tags = control.tag_resource.call_args.kwargs["tags"]
+    assert tags[p.IDENTITY_TAG] == "jane-doe"
+
+
+def test_build_image_survives_a_denied_parameter_write(image_source, monkeypatch, capsys):
+    session = build_session([{"currentPhase": "COMPLETED", "buildStatus": "SUCCEEDED", "buildNumber": 7}])
+    session.client("ssm").put_parameter.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "PutParameter")
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    assert p.admin_build_image(None, None, "kr", str(image_source)) == 0
+    assert "build succeeded" in capsys.readouterr().err
+
+
+def test_failed_build_reports_itself_when_the_log_cannot_be_read(image_source, monkeypatch):
+    session = build_session([{"currentPhase": "BUILD", "buildStatus": "FAILED",
+                              "logs": {"groupName": "g", "streamName": "s"}}])
+    session.client("logs").get_log_events.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "Get")
+    monkeypatch.setattr(p, "make_session", lambda *a: session)
+    with pytest.raises(KrError, match="Image build FAILED"):
+        p.admin_build_image(None, None, "kr", str(image_source))

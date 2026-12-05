@@ -348,3 +348,65 @@ def test_replay_does_not_repeat_output_through_the_filter():
     tail = f"\r\n{r.rc_marker('tok')}7\r\n"
     assert flt.feed(guard.feed(stream + tail))
     assert "".join(seen) == "line one\nline two\n" and flt.rc == 7
+
+
+def test_run_json_ignores_noise_around_the_json(monkeypatch):
+    from kiro_remote import remote as r
+
+    remote = r.Remote(None, "arn:x", "sess")
+    for out in ('{"ok": true}\nwarning: x', '[warn] odd\n{"ok": true}', '  {"ok": true}  '):
+        monkeypatch.setattr(remote, "run", lambda *a, _o=out, **k: (0, _o))
+        assert remote.run_json("x") == {"ok": True}
+
+
+def test_run_json_raises_when_ok_is_false_without_an_error(monkeypatch):
+    from kiro_remote import remote as r
+    from kiro_remote.config import KrError
+
+    remote = r.Remote(None, "arn:x", "sess")
+    monkeypatch.setattr(remote, "run", lambda *a, **k: (3, '{"ok": false}'))
+    with pytest.raises(KrError, match="exit 3"):
+        remote.run_json("x")
+
+
+def test_waking_retries_throttling(monkeypatch):
+    import types
+
+    from botocore.exceptions import ClientError
+
+    from kiro_remote import remote as r
+
+    outcomes = [ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "InvokeAgentRuntime"),
+                {"response": types.SimpleNamespace(read=lambda: b"{}")}]
+
+    class FakeClient:
+        def invoke_agent_runtime(self, **kwargs):
+            out = outcomes.pop(0)
+            if isinstance(out, Exception):
+                raise out
+            return out
+
+    monkeypatch.setattr(r.time, "sleep", lambda s: None)
+    remote = r.Remote(types.SimpleNamespace(client=lambda *a, **k: FakeClient()), "arn:x", "sess")
+    remote.wake()
+    assert remote._woken and not outcomes
+
+
+def test_stop_makes_the_next_command_wake_again():
+    import types
+
+    from kiro_remote import remote as r
+
+    class Gone(Exception):
+        pass
+
+    class FakeClient:
+        exceptions = types.SimpleNamespace(ResourceNotFoundException=Gone)
+
+        def stop_runtime_session(self, **kwargs):
+            pass
+
+    remote = r.Remote(types.SimpleNamespace(client=lambda *a, **k: FakeClient()), "arn:x", "sess")
+    remote._woken = True
+    assert remote.stop() is True
+    assert remote._woken is False

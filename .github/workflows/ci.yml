@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   kr:
-    name: kr tests (${{ matrix.os }})
+    name: kr tests (${{ matrix.os }}, py${{ matrix.python || '3.12' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -22,6 +22,12 @@ jobs:
       matrix:
         # kr runs on Windows, macOS and Linux laptops; Windows is where most users are.
         os: [ubuntu-latest, windows-latest]
+        include:
+          # The floor in pyproject.toml (requires-python >=3.10) is tested, not only the newest Python.
+          - os: ubuntu-latest
+            python: '3.10'
+    env:
+      UV_PYTHON: ${{ matrix.python || '3.12' }}
     defaults:
       run:
         working-directory: kr
@@ -31,8 +37,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - name: Install (locked)
-        run: uv sync --frozen
+      - name: Install (fails if uv.lock is stale)
+        run: uv sync --locked
       # ruff and pytest-cov are pinned in the dev group (uv.lock), so CI and CONTRIBUTING.md match.
       - name: Lint
         run: uv run --frozen ruff check .
@@ -60,7 +66,7 @@ jobs:
       - name: Lint for Python 3.9
         working-directory: kr
         run: >
-          uv sync --frozen && uv run --frozen ruff check --config ../kiro/ruff.toml
+          uv sync --locked && uv run --frozen ruff check --config ../kiro/ruff.toml
           ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py
 
   iac:
@@ -97,7 +103,8 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Bandit (medium and above)
-        run: uvx bandit==1.9.4 -q -r kr/src kiro -ll
+        # kiro/kr-remote has no .py extension, so bandit -r skips it unless it is named.
+        run: uvx bandit==1.9.4 -q -r kr/src kiro kiro/kr-remote -ll
       - name: Semgrep
         run: >
           uvx --python 3.12 semgrep==1.187.0 scan --config p/owasp-top-ten --config p/python

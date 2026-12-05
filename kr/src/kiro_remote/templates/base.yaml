@@ -13,7 +13,11 @@ Parameters:
   VpcCidr:
     Type: String
     Default: "10.40.0.0/16"
-    Description: CIDR block for the agent VPC (four /24 subnets are carved from it).
+    AllowedPattern: '^(\d{1,3}\.){2}0\.0/16$'
+    ConstraintDescription: Must be a /16 such as 10.40.0.0/16.
+    Description: >-
+      CIDR block for the agent VPC. Must be a /16: four /24 subnets are carved from it. Do not change it
+      once developer stacks exist, because the subnets are replaced and their exports are in use.
   LogRetentionDays:
     Type: Number
     Default: 30
@@ -77,6 +81,8 @@ Resources:
             Status: Enabled
             Prefix: agents/users/
             ExpirationInDays: 35
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 2
             AbortIncompleteMultipartUpload:
               DaysAfterInitiation: 7
           - Id: expire-old-versions
@@ -85,6 +91,10 @@ Resources:
               NoncurrentDays: 30
             AbortIncompleteMultipartUpload:
               DaysAfterInitiation: 7
+          # Expiring current versions leaves delete markers; remove them once no versions remain.
+          - Id: remove-expired-delete-markers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
       Tags:
         - { Key: Project, Value: !Ref Prefix }
 
@@ -197,6 +207,7 @@ Resources:
   # One NAT gateway is shared by every developer's runtime: the main fixed cost.
   NatEIP:
     Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
     Properties:
       Domain: vpc
       Tags:
@@ -204,6 +215,7 @@ Resources:
 
   NatGateway:
     Type: AWS::EC2::NatGateway
+    DependsOn: VPCGatewayAttachment
     Properties:
       AllocationId: !GetAtt NatEIP.AllocationId
       SubnetId: !Ref PublicSubnet1
@@ -224,6 +236,15 @@ Resources:
       RouteTableId: !Ref PrivateRouteTable
       DestinationCidrBlock: "0.0.0.0/0"
       NatGatewayId: !Ref NatGateway
+
+  # S3 traffic (exec bundles, fetch archives) stays off the NAT gateway, which bills per GB.
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds: [!Ref PrivateRouteTable]
 
   PrivateSubnet1RouteTable:
     Type: AWS::EC2::SubnetRouteTableAssociation
@@ -287,7 +308,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
-                Resource: !Sub "${FlowLogGroup.Arn}:*"
+                Resource: !GetAtt FlowLogGroup.Arn
 
   FlowLog:
     Type: AWS::EC2::FlowLog

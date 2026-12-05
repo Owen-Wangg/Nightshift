@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 
@@ -13,6 +14,26 @@ from .aws import login_hint
 from .config import Config, KrError
 
 ROLE_CHOICES = ("ceo", "board", "dev", "qa", "research", "ops", "judge")  # same as commands.ROLE_CHOICES
+
+def _port(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid port: {text!r}") from None
+    if not 0 <= value <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be 0-65535, got {value}")
+    return value
+
+
+def _minutes(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {text!r}")
+    return value
+
 
 EXAMPLES = """\
 everyday:
@@ -70,7 +91,7 @@ def _parser() -> argparse.ArgumentParser:
                    help="Refuse more than N prompts (default: 8; raise it on purpose)")
     p.add_argument("--stop-when-done", action="store_true",
                    help="Wait until every job has finished (reads S3, Ctrl+C stops waiting), then stop the session")
-    p.add_argument("--timeout", type=float, metavar="MINUTES",
+    p.add_argument("--timeout", type=_minutes, metavar="MINUTES",
                    help="With --stop-when-done: stop waiting after this long and leave the session running "
                    "(default: 480, the 8 hour job limit)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
@@ -110,7 +131,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("status", parents=[common], help="List your recent jobs")
 
     p = sub.add_parser("office", parents=[common], help="Open a local pixel-art office that shows your jobs")
-    p.add_argument("--port", type=int, default=0, metavar="N", help="Port on 127.0.0.1 (default: a random free port)")
+    p.add_argument("--port", type=_port, default=0, metavar="N", help="Port on 127.0.0.1 (default: a random free port)")
     p.add_argument("--no-browser", action="store_true", help="Print the URL and don't open the browser")
 
     p = sub.add_parser("fetch", parents=[common], help="Download files from a job's workspace")
@@ -255,6 +276,19 @@ def _dispatch(args: argparse.Namespace) -> int:
     return c.cmd_sh(ctx, args.shell_command)
 
 
+def _aws_message(error: BaseException) -> str:
+    """One line for an AWS error: the code once, then the service's message and a next step."""
+    if not isinstance(error, ClientError):
+        return f"AWS error: {error}"
+    info = error.response.get("Error", {})
+    code, message = info.get("Code", "AWS error"), info.get("Message") or str(error)
+    hints = {"ResourceNotFoundException": "The runtime or resource was not found. Run `kr doctor`.",
+             "ThrottlingException": "AWS is throttling requests. Wait a minute and retry.",
+             "AccessDenied": "Your AWS role lacks permission for this operation.",
+             "AccessDeniedException": "Your AWS role lacks permission for this operation."}
+    return f"{code}: {message}" + (f" {hints[code]}" if code in hints else "")
+
+
 def main(argv: list[str] | None = None) -> int:
     # Windows consoles default to a legacy code page; job output (progress bars, emoji) would crash print().
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -264,7 +298,10 @@ def main(argv: list[str] | None = None) -> int:
     args, extra = parser.parse_known_args(argv)
     if extra:
         # `kr resume JOB --bg "prompt"`: argparse stops collecting positionals at the first option.
-        if args.command == "resume" and not any(item.startswith("-") for item in extra):
+        # A prompt that starts with "-" must follow `--`: `kr resume JOB --bg -- "- fix it"`.
+        if args.command == "resume" and extra[0] == "--":
+            args.args += extra[1:]
+        elif args.command == "resume" and not any(item.startswith("-") for item in extra):
             args.args += extra
         else:
             parser.error(f"unrecognized arguments: {' '.join(extra)}")
@@ -276,6 +313,13 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130
+    except EOFError:
+        print("kr: input closed; pass --yes to skip the prompt, or run from a terminal.", file=sys.stderr)
+        return 2
+    except BrokenPipeError:
+        # The reader (`| head`) went away. Point stdout at devnull so exit doesn't flush into the dead pipe.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
     except Exception as error:
         profile = getattr(args, "profile", None)
         if profile is None:
@@ -287,11 +331,14 @@ def main(argv: list[str] | None = None) -> int:
         if hint is None and isinstance(error, (ClientError, BotoCoreError)):
             if os.environ.get("KR_DEBUG"):
                 raise
-            code = error.response.get("Error", {}).get("Code", "AWS error") if isinstance(error, ClientError) else "AWS error"
-            print(f"kr: {code}: {error}", file=sys.stderr)
+            print(f"kr: {_aws_message(error)}", file=sys.stderr)
             return 2
         if hint is None:
-            raise
+            if os.environ.get("KR_DEBUG"):
+                raise
+            print(f"kr: unexpected error: {type(error).__name__}: {error} (set KR_DEBUG=1 for the traceback)",
+                  file=sys.stderr)
+            return 2
         print(f"kr: {hint}", file=sys.stderr)
         return 2
 

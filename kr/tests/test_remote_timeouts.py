@@ -43,7 +43,7 @@ def test_hung_git_becomes_job_error(monkeypatch):
     module = _load(monkeypatch)
 
     def hang(cmd, **kwargs):
-        assert kwargs.get("timeout") == module.GIT_TIMEOUT_SECONDS
+        assert kwargs.get("timeout") == module.GIT_PREP_TIMEOUT_SECONDS
         raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
 
     monkeypatch.setattr(module.subprocess, "run", hang)

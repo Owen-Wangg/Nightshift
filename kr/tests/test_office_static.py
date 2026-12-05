@@ -133,3 +133,11 @@ def test_csp_stays_strict_and_text_is_never_html():
     assert "unsafe-eval" not in office.CSP and "script-src {script}" in office.CSP and "script-src 'unsafe-inline'" not in office.CSP
     text = PAGE.read_text(encoding="utf-8")
     assert not re.search(r"\b(?:outerHTML|document\.write|eval\(|new Function)", text)
+
+
+def test_page_handles_vanished_jobs_overlapping_polls_and_failed_copy():
+    text = PAGE.read_text(encoding="utf-8")
+    assert "if (selected && !jobsById.has(selected)) closePanel();" in text
+    assert "if (jobsBusy) return;" in text and "AbortSignal.timeout(" in text
+    assert "if (c.leaving && job.state !== 'finished')" in text
+    assert "ok = document.execCommand('copy');" in text and "if (!selected && !logFor) return;" in text

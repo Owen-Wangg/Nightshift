@@ -234,6 +234,11 @@ def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: 
     status = _stack_status(cf, stack)
     _check_stack_usable(stack, status)
     if status in ("ROLLBACK_COMPLETE", "CREATE_FAILED"):
+        if "DeveloperName" in parameters and parameters["DeveloperName"] is None:
+            # upgrade/keys only send what they change; a recreate has no previous values, and DeveloperName
+            # has no template default. Deleting first would leave nothing and then fail on create.
+            raise KrError(f"Stack {stack} is left over from a failed first deploy. Nothing was changed. "
+                          "Run `kr onboard` (it removes the stack and deploys it again).")
         say(f"Removing {stack}, left over from a failed first deploy...")
         cf.delete_stack(StackName=stack)
         cf.get_waiter("stack_delete_complete").wait(StackName=stack)
@@ -484,8 +489,14 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
         raise
     if build["buildStatus"] != "SUCCEEDED":
         logs = build.get("logs", {})
-        events = session.client("logs").get_log_events(logGroupName=logs["groupName"], logStreamName=logs["streamName"],
-                                                       limit=30)["events"] if logs.get("streamName") else []
+        events = []
+        try:
+            if logs.get("streamName"):
+                events = session.client("logs").get_log_events(
+                    logGroupName=logs["groupName"], logStreamName=logs["streamName"], limit=30)["events"]
+        except (ClientError, BotoCoreError):
+            if logs.get("deepLink"):
+                say(f"  Couldn't read the build log. See {logs['deepLink']}")
         for event in events:
             say("  | " + event["message"].rstrip())
         raise KrError(f"Image build {build['buildStatus']}. The last log lines are above.")
@@ -506,14 +517,17 @@ def _record_published_image(session: boto3.Session, prefix: str, uri: str) -> No
     ssm = session.client("ssm")
     name = image_parameter(prefix)
     try:
-        current = ssm.get_parameter(Name=name)["Parameter"]["Value"]
-    except ssm.exceptions.ParameterNotFound:
-        current = None
-    have, ours = build_number(current), build_number(uri)
-    if current == uri or (have is not None and ours is not None and have > ours):
-        return
-    ssm.put_parameter(Name=name, Value=uri, Type="String", Overwrite=True,
-                      Description="Latest kr agent image (kr admin build-image)")
+        try:
+            current = ssm.get_parameter(Name=name)["Parameter"]["Value"]
+        except ssm.exceptions.ParameterNotFound:
+            current = None
+        have, ours = build_number(current), build_number(uri)
+        if current == uri or (have is not None and ours is not None and have > ours):
+            return
+        ssm.put_parameter(Name=name, Value=uri, Type="String", Overwrite=True,
+                          Description="Latest kr agent image (kr admin build-image)")
+    except (ClientError, BotoCoreError) as error:  # the build itself succeeded; the project writes this too
+        say(f"  Couldn't update {name} ({error}). The build succeeded; the CodeBuild project normally writes it.")
 
 
 # ------------------------------------------------------------------ keys
@@ -578,6 +592,9 @@ def store_keys(session: boto3.Session, names: Names, kiro_key: str | None, githu
     for provider, value in wanted:
         if exists[provider]:
             control.update_api_key_credential_provider(name=provider, apiKey=value)
+            if takeover:  # otherwise the old owner's tag makes the next check fail
+                arn = control.get_api_key_credential_provider(name=provider)["credentialProviderArn"]
+                control.tag_resource(resourceArn=arn, tags={"Owner": names.developer, IDENTITY_TAG: identity_name(session)})
             say(f"  Updated {provider}")
         else:
             control.create_api_key_credential_provider(

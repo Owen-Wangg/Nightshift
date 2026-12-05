@@ -124,3 +124,64 @@ def test_session_older_than_eight_hours_is_not_fresh_even_if_used_now():
     assert not state.session_is_fresh(3600)
     state.sessions = [SessionRecord("s", now - 3600, now)]
     assert state.session_is_fresh(3600)
+
+
+def test_stale_lock_that_cannot_be_removed_times_out_instead_of_spinning(cfg_dir, monkeypatch):
+    lock = cfg_dir / "x.lock"
+    lock.write_text("old")
+    os.utime(lock, (1, 1))
+    monkeypatch.setattr(config, "_unlink_if_token", lambda *a: None)  # removal keeps failing
+    with pytest.raises(KrError, match="holding"), file_lock(lock, timeout=0.2):
+        pass
+
+
+def test_atomic_write_syncs_the_file_before_replacing(cfg_dir, monkeypatch):
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(config.os, "fsync", lambda fd: (synced.append(fd), real(fd))[1])
+    config.atomic_write(cfg_dir / "f.json", "{}")
+    assert synced
+
+
+def test_save_keeps_a_session_another_process_made_current_after_a_forget(cfg_dir):
+    mine = State()
+    mine.touch_session("old")
+    mine.save()
+    stale = State.load()
+    other = State.load()
+    other.touch_session("new")
+    other.save()
+    stale.forget_session("old")
+    stale.save()
+    assert State.load().session == "new"
+
+
+def test_migrated_session_does_not_get_the_last_use_as_its_start(cfg_dir):
+    (cfg_dir / "state.json").write_text(json.dumps({"session": "s", "session_used": time.time()}))
+    assert State.load().sessions[0].started == 0.0
+
+
+def test_load_leaves_a_file_a_writer_replaced_in_the_meantime(cfg_dir, monkeypatch):
+    path = cfg_dir / "state.json"
+    path.write_text("{broken")
+    real = json.loads
+
+    def replaced_then_parse(text):
+        path.write_text(json.dumps({"session": "fresh"}))  # a writer saves between our read and the rename
+        return real(text)
+
+    monkeypatch.setattr(config.json, "loads", replaced_then_parse)
+    State.load()
+    assert not path.with_suffix(".json.bad").exists() and "fresh" in path.read_text()
+
+
+def test_sessions_commands_refuse_an_unreadable_state_file(cfg_dir, monkeypatch):
+    from kiro_remote import sessions
+
+    unreadable = State()
+    unreadable._unreadable = True
+    monkeypatch.setattr(sessions.State, "load", classmethod(lambda cls: unreadable))
+    with pytest.raises(KrError, match="can't read"):
+        sessions.cmd_sessions(None)
+    with pytest.raises(KrError, match="can't read"):
+        sessions.stop_all(None)

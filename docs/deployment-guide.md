@@ -54,10 +54,10 @@ Order: every developer runs `kr offboard`, then a lead deletes the `kr-base` sta
 
 Each session runs in its own microVM. Two timeouts control how long it stays alive:
 
-| Setting | Default | Range | Description |
-|---------|---------|-------|-------------|
-| `idleRuntimeSessionTimeout` | 900s (15 min) | 60–28800s | Time a session can sit idle before the microVM shuts down |
-| `maxLifetime` | 28800s (8 hours) | 60–28800s | Absolute max lifetime per microVM instance |
+| Setting | AgentCore default | kr default | Range | Description |
+|---------|---------|---------|-------|-------------|
+| `idleRuntimeSessionTimeout` | 900s (15 min) | 3600s | 60–28800s | Time a session can sit idle before the microVM shuts down |
+| `maxLifetime` | 28800s (8 hours) | 28800s | 60–28800s | Absolute max lifetime per microVM instance |
 
 When either timeout fires, the microVM terminates but the filesystem persists. Resuming the same session ID provisions a fresh microVM with the same storage.
 
@@ -79,14 +79,19 @@ aws cloudformation update-stack --stack-name <STACK> --use-previous-template \
     ParameterKey=ImageUri,UsePreviousValue=true ParameterKey=MemoryMiB,UsePreviousValue=true \
     ParameterKey=IdleTimeoutSeconds,UsePreviousValue=true ParameterKey=AwsAccess,UsePreviousValue=true \
     ParameterKey=MonthlyBudgetUsd,UsePreviousValue=true ParameterKey=BudgetAlertEmail,UsePreviousValue=true \
-    ParameterKey=ActivityAlarmGbHours,UsePreviousValue=true
+    ParameterKey=ActivityAlarmGbHours,UsePreviousValue=true \
+    ParameterKey=ActivityAlarmHourlyGbHours,UsePreviousValue=true ParameterKey=JobTimeoutSeconds,ParameterValue=12600
 ```
 
-Every parameter of the stack must be listed (see `aws cloudformation describe-stacks`). The change lasts until the next `kr onboard`.
+Every parameter of the stack must be listed (see `aws cloudformation describe-stacks`). CloudFormation resets any parameter you leave out to its template default. The change lasts until the next `kr onboard`.
+
+`JobTimeoutSeconds` (default 27000 s, 7 h 30 min) sets how long one job may run. Keep it at least 1800 s below `MaxLifetimeSeconds`, so the runner can save the work before the platform ends the session. That is why the example sets it to 12600 together with `MaxLifetimeSeconds=14400`. Only the stack parameters change these two values; no `kr` option does. A re-run of `kr onboard` or `kr upgrade` may reset `ActivityAlarmHourlyGbHours` and `JobTimeoutSeconds` to their defaults, so check them afterwards.
 
 Do not change the runtime with `aws bedrock-agentcore-control update-agent-runtime` on its own. That call replaces the whole runtime configuration, so it also needs the artifact and the role ARN, and anything you leave out (environment variables, network configuration, file system mount) can be reset. If you must use it, run `get-agent-runtime` first and repeat every existing value in the call. The next stack update then overwrites the change.
 
 ### Common patterns
+
+These are general suggestions. The 4 h and 30 min lifetimes can only be set with the CloudFormation procedure above; `kr onboard --idle-timeout` sets the idle timeout only.
 
 | Use case | Idle timeout | Max lifetime |
 |----------|--------------|--------------|
@@ -99,8 +104,6 @@ Do not change the runtime with `aws bedrock-agentcore-control update-agent-runti
 
 - The idle timer resets every time you invoke or interact with the session.
 - `maxLifetime` never resets — it's a hard cap from when the microVM was created.
-- `idleRuntimeSessionTimeout` must be ≤ `maxLifetime`.
-- Filesystem data (session storage, S3 Files, EFS) persists for 14 days of inactivity regardless of these timeouts.
 
 Reference: [AgentCore Lifecycle Settings docs](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-lifecycle-settings.html)
 
@@ -127,7 +130,7 @@ This guide gives no prices. They change and differ by Region, and this repositor
 
 **Per image build** (`kr admin build-image`): one source zip in the bucket's `build/` prefix (expires after 7 days) and one CodeBuild run on `BUILD_GENERAL1_SMALL` with `aws/codebuild/amazonlinux-aarch64-standard:3.0`, with a 30-minute timeout. The Dockerfile downloads Node.js, uv, the Playwright CLI and the Kiro CLI, and installs system packages, so builds use outbound traffic.
 
-**Jobs:** `kr exec` uses no Kiro credits but still uses session time. A job stops after 8 hours.
+**Jobs:** `kr exec` uses no Kiro credits but still uses session time. A job stops after 7 h 30 min by default (`JobTimeoutSeconds`, at most 8 hours).
 
 ### Estimates to check
 

@@ -8,6 +8,7 @@ import codecs
 import concurrent.futures
 import contextlib
 import json
+import math
 import re
 import secrets
 import shlex
@@ -511,7 +512,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     """
     if timeout_minutes is not None and not stop_when_done:
         raise KrError("--timeout only applies together with --stop-when-done.")
-    if timeout_minutes is not None and timeout_minutes <= 0:
+    if timeout_minutes is not None and not (math.isfinite(timeout_minutes) and timeout_minutes > 0):
         raise KrError("--timeout must be more than 0 minutes.")
     default_role = normalize_role(role)
     entries = [(line_role or default_role, prompt) for line_role, prompt in read_fan_entries(prompt_file, max_jobs)]
@@ -545,6 +546,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             else:
                 for job_id, spec in jobs:
                     if states[job_id] == "absent":
+                        failures.append(f"{job_id}: not started ({spec['prompt'][:40]!r})")
                         continue
                     sure = states[job_id] == "started"
                     ctx.record(job_id, remote.session_id, "run", repo.slug,
@@ -605,7 +607,10 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
         return 130
     code = 0
     if stop_when_done:
-        if unconfirmed:
+        if not started and not unconfirmed:
+            say(f"No job started, so there is nothing to wait for. If the session is not needed: "
+                f"kr stop --session {remote.session_id}")
+        elif unconfirmed:
             say(f"Not stopping the session automatically: {len(unconfirmed)} job(s) could not be confirmed. "
                 f"When they have finished: kr stop --session {remote.session_id}")
         else:
@@ -689,20 +694,26 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     try:
         while pending:
             try:
-                alive = []
+                # Merge into failed/dead only after the whole pass: a failed read re-runs the pass.
+                alive, new_failed, new_dead = [], [], []
                 for job_id in pending:
+                    if time.monotonic() >= deadline:
+                        alive.append(job_id)
+                        continue
                     code = _exit_code(ctx, job_id)
                     if code is not None:
                         if exit_status(code) != 0:
-                            failed.append(f"{job_id[-4:]} (exit {code})")
+                            new_failed.append(f"{job_id[-4:]} (exit {code})")
                         continue
                     if _heartbeat_stale(ctx, job_id, began.get(job_id, 0.0)):
-                        dead.append(job_id)
+                        new_dead.append(job_id)
                         say(f"Job {job_id[-4:]} has no exit code and no heartbeat for {FAN_DEAD_SECONDS // 60} min; "
                             "it looks dead, so kr stops waiting for it.")
                     else:
                         alive.append(job_id)
                 pending = alive
+                failed += new_failed
+                dead += new_dead
                 errors = 0
             except (BotoCoreError, ClientError) as error:
                 errors += 1
@@ -742,6 +753,9 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     say("All jobs finished." if not failed else f"All jobs finished; {len(failed)} failed: {', '.join(failed)}.")
     try:
         ended = remote.stop()
+    except KeyboardInterrupt:
+        _leave_running(sid, "Interrupted while stopping.")
+        return 130
     except Exception as error:  # noqa: BLE001 - keep the job results; say how to retry
         _leave_running(sid, f"Couldn't stop the session: {error}.")
         return 1
@@ -1007,32 +1021,37 @@ def _age(timestamp: str) -> str:
         started = calendar.timegm(time.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ"))  # the timestamp is UTC
     except ValueError:
         return "?"
-    minutes = int((time.time() - started) // 60)
+    minutes = max(0, int((time.time() - started) // 60))
     return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h" if minutes < 2880 else f"{minutes // 1440}d"
 
 
-def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict:
-    """One job row (same fields as `kr-remote status`) from its synced folder."""
+def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
+    """One job row (same fields as `kr-remote status`) from its synced folder, or None when the folder has
+    no readable spec.json (`kr-remote status` skips those too)."""
     def get(name: str) -> str | None:
         return _s3_text(s3, bucket, prefix + name)
 
     try:
-        spec = json.loads(get("spec.json") or "{}")
+        spec = json.loads(get("spec.json") or "")
     except ValueError:
-        spec = {}
+        return None
+    if not isinstance(spec, dict):
+        return None
+    repo = spec.get("repo")
     code = (get("exit_code") or "").strip()
     if code:
         state = f"finished:{code}"
     else:
+        text, modified = _s3_get(s3, bucket, prefix + "heartbeat")
         try:
-            beat = int((get("heartbeat") or "0").strip())
+            beat = int((text or "0").strip())
         except ValueError:
-            beat = 0
+            beat = int(modified) if modified else 0  # like kr-remote: fall back to the file's mtime
         # With no exit code and an old heartbeat the job either stopped or the S3 copy is behind.
         # S3 alone cannot tell which, so say so instead of guessing "stopped".
         state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
     return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], "mode": spec.get("mode"),
-            "repo": (spec.get("repo") or {}).get("slug"),
+            "repo": repo.get("slug") if isinstance(repo, dict) else None,
             "summary": (spec.get("command") or spec.get("prompt") or "")[:120],
             "started_at": (get("started_at") or "").strip(), "state": state}
 
@@ -1048,10 +1067,17 @@ def _jobs_from_s3(ctx: Context, limit: int = 20) -> list[dict] | None:
         if not prefixes:
             say("No job folders found in S3; asking the session instead.")
             return None
-        newest = sorted(prefixes, reverse=True)[:limit]  # job IDs start with a UTC timestamp
+        newest = sorted(prefixes, reverse=True)  # job IDs start with a UTC timestamp
         now = time.time()
+        jobs = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            jobs = list(pool.map(lambda prefix: _job_from_s3(s3, bucket, prefix, now), newest))
+            # Folders without a readable spec are skipped (as `kr-remote status` does): read on until full.
+            for start in range(0, len(newest), limit):
+                rows = pool.map(lambda prefix: _job_from_s3(s3, bucket, prefix, now), newest[start:start + limit])
+                jobs += [row for row in rows if row]
+                if len(jobs) >= limit:
+                    break
+        jobs = jobs[:limit]
     except (BotoCoreError, ClientError) as error:
         say(f"Couldn't read job state from S3 ({error}); asking the session instead.")
         return None
@@ -1101,26 +1127,44 @@ def _download_and_extract(ctx: Context, key: str, dest: Path) -> None:
         archive = Path(tmp) / "fetch.tar.gz"
         s3 = ctx.s3()
         s3.download_file(ctx.cfg.bucket, key, str(archive))
+        _extract(archive, dest)
+        # Only after a successful unpack: on failure the S3 copy stays for a retry (exchange/ has its own cleanup).
         with contextlib.suppress(Exception):
             s3.delete_object(Bucket=ctx.cfg.bucket, Key=key)
-        dest.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(archive) as tar:
-            if hasattr(tarfile, "data_filter"):
-                tar.extractall(dest, filter="data")
-            else:  # Python < 3.12: refuse anything that would land outside dest
-                root = dest.resolve()
-                for member in tar.getmembers():
-                    target = (root / member.name).resolve()
-                    if (target != root and root not in target.parents) or member.issym() or member.islnk():
-                        raise KrError(f"Refusing unsafe path in archive: {member.name}")
-                tar.extractall(dest)  # nosec B202 - every member was checked above
+
+
+def _link_escapes(root: Path, member: tarfile.TarInfo) -> bool:
+    """True when a symlink or hardlink member points outside root."""
+    if member.issym():
+        target = (root / member.name).parent / member.linkname
+    else:
+        target = root / member.linkname
+    resolved = Path(target).resolve()
+    return resolved != root and root not in resolved.parents
+
+
+def _extract(archive: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive) as tar:
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(dest, filter="data")
+        else:  # Python < 3.12: refuse anything that would land outside dest
+            root = dest.resolve()
+            members = tar.getmembers()
+            for member in members:
+                target = (root / member.name).resolve()
+                if (target != root and root not in target.parents) or member.isdev() or member.isfifo() \
+                        or ((member.issym() or member.islnk()) and _link_escapes(root, member)):
+                    raise KrError(f"Refusing unsafe path in archive: {member.name}")
+                member.mode &= 0o755  # no setuid/setgid/sticky or group/other write
+            tar.extractall(dest, members=members)  # nosec B202 - every member was checked above
 
 
 def _fetch(ctx: Context, remote: Remote, job_id: str, paths: list[str], dest: Path) -> None:
     normalized = [p if p.startswith("/") else p.replace("\\", "/") for p in paths]
     key = f"exchange/{ctx.cfg.developer}/{job_id}/fetch-{uuid.uuid4().hex[:8]}.tar.gz"
     quoted = " ".join(shlex.quote(p) for p in normalized)
-    result = remote.run_json(f"{KR_REMOTE} fetch {job_id} {key} {quoted}")
+    result = remote.run_json(f"{KR_REMOTE} fetch {job_id} {key} -- {quoted}")
     try:
         _download_and_extract(ctx, key, dest)
     except (BotoCoreError, ClientError, tarfile.TarError, OSError, EOFError, zlib.error) as error:
@@ -1178,7 +1222,7 @@ def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -
         return 0
     try:
         stopped = ctx.remote(target).stop()
-    except (BotoCoreError, ClientError) as error:
+    except Exception as error:  # noqa: BLE001 - same as stop_all: report and keep the session listed
         say(f"Couldn't stop session ...{target[-6:]}: {error}\n"
             f"It is still listed. It ends at the idle timeout, or retry: kr stop --session {target}")
         return 1

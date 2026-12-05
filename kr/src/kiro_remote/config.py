@@ -95,6 +95,8 @@ def atomic_write(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())  # a crash after the replace must not leave an empty file
         for attempt in range(5):
             try:
                 os.replace(tmp, path)
@@ -152,7 +154,9 @@ def file_lock(path: Path, timeout: float = 10.0, stale: float = 30.0) -> Iterato
                     seen = _lock_token(path)  # left behind by a crashed process
                     if seen is not None and time.time() - path.stat().st_mtime > stale:
                         _unlink_if_token(path, seen)
-                    continue
+                        if not path.exists():
+                            continue
+                    # Still there (unreadable, or can't be removed): wait and time out below, don't spin.
             except OSError:
                 pass
             if time.monotonic() > deadline:
@@ -179,7 +183,7 @@ class JobRecord:
 MAX_JOBS = 100
 MAX_SESSIONS = 100
 MAX_STOPPED = 200  # more than MAX_SESSIONS, so a session forgotten by `kr stop --all` is never brought back
-SESSION_MAX_SECONDS = 8 * 3600  # same value as sessions.SESSION_MAX_SECONDS (sessions.py imports this module)
+SESSION_MAX_SECONDS = 8 * 3600  # sessions.py imports this
 SESSION_MODES = ("run", "exec", "fan", "other")
 
 
@@ -217,6 +221,7 @@ class State:
     stopped: list[str] = field(default_factory=list)
     sessions: list[SessionRecord] = field(default_factory=list)
     _session_changed: bool = field(default=False, repr=False, compare=False)
+    _forgot_current: bool = field(default=False, repr=False, compare=False)  # forget_session cleared session
     _unreadable: bool = field(default=False, repr=False, compare=False)  # the file exists but couldn't be read
 
     @classmethod
@@ -254,7 +259,12 @@ class State:
         except (ValueError, AttributeError):
             # Only a cache of recent jobs; set the damaged file aside and start fresh.
             try:
-                os.replace(path, path.with_suffix(".json.bad"))
+                try:
+                    again = path.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    again = text = "\0"
+                if again == text:  # not replaced by a writer since we read it
+                    os.replace(path, path.with_suffix(".json.bad"))
             except OSError:
                 pass
             return cls()
@@ -284,7 +294,9 @@ class State:
                                               mode if mode in SESSION_MODES else "other"))
         if session and session not in stopped and all(session != known.id for known in sessions):
             # A state file from before sessions were tracked: the current session is the only one it knows.
-            sessions.append(SessionRecord(session, session_used, session_used, "other"))
+            # Its real start is unknown (session_used is the last use): the oldest job on it, else 0 (unknown).
+            started = min((j.started for j in jobs if j.session == session and j.started > 0), default=0.0)
+            sessions.append(SessionRecord(session, started, session_used, "other"))
         return cls(session=session, session_used=session_used, jobs=jobs, stopped=stopped, sessions=sessions)
 
     def _payload(self) -> dict:
@@ -325,11 +337,15 @@ class State:
             self.sessions = sorted((r for r in merged.values() if r.id not in self.stopped),
                                    key=lambda record: record.started)[-MAX_SESSIONS:]
             if self._session_changed:
-                if self.session in self.stopped:
+                if self.session is None and self._forgot_current and disk.session \
+                        and disk.session not in self.stopped:
+                    # Another kr process made a different, live session current since we loaded.
+                    self.session, self.session_used = disk.session, disk.session_used
+                elif self.session in self.stopped:
                     self.session = None
             else:
                 self.session, self.session_used = disk.session, disk.session_used
-            self._session_changed = False
+            self._session_changed = self._forgot_current = False
             atomic_write(path, json.dumps(self._payload(), indent=2) + "\n")
 
     def session_is_fresh(self, idle_timeout: int) -> bool:
@@ -349,6 +365,7 @@ class State:
         self.session = session_id
         self.session_used = now
         self._session_changed = True
+        self._forgot_current = False
         self.track_session(session_id, mode, now)
 
     def track_session(self, session_id: str, mode: str = "run", now: float | None = None) -> None:
@@ -367,7 +384,7 @@ class State:
         self.sessions = [record for record in self.sessions if record.id != session_id]
         if self.session == session_id:
             self.session = None
-            self._session_changed = True
+            self._session_changed = self._forgot_current = True
 
     def add_job(self, record: JobRecord) -> None:
         self.jobs.append(record)

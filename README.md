@@ -33,7 +33,7 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. The guide also lists what works on AgentCore and its limits.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. (If you work from a fork, replace `UBC-CIC` with your organization.) `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. The guide also lists what works on AgentCore and its limits.
 
 ## Directories
 

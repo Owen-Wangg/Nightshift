@@ -40,7 +40,7 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
   until everything has worked.
 
 **Jobs**
-- Jobs stop after 8 hours. A detached job whose Kiro key can't be fetched fails with exit code 3 instead
+- Jobs stop after 7 h 30 min by default (`JobTimeoutSeconds`, at most 8 hours). A detached job whose Kiro key can't be fetched fails with exit code 3 instead
   of waiting for a device-flow login that nobody can answer.
 - The markers that frame a command's output in the runtime shell carry a random per-run token. Job logs are read as checksummed blocks, and the `__KR_EXIT__` line is a job's exit status only when it ends the stream, so job output cannot fake an exit status.
 

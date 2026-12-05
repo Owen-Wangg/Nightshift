@@ -49,8 +49,16 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
     login_errors = (be.TokenRetrievalError, be.SSOTokenLoadError, be.UnauthorizedSSOTokenError,
                     be.SSOError, be.NoCredentialsError, be.LoginError)
     text = str(error).lower()
+    code = ((getattr(error, "response", None) or {}).get("Error") or {}).get("Code", "")
+    if code in ("UnrecognizedClientException", "InvalidClientTokenId", "RequestExpired") or isinstance(
+            error, (be.PartialCredentialsError, be.CredentialRetrievalError)):
+        return (f"AWS rejected your credentials (profile '{profile}'). Sign in again "
+                f"(`aws sso login --profile {profile}` or `aws login`) or refresh your access keys.")
     if isinstance(error, login_errors) or "token has expired" in text or "expiredtoken" in text:
         return f"Your AWS login has expired or is missing (profile '{profile}'). Run: aws sso login --profile {profile}"
+    if isinstance(error, be.ReadTimeoutError):
+        return (f"AWS answered slowly or the runtime is still starting: {error}. "
+                "Retry in a minute, then run `kr doctor`.")
     # Base classes of every timeout, refused connection, proxy and DNS failure.
     network_errors = (be.ConnectionError, be.HTTPClientError)
     if isinstance(error, network_errors):

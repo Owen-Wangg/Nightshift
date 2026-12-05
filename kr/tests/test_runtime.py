@@ -1348,3 +1348,45 @@ def test_fetch_and_workdir_say_when_an_exec_workspace_was_reused_by_a_newer_job(
         kr_remote.cmd_fetch("job-old", "exchange/dev/k", ["file.txt"])
     (tmp_path / "jobs" / "job-owner" / "workdir").write_text(str(workspace))
     assert kr_remote.cmd_workdir("job-owner") == 0
+
+
+def _serve(healthcheck):
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), healthcheck.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_healthcheck_ping_ignores_query_string_and_answers_head(healthcheck):
+    import http.client
+
+    server = _serve(healthcheck)
+    try:
+        for method in ("GET", "HEAD"):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            conn.request(method, "/ping?x=1")
+            assert conn.getresponse().status == 200
+            conn.close()
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        conn.request("GET", "/other")
+        assert conn.getresponse().status == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert healthcheck.Handler.timeout
+
+
+def test_healthcheck_decides_status_under_the_lock(healthcheck, monkeypatch):
+    held = []
+    monkeypatch.setattr(healthcheck, "_job_running", lambda: held.append(healthcheck._lock.locked()) or False)
+    healthcheck.current_status()
+    assert held == [True]
+
+
+def test_dockerfile_pins_a_typescript_ts_node_can_use():
+    text = (SCRIPT.parent / "Dockerfile").read_text(encoding="utf-8")
+    major = int(re.search(r"^ARG TYPESCRIPT_VERSION=(\d+)\.", text, re.MULTILINE).group(1))
+    assert major < 7, "TypeScript 7 has no JS API, so ts-node breaks"
+    assert "ts-node /tmp/t.ts" in text

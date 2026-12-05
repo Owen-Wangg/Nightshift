@@ -2,11 +2,13 @@
 FROM public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:47a249649c57ca32b2d4bd5f46149383d5852610eb2c6230e33ce9c3ab8c8459
 LABEL org.opencontainers.image.title="kr agent" \
       org.opencontainers.image.description="Kiro CLI, Node, uv, AWS CLI, AWS CDK and Playwright for AgentCore Runtime (kr)" \
-      org.opencontainers.image.source="https://github.com/UBC-CIC/Kiro-AgentCore"
+      org.opencontainers.image.source="https://github.com/Owen-Wangg/Kiro-AgentCore"
 
 # Fail a RUN step when any command in a pipe fails (hadolint DL4006).
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
+# This image is arm64-only (AgentCore Runtime and the CodeBuild project are arm64): the Node and uv
+# downloads below are arm64 builds, so build it on arm64 hardware.
 # Base tooling plus the shared libraries headless Chromium needs (Playwright).
 RUN dnf install -y --allowerasing git curl python3 python3-pip jq tar gzip xz unzip which findutils libatomic tmux zip gcc gcc-c++ make awscli-2 \
       nss atk at-spi2-atk cups-libs libdrm libxkbcommon libXcomposite libXdamage libXrandr libXfixes \
@@ -29,12 +31,14 @@ RUN set -eux; \
 
 # Versions are pinned to what the current image ships, so a rebuild can't change them silently.
 # Update them on purpose: npm view typescript version, npm view ts-node version.
-ARG TYPESCRIPT_VERSION=7.0.2
+# TypeScript 7 is the native port with no JS API, which ts-node needs, so stay on 5.x.
+ARG TYPESCRIPT_VERSION=5.9.3
 ARG TS_NODE_VERSION=10.9.2
 # AWS CDK CLI for CDK v2 projects (cdk synth, cdk diff). Check the latest with: npm view aws-cdk version
 ARG AWS_CDK_VERSION=2.1149.0
 RUN npm install -g "typescript@${TYPESCRIPT_VERSION}" "ts-node@${TS_NODE_VERSION}" "aws-cdk@${AWS_CDK_VERSION}" \
-    && npm cache clean --force
+    && echo 'console.log(1)' > /tmp/t.ts && ts-node /tmp/t.ts && tsc --version && cdk --version \
+    && rm -f /tmp/t.ts && npm cache clean --force
 
 # uv: per-project Python versions and virtual environments, without root and without
 # touching the system Python 3.9 that kr's own scripts use. https://docs.astral.sh/uv/

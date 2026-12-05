@@ -36,7 +36,8 @@ def test_network_errors_get_a_plain_hint():
     hint = login_hint(be.ConnectTimeoutError(endpoint_url="https://example"), None)
     assert hint and "internet connection" in hint
     assert "internet connection" in login_hint(be.ProxyConnectionError(proxy_url="http://p", error="x"), None)
-    assert "internet connection" in login_hint(be.ReadTimeoutError(endpoint_url="https://example"), None)
+    read_hint = login_hint(be.ReadTimeoutError(endpoint_url="https://example"), None)
+    assert "internet connection" not in read_hint and "kr doctor" in read_hint
     assert login_hint(ValueError("other"), None) is None
 
 
@@ -763,3 +764,13 @@ def test_discard_job_removes_it_from_the_saved_state(tmp_path, monkeypatch):
     state.save()
     state.discard_job("j1")
     assert [j.id for j in State.load().jobs] == ["j2"]
+
+
+def test_login_hint_covers_rejected_credentials():
+    import botocore.exceptions as be
+
+    from kiro_remote.aws import login_hint
+
+    rejected = be.ClientError({"Error": {"Code": "UnrecognizedClientException", "Message": "bad"}}, "Op")
+    assert "rejected your credentials" in login_hint(rejected, "p")
+    assert "rejected your credentials" in login_hint(be.PartialCredentialsError(provider="env", cred_var="x"), "p")

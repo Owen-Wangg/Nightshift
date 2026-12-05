@@ -9,12 +9,11 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING
 
-from .config import SessionRecord, State, progress_stream
+from .config import SESSION_MAX_SECONDS, KrError, SessionRecord, State, progress_stream
 
 if TYPE_CHECKING:
     from .commands import Context
 
-SESSION_MAX_SECONDS = 8 * 3600  # a session ends after at most 8 hours, however busy it is
 
 
 def say(message: str = "") -> None:
@@ -82,8 +81,16 @@ def describe(records: list[SessionRecord], current: str | None, idle_timeout: in
     return lines
 
 
+def _refuse_unreadable(state: State) -> None:
+    """An unreadable state file is not an empty one: live sessions may be running."""
+    if state._unreadable:
+        raise KrError("kr can't read its state file right now, so it doesn't know which sessions are running. "
+                      "Close whatever has state.json open and try again.")
+
+
 def cmd_sessions(ctx: Context) -> int:
     state = State.load()
+    _refuse_unreadable(state)
     if not state.sessions:
         print("No sessions tracked by kr.")
         return 0
@@ -98,6 +105,7 @@ def cmd_sessions(ctx: Context) -> int:
 def stop_all(ctx: Context) -> int:
     """Stop every tracked session. One line each; a failure doesn't end the loop. Non-zero if any failed."""
     state = State.load()
+    _refuse_unreadable(state)
     targets = [record.id for record in state.sessions if record.id not in state.stopped]
     if not targets:
         say("No tracked sessions to stop.")

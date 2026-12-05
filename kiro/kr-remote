@@ -48,7 +48,7 @@ from typing import Dict, List, Optional
 JOBS_DIR = Path(os.environ.get("KR_JOBS_DIR", "/mnt/s3files/jobs"))
 WORK_ROOT = Path(os.environ.get("KR_WORK_ROOT", "/home/agent/work"))
 REPO_CACHE = Path(os.environ.get("KR_REPO_CACHE", "/home/agent/repos"))
-MARKER_DIR = Path("/tmp/agent-jobs")
+MARKER_DIR = Path("/tmp/agent-jobs")  # nosec B108 - fixed marker dir inside the single-user job VM
 SELF = "/app/kr-remote"
 HEARTBEAT_SECONDS = 30
 HEARTBEAT_STALE_SECONDS = 90
@@ -119,7 +119,11 @@ apply_job_timeout()  # also at import, where an unusable value must not crash th
 
 def timeout_text(seconds: int) -> str:
     hours, minutes = divmod(seconds // 60, 60)
-    return f"{hours} hours" if not minutes else f"{hours} hours {minutes} minutes"
+    if seconds < 60:
+        return f"{seconds} seconds"
+    parts = ([f"{hours} hour{'s' * (hours != 1)}"] if hours else []) + (
+        [f"{minutes} minute{'s' * (minutes != 1)}"] if minutes else [])
+    return " ".join(parts)
 
 
 def load_runtime_env() -> None:
@@ -205,16 +209,16 @@ def job_state(job_id: str) -> str:
     return "running" if job_process_alive(d, job_id) else "stopped"
 
 
-GIT_TIMEOUT_SECONDS = 300
+GIT_PREP_TIMEOUT_SECONDS = 300  # git during job preparation (clone, fetch); GIT_TIMEOUT_SECONDS is for the end of the job
 
 
 def git(*args: str, cwd: Optional[Path] = None, check: bool = True, log=None) -> subprocess.CompletedProcess:
     """Run git with a time limit, so a stalled network or credential helper cannot hang job preparation."""
     try:
         result = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, text=True,
-                                check=False, timeout=GIT_TIMEOUT_SECONDS)
+                                check=False, timeout=GIT_PREP_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
-        result = subprocess.CompletedProcess(["git", *args], 124, "", f"timed out after {GIT_TIMEOUT_SECONDS}s")
+        result = subprocess.CompletedProcess(["git", *args], 124, "", f"timed out after {GIT_PREP_TIMEOUT_SECONDS}s")
     if log is not None and (result.returncode != 0 or result.stderr.strip()):
         log(f"git {' '.join(args)}: {result.stderr.strip()}")
     if check and result.returncode != 0:
@@ -321,7 +325,7 @@ def cmd_import_bundle(job_id: str) -> int:
         log(f"fetching {url}")
         git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False, log=log)
 
-    local = Path(f"/tmp/kr-{check_job_id(job_id)}.bundle")
+    local = Path(f"/tmp/kr-{check_job_id(job_id)}.bundle")  # nosec B108 - job id is validated by check_job_id; single-user VM
     try:
         s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
         verify = git("bundle", "verify", str(local), cwd=cache, check=False)
@@ -432,13 +436,36 @@ def cmd_start_many() -> int:
     return 0
 
 
+def validate_spec(spec: dict) -> None:
+    """Reject a spec that would only fail later, asynchronously, inside the job."""
+    mode = spec["mode"]
+    repo = spec.get("repo")
+    if mode == "run" or repo is not None:
+        slug = repo.get("slug") if isinstance(repo, dict) else None
+        if not isinstance(slug, str) or not SLUG_PATTERN.match(slug):
+            raise JobError(f"a {mode} job needs repo.slug as owner/name, got {slug!r}")
+    if mode in ("run", "resume") and not (isinstance(spec.get("prompt"), str) and spec["prompt"]):
+        raise JobError(f"a {mode} job needs a prompt")
+    if mode == "exec" and not (isinstance(spec.get("command"), str) and spec["command"]):
+        raise JobError("an exec job needs a command")
+    if mode == "resume":
+        previous = spec.get("resume_job")
+        if not isinstance(previous, str) or not JOB_ID_PATTERN.match(previous):
+            raise JobError(f"a resume job needs resume_job, got {previous!r}")
+
+
 def start_job(job_id: str, spec: dict) -> None:
     if spec.get("mode") not in ("run", "resume", "exec"):
         raise JobError(f"unknown mode: {spec.get('mode')!r}")
     if not isinstance(spec.get("protect_tests", False), bool):
         raise JobError(f"protect_tests must be true or false, got {spec['protect_tests']!r}")
+    validate_spec(spec)
     d = job_dir(job_id)
     d.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        exit_fallback_file(job_id).unlink()  # a stale code from an earlier job with this id on this microVM
+    except OSError:
+        pass
     marker = MARKER_DIR / job_id
     # Build the whole job folder under a temporary name (hidden from `status` and pruning), then rename it
     # into place. A reader sees either no job or a complete one with a fresh heartbeat. Renaming onto an
@@ -448,7 +475,7 @@ def start_job(job_id: str, spec: dict) -> None:
     try:
         # mkdtemp makes the folder 0700; give it the 0755 that mkdir gives every other job folder.
         # It holds job files of this one user, no secrets.
-        os.chmod(str(staging), 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+        os.chmod(str(staging), 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # nosec B103 - folder holds this user's job files, no secrets
         (staging / "spec.json").write_text(json.dumps(spec))
         (staging / "output.log").write_bytes(b"")
         (staging / "started_at").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
@@ -511,6 +538,9 @@ def prepare(job_id: str, spec: dict, log):
     mode = spec["mode"]
     if mode == "resume":
         previous = check_job_id(spec["resume_job"])
+        if job_state(previous) == "running":
+            raise JobError(f"job {previous} is still running. Wait for it to finish, or stop it, then resume.",
+                           reason="job-running")
         workdir = Path(read_text(JOBS_DIR / previous / "workdir"))
         # Compare path components: a plain string prefix would also accept /home/agent/work-other.
         inside = workdir.is_absolute() and WORK_ROOT.resolve() in workdir.resolve().parents
@@ -886,6 +916,7 @@ def save_kiro_state(d: Path, since: float, log, baseline: Optional[set] = None, 
     wanted = None if baseline is None else (state_entries() - baseline) | set(carried or ())
     state = d / STATE_DIR
     stopped = False
+    skipped = False  # a file left out for size: the saved state is then not complete
     for name in KIRO_STATE_PATHS:
         for base, dirs, files in os.walk(str(root / name)):
             dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
@@ -907,6 +938,7 @@ def save_kiro_state(d: Path, since: float, log, baseline: Optional[set] = None, 
                     if total + info.st_size > STATE_MAX_BYTES:
                         log(f"warning: the conversation state is over {STATE_MAX_BYTES // (1024 * 1024)} MB; "
                             f"not saving {rel}")
+                        skipped = True  # a partly saved session must not be marked complete
                         continue
                     dst = state / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -923,7 +955,7 @@ def save_kiro_state(d: Path, since: float, log, baseline: Optional[set] = None, 
                     saved += 1
                 except OSError as error:
                     log(f"warning: could not save {file}: {error}")
-    if saved and not stopped:
+    if saved and not stopped and not skipped:
         try:
             (state / STATE_COMPLETE).write_text(str(int(time.time())))
             (state / STATE_INCOMPLETE).unlink()
@@ -974,7 +1006,9 @@ def restore_kiro_state(previous: str, log, carried: Optional[set] = None) -> int
                         if dst.is_symlink() or (dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime):
                             continue
                         dst.parent.mkdir(parents=True, exist_ok=True)
-                        copy_with_mtime(src, dst)
+                        tmp = dst.with_name(dst.name + ".tmp")
+                        copy_with_mtime(src, tmp)
+                        os.replace(str(tmp), str(dst))
                         count += 1
                     except OSError as error:
                         log(f"warning: could not restore {file}: {error}")
@@ -1258,8 +1292,8 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
 def cmd_run(job_id: str) -> int:
     load_runtime_env()
     d = job_dir(job_id)
-    spec = json.loads((d / "spec.json").read_text())
     stop = threading.Event()
+    spec: dict = {}
     code = 1
     lock = None
     workdir = None
@@ -1278,8 +1312,12 @@ def cmd_run(job_id: str) -> int:
             # The first statement of the try that ends in the exit_code write: a SIGTERM or SIGHUP from here on
             # becomes Terminated inside it. (Before this point the default action ends the process, and
             # a job that never started has nothing to save.)
-            for signum in (signal.SIGTERM, signal.SIGHUP):
+            for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
                 signal.signal(signum, _raise_terminated)
+            try:
+                spec = json.loads((d / "spec.json").read_text())
+            except (OSError, ValueError) as error:
+                raise JobError(f"can't read the job's spec.json: {error}", code=2) from None
             try:
                 (d / "pid").write_text(f"{os.getpid()} {boot_id()}")
             except OSError:
@@ -1478,11 +1516,14 @@ def cmd_status(limit: int = STATUS_LIMIT) -> int:
             spec = json.loads((d / "spec.json").read_text())
         except (OSError, ValueError):
             continue
+        if not isinstance(spec, dict):
+            continue
+        repo = spec.get("repo")
         jobs.append({
             "id": d.name,
             "mode": spec.get("mode"),
-            "repo": (spec.get("repo") or {}).get("slug"),
-            "summary": (spec.get("command") or spec.get("prompt") or "")[:120],
+            "repo": repo.get("slug") if isinstance(repo, dict) else None,
+            "summary": str(spec.get("command") or spec.get("prompt") or "")[:120],
             "started_at": read_text(d / "started_at"),
             "state": job_state(d.name),
             "workdir_here": Path(read_text(d / "workdir") or "/nonexistent").is_dir(),
@@ -1608,7 +1649,7 @@ def cmd_doctor() -> int:
         request = urllib.request.Request("https://api.github.com/user", headers={
             "Authorization": f"Bearer {token}", "User-Agent": "kr-doctor", "Accept": "application/vnd.github+json"})
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=10) as response:  # nosec B310 - fixed https://api.github.com URL
                 report["github_login"] = json.load(response).get("login")
                 report["github_token_expires"] = response.headers.get("github-authentication-token-expiration")
         except urllib.error.HTTPError as error:

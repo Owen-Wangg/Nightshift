@@ -33,6 +33,7 @@ HEAD_BYTES = 8 * 1024  # the start of a long log, read once per job for a branch
 MAX_LOG_BYTES = 64 * 1024
 JOBS_CACHE_SECONDS = 5.0
 FINISHED_CACHE_SECONDS = 60.0
+LOG_SETTLE_SECONDS = 10.0  # the synced log can lag the exit_code object by a few seconds
 JOB_ID = re.compile(r"^j\d{8}-\d{6}-[0-9a-f]{4,6}$")  # 6 hex digits since the client change; older ids have 4
 STATIC_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
@@ -68,6 +69,18 @@ def _ranged(s3, bucket: str, key: str, byte_range: str, empty_total: int = 0) ->
     if match:
         return data, int(match.group(1)), int(match.group(3))
     return data, 0, len(data)  # the whole object came back
+
+
+def _exit_code_object(s3, bucket: str, key: str) -> tuple[str, float | None]:
+    """(text, LastModified as epoch seconds or None) of the exit_code object; ("", None) when it is missing."""
+    try:
+        reply = s3.get_object(Bucket=bucket, Key=key)
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
+            return "", None
+        raise
+    modified = reply.get("LastModified")
+    return reply["Body"].read().decode("utf-8", errors="replace").strip(), modified.timestamp() if modified else None
 
 
 def _tail_lines(data: bytes, start: int) -> list[str]:
@@ -221,7 +234,9 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     job_id = prefix.rstrip("/").rsplit("/", 1)[-1]
     meta = meta or read_meta(s3, bucket, prefix)
     spec = meta["spec"]
-    code_text = meta.get("exit_code") or (_s3_text(s3, bucket, prefix + "exit_code") or "").strip()
+    code_text = meta.get("exit_code")
+    if not code_text:
+        code_text, meta["exit_at"] = _exit_code_object(s3, bucket, prefix + "exit_code")
     if code_text:
         meta["exit_code"] = code_text  # a job's exit code never changes
     exit_code: int | None = None
@@ -315,10 +330,12 @@ class OfficeData:
                 if meta["spec"]:  # an empty spec may just not be synced yet; read it again next time
                     self._meta[job_id] = meta
                 job = read_job(self.s3, self.bucket, prefix, now, meta)
-            except (BotoCoreError, ClientError) as error:  # one bad job must not hide the others
+            except Exception as error:  # noqa: BLE001 (one bad job must not hide the others)
                 return {**(self._last.get(job_id) or _stub_job(job_id)), "error": _s3_message(error)}
             self._last[job_id] = job
-            if job["state"] == "finished":
+            exit_at = (self._meta.get(job_id) or meta).get("exit_at")
+            settled = exit_at is None or time.time() - exit_at >= LOG_SETTLE_SECONDS  # the log may still be syncing
+            if job["state"] == "finished" and settled:
                 self._finished[job_id] = (tick, job)
             return job
 
@@ -333,9 +350,11 @@ class OfficeData:
     def log(self, job_id: str, offset: int) -> dict:
         prefix = job_prefix(self.developer, job_id)
         key = prefix + "output.log"
-        # exit_code first: if it exists, the log below is already complete. Reading it after the log
-        # could report done while the job's last bytes arrived between the two reads.
-        finished = bool((_s3_text(self.s3, self.bucket, prefix + "exit_code") or "").strip())
+        # exit_code first: reading it after the log could report done while the job's last bytes arrived
+        # between the two reads. The synced log can still lag the exit_code object, so a job counts as
+        # done only once that object is LOG_SETTLE_SECONDS old.
+        code_text, exit_at = _exit_code_object(self.s3, self.bucket, prefix + "exit_code")
+        finished = bool(code_text) and (exit_at is None or time.time() - exit_at >= LOG_SETTLE_SECONDS)
         if offset == -1:
             data, start, total = _ranged(self.s3, self.bucket, key, f"bytes=-{TAIL_BYTES}")
             skip = 0
@@ -373,7 +392,9 @@ def _complete_utf8(data: bytes) -> bytes:
         byte = data[-back]
         if byte & 0xC0 == 0x80:
             continue
-        need = 1 if byte < 0x80 else 2 if byte >> 5 == 0b110 else 3 if byte >> 4 == 0b1110 else 4
+        if byte < 0xC2 or byte > 0xF4:  # ASCII or an invalid byte: a complete unit (invalid decodes to U+FFFD)
+            return data
+        need = 2 if byte >> 5 == 0b110 else 3 if byte >> 4 == 0b1110 else 4
         return data if back >= need else data[:-back]
     return data
 
@@ -452,7 +473,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._error(HTTPStatus.METHOD_NOT_ALLOWED, "Read-only: only GET is allowed.")
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = _method_not_allowed
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_TRACE = _method_not_allowed
 
     def _route(self) -> None:
         if not self._host_ok():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import contextlib
 import json
 import random
 import re
@@ -274,6 +275,23 @@ def build_script(command: str, token: str, stdin: bytes | None = None, tty_stdin
     return script
 
 
+_WAKE_RETRY_CODES = {"RetryableConflictException", "ThrottlingException", "ServiceUnavailableException",
+                     "InternalServerException"}
+
+
+def parse_json_output(text: str) -> dict | list | None:
+    """The first JSON object or array in text, ignoring noise around it (pty output mixes in stderr)."""
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch in "{[":
+            try:
+                data, _ = decoder.raw_decode(text, i)
+            except ValueError:
+                continue
+            return data if isinstance(data, (dict, list)) else None
+    return None
+
+
 class Remote:
     """One developer runtime session (one microVM)."""
 
@@ -290,7 +308,7 @@ class Remote:
             return
         # A cold start can take a minute or two; the session-wide default read timeout is shorter.
         client = self.boto.client("bedrock-agentcore",
-                                  config=BotoConfig(read_timeout=180, retries={"total_max_attempts": 2}))
+                                  config=BotoConfig(read_timeout=180, retries={"total_max_attempts": 2, "mode": "standard"}))
         deadline = time.monotonic() + WAKE_RETRY_SECONDS
         delay = 1.0
         while True:
@@ -299,7 +317,7 @@ class Remote:
                                             payload=b"{}")["response"].read()
                 break
             except ClientError as error:
-                busy = error.response.get("Error", {}).get("Code") == "RetryableConflictException"
+                busy = error.response.get("Error", {}).get("Code") in _WAKE_RETRY_CODES
                 if not busy or time.monotonic() + delay > deadline:
                     raise
                 time.sleep(delay + random.random())  # jitter, so parallel commands don't retry in step
@@ -314,6 +332,8 @@ class Remote:
             return True
         except client.exceptions.ResourceNotFoundException:
             return False
+        finally:
+            self._woken = False  # the next command has to wake the session again
 
     def _client(self):
         from bedrock_agentcore.runtime import AgentCoreRuntimeClient
@@ -379,7 +399,8 @@ class Remote:
             if not reader.done():
                 reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
-            await shell_cm.__aexit__(None, None, None)
+            with contextlib.suppress(Exception):  # closing must not hide the real error
+                await shell_cm.__aexit__(None, None, None)
 
     @staticmethod
     async def _read(shell, flt: OutputFilter, guard: ReplayGuard, ready: asyncio.Event,
@@ -414,15 +435,11 @@ class Remote:
         """Run a kr-remote command that prints one JSON document."""
         rc, out = self.run(command, stdin=stdin)
         text = out.strip()
-        start = min((i for i in (text.find("{"), text.find("[")) if i >= 0), default=-1)
-        try:
-            data = json.loads(text[start:]) if start >= 0 else None
-        except ValueError:
-            data = None
+        data = parse_json_output(text)
         if data is None:
             raise KrError(f"Unexpected output from the runtime (exit {rc}):\n{text[-2000:]}")
-        if isinstance(data, dict) and data.get("ok") is False and data.get("error"):
-            raise KrError(data["error"])
+        if isinstance(data, dict) and data.get("ok") is False:
+            raise KrError(data.get("error") or f"The runtime command failed (exit {rc}).")
         return data
 
     def interactive(self, command: str) -> None:

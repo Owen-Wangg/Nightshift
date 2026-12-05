@@ -139,7 +139,7 @@ const ctx = cv.getContext('2d');
 /* ------------------------------------------------------------ API */
 function api(path) {
   if (DEMO) return demoApi(path);
-  return fetch(path, { headers: { 'X-Kr-Token': TOKEN }, cache: 'no-store' }).then(r => {
+  return fetch(path, { headers: { 'X-Kr-Token': TOKEN }, cache: 'no-store', signal: AbortSignal.timeout(20000) }).then(r => {
     if (!r.ok) throw new Error('HTTP ' + r.status + ' for ' + path.split('?')[0].replace(/j\d{8}-\d{6}-[0-9a-f]{4,6}/, '<id>'));
     return r.json();
   });
@@ -307,7 +307,13 @@ function sync(jobs) {
       c = { id: job.id, job, L, slot, x: firstSync || REDUCED ? slot.x : DOOR.x, y: firstSync || REDUCED ? slot.y : DOOR.y,
             tx: slot.x, ty: slot.y, walking: false, leaving: false, fin: 0, ph: (L.h % 628) / 100 };
       chars.set(job.id, c);
-    } else c.job = job;
+    } else {
+      c.job = job;
+      if (c.leaving && job.state !== 'finished') {   // the job came back (a partial listing): bring it back to a desk
+        const slot = claimSlot(normRole(job.role));
+        if (slot) { slot.occ = job.id; c.slot = slot; c.leaving = false; c.tx = slot.x; c.ty = slot.y; }
+      }
+    }
     if (job.state === 'finished' && !c.fin) c.fin = now;
   });
   chars.forEach(c => { if (!seen.has(c.id)) leave(c); });
@@ -663,16 +669,20 @@ function updateHeader() {
   const shown = msg ? 'block' : 'none';
   if (b.style.display !== shown) b.style.display = shown;
 }
+let jobsBusy = false;
 function pollJobs() {
   if (document.hidden) return;   // no S3 reads for a background tab; it polls again when shown
+  if (jobsBusy) return;   // a slow reply must not be overtaken by a newer one
+  jobsBusy = true;
   let p;
   try { p = api('/api/jobs'); } catch (e) { p = Promise.reject(e); }
   p.then(d => {
     developer = String(d.developer || '-'); lastOk = Date.now(); apiError = null;
     sync(Array.isArray(d.jobs) ? d.jobs : []);
     renderBoards();
-    if (selected) fillPanel();
-  }).catch(e => { apiError = String(e && e.message || e); }).then(() => { updateHeader(); });
+    if (selected && !jobsById.has(selected)) closePanel();   // the job left the list; stop polling its log
+    else if (selected) fillPanel();
+  }).catch(e => { apiError = String(e && e.message || e); }).then(() => { jobsBusy = false; updateHeader(); });
 }
 
 const term = $('term'); let logNode = null, logLen = 0, logOff = -1, logTimer = 0, logBusy = null, logFor = null, stick = true, logGen = 0;
@@ -705,7 +715,7 @@ function select(id) {
     clearTimeout(logTimer); pollLog(logGen);
   }
 }
-function closePanel() { selected = null; logFor = null; logGen++; clearTimeout(logTimer); $('panel').classList.remove('open'); renderBoards(); layout(); }
+function closePanel() { if (!selected && !logFor) return; selected = null; logFor = null; logGen++; clearTimeout(logTimer); $('panel').classList.remove('open'); renderBoards(); layout(); }
 function resetLog() { term.textContent = ''; logNode = document.createTextNode(''); term.appendChild(logNode); logLen = 0; }
 function appendLog(text) {   // one text node and a running length: no textContent read per poll
   if (!logNode) resetLog();
@@ -744,7 +754,9 @@ function copy(text) {
 function fallbackCopy(text, done) {
   const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
   document.body.appendChild(ta); ta.select();
-  try { document.execCommand('copy'); done(); } catch (e) { $('termInfo').textContent = 'copy failed'; }
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  if (ok) done(); else $('termInfo').textContent = 'copy failed';
   document.body.removeChild(ta);
 }
 $('bAttach').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr attach --job ' + shortOf(j)); });

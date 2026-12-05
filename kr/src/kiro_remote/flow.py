@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from .config import KrError
 
@@ -146,7 +146,7 @@ class _Parser:
     _KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$")
 
     def __init__(self, text: str):
-        self.lines = text.splitlines()
+        self.lines = text.replace("\r\n", "\n").split("\n")
         self.i = 0
 
     def _peek(self):
@@ -290,9 +290,10 @@ def owns(entry: str, path: str) -> bool:
     if norm == ".":
         return True
     parts = path.split("/")
+    patterns = {norm, norm.replace("**/", "")}  # `**/` also matches zero directories
     for depth in range(1, len(parts) + 1):
         part = "/".join(parts[:depth])
-        if part == norm or fnmatch.fnmatchcase(part, norm):
+        if part == norm or any(fnmatch.fnmatchcase(part, pattern) for pattern in patterns):
             return True
     return False
 
@@ -997,6 +998,9 @@ class Started:
     error: str | None = None
 
 
+MAX_READ_ERRORS = 5  # consecutive failed S3 reads before the flow gives up
+
+
 class Starter(Protocol):
     def start(self, requests: Sequence[JobRequest]) -> Mapping[str, Started]: ...
 
@@ -1018,9 +1022,18 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
         else:
             waiting[request.key] = info.job_id
     deadline = monotonic() + timeout
+    read_errors = 0
     while waiting:
         for key, job_id in list(waiting.items()):
-            found = reader.read(job_id)
+            try:
+                found = reader.read(job_id)
+            except KrError:
+                # One throttled or dropped S3 read must not abort a multi-hour flow; give up after repeats.
+                read_errors += 1
+                if read_errors >= MAX_READ_ERRORS:
+                    raise
+                continue
+            read_errors = 0
             if found is not None:
                 results[key] = dataclasses.replace(found, job_id=job_id)
                 del waiting[key]
@@ -1028,7 +1041,7 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
             break
         if monotonic() >= deadline:
             for key, job_id in waiting.items():
-                results[key] = JobResult(job_id, None, "", f"no exit code after {int(timeout // 60)} minutes")
+                results[key] = JobResult(job_id, None, "", f"no exit code after {timeout / 60:g} minutes")
             break
         sleep(poll)
     return results
@@ -1061,6 +1074,8 @@ class S3Reader:
     def _get(self, key: str) -> str | None:
         try:
             return self.s3.get_object(Bucket=self.bucket, Key=key)["Body"].read().decode("utf-8", "replace")
+        except BotoCoreError as error:
+            raise KrError(f"Can't read job state from S3: {error}") from error
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
                 return None

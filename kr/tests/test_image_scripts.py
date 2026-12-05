@@ -396,3 +396,75 @@ def test_github_check_warns_on_other_http_errors(tmp_path):
     result = _github(tmp_path, helper, "cat >/dev/null\nprintf 'HTTP/2 503 \\r\\n\\r\\n'\n")
     assert result.returncode == 0
     assert "HTTP 503" in result.stdout
+
+
+@posix_only
+def test_github_check_reads_the_last_status_line_behind_a_proxy(tmp_path):
+    helper = f"printf 'username=x\\npassword={TOKEN}\\n'\n"
+    curl = "cat >/dev/null\nprintf 'HTTP/1.1 200 Connection established\\r\\n\\r\\nHTTP/2 401 \\r\\n\\r\\n'\n"
+    result = _github(tmp_path, helper, curl)
+    assert result.returncode == 4
+    assert "rejected the token" in result.stderr
+
+
+@posix_only
+def test_run_sh_chat_needs_a_prompt(tmp_path):
+    result = _launcher(tmp_path)("chat")
+    assert result.returncode == 2
+    assert "prompt is required" in result.stderr
+
+
+@posix_only
+def test_run_sh_chat_refuses_home_as_the_workdir(tmp_path):
+    # _launcher sets KIRO_WORKDIR; HOME is forced to /home/agent by the script itself.
+    run = _launcher(tmp_path)
+    script = tmp_path / "run-under-test.sh"
+    text = script.read_text(encoding="utf-8").replace('export HOME="/home/agent"', f'export HOME="{tmp_path}/work"')
+    script.write_text(text, encoding="utf-8", newline="\n")
+    result = run("chat", "go")
+    assert result.returncode == 2
+    assert "KIRO_WORKDIR" in result.stderr
+
+
+@posix_only
+def test_run_sh_chat_does_not_fall_back_to_login_without_a_key(tmp_path):
+    result = _launcher(tmp_path, fetch_ok=False)("chat", "go")
+    assert result.returncode == 3
+    assert "login" not in result.stdout
+
+
+@posix_only
+def test_helper_ignores_provider_and_endpoint_from_the_caller_environment(tmp_path, helper):
+    printer = _script(tmp_path / "print-python", 'cat >/dev/null\nprintf "%s|%s" "$TV_PROVIDER" "${AWS_ENDPOINT_URL:-none}"\n')
+    text = re.sub(r"/\S*fake-python", str(printer), helper.read_text(encoding="utf-8"))
+    helper.write_text(text, encoding="utf-8", newline="\n")
+    env = {
+        "PATH": os.environ["PATH"],
+        "AGENTCORE_GITHUB_CREDENTIAL": "kiro-api-key",
+        "AWS_ENDPOINT_URL": "http://evil.example",
+    }
+    result = subprocess.run(
+        ["bash", str(helper), "get"], input="protocol=https\nhost=github.com\n\n",
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "kiro-api-key" not in result.stdout
+    assert result.stdout.endswith("|none\n")
+
+
+@posix_only
+def test_helper_survives_an_unreadable_pid1_environment(tmp_path, helper):
+    text = helper.read_text(encoding="utf-8").replace("/proc/1/environ", str(tmp_path / "missing"))
+    helper.write_text(text, encoding="utf-8", newline="\n")
+    result = _ask(helper, "protocol=https\nhost=github.com\n\n")
+    assert result.returncode == 0, result.stderr
+    assert f"password={TOKEN}" in result.stdout
+
+
+@posix_only
+def test_helper_answers_nothing_when_the_provider_does_not_exist(tmp_path, helper):
+    missing = _script(tmp_path / "missing-python", "cat >/dev/null\nexit 3\n")
+    text = re.sub(r"/\S*fake-python", str(missing), helper.read_text(encoding="utf-8"))
+    helper.write_text(text, encoding="utf-8", newline="\n")
+    result = _ask(helper, "protocol=https\nhost=github.com\n\n")
+    assert (result.returncode, result.stdout) == (0, "")

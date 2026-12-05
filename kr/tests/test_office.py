@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -41,6 +42,7 @@ class StubS3:
         self.objects: dict[str, bytes] = objects or {}
         self.gets: list[tuple[str, str | None]] = []
         self.error: Exception | None = None
+        self.modified: dict[str, datetime.datetime] = {}  # key -> LastModified, when a test sets one
 
     def put(self, job, name, data):
         self.objects[key(job, name)] = data.encode() if isinstance(data, str) else data
@@ -53,7 +55,10 @@ class StubS3:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         data = self.objects[Key]
         if Range is None:
-            return {"Body": Body(data)}
+            reply = {"Body": Body(data)}
+            if Key in self.modified:
+                reply["LastModified"] = self.modified[Key]
+            return reply
         spec = Range.removeprefix("bytes=")
         first, last = spec.split("-")
         if first == "":
@@ -697,3 +702,56 @@ def test_reload_works_from_the_page_cookie_after_the_token_leaves_the_url(server
 ])
 def test_infer_role_uses_word_boundaries(role, text):
     assert office.infer_role(text, "run") == role, text
+
+
+def fresh_exit_code(s3, job, age):
+    s3.modified[key(job, "exit_code")] = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)
+
+
+def test_log_is_not_done_until_the_synced_log_has_settled(server, s3):
+    finished_job(s3, J1, "0", log="abc\n")
+    fresh_exit_code(s3, J1, 1)
+    assert api(server, f"/api/jobs/{J1}/log?offset=0")[2]["done"] is False
+    fresh_exit_code(s3, J1, 60)
+    assert api(server, f"/api/jobs/{J1}/log?offset=0")[2]["done"] is True
+
+
+def test_a_just_finished_job_is_not_cached_until_the_log_settles(s3):
+    finished_job(s3, J1, "0", log="one\n")
+    fresh_exit_code(s3, J1, 1)
+    data = office.OfficeData(s3, BUCKET, DEV, clock=lambda: 0.0)
+    assert data._load_jobs()["jobs"][0]["last_line"] == "one"
+    s3.put(J1, "output.log", "one\ntwo\n")
+    assert data._load_jobs()["jobs"][0]["last_line"] == "two"
+    fresh_exit_code(s3, J1, 60)
+    data._meta.clear()
+    data._load_jobs()
+    s3.put(J1, "output.log", "one\ntwo\nthree\n")
+    assert data._load_jobs()["jobs"][0]["last_line"] == "two"  # settled, so cached
+
+
+def test_complete_utf8_keeps_an_invalid_final_byte():
+    assert office._complete_utf8(b"ab\xff") == b"ab\xff"
+    assert office._complete_utf8(b"ab\xc0") == b"ab\xc0"
+    assert office._complete_utf8("é".encode()[:1]) == b""
+    assert office._complete_utf8(b"a\xe2\x82") == b"a"
+
+
+def test_one_unexpected_error_does_not_fail_the_job_list(s3, monkeypatch):
+    finished_job(s3, J1, "0")
+    finished_job(s3, J2, "0")
+    real = office.read_job
+
+    def flaky(s3_, bucket, prefix, now, meta=None):
+        if J1 in prefix:
+            raise TypeError("odd spec")
+        return real(s3_, bucket, prefix, now, meta)
+
+    monkeypatch.setattr(office, "read_job", flaky)
+    jobs = {j["id"]: j for j in office.OfficeData(s3, BUCKET, DEV).jobs()["jobs"]}
+    assert "error" in jobs[J1] and "error" not in jobs[J2]
+
+
+def test_head_options_and_trace_are_refused_with_json(server):
+    for method in ("HEAD", "OPTIONS", "TRACE"):
+        assert call(server, "/api/jobs", {"X-Kr-Token": "tok"}, method=method)[0] == 405

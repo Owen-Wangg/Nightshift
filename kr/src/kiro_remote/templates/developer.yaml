@@ -270,7 +270,7 @@ Resources:
         Statement:
           - Sid: NoOtherDeveloperFolders
             Effect: Deny
-            Action: s3:ListBucket
+            Action: [s3:ListBucket, "s3:ListBucketVersions", "s3:ListBucketMultipartUploads"]
             Resource: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
             Condition:
               StringNotLike:
