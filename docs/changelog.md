@@ -5,6 +5,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 ## Unreleased
 
 ### Fixed
+- `kr-remote` now copies `KR_JOB_TIMEOUT` from the runtime environment. AgentCore sets runtime variables on PID 1 only, so the stack's 7 h 30 min job timeout was never applied and jobs still ran up to the 8 hour session limit. The timeout message now names hours and minutes.
+- Saving conversation state for `kr resume` no longer fails on the shared storage mount. `shutil.copy2` copied extended attributes, which the mount rejects (errno 524), so resumed jobs saved nothing and a second resume lost the conversation. Files are now copied with their modification time only.
+- `kr flow` accepts `--repo` when it is any GitHub remote of the clone, such as your fork, not only `origin`. A clone of the upstream could not run a flow on the fork before.
 - `kr-remote`: when the fork cannot be asked whether work was pushed (`ls-remote` fails), every branch with new commits is now saved to a safety branch instead of nothing. Every git call of the end-of-job path has a timeout, the whole path has a 10-minute budget, and `exit_code` is always written: a signal right after start no longer skips it, and a failed write is retried and kept on the local disk (the runner's own job state reads it).
 - The safety branch no longer includes new untracked secrets (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`), files over 5 MB or dependency folders; `result.json` lists them under `skipped`.
 - Saved conversation state holds only the sessions of the job (and those it resumed), is self-contained so chains of `kr resume` keep their history, prefers the newer file on restore, and is restored only after a `state-complete` marker was written (jobs saved earlier are still restored).

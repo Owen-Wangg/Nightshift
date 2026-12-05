@@ -1171,6 +1171,19 @@ class RuntimeStarter:
                 out[request.key] = Started(None, str(reason).splitlines()[0])
 
 
+def clone_slugs(exec_repo: dict) -> set:
+    """Lower-case owner/name of the clone's own repository and of every GitHub remote it has. A clone of the
+    upstream with a fork remote can run a flow on the fork, which is where the agents push."""
+    from .gitlocal import parse_github
+
+    slugs = {str(exec_repo["slug"]).lower()}
+    for url in exec_repo.get("remotes") or []:
+        parsed = parse_github(url)
+        if parsed:
+            slugs.add(f"{parsed[0]}/{parsed[1]}".lower())
+    return slugs
+
+
 def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_arg: str | None,
              max_jobs: int | None, dry_run: bool) -> int:
     from . import commands as c
@@ -1188,9 +1201,10 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
     repo = c.resolve_repo(ctx, repo_arg)
     root = repo_root()
     exec_repo = c._exec_repo(ctx, root)
-    if exec_repo["slug"].lower() != repo.slug.lower():
+    if repo.slug.lower() not in clone_slugs(exec_repo):
         raise KrError(f"The test jobs run on the repository you are in ({exec_repo['slug']}), not {repo.slug}. "
-                      "Run kr flow from a clone of the repository it works on.")
+                      "Run kr flow from a clone of the repository it works on (any GitHub remote of the clone, such as "
+                      "your fork, is accepted).")
     c.say(format_plan(manifest, limit, repo.slug))
     reused = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
     remote = ctx.work_session()

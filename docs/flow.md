@@ -8,7 +8,7 @@ kr flow flow.yaml --repo OWNER/NAME         # run it (at most 8 jobs)
 kr flow flow.yaml --repo OWNER/NAME --max-jobs 20
 ```
 
-Run it from a clone of the repository the flow works on. The test jobs upload a snapshot of that clone like `kr exec` does, then check out the pushed branch, so kr refuses a `--repo` that differs from the clone you are in.
+Run it from a clone of the repository the flow works on. The test jobs upload a snapshot of that clone like `kr exec` does, then check out the pushed branch, so kr refuses a `--repo` that is neither the clone's own repository nor one of its GitHub remotes. A clone of the upstream with a fork remote can run a flow on the fork, where the agents push.
 
 ## Manifest
 

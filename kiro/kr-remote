@@ -85,7 +85,7 @@ RUNTIME_ENV_KEYS = (
     "AWS_REGION", "AWS_DEFAULT_REGION", "GITHUB_USERNAME",
     "GIT_USER_NAME", "GIT_USER_EMAIL", "AGENTCORE_WORKLOAD_NAME",
     "AGENTCORE_CREDENTIAL_PROVIDER", "AGENTCORE_GITHUB_CREDENTIAL",
-    "KR_BUCKET", "KR_DEVELOPER",
+    "KR_BUCKET", "KR_DEVELOPER", "KR_JOB_TIMEOUT",
 )
 
 # Kept when a reused kr exec workspace is cleaned, so repeat runs skip reinstalls.
@@ -102,6 +102,23 @@ class JobError(Exception):
 # ------------------------------------------------------------------ helpers
 
 
+def apply_job_timeout() -> None:
+    """Use KR_JOB_TIMEOUT from the runtime environment (AgentCore sets it on PID 1 only, so it is not
+    visible when this module is imported). An unusable value keeps the default."""
+    global JOB_TIMEOUT_SECONDS
+    try:
+        seconds = int(os.environ.get("KR_JOB_TIMEOUT", ""))
+    except ValueError:
+        return
+    if seconds > 0:
+        JOB_TIMEOUT_SECONDS = seconds
+
+
+def timeout_text(seconds: int) -> str:
+    hours, minutes = divmod(seconds // 60, 60)
+    return f"{hours} hours" if not minutes else f"{hours} hours {minutes} minutes"
+
+
 def load_runtime_env() -> None:
     try:
         raw = Path("/proc/1/environ").read_bytes()
@@ -111,6 +128,7 @@ def load_runtime_env() -> None:
         key, sep, value = item.decode("utf-8", "replace").partition("=")
         if sep and key in RUNTIME_ENV_KEYS:
             os.environ.setdefault(key, value)
+    apply_job_timeout()
     os.environ.setdefault("AWS_DEFAULT_REGION", os.environ.get("AWS_REGION", "us-west-2"))
     os.environ["HOME"] = "/home/agent"
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
@@ -828,6 +846,18 @@ def state_entries() -> set:
     return found
 
 
+def copy_with_mtime(src: Path, dst: Path) -> None:
+    """Copy file contents and the modification time only. shutil.copy2 also copies extended attributes
+    (SELinux labels), which the shared storage mount rejects with ENOTSUPP (errno 524), so the conversation
+    files were not saved. Restore compares mtimes, so those are kept."""
+    shutil.copyfile(str(src), str(dst))
+    info = os.stat(str(src))
+    try:
+        os.utime(str(dst), (info.st_atime, info.st_mtime))
+    except OSError:
+        pass
+
+
 def save_kiro_state(d: Path, since: float, log, baseline: Optional[set] = None, carried: Optional[set] = None) -> int:
     """Copy this job's Kiro conversation files into the job folder on shared storage, so `kr resume` works
     after the session ends. Returns the number of files saved. Never raises.
@@ -876,7 +906,7 @@ def save_kiro_state(d: Path, since: float, log, baseline: Optional[set] = None, 
                         except OSError:
                             pass
                     tmp = dst.with_name(dst.name + ".tmp")
-                    shutil.copy2(str(src), str(tmp))
+                    copy_with_mtime(src, tmp)
                     os.replace(str(tmp), str(dst))
                     total += info.st_size
                     saved += 1
@@ -933,7 +963,7 @@ def restore_kiro_state(previous: str, log, carried: Optional[set] = None) -> int
                         if dst.is_symlink() or (dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime):
                             continue
                         dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(src), str(dst))
+                        copy_with_mtime(src, dst)
                         count += 1
                     except OSError as error:
                         log(f"warning: could not restore {file}: {error}")
@@ -1289,7 +1319,7 @@ def cmd_run(job_id: str) -> int:
                     cmd, JOB_TIMEOUT_SECONDS, cwd=str(start_dir), env=env, stdout=out, stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL))
             except subprocess.TimeoutExpired:
-                log(f"error: the job ran longer than {JOB_TIMEOUT_SECONDS // 3600} hours and was stopped")
+                log(f"error: the job ran longer than {timeout_text(JOB_TIMEOUT_SECONDS)} and was stopped")
                 code = 124
             if start_commit and code != 124:
                 try:

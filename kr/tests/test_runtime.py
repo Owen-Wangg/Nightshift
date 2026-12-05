@@ -475,6 +475,19 @@ def test_job_timeout_defaults_to_eight_hours_and_comes_from_kr_job_timeout(kr_re
     assert load().JOB_TIMEOUT_SECONDS == 7200
 
 
+def test_apply_job_timeout_uses_the_value_from_pid_1_and_ignores_bad_ones(kr_remote, monkeypatch):
+    # AgentCore sets runtime variables on PID 1 only; kr-remote copies them in load_runtime_env.
+    assert "KR_JOB_TIMEOUT" in kr_remote.RUNTIME_ENV_KEYS
+    monkeypatch.setattr(kr_remote, "JOB_TIMEOUT_SECONDS", 8 * 3600)
+    for bad in ("", "abc", "0", "-5"):
+        monkeypatch.setenv("KR_JOB_TIMEOUT", bad)
+        kr_remote.apply_job_timeout()
+        assert kr_remote.JOB_TIMEOUT_SECONDS == 8 * 3600, bad
+    monkeypatch.setenv("KR_JOB_TIMEOUT", "27000")
+    kr_remote.apply_job_timeout()
+    assert kr_remote.JOB_TIMEOUT_SECONDS == 27000
+    assert kr_remote.timeout_text(27000) == "7 hours 30 minutes" and kr_remote.timeout_text(7200) == "2 hours"
+
 def test_timeout_message_names_the_limit_in_hours(kr_remote, tmp_path, monkeypatch):
     monkeypatch.setattr(kr_remote, "JOB_TIMEOUT_SECONDS", 2 * 3600)
 

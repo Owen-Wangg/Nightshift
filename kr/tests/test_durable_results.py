@@ -265,6 +265,21 @@ def _kiro(tmp_path, monkeypatch, name="kiro-a"):
 
 
 @posix_only
+def test_saving_does_not_depend_on_copying_extended_attributes(kr_remote, tmp_path, monkeypatch):
+    # The shared storage mount rejects xattr copies with ENOTSUPP (errno 524), which shutil.copy2 does.
+    def refuse(*args, **kwargs):
+        raise OSError(524, "Unknown error 524")
+
+    monkeypatch.setattr(kr_remote.shutil, "copy2", refuse)
+    monkeypatch.setattr(kr_remote.shutil, "copystat", refuse)
+    src, dst = tmp_path / "a.json", tmp_path / "b.json"
+    src.write_text("{}")
+    past = time.time() - 7200
+    os.utime(str(src), (past, past))
+    kr_remote.copy_with_mtime(src, dst)
+    assert dst.read_text() == "{}" and abs(dst.stat().st_mtime - past) < 2
+
+@posix_only
 def test_conversation_files_written_by_the_job_are_saved_to_the_job_folder(kr_remote, tmp_path, monkeypatch):
     _fork, work = _repo(tmp_path)
     kiro = _kiro(tmp_path, monkeypatch)

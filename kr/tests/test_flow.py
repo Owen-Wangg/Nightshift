@@ -1012,6 +1012,18 @@ def test_command_refuses_a_repo_that_is_not_the_one_you_are_in_before_starting_a
     assert starter.started == []
 
 
+def test_clone_slugs_accept_the_clone_and_every_github_remote_such_as_a_fork():
+    slugs = f.clone_slugs({"slug": "UBC-CIC/Repo", "remotes": ["https://github.com/Jane/Repo.git", "not a url"]})
+    assert slugs == {"ubc-cic/repo", "jane/repo"}
+    assert f.clone_slugs({"slug": "o/r"}) == {"o/r"}
+
+
+def test_command_accepts_the_fork_remote_of_the_clone(ctx, manifest_file, monkeypatch):
+    prepare_command(ctx, monkeypatch, slug="upstream/repo")
+    monkeypatch.setattr(c, "_exec_repo", lambda ctx_, root: {"slug": "upstream/repo", "remotes": [
+        "https://github.com/upstream/repo.git", "https://github.com/O/R.git"]})
+    assert f.cmd_flow(None, None, manifest_file, "o/r", 20, False) == 0
+
 def test_command_refuses_a_flow_over_the_cap_before_opening_a_context(manifest_file, monkeypatch):
     text = Path(manifest_file).read_text().replace(
         "tasks:", "tasks:\n  - id: c\n    branch: agent/c\n    files: [c/]\n    prompt: C", 1)
