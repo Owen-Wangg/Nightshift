@@ -118,6 +118,17 @@ Resources:
             Condition:
               Bool:
                 aws:SecureTransport: "false"
+          # TLS 1.0 and 1.1 are deprecated; deny them too.
+          - Sid: RequireTls12
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt Bucket.Arn
+              - !Sub "${Bucket.Arn}/*"
+            Condition:
+              NumericLessThan:
+                s3:TlsVersion: 1.2
 
   # ------------------------------------------------------------------ network
 

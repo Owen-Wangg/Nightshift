@@ -23,3 +23,11 @@ def test_agent_md_explains_the_repo_quarantine():
 def test_agent_tools_screenshot_and_cdk_diff_notes():
     assert "mkdir -p" in TOOLS and "not mounted" in TOOLS
     assert "can read the deployed stack" not in TOOLS and "not been verified" in TOOLS
+
+
+def test_agent_md_names_only_placeholders_it_uses():
+    assert "<repo>" not in AGENT and "<FORK_OWNER>" not in AGENT
+
+
+def test_agent_md_global_install_ban_allows_project_local_installs():
+    assert "NEVER install global packages (system-wide" in AGENT and "`uv sync`" in AGENT

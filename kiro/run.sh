@@ -78,7 +78,11 @@ try:
         raise RuntimeError('empty apiKey')
     print(key, end='')
 except BaseException as e:
-    print(f'[identity] Failed to fetch key: {type(e).__name__}: {e}', file=sys.stderr)
+    # Only the class and the AWS error code: an exception message can carry request values.
+    response = getattr(e, 'response', None)
+    code = response.get('Error', {}).get('Code') if isinstance(response, dict) else None
+    suffix = ' (' + code + ')' if isinstance(code, str) and code.isalnum() else ''
+    print('[identity] Failed to fetch key: ' + type(e).__name__ + suffix, file=sys.stderr)
     sys.exit(1)
 "
 }
@@ -106,6 +110,13 @@ check_github_token() {
     echo "[github] WARNING: Could not retrieve GitHub PAT from Token Vault"
     return 0
   fi
+  # The token is written into a curl config below: a quote or a newline would add directives.
+  case "$token" in
+    *[!A-Za-z0-9_-]*)
+      echo "[github] WARNING: the token has unexpected characters; expiry not checked"
+      return 0
+      ;;
+  esac
   echo "[github] Token Vault credential helper ready for ${GITHUB_USERNAME:-x-access-token}"
   # Fine-grained PATs report their expiry in a response header. The token goes to
   # curl on stdin (-K -), so it never appears in the process list.
@@ -185,6 +196,9 @@ install_guard() {
     fi
   done
   mkdir -p "$HOME/.kiro/agents"
+  # A job killed between mktemp and mv leaves its temp file. Only old ones go: jobs started
+  # together install at the same moment.
+  find "$HOME/.kiro/agents" -maxdepth 1 -name '.install.*' -mmin +10 -delete 2>/dev/null || true
   for src in "$KR_GUARD_DIR/kr-guard.json" "$KR_GUARD_DIR"/agents/*.json; do
     # Jobs started together (kr fan) install at the same moment, and two "cp -f" onto one file
     # can fail with "File exists". A copy to a private temp file plus a rename is atomic.

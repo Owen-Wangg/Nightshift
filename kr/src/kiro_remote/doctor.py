@@ -61,7 +61,8 @@ def _check_stack(session, stack: str, runtime_image: str | None) -> None:
         _report("ok", label)
 
 
-def run_doctor(quick: bool) -> int:
+def run_doctor(quick: bool, profile: str | None = None, region: str | None = None) -> int:
+    """profile and region (kr doctor --profile/--region) override the saved ones."""
     global _failures
     _failures = 0
     try:
@@ -69,14 +70,15 @@ def run_doctor(quick: bool) -> int:
     except KrError as error:
         _report("FAIL", "Settings not found", str(error))
         return 1
-    _report("ok", f"Settings: {config_dir() / 'config.json'} (developer {cfg.developer}, {cfg.region})")
+    profile, region = profile or cfg.profile, region or cfg.region
+    _report("ok", f"Settings: {config_dir() / 'config.json'} (developer {cfg.developer}, {region})")
 
-    session = make_session(cfg.profile, cfg.region)
+    session = make_session(profile, region)
     try:
         arn = session.client("sts").get_caller_identity()["Arn"]
         _report("ok", f"AWS login: {arn}")
     except Exception as error:
-        _report("FAIL", "AWS login", login_hint(error, cfg.profile) or str(error))
+        _report("FAIL", "AWS login", login_hint(error, profile) or str(error))
         return 1
 
     _report("ok" if shutil.which("git") else "FAIL", "git installed", None if shutil.which("git") else
@@ -97,7 +99,7 @@ def run_doctor(quick: bool) -> int:
         else:
             _report("FAIL", label, "Run `kr upgrade`, or `kr onboard` again if it keeps failing.")
     except Exception as error:
-        _report("FAIL", "Runtime", f"{error}. Run `kr onboard` again.")
+        _report("FAIL", "Runtime", login_hint(error, profile) or f"{error}. Run `kr onboard` again.")
 
     _check_stack(session, cfg.stack, runtime_image)
 
@@ -145,11 +147,11 @@ def run_doctor(quick: bool) -> int:
     print("Checking the runtime itself (starts a short-lived session, about 10 seconds)...",
           file=progress_stream(), flush=True)
     try:
-        ctx = Context()
+        ctx = Context(profile, region)
         with ctx.tool_session() as remote:
             report = remote.run_json(f"{KR_REMOTE} doctor")
     except Exception as error:
-        _report("FAIL", "Runtime session", login_hint(error, cfg.profile) or str(error))
+        _report("FAIL", "Runtime session", login_hint(error, profile) or str(error))
         return _summary()
 
     _report("ok", f"Session: {report.get('cpus')} vCPU, {report.get('memory_gb')} GB, "

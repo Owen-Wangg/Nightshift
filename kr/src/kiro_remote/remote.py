@@ -263,6 +263,7 @@ def build_script(command: str, token: str, stdin: bytes | None = None, tty_stdin
     waiting on the terminal forever. tty_stdin=True (kr sh) leaves stdin on the terminal.
     """
     script = "stty -echo 2>/dev/null\n"
+    command = command.replace("\r\n", "\n")  # a CRLF file or PowerShell here-string: bash would see "then\r"
     name = f"/tmp/kr-{uuid.uuid4().hex}"  # nosec B108 - path on the microVM, random name
     script += heredoc(f"{name}.cmd.b64", command.encode("utf-8"))
     run = f"base64 -d {name}.cmd.b64 > {name}.sh && rm -f {name}.cmd.b64 && bash {name}.sh"

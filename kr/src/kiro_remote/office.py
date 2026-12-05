@@ -31,6 +31,7 @@ TAIL_BYTES = 16 * 1024
 HEAD_BYTES = 8 * 1024  # the start of a long log, read once per job for a branch or link printed early
 MAX_LOG_BYTES = 64 * 1024
 JOBS_CACHE_SECONDS = 5.0
+FAILURE_CACHE_SECONDS = 3.0  # a failed listing is not retried by every request of every tab
 FINISHED_CACHE_SECONDS = 60.0
 LOG_SETTLE_SECONDS = 10.0  # the synced log can lag the exit_code object by a few seconds
 JOB_ID = re.compile(r"^j\d{8}-\d{6}-[0-9a-f]{4,6}$")  # 6 hex digits since the client change; older ids have 4
@@ -312,12 +313,20 @@ class OfficeData:
         self._meta: dict[str, dict] = {}  # job id -> spec and started_at, which never change
         self._finished: dict[str, tuple[float, dict]] = {}
         self._last: dict[str, dict] = {}  # job id -> the last job read without an error
+        self._failure: tuple[float, Exception] | None = None
 
     def jobs(self) -> dict:
         with self._lock:
             if self._cache and self.clock() - self._cache[0] < JOBS_CACHE_SECONDS:
                 return self._cache[1]
-            result = self._load_jobs()
+            if self._failure and self.clock() - self._failure[0] < FAILURE_CACHE_SECONDS:
+                raise self._failure[1]
+            try:
+                result = self._load_jobs()
+            except Exception as error:
+                self._failure = (self.clock(), error)
+                raise
+            self._failure = None
             self._cache = (self.clock(), result)
             return result
 

@@ -312,6 +312,8 @@ def cmd_import_bundle(job_id: str) -> int:
     full bundle when the cache is missing the commits the bundle builds on.
     """
     load_runtime_env()
+    if job_dir(job_id).exists():  # the import below would overwrite refs/kr/jobs/<id> of that job
+        raise JobError(f"job {job_id} already exists")
     spec = json.load(sys.stdin)
     messages: List[str] = []
     log = messages.append
@@ -626,7 +628,7 @@ def prepare(job_id: str, spec: dict, log):
         clean = ["clean", "-ffdxq"] + [arg for keep in KEEP_ON_CLEAN for arg in ("-e", keep)]
         git(*clean, cwd=workdir)
     except (JobError, FileNotFoundError) as error:
-        if isinstance(error, JobError):  # a workspace that exists but is broken: rebuild it
+        if isinstance(error, JobError) or workdir.exists():  # a workspace that exists but is broken: rebuild it
             log(f"the workspace {workdir} is unusable ({error}); rebuilding it")
             shutil.rmtree(str(workdir), ignore_errors=True)
         add_worktree(cache, workdir, commit)
@@ -1158,17 +1160,20 @@ def kill_process_group(proc: subprocess.Popen) -> None:
         except OSError:
             pass
         deadline = time.monotonic() + KILL_GRACE_SECONDS
+        group_empty = False
         while time.monotonic() < deadline:
             proc.poll()  # reaps the leader, otherwise its zombie keeps the group alive
             try:
                 os.killpg(proc.pid, 0)
             except OSError:
-                break  # nobody left in the group
+                group_empty = True  # nobody left in the group
+                break
             time.sleep(0.05)
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        if not group_empty:  # an empty group's id may already belong to another process
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:

@@ -12,7 +12,7 @@ Run it from a clone of the repository the flow works on. The test jobs upload a 
 
 ## Manifest
 
-YAML (a small subset: maps, lists, plain or quoted values, `[a, b]` lists and `|` text blocks) or JSON. Quote `name`, `id` and `branch` values that are only digits (`id: "007"`); unquoted they are numbers and are refused. Nested lists (`- - a`) are not supported. Start a glob that begins with `*` with a quote.
+YAML (a small subset: maps, lists, plain or quoted values, `[a, b]` lists and `|` text blocks) or JSON. Quote `name`, `id` and `branch` values that are only digits (`id: "007"`); unquoted they are numbers and are refused. Nested lists (`- - a`) are not supported. Start a glob that begins with `*` with a quote. Duplicate keys are refused in YAML and in JSON.
 
 ```yaml
 name: login-fix                 # integration branch: agent/integration-login-fix

@@ -250,7 +250,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "doctor":
         from .doctor import run_doctor
 
-        return run_doctor(args.quick)
+        return run_doctor(args.quick, args.profile, args.region)
 
     if args.command == "flow":
         from .flow import cmd_flow

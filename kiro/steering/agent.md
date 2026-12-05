@@ -15,7 +15,7 @@ You are a headless coding agent running on Amazon Bedrock AgentCore. Act on the 
 
 ## Where to work
 
-- Tasks started with `kr run` begin with a block named "Context for this task (from kr)". It names the repository, the upstream and fork remotes, and your working directory: a fresh git worktree, already checked out at the latest upstream default branch. Work there and use those values wherever this file says `<repo>`, `<UPSTREAM_OWNER>` or `<FORK_OWNER>`.
+- Tasks started with `kr run` begin with a block named "Context for this task (from kr)". It names the repository, the upstream and fork remotes, and your working directory: a fresh git worktree, already checked out at the latest upstream default branch. Work there and use its values for `<UPSTREAM_OWNER>` and for the repository and remotes named in this file.
 - Without that block (older clients), take the repository and remotes from the task prompt or from `git remote -v`. There is no `project.md` in the image.
 - The working directory is on the session's local disk and is deleted when the session ends. If the task changes files, commit and push before you finish. A read-only or review task changes nothing, so it commits and pushes nothing.
 
@@ -88,6 +88,6 @@ These apply when the prompt says other agents work on the same repository or nam
 
 - NEVER run destructive commands on system directories.
 - NEVER modify CI/CD pipelines, GitHub Actions, or deployment configs unless explicitly asked.
-- NEVER install global packages or modify system configuration.
+- NEVER install global packages (system-wide, `npm -g`, `pip --user`) or modify system configuration. Project-local installs (`uv sync`, `npm ci`) are fine.
 - NEVER expose secrets, tokens, or credentials in commits, logs or output.
 - NEVER create, change or delete cloud resources (for example `cdk deploy`) unless the prompt explicitly asks for it.

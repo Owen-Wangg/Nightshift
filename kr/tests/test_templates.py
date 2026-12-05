@@ -184,3 +184,17 @@ def test_root_access_and_log_group_listing_stay_scoped_as_documented(dev):
     assert "s3files:ClientRootAccess" in mount["Action"]
     assert "s3files:AccessPointArn" in mount["Condition"]["StringEquals"]
     assert statements["LogsDescribe"]["Action"] == "logs:DescribeLogGroups"
+
+
+def test_bucket_policy_denies_tls_below_1_2(base):
+    statements = base["BucketPolicy"]["Properties"]["PolicyDocument"]["Statement"]
+    deny = next(s for s in statements if s.get("Sid") == "RequireTls12")
+    assert deny["Effect"] == "Deny" and deny["Action"] == "s3:*"
+    assert deny["Condition"] == {"NumericLessThan": {"s3:TlsVersion": 1.2}}
+
+
+def test_alarm_descriptions_mention_the_memory_assumption_and_metric_delay(dev):
+    parameters = dev["Parameters"]
+    assert "MemoryMiB" in parameters["ActivityAlarmGbHours"]["Description"]
+    hourly = parameters["ActivityAlarmHourlyGbHours"]["Description"]
+    assert "MemoryMiB" in hourly and "late" in hourly

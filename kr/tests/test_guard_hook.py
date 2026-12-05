@@ -254,3 +254,22 @@ def test_hook_blocks_edits_to_existing_tests_only_in_strict_mode(repo, strict, e
     assert edit.returncode == expected, edit.stderr
     new = _run(repo, "fs_write", {"path": "tests/test_new.py", "text": "x"}, strict=strict)
     assert new.returncode == 0, new.stderr
+
+
+@posix_only
+@pytest.mark.parametrize("script", ["crash", "missing"])
+def test_wrapper_fails_closed_when_guard_py_crashes_or_is_missing(tmp_path, script):
+    target = tmp_path / "guard.py"
+    if script == "crash":
+        target.write_text("raise SystemExit(7)\n")
+    result = subprocess.run(
+        ["bash", str(HOOK)],
+        input="{}",
+        capture_output=True,
+        text=True,
+        env={**os.environ, "KR_GUARD_PY": str(target)},
+        check=False,
+    )
+    assert result.returncode == 2
+    if script == "crash":
+        assert "failed closed" in result.stderr

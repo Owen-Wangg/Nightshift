@@ -72,15 +72,17 @@ Parameters:
     MinValue: 1
     Description: >-
       Alarm threshold for the cost guardrail: GB-hours of runtime memory used in 24 hours. The default is
-      one 8 GB session running all day.
+      one 8 GB session running all day. It assumes MemoryMiB is 8192: lower it for a smaller MemoryMiB, or
+      the alarm fires late.
   ActivityAlarmHourlyGbHours:
     Type: Number
     Default: 32
     MinValue: 1
     Description: >-
       Alarm threshold for the fast cost guardrail: GB-hours of runtime memory used in one hour, so a
-      runaway session is reported within about an hour instead of a day. The default is one 8 GB session
-      bursting to 4x its baseline for the whole hour.
+      runaway session is reported within about one to two hours (CloudWatch can receive the metric up to an
+      hour late) instead of a day. The default is one 8 GB session bursting to 4x its baseline for the
+      whole hour. It assumes MemoryMiB is 8192: lower it for a smaller MemoryMiB.
   JobTimeoutSeconds:
     Type: Number
     Default: 27000

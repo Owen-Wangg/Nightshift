@@ -795,3 +795,23 @@ def test_the_log_head_is_kept_while_the_spec_is_not_synced(s3):
     s3.gets.clear()
     data.jobs()
     assert [r for k, r in s3.gets if k.endswith("output.log") and r == "bytes=0-8191"] == []
+
+
+def test_a_failed_listing_is_not_retried_by_every_request(s3):
+    now = [100.0]
+    srv = office.make_server(s3, BUCKET, DEV, token="tok")
+    srv.data.clock = lambda: now[0]
+    try:
+        s3.error = ClientError({"Error": {"Code": "SlowDown"}}, "ListObjectsV2")
+        calls = []
+        real = srv.data._load_jobs
+        srv.data._load_jobs = lambda: calls.append(1) or real()
+        for _ in range(3):
+            with pytest.raises(ClientError):
+                srv.data.jobs()
+        assert len(calls) == 1
+        s3.error = None
+        now[0] += 3.1
+        assert srv.data.jobs()["jobs"] == [] and len(calls) == 2
+    finally:
+        srv.server_close()

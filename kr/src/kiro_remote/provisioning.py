@@ -291,8 +291,12 @@ def _remove_empty_bucket(session: boto3.Session, bucket: str) -> None:
     s3 = session.client("s3")
     try:
         found = s3.list_object_versions(Bucket=bucket, MaxKeys=1)
-    except s3.exceptions.ClientError:
-        return  # doesn't exist, or isn't ours to look at
+    except s3.exceptions.ClientError as error:
+        if error.response.get("Error", {}).get("Code") == "NoSuchBucket":
+            return
+        raise KrError(f"Couldn't check the leftover bucket {bucket} ({error}). If a failed deploy left it behind, "
+                      "the retry will fail with 'already exists'. Fix the access or delete the empty bucket, "
+                      "then run this again.") from error
     if found.get("Versions") or found.get("DeleteMarkers"):
         raise KrError(f"Bucket {bucket} is left over from a failed deploy but contains data, so kr won't "
                       "delete it. Empty or rename it yourself, then run this again.")
@@ -336,7 +340,9 @@ def _wait(cf, stack: str, since: float) -> None:
                     event.get("ResourceStatusReason") else ""
                 say(f"  {event['LogicalResourceId']} {status}{reason}")
         status = _stack_status(cf, stack)
-        if status and not status.endswith("IN_PROGRESS"):
+        if status is None:
+            raise KrError(f"Stack {stack} no longer exists. Check the stack events in CloudFormation.")
+        if not status.endswith("IN_PROGRESS"):
             if status not in _TERMINAL_OK:
                 raise KrError(f"Stack {stack} ended in {status}. The failed resources are listed above.")
             say(f"  Done in {int(time.time() - since) // 60} min {int(time.time() - since) % 60} s.")
@@ -391,7 +397,7 @@ def _image_files(source: Path) -> list[tuple[Path, str]]:
     files = []
     for path in sorted(source.rglob("*")):
         rel = path.relative_to(source)
-        if path.is_dir() or rel.parts[0] not in _IMAGE_INCLUDE or path.suffix == ".pyc":
+        if path.is_dir() or path.is_symlink() or rel.parts[0] not in _IMAGE_INCLUDE or path.suffix == ".pyc":
             continue
         if any(part in _IMAGE_EXCLUDE or part.startswith(".") for part in rel.parts):
             continue

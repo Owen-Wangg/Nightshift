@@ -85,8 +85,8 @@ def _reap_zombies() -> None:
         try:
             while os.waitpid(-1, os.WNOHANG)[0] != 0:
                 pass
-        except ChildProcessError:
-            pass  # no children right now
+        except OSError:
+            pass  # no children right now (ChildProcessError), or an error that must not end this thread
 
 
 def current_status() -> dict:

@@ -266,7 +266,7 @@ def remote(env, monkeypatch):
     box = {"report": {}, "remote": None, "error": None}
 
     class FakeContext:
-        def __init__(self):
+        def __init__(self, profile=None, region=None):
             if box["error"]:
                 raise box["error"]
 

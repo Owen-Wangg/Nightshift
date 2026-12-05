@@ -90,7 +90,10 @@ def _strip_comment(text: str) -> str:
             if char == quote:
                 quote = None
         elif char in "\"'":
-            quote = char
+            # As in YAML, a quote only opens at the start of a value ("goal: Don't stop # note" has none).
+            before = text[:index].rstrip()
+            if not before or before[-1] in "[,:" or before == "-" or text[index - 1] == char:  # '' escapes a quote
+                quote = char
         elif char == "#" and (index == 0 or text[index - 1] in " \t"):
             return text[:index].rstrip()
     return text.rstrip()
@@ -103,7 +106,7 @@ def _split_flow(text: str) -> list[str]:
             current += char
             if char == quote:
                 quote = None
-        elif char in "\"'":
+        elif char in "\"'" and not current.strip():
             quote = char
             current += char
         elif char == ",":
@@ -132,10 +135,15 @@ def _scalar(text: str, where: str):
         if len(text) < 2 or not text.endswith("'"):
             raise _YamlError(f"{where}: bad single-quoted string")
         return text[1:-1].replace("''", "'")
-    if text.startswith("[") :
+    if text.startswith("["):
         if not text.endswith("]"):
-            raise _YamlError(f"{where}: a [list] must close on the same line")
+            raise _YamlError(f"{where}: a [list] must close on the same line. If this is a shell command or "
+                             "text that starts with '[', put it in quotes")
         return [_scalar(item, where) for item in _split_flow(text[1:-1])]
+    if not text:
+        raise _YamlError(f"{where}: empty item in a [list]")
+    if text.startswith("*"):
+        raise _YamlError(f"{where}: a value that starts with '*' must be quoted, for example \"{text}\"")
     if text[:1] in "{&*!|>%@`" or text.startswith("? "):
         raise _YamlError(f"{where}: unsupported YAML ({text[:1]!r}). Use plain values, quotes, [a, b] lists or "
                          "'|' text blocks")
@@ -253,12 +261,22 @@ class _Parser:
         return "\n".join(collected).strip("\n")
 
 
+def _no_duplicates(pairs: list[tuple[str, object]]) -> dict:
+    """json.loads would keep the last of two equal keys; the YAML parser refuses them, so does JSON."""
+    result: dict = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
 def parse_manifest_text(text: str):
     """The manifest as plain data. JSON objects are accepted too."""
     text = text.lstrip("\ufeff")
     if text.lstrip().startswith("{"):
         try:
-            return json.loads(text)
+            return json.loads(text, object_pairs_hook=_no_duplicates)
         except ValueError as error:
             raise KrError(f"The manifest is not valid JSON: {error}") from None
     try:
@@ -925,7 +943,9 @@ def _fix_or_stop(state: FlowState, task_ids: Sequence[str]) -> FlowState:
     limit = min(state.manifest.max_fix_rounds, HARD_MAX_FIX_ROUNDS)
     if state.fix_rounds >= limit:
         return _finish(state, "unresolved", _unfixed(state))
-    return _work_batch(dataclasses.replace(state, fix_rounds=state.fix_rounds + 1), "fix", task_ids)
+    nxt = _work_batch(dataclasses.replace(state, fix_rounds=state.fix_rounds + 1), "fix", task_ids)
+    # A round the job cap refused never started: don't report it as used.
+    return dataclasses.replace(nxt, fix_rounds=state.fix_rounds) if nxt.outcome == "job-cap" else nxt
 
 
 def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
@@ -1310,10 +1330,10 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
     if leftovers is None:
         c.say("Couldn't check the fork for branches left over from an earlier run; continuing.")
     c.say(format_plan(manifest, limit, repo.slug))
+    reader = S3Reader(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer)  # before the session: a failure here leaks none
     reused = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
     remote = ctx.work_session()
     starter = RuntimeStarter(ctx, remote, repo, root, exec_repo)
-    reader = S3Reader(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer)
     seen: list[FlowState] = []
 
     def show(state: FlowState) -> None:
