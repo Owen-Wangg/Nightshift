@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -124,6 +125,7 @@ def test_snapshot_never_stores_skipped_files_in_the_object_store(repo):
     assert subprocess.run(["git", "cat-file", "-e", blob], cwd=repo, capture_output=True, check=False).returncode != 0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX file modes")
 def test_snapshot_bundle_is_private(repo):
     snap = snapshot_bundle(repo, "history")
     try:
@@ -202,7 +204,10 @@ def test_snapshot_sweeps_stale_snapshot_refs_only(repo):
     old = subprocess.run(["git", "commit-tree", "HEAD^{tree}", "-m", "old"], cwd=repo, capture_output=True,
                          text=True, check=True,
                          env={**os.environ, "GIT_COMMITTER_DATE": "2001-01-01T00:00:00",
-                              "GIT_AUTHOR_DATE": "2001-01-01T00:00:00"}).stdout.strip()
+                              "GIT_AUTHOR_DATE": "2001-01-01T00:00:00",
+                              # CI runners have no global git identity, and commit-tree needs one.
+                              "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                              "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}).stdout.strip()
     git(repo, "update-ref", "refs/kr/exec-stale", old)
     git(repo, "update-ref", "refs/kr/exec-fresh", "HEAD")
     snapshot_bundle(repo, "history").path.unlink()

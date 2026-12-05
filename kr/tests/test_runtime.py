@@ -755,6 +755,7 @@ def test_the_workspace_lock_is_released_when_the_job_ends(kr_remote, tmp_path, m
     assert lock.closed
 
 
+@pytest.mark.skipif(os.name == "nt", reason="kr-remote runs only in the Linux image (fcntl)")
 def test_resume_reuses_the_earlier_workspace_only_when_it_is_under_the_work_root(kr_remote, tmp_path, monkeypatch):
     monkeypatch.setattr(kr_remote, "WORK_ROOT", tmp_path / "work")
     earlier = tmp_path / "work" / "job-old"

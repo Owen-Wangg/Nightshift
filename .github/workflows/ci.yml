@@ -20,12 +20,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # kr runs on Windows, macOS and Linux laptops; Windows is where most users are.
-        os: [ubuntu-latest, windows-latest]
+        # Explicit combinations: kr runs on Windows, macOS and Linux laptops. The 3.10 entry tests the floor in
+        # pyproject.toml (requires-python >=3.10). An `include` entry that only adds a key would merge into
+        # the existing ubuntu entry and drop ubuntu on 3.12, so each combination is listed in full.
         include:
-          # The floor in pyproject.toml (requires-python >=3.10) is tested, not only the newest Python.
-          - os: ubuntu-latest
-            python: '3.10'
+          - {os: ubuntu-latest, python: '3.12'}
+          - {os: ubuntu-latest, python: '3.10'}
+          - {os: windows-latest, python: '3.12'}
     env:
       UV_PYTHON: ${{ matrix.python || '3.12' }}
     defaults:
@@ -45,7 +46,7 @@ jobs:
       - name: Tests and coverage (floor set in pyproject.toml)
         run: uv run --frozen pytest -q --cov=kiro_remote --cov-report=term-missing:skip-covered
       - name: Dependency audit
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: uvx pip-audit==2.10.1 --strict --progress-spinner off -r <(uv export --frozen --no-hashes --no-emit-project)
 
   runtime:

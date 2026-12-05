@@ -456,6 +456,7 @@ def test_resume_of_a_resume_job_finds_the_repository_through_the_chain(kr_remote
     assert (workdir / "wip.txt").exists()
 
 
+@posix_only
 def test_resume_with_an_unknown_repository_is_a_workspace_gone_error(kr_remote, fresh_session):
     (fresh_session.old / "spec.json").write_text(json.dumps({"mode": "run", "repo": {"slug": "a/b"}}))
     with pytest.raises(kr_remote.JobError, match="repository is unknown") as raised:
@@ -463,6 +464,7 @@ def test_resume_with_an_unknown_repository_is_a_workspace_gone_error(kr_remote, 
     assert raised.value.code == 4 and raised.value.reason == "workspace-gone"
 
 
+@posix_only
 def test_resume_in_the_same_session_still_uses_the_existing_workspace(kr_remote, fresh_session):
     fresh_session.workdir.mkdir(parents=True)
     workdir, _, spec, _ = _prepare_resume(kr_remote)

@@ -332,8 +332,11 @@ case "$ACTION" in
       mkdir -p "$HOME/.kiro/settings"
       settings="$HOME/.kiro/settings/cli.json"
       [ -s "$settings" ] || echo '{}' > "$settings"
-      jq --arg m "$MODEL" '. + {"chat.defaultModel": $m}' "$settings" > "$settings.tmp.$$" \
-        && mv -f "$settings.tmp.$$" "$settings" || rm -f "$settings.tmp.$$"
+      if jq --arg m "$MODEL" '. + {"chat.defaultModel": $m}' "$settings" > "$settings.tmp.$$"; then
+        mv -f "$settings.tmp.$$" "$settings"
+      else
+        rm -f "$settings.tmp.$$"
+      fi
     fi
     exec kiro-cli
     ;;
