@@ -9,7 +9,6 @@ from __future__ import annotations
 import concurrent.futures
 import hmac
 import json
-import mimetypes
 import os
 import re
 import secrets
@@ -45,6 +44,8 @@ SOCKET_TIMEOUT_SECONDS = 15
 REQUEST_QUEUE_SIZE = 16
 CSP = ("default-src 'none'; script-src {script}; style-src 'unsafe-inline'; connect-src 'self'; "
        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+STATIC_TYPES = {".html": "text/html", ".js": "application/javascript", ".css": "text/css", ".json": "application/json",
+                ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}  # not the OS registry
 INDEX_TOKEN = "__KR_TOKEN__"  # placeholders in index.html, filled in when the page is served
 INDEX_NONCE = "__KR_NONCE__"
 
@@ -62,6 +63,10 @@ def _ranged(s3, bucket: str, key: str, byte_range: str, empty_total: int = 0) ->
             return b"", 0, 0
         if code == "InvalidRange":  # the start is at or past the end (or the object is empty)
             start = int(byte_range.removeprefix("bytes=").split("-")[0] or 0)
+            if start > 0:  # the object may have shrunk or been replaced: report its real size
+                total = _ranged(s3, bucket, key, "bytes=-1")[2]
+                if total < start:
+                    return b"", total, total
             return b"", start, empty_total or start
         raise
     data = reply["Body"].read()
@@ -84,11 +89,17 @@ def _exit_code_object(s3, bucket: str, key: str) -> tuple[str, float | None]:
 
 
 def _tail_lines(data: bytes, start: int) -> list[str]:
-    """Non-empty lines of a log tail. The first line is dropped when the read began in the middle of the file."""
-    text = data.decode("utf-8", errors="replace")
-    lines = text.splitlines()
-    if start > 0 and lines:
-        lines = lines[1:]
+    """Non-empty lines of a log tail. The first line is dropped when the read began in the middle of the file.
+
+    With start > 0, data's first byte is the one before the window: when it is a newline, the line after it
+    is whole. Only "\n" separates lines, so odd characters such as U+2028 do not make fake lines."""
+    if start > 0 and data[:1] == b"\n":
+        text = data[1:].decode("utf-8", errors="replace")
+    else:
+        text = data.decode("utf-8", errors="replace")
+        if start > 0:
+            text = text.partition("\n")[2]
+    lines = text.split("\n")
     return [line.rstrip() for line in lines if line.strip()]
 
 
@@ -252,7 +263,7 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
         except ValueError:
             beat = 0
         state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
-    data, start, _ = _ranged(s3, bucket, prefix + "output.log", f"bytes=-{TAIL_BYTES}")
+    data, start, _ = _ranged(s3, bucket, prefix + "output.log", f"bytes=-{TAIL_BYTES + 1}")
     tail = _tail_lines(data, start)
     info = classify(tail)
     text = "\n".join(tail)
@@ -326,9 +337,13 @@ class OfficeData:
             if cached and tick - cached[0] < FINISHED_CACHE_SECONDS:
                 return cached[1]
             try:
-                meta = self._meta.get(job_id) or read_meta(self.s3, self.bucket, prefix)
-                if meta["spec"]:  # an empty spec may just not be synced yet; read it again next time
-                    self._meta[job_id] = meta
+                meta = self._meta.get(job_id)
+                if meta is None or not meta["spec"]:  # an empty spec may just not be synced yet: read it again
+                    fresh = read_meta(self.s3, self.bucket, prefix)
+                    if meta is None:
+                        meta = self._meta[job_id] = fresh
+                    else:
+                        meta.update(spec=fresh["spec"], started_at=fresh["started_at"])  # keeps the head cache
                 job = read_job(self.s3, self.bucket, prefix, now, meta)
             except Exception as error:  # noqa: BLE001 (one bad job must not hide the others)
                 return {**(self._last.get(job_id) or _stub_job(job_id)), "error": _s3_message(error)}
@@ -524,7 +539,7 @@ class Handler(BaseHTTPRequestHandler):
         target = folder.joinpath(name)
         if not target.is_file():
             return self._error(HTTPStatus.NOT_FOUND, "Not found.")
-        kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        kind = STATIC_TYPES.get(os.path.splitext(name)[1].lower(), "application/octet-stream")
         if kind.startswith("text/") or kind in ("application/javascript", "application/json"):
             kind += "; charset=utf-8"
         self._send(HTTPStatus.OK, target.read_bytes(), kind, no_store=no_store, cookie=cookie)

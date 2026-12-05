@@ -410,3 +410,31 @@ def test_stop_makes_the_next_command_wake_again():
     remote._woken = True
     assert remote.stop() is True
     assert remote._woken is False
+
+
+def _failing_remote(error):
+    remote = make_remote(None)
+
+    async def boom(script, flt):
+        raise error
+
+    remote._run_script = boom
+    return remote
+
+
+def test_run_turns_transient_failures_into_krerror_so_follow_can_reconnect():
+    from botocore.exceptions import ClientError, EndpointConnectionError
+
+    for error in (ConnectionResetError("reset"), EndpointConnectionError(endpoint_url="https://x"),
+                  ClientError({"Error": {"Code": "ThrottlingException"}}, "InvokeAgentRuntime")):
+        with pytest.raises(KrError, match="connection to the runtime failed"):
+            _failing_remote(error).run("echo hi")
+
+
+def test_run_leaves_login_and_other_errors_alone():
+    from botocore.exceptions import ClientError, NoCredentialsError
+
+    for error in (NoCredentialsError(), ValueError("bug"),
+                  ClientError({"Error": {"Code": "AccessDeniedException"}}, "InvokeAgentRuntime")):
+        with pytest.raises(type(error)):
+            _failing_remote(error).run("echo hi")

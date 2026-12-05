@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -137,17 +138,26 @@ class Snapshot:
     kind: str       # "changes" (needs your remote branches), "history" (self-contained) or "files" (no history)
     size: int
     skipped: list[str] = field(default_factory=list)  # untracked files left out (secrets, big files)
+    notes: list[str] = field(default_factory=list)    # things a bundle cannot carry (submodule state)
 
     @property
     def self_contained(self) -> bool:
         return self.kind != "changes"
 
 
-# Untracked files with these names are not bundled: they usually hold secrets.
-_SECRET_NAME = re.compile((r"^(\.env(\..*)?|.*\.(pem|key|p12|pfx|jks|keystore|tfvars)|id_(rsa|dsa|ecdsa|ed25519).*"
-                          r"|credentials.*|\.(npmrc|pypirc|netrc|git-credentials|htpasswd)|terraform\.tfstate.*)$"), re.IGNORECASE)
+# Untracked files like these are not bundled: they usually hold secrets. Matched on the file name,
+# or on a directory in the path (.aws/, .ssh/, ...).
+_SECRET_NAME = re.compile(
+    r"^(\.env(\..*)?|.*\.(pem|key|p8|p12|pfx|jks|keystore|gpg|asc|tfvars|auto\.tfvars|tfvars\.json)"
+    r"|id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$).*"
+    r"|credentials(\.(json|csv|ini|txt|yaml|yml))?|secrets?\.(json|ya?ml|toml|ini|txt|env)"
+    r"|service[-_]account.*\.json|kubeconfig(\..*)?"
+    r"|\.(npmrc|pypirc|netrc|git-credentials|htpasswd|dockercfg)|terraform\.tfstate.*)$", re.IGNORECASE)
 _SECRET_OK = re.compile(r"^\.env\.(example|sample|template|dist)$", re.IGNORECASE)
+_SECRET_DIRS = frozenset({".aws", ".ssh", ".gnupg", ".kube"})
 MAX_UNTRACKED_BYTES = 10 * 1024 * 1024
+MAX_UNTRACKED_TOTAL_BYTES = 100 * 1024 * 1024  # all new files together
+STALE_REF_SECONDS = 24 * 3600
 
 
 def _skip_untracked(root: Path, max_bytes: int, env: dict | None = None) -> list[str]:
@@ -162,7 +172,10 @@ def _skip_untracked(root: Path, max_bytes: int, env: dict | None = None) -> list
 
 
 def _should_skip(root: Path, rel: str, max_bytes: int) -> bool:
-    name = rel.rsplit("/", 1)[-1]
+    parts = rel.split("/")
+    name = parts[-1]
+    if _SECRET_DIRS.intersection(p.lower() for p in parts[:-1]):
+        return True
     try:
         too_big = (root / rel).lstat().st_size > max_bytes  # a symlink is stored as a link, not its target
     except OSError:
@@ -170,11 +183,50 @@ def _should_skip(root: Path, rel: str, max_bytes: int) -> bool:
     return (bool(_SECRET_NAME.match(name)) and not _SECRET_OK.match(name)) or too_big
 
 
+def _file_size(root: Path, rel: str) -> int:
+    try:
+        return (root / rel).lstat().st_size
+    except OSError:
+        return 0
+
+
+def _gitlinks(root: Path) -> list[str]:
+    """Paths of registered submodules (gitlinks in the index)."""
+    out = _git("ls-files", "--stage", "-z", cwd=root, check=False, strip=False)
+    return [entry.split("\t", 1)[1] for entry in out.split("\0") if entry.startswith("160000 ") and "\t" in entry]
+
+
+def _submodule_notes(root: Path) -> list[str]:
+    """Submodules whose local state a bundle cannot carry: only the commit they point to is recorded."""
+    notes = []
+    for path in _gitlinks(root):
+        sub = root / path
+        if not (sub / ".git").exists():
+            continue
+        dirty = _git("status", "--porcelain", cwd=sub, check=False)
+        if dirty:
+            notes.append(f"submodule {path} has uncommitted changes that are not sent")
+        elif _git("submodule", "status", "--", path, cwd=root, check=False).startswith("+"):
+            notes.append(f"submodule {path} is at a commit that may not exist on GitHub")
+    return notes
+
+
+def sweep_stale_refs(root: Path, now: float | None = None) -> None:
+    """Delete refs/kr/exec-* left by a killed run: they would keep a snapshot's objects alive."""
+    out = _git("for-each-ref", "--format=%(refname) %(committerdate:unix)", f"{SNAPSHOT_REF}-*", cwd=root, check=False)
+    cutoff = (time.time() if now is None else now) - STALE_REF_SECONDS
+    for line in out.splitlines():
+        ref, _, stamp = line.rpartition(" ")
+        if ref and stamp.isdigit() and int(stamp) < cutoff:
+            _git("update-ref", "-d", ref, cwd=root, check=False)
+
+
 def is_shallow(root: Path) -> bool:
     return _git("rev-parse", "--is-shallow-repository", cwd=root, check=False) == "true"
 
 
-def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int = MAX_UNTRACKED_BYTES) -> Snapshot:
+def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
+                    max_untracked_total: int = MAX_UNTRACKED_TOTAL_BYTES) -> Snapshot:
     """Bundle the working tree as it is now: committed work, uncommitted changes and
     untracked files that aren't git-ignored, except likely secrets (.env*, *.pem, *.key, id_*, credentials*,
     .npmrc, .pypirc, .netrc, ...), also when staged, and untracked files over max_untracked_bytes. Your branch, index and files are untouched.
@@ -190,6 +242,7 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
         raise ValueError(kind)
     env = dict(os.environ, GIT_AUTHOR_NAME="kr", GIT_AUTHOR_EMAIL="kr@localhost",
                GIT_COMMITTER_NAME="kr", GIT_COMMITTER_EMAIL="kr@localhost")
+    sweep_stale_refs(root)
     has_remote_refs = bool(_git("for-each-ref", "--count=1", "refs/remotes", cwd=root, check=False))
     if kind == "changes" and not has_remote_refs:
         kind = "history"
@@ -207,10 +260,20 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
         # and huge files are never written to the object store.
         _git("add", "--update", cwd=root, env=env)
         untracked = _git("ls-files", "--others", "--exclude-standard", "-z", cwd=root, strip=False)
-        skipped = [rel for rel in filter(None, untracked.split("\0")) if _should_skip(root, rel, max_untracked_bytes)]
-        wanted = [rel for rel in filter(None, untracked.split("\0")) if rel not in set(skipped)]
+        skipped, wanted, total = [], [], 0
+        for rel in filter(None, untracked.split("\0")):
+            if rel.endswith("/"):  # a nested repository: git would record only a bare gitlink
+                skipped.append(rel)
+                continue
+            size = _file_size(root, rel)
+            if _should_skip(root, rel, max_untracked_bytes) or total + size > max_untracked_total:
+                skipped.append(rel)
+            else:
+                wanted.append(rel)
+                total += size
         for i in range(0, len(wanted), 100):
             _git("--literal-pathspecs", "add", "--", *wanted[i:i + 100], cwd=root, env=env)
+        notes = _submodule_notes(root)
         skipped += _skip_untracked(root, max_untracked_bytes, env)  # staged secrets
         for i in range(0, len(skipped), 100):
             _git("--literal-pathspecs", "rm", "--cached", "-q", "--ignore-unmatch", "--", *skipped[i:i + 100], cwd=root, env=env)
@@ -236,8 +299,10 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
         raise
     finally:
         _git("update-ref", "-d", ref, cwd=root, check=False)
+    for note in notes:
+        print(f"kr: {note}", file=progress_stream(), flush=True)
     if skipped:
         shown = ", ".join(skipped[:5]) + (f" and {len(skipped) - 5} more" if len(skipped) > 5 else "")
-        print(f"kr: not sending {len(skipped)} untracked file(s) (secret names or over "
-              f"{max_untracked_bytes // 1024 // 1024} MB): {shown}", file=progress_stream(), flush=True)
-    return Snapshot(path=bundle, ref=ref, commit=commit, kind=kind, size=bundle.stat().st_size, skipped=skipped)
+        print(f"kr: not sending {len(skipped)} untracked file(s) (secret names, nested repositories, files over "
+              f"{max_untracked_bytes // 1024 // 1024} MB or over {max_untracked_total // 1024 // 1024} MB in total): {shown}", file=progress_stream(), flush=True)
+    return Snapshot(path=bundle, ref=ref, commit=commit, kind=kind, size=bundle.stat().st_size, skipped=skipped, notes=notes)

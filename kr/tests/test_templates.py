@@ -58,8 +58,9 @@ def test_s3_files_role_is_limited_to_agents_prefix(base):
     statements = _statements(base["S3FilesRole"])
     objects = statements["AgentsObjects"]
     assert objects["Resource"] == {"Fn::Sub": "${Bucket.Arn}/agents/*"}
-    assert not any(a.startswith("s3:DeleteObject*") or a == "s3:DeleteObjectVersion" for a in objects["Action"])
-    assert "s3:DeleteObject" in objects["Action"]
+    assert {"s3:GetObject*", "s3:PutObject*", "s3:DeleteObject*"} <= set(objects["Action"])
+    for sid in ("BucketList", "AgentsObjects"):
+        assert statements[sid]["Condition"]["StringEquals"] == {"aws:ResourceAccount": {"Ref": "AWS::AccountId"}}
     for statement in statements.values():
         if statement["Effect"] != "Allow" or not any(a.startswith("s3:") for a in statement["Action"]):
             continue
@@ -106,9 +107,11 @@ def test_runtime_secret_access_stays_on_the_developers_own_secrets(dev):
     assert all("${Prefix}-${DeveloperName}-" in r["Fn::Sub"] and r["Fn::Sub"].endswith("-????????-??????") for r in resources)
 
 
-def test_s3_files_role_uses_exact_object_actions(base):
+def test_s3_files_role_covers_documented_version_tagging_actions(base):
+    # The S3 Files prerequisites policy uses wildcards because S3 Files calls s3:GetObjectVersionTagging etc.
     actions = _statements(base["S3FilesRole"])["AgentsObjects"]["Action"]
-    assert not any(a.endswith("*") for a in actions)
+    assert "s3:GetObject*" in actions and "s3:PutObject*" in actions
+    assert "*" not in actions and "s3:*" not in actions
 
 
 def test_nfs_is_open_only_to_the_security_group_itself(base):
@@ -165,3 +168,19 @@ def test_view_guard_denies_every_bucket_listing_action(dev):
 @pytest.mark.parametrize("name", ["base.yaml", "developer.yaml"])
 def test_arns_use_the_partition_pseudo_parameter(name):
     assert "arn:aws:" not in (TEMPLATES / name).read_text(encoding="utf-8")
+
+
+def test_runtime_has_no_dependson_on_the_conditional_view_guard(dev):
+    # cfn-lint E3005: a DependsOn on a resource that exists only under a condition is invalid.
+    assert "DependsOn" not in dev["Resources"]["Runtime"]
+
+
+def test_root_access_and_log_group_listing_stay_scoped_as_documented(dev):
+    statements = {
+        s["Sid"]: s
+        for s in dev["Resources"]["RuntimeRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    }
+    mount = statements["S3FilesMountOwnAccessPointOnly"]
+    assert "s3files:ClientRootAccess" in mount["Action"]
+    assert "s3files:AccessPointArn" in mount["Condition"]["StringEquals"]
+    assert statements["LogsDescribe"]["Action"] == "logs:DescribeLogGroups"

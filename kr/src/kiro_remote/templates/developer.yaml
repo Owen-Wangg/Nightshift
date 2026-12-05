@@ -154,7 +154,10 @@ Resources:
                   - logs:PutLogEvents
                   - logs:DescribeLogStreams
                 Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*"
-              # AgentCore's documented runtime policy grants DescribeLogGroups on log-group:*; it only lists names.
+              # AgentCore's documented runtime policy grants DescribeLogGroups on log-group:*, and this keeps it.
+              # The API takes no log group name, so IAM cannot scope it to one group; a narrower ARN would risk
+              # breaking AgentCore's log setup. It only lists group names.
+              # https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-permissions.html
               - Sid: LogsDescribe
                 Effect: Allow
                 Action: logs:DescribeLogGroups
@@ -184,6 +187,10 @@ Resources:
               # The file system is shared by every developer. Without this condition any role that can
               # mount it could do so through another developer's access point and read their files.
               # https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-files-access-point-policy-examples.html
+              # ClientRootAccess stays: S3 Files evaluates ClientMount, ClientWrite and ClientRootAccess on every
+              # mount and fails the mount if a required action is not granted. The docs do not say which are
+              # required, so it is not dropped without a live mount test. The condition still limits it to
+              # this developer's access point.
               - Sid: S3FilesMountOwnAccessPointOnly
                 Effect: Allow
                 Action:

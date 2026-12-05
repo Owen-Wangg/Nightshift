@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 MARKER_DIR = "/tmp/agent-jobs"  # nosec B108 - microVM-local job markers
 PROC_DIR = "/proc"
 REAP_INTERVAL_SECONDS = 5
+MARKER_GRACE_SECONDS = 30  # a job marker is written before its _run process exists
 
 _lock = threading.Lock()
 _state = {"status": "Healthy", "changed_at": int(time.time())}
@@ -49,12 +50,31 @@ def _running_job_ids() -> set:
 
 
 def _job_running() -> bool:
-    """True if any job marker belongs to a live job (stale markers are ignored)."""
+    """True if any job marker belongs to a live job or is younger than the grace period.
+
+    Markers of dead jobs (a SIGKILLed _run never removes its own) are deleted here.
+    """
     try:
-        job_ids = set(os.listdir(MARKER_DIR))
+        job_ids = os.listdir(MARKER_DIR)
     except FileNotFoundError:
         return False
-    return bool(job_ids and job_ids & _running_job_ids())
+    if not job_ids:
+        return False
+    running = _running_job_ids()
+    busy = False
+    for job_id in job_ids:
+        if job_id in running:
+            busy = True
+            continue
+        path = os.path.join(MARKER_DIR, job_id)
+        try:
+            if time.time() - os.stat(path).st_mtime < MARKER_GRACE_SECONDS:
+                busy = True
+            else:
+                os.unlink(path)
+        except OSError:
+            pass  # removed meanwhile, or not deletable
+    return busy
 
 
 def _reap_zombies() -> None:
@@ -113,8 +133,11 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     # AgentCore sends health checks to 0.0.0.0:8080. KR_HEALTH_PORT exists only so tests can pick a free port.
-    port = int(os.environ.get("KR_HEALTH_PORT", "8080"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)  # nosec B104 - must listen on all interfaces
+    try:
+        port = int(os.environ.get("KR_HEALTH_PORT", "8080"))
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)  # nosec B104 - must listen on all interfaces
+    except (ValueError, OSError) as error:
+        raise SystemExit(f"Health check server cannot start: {error}")
     print(f"Health check server on :{port} - interact via WebSocket PTY or InvokeAgentRuntimeCommand")
     if os.getpid() == 1:
         threading.Thread(target=_reap_zombies, daemon=True).start()

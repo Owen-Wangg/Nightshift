@@ -6,6 +6,7 @@ You use this repository through `kr`, an installable command-line tool. Every de
 
 | Index | Description |
 | :---- | :---------- |
+| [First 15 minutes](#first-15-minutes) | Install, onboard and run a first job |
 | [High-Level Architecture](#high-level-architecture) | How kr, the runtime, storage and keys fit together |
 | [Deployment Guide](#deployment-guide) | Account setup for leads, developer onboarding, cleanup |
 | [User Guide](#user-guide) | Everyday `kr` commands |
@@ -18,6 +19,21 @@ You use this repository through `kr`, an installable command-line tool. Every de
 | [Changelog](#changelog) | Release history |
 | [Credits](#credits) | The team |
 | [License](#license) | License details |
+
+## First 15 minutes
+
+For a developer whose lead has already set up the account:
+
+```bash
+uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"   # from a fork: use the fork's owner
+aws sso login --profile <PROFILE>
+kr onboard --profile <PROFILE> --region <REGION>   # asks for a Kiro API key and a GitHub token
+kr exec "echo hi"                                  # runs on your local files, no Kiro credits
+kr run "Explain what this repository does"         # code changes end as an agent/* branch
+kr stop                                            # end the session so it stops billing
+```
+
+Run `kr doctor` if anything fails. The [User Guide](docs/user-guide.md#first-15-minutes) explains each step.
 
 ## High-Level Architecture
 
@@ -33,7 +49,7 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. (If you work from a fork, replace `UBC-CIC` with your organization.) `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. The guide also lists what works on AgentCore and its limits.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. (If you install from a fork, replace `UBC-CIC` with the fork's owner, or you get the upstream code.) `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. The guide also lists what works on AgentCore and its limits.
 
 ## Directories
 
@@ -42,7 +58,8 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 ├── CONTRIBUTING.md               # How to set up, test and submit changes
 ├── LICENSE                       # MIT
 ├── docs/                         # Guides
-│   └── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
+│   ├── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
+│   └── research/                 # Background notes on agent workflows and the guard
 ├── kiro/                         # The agent image (Python, shell)
 │   ├── Dockerfile                # Amazon Linux image: Node, AWS CLI, CDK, uv, kiro-cli, Playwright CLI, tmux
 │   ├── kr-remote                 # Job runner inside the microVM, driven by kr (Python 3.9)

@@ -43,7 +43,8 @@ everyday:
   kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
   kr flow flow.yaml --dry-run        check a plan-work-test-review-integrate manifest and print its plan
   kr resume "Also add a test"        follow up on the last task
-  kr status                          list your jobs
+  kr status                          list your jobs (--running, --failed to narrow)
+  kr cancel [JOB]                    stop one job and leave the session and other jobs running
   kr office                          watch your jobs as characters in a local pixel-art office
   kr logs [JOB]                      follow a job's output
   kr attach                          live Kiro session (Ctrl+B then D to detach)
@@ -54,14 +55,16 @@ everyday:
 setup:
   kr onboard                         set up your own runtime (once per developer)
   kr doctor                          check everything and say what to fix
+  kr whoami                          show the profile, region, stack and session kr will use
   kr keys | kr upgrade | kr offboard
+  kr completion bash                 tab completion: kr completion bash >> ~/.bashrc  (zsh works too)
   kr admin deploy-base | kr admin build-image   (once per account, by a lead)
 """
 
 
 def _parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--profile", help="AWS profile (default: the one saved by kr onboard, or $AWS_PROFILE)")
+    common.add_argument("--profile", help="AWS profile (default: the one saved by kr onboard; $AWS_PROFILE overrides both)")
     common.add_argument("--region", help="AWS Region (default: the one saved by kr onboard)")
 
     parser = argparse.ArgumentParser(prog="kr", description="Run Kiro tasks and ordinary commands on Amazon "
@@ -93,7 +96,7 @@ def _parser() -> argparse.ArgumentParser:
                    help="Wait until every job has finished (reads S3, Ctrl+C stops waiting), then stop the session")
     p.add_argument("--timeout", type=_minutes, metavar="MINUTES",
                    help="With --stop-when-done: stop waiting after this long and leave the session running "
-                   "(default: 480, the 8 hour job limit)")
+                   "(default: 480, a little over the 7 h 30 min job limit)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
@@ -109,8 +112,8 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
-    p.add_argument("--model")
-    p.add_argument("--bg", action="store_true")
+    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
     p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research or ops "
@@ -128,7 +131,17 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("job", nargs="?")
     p.add_argument("--no-follow", action="store_true", help="Print what's there and return")
 
-    sub.add_parser("status", parents=[common], help="List your recent jobs")
+    p = sub.add_parser("status", parents=[common], help="List your recent jobs")
+    p.add_argument("--running", action="store_true", help="Only jobs that are running")
+    p.add_argument("--failed", action="store_true", help="Only jobs that failed or were stopped")
+
+    p = sub.add_parser("cancel", parents=[common], help="Stop one job (default: the latest); other jobs keep running")
+    p.add_argument("job", nargs="?", help="Job ID or its last 4 characters")
+
+    sub.add_parser("whoami", parents=[common], help="Show the profile, region, stack and session kr uses")
+
+    p = sub.add_parser("completion", help="Print a shell completion script (bash or zsh)")
+    p.add_argument("shell", choices=["bash", "zsh"])
 
     p = sub.add_parser("office", parents=[common], help="Open a local pixel-art office that shows your jobs")
     p.add_argument("--port", type=_port, default=0, metavar="N", help="Port on 127.0.0.1 (default: a random free port)")
@@ -196,6 +209,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--source", help="Image source folder (default: kiro/ in this repository)")
     p.add_argument("--allow-dirty", action="store_true",
                    help="Build even though the image source has uncommitted changes")
+    parser.commands = sub.choices  # name -> subparser, for kr completion
     return parser
 
 
@@ -243,7 +257,32 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         return cmd_flow(args.profile, args.region, args.manifest, args.repo, args.max_jobs, args.dry_run)
 
+    if args.command == "completion":
+        from .extras import completion_script
+
+        top = _parser().commands
+        print(completion_script(args.shell, {name: [o for o in sp._option_string_actions if o.startswith("--")]
+                                             for name, sp in top.items()}), end="")
+        return 0
+    if args.command == "fan" and args.timeout is not None:
+        if not args.stop_when_done:
+            raise KrError("--timeout only applies together with --stop-when-done.")
+        if args.timeout <= 0:
+            raise KrError("--timeout must be more than 0 minutes.")
+
     ctx = c.Context(args.profile, args.region)
+    if args.command in ("run", "fan"):
+        from .extras import warn_local_changes
+
+        warn_local_changes(args.repo)
+    if args.command == "whoami":
+        from .extras import cmd_whoami
+
+        return cmd_whoami(ctx)
+    if args.command == "cancel":
+        from .extras import cmd_cancel
+
+        return cmd_cancel(ctx, args.job)
     if args.command == "run":
         return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session,
                          args.protect_tests, **_role(args))
@@ -260,7 +299,9 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "logs":
         return c.cmd_logs(ctx, args.job, not args.no_follow)
     if args.command == "status":
-        return c.cmd_status(ctx)
+        from .extras import cmd_status
+
+        return cmd_status(ctx, args.running, args.failed)
     if args.command == "office":
         return c.cmd_office(ctx, args.port, not args.no_browser)
     if args.command == "fetch":

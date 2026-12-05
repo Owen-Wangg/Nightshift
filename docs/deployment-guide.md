@@ -21,11 +21,11 @@ kr admin build-image --profile <PROFILE> --region <REGION>   # about 3 minutes, 
 `deploy-base` creates the `kr-base` stack (`--prefix` changes the `kr` name prefix):
 
 - a VPC with private subnets and one NAT gateway, with flow logs for rejected traffic;
-- an S3 bucket (versioned, encrypted, public access blocked, HTTPS only; `exchange/` objects expire after 7 days) with an S3 Files file system on it;
+- an S3 bucket (versioned, encrypted, public access blocked, HTTPS only; `exchange/` and `build/` objects expire after 7 days, objects under `agents/users/` after 35 days, and replaced versions after 1 to 30 days depending on the prefix) with an S3 Files file system on it;
 - an ECR repository that scans on push, keeps the 100 most recent images (so a runtime pinned to an older build keeps working) and expires untagged ones after 14 days. Its tags are immutable (`IMMUTABLE_WITH_EXCLUSION`) except `latest` and `git-*-dirty`, so a `build-<number>` tag can never point at a different image;
 - the CodeBuild project that builds the image.
 
-`build-image` packages the files the Dockerfile copies (an allow-list: `Dockerfile`, `run.sh`, `kr-remote`, `healthcheck.py`, `git-credential-tokenvault`, `guard/` and `steering/`, never dotfiles, `project.md` or stray folders; `kiro/.dockerignore` lists the same), uploads them as `build/<random id>.zip` so builds started together cannot swap sources, and builds on CodeBuild. After all its pushes succeed, the CodeBuild project itself writes the new `build-<number>` URI to the `/kr/agent-image-uri` SSM parameter (its role may write that one parameter only, and the build never moves the parameter to a lower build number). The command then checks the parameter and only writes it if it is missing or older, so a CLI that was interrupted (Ctrl+C prints the build id and says the build continues) does not leave the parameter behind the registry. `kr onboard` uses that tag for new developers, and `kr upgrade` moves existing ones to it. Rebuild after changing the Dockerfile, scripts or steering.
+`build-image` packages the files the Dockerfile copies (an allow-list: `Dockerfile`, `run.sh`, `kr-remote`, `healthcheck.py`, `git-credential-tokenvault`, `guard/` and `steering/`, never dotfiles, `project.md` or stray folders; `kiro/.dockerignore` lists the same), uploads them as `build/<random id>.zip` so builds started together cannot swap sources, and builds on CodeBuild. After all its pushes succeed, the CodeBuild project itself writes the new `build-<number>` URI to the `/<prefix>/agent-image-uri` SSM parameter (`/kr/agent-image-uri` with the default prefix) (its role may write that one parameter only, and the build never moves the parameter to a lower build number). The command then checks the parameter and only writes it if it is missing or older, so a CLI that was interrupted (Ctrl+C prints the build id and says the build continues) does not leave the parameter behind the registry. `kr onboard` uses that tag for new developers, and `kr upgrade` moves existing ones to it. Rebuild after changing the Dockerfile, scripts or steering.
 
 **Tracing and rolling back an image.** Each build gets three tags: `build-<number>` (the one `kr upgrade` uses), `latest`, and `git-<12 characters of the commit SHA>-s<8 characters>` of the repository that holds `kiro/`, which `build-image` prints when it finishes. The `-s` part is a hash of the steering files that go into the image, because some of them (`kiro/steering/ubc-cic-*.md`) are git-ignored, so the commit alone does not say what the image holds. `build-image` lists each steering file with the start of its hash. If the source has uncommitted changes the tag ends in `-dirty`, and if it isn't in a git repository there is no git tag. Because tags are immutable, rebuilding the same commit and steering files keeps the git tag on the first image (the build log says so; use `build-<number>` for the newer one), while a `-dirty` tag moves to the newest build. `kr upgrade` and `kr doctor` show the build running as `build-7 (git-1a2b3c4d5e6f)`. They read the tags from ECR, so developers' AWS roles need `ecr:DescribeImages` on the `<prefix>-agent` repository; without it only `build-7` is shown. To roll back, run `kr upgrade --image build-7` (or `--image git-1a2b3c4d5e6f-s0a1b2c3d`). `--image latest` is refused: that tag moves with every build, so a runtime on it would never update. Build numbers are compared as numbers: `kr upgrade` without `--image` refuses to move a runtime to a lower build than the one it runs, and `kr doctor` says "newer one available" only when the published build number is higher ("ahead of the published image" when it is lower, "pinned" when the runtime is on a tag without a build number). The SSM parameter keeps pointing at the latest build, so a plain `kr upgrade` moves forward again. When the stack is already on the target image, `kr upgrade` (with or without `--no-wait`) says "Already up to date" and starts no update. The registry keeps the 100 most recent images, which limits how far back you can go.
 
@@ -64,6 +64,26 @@ When either timeout fires, the microVM terminates but the filesystem persists. R
 ### Configure with kr
 
 `kr onboard --idle-timeout <seconds>` sets the idle timeout (default 3600). `kr onboard` also always sends `MaxLifetimeSeconds=28800`, so a re-run of `kr onboard` resets the maximum lifetime to 8 hours. No `kr` option changes it. `kr upgrade` keeps the value the stack has.
+
+### Developer stack parameters
+
+The parameters of `<prefix>-dev-<name>` (`developer.yaml`), the `kr` option that sets each, and what a later `kr onboard` or `kr upgrade` does with it. "Kept" means the stack's current value stays; "reset" means CloudFormation applies the template default (or kr's fixed value).
+
+| Parameter | Default | Set by | `kr upgrade` | Re-run of `kr onboard` |
+|-----------|---------|--------|--------------|------------------------|
+| `Prefix`, `DeveloperName`, `RuntimeName` | `kr`, none, none | `--prefix`, `--name` | Kept | Same values |
+| `GitHubUsername`, `GitUserName`, `GitUserEmail` | none, `Agent`, `agent@example.com` | The GitHub token's login and your `git config` | Kept | Taken again from the token and `git config` |
+| `ImageUri` | none | The `/<prefix>/agent-image-uri` parameter (`--image` on upgrade) | Moved to the newest build, or `--image` | The newest build |
+| `MemoryMiB` | 8192 (1024, 2048, 4096 or 8192) | `kr onboard --memory` | Kept | Set from the option |
+| `IdleTimeoutSeconds` | 3600 | `kr onboard --idle-timeout` | Kept | Set from the option (default 3600) |
+| `MaxLifetimeSeconds` | 28800 | CloudFormation only | Kept | Reset to 28800 |
+| `AwsAccess` | `none` | `--aws-access` | Kept, or changed with the option | Set from the option |
+| `MonthlyBudgetUsd`, `BudgetAlertEmail` | 0, empty | `--monthly-budget`, `--budget-email` | Kept, or changed with the options | Kept, or changed with the options |
+| `ActivityAlarmGbHours` | 192 | CloudFormation only | Kept | Kept |
+| `ActivityAlarmHourlyGbHours` | 32 | CloudFormation only | May be reset to 32 | May be reset to 32 |
+| `JobTimeoutSeconds` | 27000 (7 h 30 min), 60–28800 | CloudFormation only | May be reset to 27000 | May be reset to 27000 |
+
+The two alarm thresholds assume an 8 GB session (`MemoryMiB` 8192). With a smaller `MemoryMiB`, a session needs proportionally more use before they fire, so lower them for a smaller runtime.
 
 ### Change the maximum lifetime of an existing runtime
 

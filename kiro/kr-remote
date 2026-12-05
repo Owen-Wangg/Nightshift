@@ -398,6 +398,10 @@ def prune_old_jobs(days: int = JOB_KEEP_DAYS) -> None:
             except Exception:  # cleanup of the workspace must not keep the folder from being pruned
                 pass
             shutil.rmtree(str(folder), ignore_errors=True)
+            try:
+                exit_fallback_file(folder.name).unlink()
+            except OSError:
+                pass
         except OSError:
             continue
 
@@ -405,8 +409,8 @@ def prune_old_jobs(days: int = JOB_KEEP_DAYS) -> None:
 def cmd_start(job_id: str) -> int:
     load_runtime_env()
     spec = json.load(sys.stdin)
-    prune_old_jobs()
     start_job(job_id, spec)
+    prune_old_jobs()  # after the job is placed: a slow shared disk must not delay the start
     print(json.dumps({"ok": True, "job": job_id}))
     return 0
 
@@ -421,7 +425,6 @@ def cmd_start_many() -> int:
     if not isinstance(items, list) or not all(isinstance(i, dict) and isinstance(i.get("spec"), dict)
                                               and isinstance(i.get("job"), str) for i in items):
         raise JobError('start-many expects a JSON list of {"job": "<id>", "spec": {...}}')
-    prune_old_jobs()
     results = []
     for item in items:
         try:
@@ -432,6 +435,7 @@ def cmd_start_many() -> int:
         except Exception as error:  # one broken job must not hide the results of the others
             results.append({"job": item["job"], "ok": False, "reason": "internal",
                             "error": f"{type(error).__name__}: {error}"})
+    prune_old_jobs()
     print(json.dumps({"ok": True, "results": results}))
     return 0
 
@@ -547,11 +551,24 @@ def prepare(job_id: str, spec: dict, log):
         if not inside:
             raise JobError(f"job {previous}'s workspace is gone: its session ended. Start a new "
                            "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
-        if not workdir.is_dir():
-            # The session that ran the job ended. Rebuild the workspace at the same path (Kiro keeps
-            # conversations per directory) from the work the runner saved when that job ended.
-            restore_workspace(previous, workdir, spec, log)
-        return workdir, None
+        # Two resumes of the same job would share one worktree: one lock per resumed job, held until the
+        # resuming job ends (the caller closes it). The lock file is on local disk, next to the workspaces.
+        WORK_ROOT.mkdir(parents=True, exist_ok=True)
+        lock = open(str(WORK_ROOT / f".resume-{previous}.lock"), "w")
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise JobError(f"another job is already resuming job {previous}. Wait for it to finish.",
+                               reason="job-running") from None
+            if not workdir.is_dir():
+                # The session that ran the job ended. Rebuild the workspace at the same path (Kiro keeps
+                # conversations per directory) from the work the runner saved when that job ended.
+                restore_workspace(previous, workdir, spec, log)
+        except BaseException:
+            lock.close()
+            raise
+        return workdir, lock
 
     repo = spec["repo"]
     if mode == "run":
@@ -561,8 +578,10 @@ def prepare(job_id: str, spec: dict, log):
         if repo.get("fork"):
             check = git("ls-remote", "--heads", "origin", cwd=cache, check=False)
             if check.returncode != 0:
-                raise JobError(f"can't reach your fork {repo['fork']}. Fork {repo['slug']} on GitHub and make "
-                               "sure your GitHub token can access the fork.", reason="fork-unreachable")
+                detail = (check.stderr.strip() or check.stdout.strip())[-300:]
+                raise JobError(f"can't reach your fork {repo['fork']} ({detail or 'no reason from git'}). Fork "
+                               f"{repo['slug']} on GitHub and make sure your GitHub token can access the fork.",
+                               reason="fork-unreachable")
         base = spec.get("base") or default_branch(cache, "upstream")
         source = "upstream"
         found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{base}^{{commit}}", cwd=cache,
@@ -600,11 +619,16 @@ def prepare(job_id: str, spec: dict, log):
         lock = None
         workdir = WORK_ROOT / job_id
         log("another kr exec is using the shared workspace; using a fresh one (dependencies are not cached)")
-    if (workdir / ".git").exists():
+    try:
+        if not (workdir / ".git").exists():
+            raise FileNotFoundError(".git")
         git("checkout", "--quiet", "--force", "--detach", commit, cwd=workdir)
         clean = ["clean", "-ffdxq"] + [arg for keep in KEEP_ON_CLEAN for arg in ("-e", keep)]
         git(*clean, cwd=workdir)
-    else:
+    except (JobError, FileNotFoundError) as error:
+        if isinstance(error, JobError):  # a workspace that exists but is broken: rebuild it
+            log(f"the workspace {workdir} is unusable ({error}); rebuilding it")
+            shutil.rmtree(str(workdir), ignore_errors=True)
         add_worktree(cache, workdir, commit)
     log(f"workspace {workdir} at your local changes ({commit[:12]})")
     return workdir, lock
@@ -949,8 +973,12 @@ def save_kiro_state(d: Path, since: float, log, baseline: Optional[set] = None, 
                         except OSError:
                             pass
                     tmp = dst.with_name(dst.name + ".tmp")
-                    copy_with_mtime(src, tmp)
-                    os.replace(str(tmp), str(dst))
+                    try:
+                        copy_with_mtime(src, tmp)
+                        os.replace(str(tmp), str(dst))
+                    except OSError:
+                        tmp.unlink(missing_ok=True)  # no half-copied file is left in the saved state
+                        raise
                     total += info.st_size
                     saved += 1
                 except OSError as error:
@@ -1007,8 +1035,12 @@ def restore_kiro_state(previous: str, log, carried: Optional[set] = None) -> int
                             continue
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         tmp = dst.with_name(dst.name + ".tmp")
-                        copy_with_mtime(src, tmp)
-                        os.replace(str(tmp), str(dst))
+                        try:
+                            copy_with_mtime(src, tmp)
+                            os.replace(str(tmp), str(dst))
+                        except OSError:
+                            tmp.unlink(missing_ok=True)
+                            raise
                         count += 1
                     except OSError as error:
                         log(f"warning: could not restore {file}: {error}")
@@ -1020,9 +1052,20 @@ def restore_kiro_state(previous: str, log, carried: Optional[set] = None) -> int
 
 def write_atomic(path: Path, text: str) -> None:
     """Replace a file in one step, so readers never see it empty or half-written."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    os.replace(str(tmp), str(path))
+    # A name of its own per process and thread: the heartbeat thread and the main thread must not share one.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(str(tmp), "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 EXIT_WRITE_BACKOFF = (0, 1, 2, 4, 8)  # seconds waited before each try of writing exit_code
@@ -1319,11 +1362,17 @@ def cmd_run(job_id: str) -> int:
             except (OSError, ValueError) as error:
                 raise JobError(f"can't read the job's spec.json: {error}", code=2) from None
             try:
-                (d / "pid").write_text(f"{os.getpid()} {boot_id()}")
+                write_atomic(d / "pid", f"{os.getpid()} {boot_id()}")
             except OSError:
                 pass  # the heartbeat still works; only the stalled-storage fallback is lost
+            if spec.get("mode") == "run":
+                # Recorded before the worktree exists, so a job stopped half-way still lets prune find it.
+                try:
+                    write_atomic(d / "workdir", str(WORK_ROOT / job_id))
+                except OSError:
+                    pass
             workdir, lock = prepare(job_id, spec, log)
-            (d / "workdir").write_text(str(workdir))
+            write_atomic(d / "workdir", str(workdir))
             if spec["mode"] == "exec":
                 record_workspace_owner(workdir, job_id)
             start_dir = workdir
@@ -1448,7 +1497,7 @@ def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
     if not path.exists():
         raise JobError(f"no job {job_id}")
     out = sys.stdout.buffer
-    position = offset
+    position = offset = min(offset, path.stat().st_size)  # an offset past the end must not be echoed back
     with open(str(path), "rb") as f:
         f.seek(offset)
         while True:
@@ -1599,6 +1648,9 @@ def cmd_workdir(job_id: str) -> int:
     return 0
 
 
+DOCTOR_HELPER_TIMEOUT_SECONDS = 30
+
+
 def cmd_doctor() -> int:
     """Health of this runtime. Reports whether keys work, never the keys themselves."""
     import urllib.error
@@ -1637,10 +1689,14 @@ def cmd_doctor() -> int:
         report["kiro_key"] = bool(key)
     except Exception as error:
         report["kiro_key"] = False
-        report["kiro_key_error"] = str(error)[:300]
+        report["kiro_key_error"] = type(error).__name__  # the message may carry request details
 
-    helper = subprocess.run(["/app/git-credential-tokenvault", "get"], input="protocol=https\nhost=github.com\n\n",
-                            capture_output=True, text=True, check=False)
+    try:
+        helper = subprocess.run(["/app/git-credential-tokenvault", "get"],
+                                input="protocol=https\nhost=github.com\n\n", capture_output=True, text=True,
+                                check=False, timeout=DOCTOR_HELPER_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError) as error:
+        helper = subprocess.CompletedProcess([], 124, "", f"credential helper failed: {type(error).__name__}")
     token = next((line[len("password="):] for line in helper.stdout.splitlines() if line.startswith("password=")), "")
     report["github_token"] = bool(token)
     if not token:
@@ -1702,6 +1758,12 @@ def main() -> int:
     except JobError as error:
         print(json.dumps({"ok": False, "reason": error.reason, "error": str(error)}))
         return error.code
+    except BrokenPipeError:  # the client went away mid-stream: nobody is left to tell
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # no second error at exit
+        except OSError:
+            pass
+        return 1
     except Exception as error:  # the client expects JSON, not a traceback
         print(json.dumps({"ok": False, "reason": "internal", "error": f"{type(error).__name__}: {error}"}))
         return 1

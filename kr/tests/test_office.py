@@ -249,7 +249,7 @@ def test_jobs_tail_is_a_ranged_read_and_drops_the_cut_line(server, s3):
     log = "A" * 20000 + "\nlast line\n"
     finished_job(s3, J1, "0", log=log)
     _, _, data = api(server, "/api/jobs")
-    assert (key(J1, "output.log"), "bytes=-16384") in s3.gets
+    assert (key(J1, "output.log"), "bytes=-16385") in s3.gets
     assert data["jobs"][0]["last_line"] == "last line"
 
 
@@ -564,7 +564,8 @@ def test_log_is_not_done_when_the_job_finishes_between_the_two_reads(s3):
     assert second["text"] == "last\n" and second["done"] is True
 
 
-def raw_request(srv, payload: bytes, wait=1.0) -> bytes:
+def raw_request(srv, payload: bytes, wait=10.0) -> bytes:
+    """Send payload and read until the server closes the connection; a server that keeps it open fails."""
     import socket
 
     with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5) as sock:
@@ -575,7 +576,7 @@ def raw_request(srv, payload: bytes, wait=1.0) -> bytes:
             while chunk := sock.recv(65536):
                 chunks.append(chunk)
         except TimeoutError:
-            pass
+            pytest.fail(f"the server did not close the connection within {wait} s")
         return b"".join(chunks)
 
 
@@ -755,3 +756,42 @@ def test_one_unexpected_error_does_not_fail_the_job_list(s3, monkeypatch):
 def test_head_options_and_trace_are_refused_with_json(server):
     for method in ("HEAD", "OPTIONS", "TRACE"):
         assert call(server, "/api/jobs", {"X-Kr-Token": "tok"}, method=method)[0] == 405
+
+
+def test_tail_keeps_a_whole_first_line_and_splits_only_on_newlines():
+    assert office._tail_lines(b"\nwhole\nnext\n", 100) == ["whole", "next"]  # the byte before the window is "\n"
+    assert office._tail_lines(b"x cut\nfull\n", 100) == ["full"]
+    assert office._tail_lines(b"cut only", 100) == []
+    assert office._tail_lines("a\u2028b\x0cc\n".encode(), 0) == ["a\u2028b\x0cc"]
+
+
+def test_a_log_window_starting_on_a_line_boundary_keeps_that_line(server, s3):
+    log = "x" * 100 + "\n" + "y" * (office.TAIL_BYTES - 6) + "\nlast\n"  # the window (+1 byte) starts at a "\n"
+    assert len(log) - office.TAIL_BYTES == 101
+    finished_job(s3, J1, "0", log=log)
+    first = api(server, "/api/jobs")[2]["jobs"][0]
+    assert first["last_line"] == "last"
+    lines = office._tail_lines(log.encode()[-(office.TAIL_BYTES + 1):], 1)
+    assert lines[0] == "y" * (office.TAIL_BYTES - 6)
+
+
+def test_static_types_do_not_come_from_the_os_registry(server, monkeypatch):
+    import mimetypes
+    monkeypatch.setattr(mimetypes, "guess_type", lambda name: ("text/plain", None))
+    status, headers, _ = call(server, "/static/index.html")
+    assert status == 200 and headers["Content-Type"] == "text/html; charset=utf-8"
+
+
+def test_the_log_offset_follows_a_log_that_shrank(server, s3):
+    s3.put(J1, "output.log", "short\n")
+    assert api(server, f"/api/jobs/{J1}/log?offset=5000")[2]["offset"] == 6
+
+
+def test_the_log_head_is_kept_while_the_spec_is_not_synced(s3):
+    s3.put(J1, "output.log", "x" * 20000)
+    data = office.OfficeData(s3, BUCKET, DEV)
+    data.jobs()
+    data._cache = None
+    s3.gets.clear()
+    data.jobs()
+    assert [r for k, r in s3.gets if k.endswith("output.log") and r == "bytes=0-8191"] == []

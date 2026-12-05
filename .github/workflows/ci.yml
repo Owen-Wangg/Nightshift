@@ -122,6 +122,7 @@ jobs:
       - name: gitleaks
         run: >
           docker run --rm -v "$PWD:/repo"
+          -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo
           ghcr.io/gitleaks/gitleaks:v8.24.2@sha256:b5918eb91b8d2473cec722f066abb4352e4ffdc4ec9f4283ec143aba9ec9ebc4
           detect --source /repo --redact --no-banner --verbose
 
@@ -149,3 +150,16 @@ jobs:
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
           ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
           image --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress kr-agent:ci
+      # HIGH findings with a fix are reported but do not fail the build (CRITICAL above does).
+      - name: Trivy (HIGH, report only)
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
+          ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          image --severity HIGH --ignore-unfixed --exit-code 0 --no-progress kr-agent:ci
+      # The guard hook runs on the image's own Python 3.9, so run its cases there, not on the runner's Python.
+      - name: kr-guard cases inside the image
+        run: docker run --rm --entrypoint bash kr-agent:ci /opt/kr/guard/test-guard.sh
+      - name: Smoke test the image
+        run: |
+          docker run --rm --entrypoint kiro-cli kr-agent:ci --version
+          docker run --rm --entrypoint /opt/kr/bin/python kr-agent:ci -s -E -c "import ast,sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]" /app/healthcheck.py /app/kr-remote

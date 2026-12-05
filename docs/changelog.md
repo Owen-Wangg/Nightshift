@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 
 ## Unreleased
 
+### Changed
+- Docs: the deployment guide has a table of the developer stack parameters (which `kr` option sets each, and what `kr upgrade` and a re-run of `kr onboard` do with it) and names the S3 version-expiry rules. The security guide documents the hourly cost alarm, the budget's `Owner` tag gap and the residual git-trace risk. The architecture guide states the 7 h 30 min job limit, the modification guide says `project.md` is not copied into the image, and the troubleshooting guide documents `KR_DEBUG`. `kr/tests/test_docs_round3.py` checks these.
+
 ### Fixed
 - `kr-remote` now copies `KR_JOB_TIMEOUT` from the runtime environment. AgentCore sets runtime variables on PID 1 only, so the stack's 7 h 30 min job timeout was never applied and jobs still ran up to the 8 hour session limit. The timeout message now names hours and minutes.
 - Saving conversation state for `kr resume` no longer fails on the shared storage mount. `shutil.copy2` copied extended attributes, which the mount rejects (errno 524), so resumed jobs saved nothing and a second resume lost the conversation. Files are now copied with their modification time only.

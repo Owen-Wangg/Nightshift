@@ -419,7 +419,8 @@ def test_resume_rebuilds_the_workspace_at_the_saved_work_when_the_session_is_gon
         "status": "preserved", "branch": "agent/x-wip", "sha": fresh_session.wip,
         "start_commit": fresh_session.base}))
     workdir, lock, spec, messages = _prepare_resume(kr_remote)
-    assert workdir == fresh_session.workdir and lock is None
+    assert workdir == fresh_session.workdir and lock is not None
+    lock.close()
     assert (workdir / "wip.txt").read_text() == "saved work\n"
     assert _git(workdir, "rev-parse", "HEAD").strip() == fresh_session.wip
     assert "agent/x-wip" in spec["_restored"] and fresh_session.wip[:12] in spec["_restored"]
@@ -430,14 +431,16 @@ def test_resume_rebuilds_the_workspace_at_the_saved_work_when_the_session_is_gon
 def test_resume_falls_back_to_the_start_commit_and_then_the_default_branch(kr_remote, fresh_session):
     (fresh_session.old / "result.json").write_text(json.dumps({
         "status": "failed", "sha": "0" * 40, "head_sha": "1" * 40, "start_commit": fresh_session.base}))
-    workdir, _, spec, messages = _prepare_resume(kr_remote)
+    workdir, lock, spec, messages = _prepare_resume(kr_remote)
+    lock.close()
     assert _git(workdir, "rev-parse", "HEAD").strip() == fresh_session.base
     assert "started from" in spec["_restored"]
 
     import shutil
     shutil.rmtree(str(workdir))
     (fresh_session.old / "result.json").unlink()  # a job killed before it could save anything
-    workdir, _, spec, messages = _prepare_resume(kr_remote)
+    workdir, lock, spec, messages = _prepare_resume(kr_remote)
+    lock.close()
     assert _git(workdir, "rev-parse", "HEAD").strip() == fresh_session.base
     assert "left no saved work" in spec["_restored"] and any("Its uncommitted work is lost" in m for m in messages)
 

@@ -16,6 +16,8 @@ import fnmatch
 import json
 import posixpath
 import re
+import shutil
+import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -215,6 +217,8 @@ class _Parser:
             _, content, no = item
             rest = content[1:].lstrip()
             offset = len(content) - len(rest)
+            if rest == "-" or rest.startswith("- "):
+                raise _YamlError(f"line {no}: nested lists ('- - x') are not supported")
             if not rest:
                 self.i += 1
                 nxt = self._peek()
@@ -324,6 +328,8 @@ def _check_branch(value, errors: list[str], where: str, pattern: re.Pattern) -> 
             or value.endswith((".lock", ".", "/")) or "/." in value
             or any(part.endswith(".lock") or part.startswith(".") for part in value.split("/"))):
         errors.append(f"{where}: {value!r} is not a valid branch name"
+                      + (" (a number must be quoted)" if isinstance(value, int) and not isinstance(value, bool)
+                         else "")
                       + (" (use agent/<lowercase-name>)" if pattern is _AGENT_BRANCH else ""))
         return False
     return True
@@ -408,6 +414,9 @@ def validate_manifest(data) -> Manifest:
     name = data.get("name")
     if name is None:
         errors.append("name: missing")
+    elif isinstance(name, int) and not isinstance(name, bool):
+        errors.append(f"name: {name} is read as a number; put it in quotes, for example name: \"{name}\"")
+        name = None
     elif not isinstance(name, str) or not _NAME.match(name):
         errors.append(f"name: {name!r} must be lowercase letters, digits and '-' (at most 40); "
                       "it names the branch agent/integration-<name>")
@@ -446,7 +455,11 @@ def validate_manifest(data) -> Manifest:
             for key in sorted(TASK_KEYS - set(item)):
                 errors.append(f"{where}.{key}: missing")
             task_id = item.get("id")
-            if "id" in item and (not isinstance(task_id, str) or not _TASK_ID.match(task_id)):
+            if isinstance(task_id, int) and not isinstance(task_id, bool):
+                errors.append(f"{where}.id: {task_id} is read as a number; put it in quotes, for example "
+                              f"id: \"{task_id}\" (a leading zero is lost otherwise)")
+                task_id = None
+            elif "id" in item and (not isinstance(task_id, str) or not _TASK_ID.match(task_id)):
                 errors.append(f"{where}.id: {task_id!r} must be lowercase letters, digits and '-' (at most 30)")
                 task_id = None
             branch = item.get("branch")
@@ -710,10 +723,38 @@ def exec_test_command(branch: str, command: str, fetch_from: str = "origin", che
         base = _shell_quote(check_base) if check_base else (
             f"\"$(git ls-remote --symref {remote} HEAD | sed -n 's|^ref: refs/heads/\\(.*\\)[[:space:]]HEAD$|\\1|p')\"")
         check = (f"{{ kr_base={base}; if [ -n \"$kr_base\" ] && git fetch --quiet {remote} \"$kr_base\" && "
-                 "kr_files=$(git diff --name-only --no-renames FETCH_HEAD...HEAD); then "
+                 "kr_files=$(git -c core.quotepath=off diff --name-only --no-renames FETCH_HEAD...HEAD); then "
                  "printf '%s\\n' \"$kr_files\" | sed '/^$/d;s/^/KR_CHANGED /'; echo KR_CHANGED_DONE; fi; true; } && ")
     return (f"git fetch --quiet {remote} {quoted} && git checkout --quiet --force --detach FETCH_HEAD && "
             f"{check}( {command}\n)")
+
+
+_GIT_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, '"': 34, "\\": 92}
+
+
+def unquote_git_path(text: str) -> str:
+    """Undo git's C-style quoting ("caf\\303\\251.py"), which git still uses for a tab, quote, backslash or
+    newline in a path with core.quotepath=off. Unquoted text is returned unchanged."""
+    if len(text) < 2 or not (text.startswith('"') and text.endswith('"')):
+        return text
+    out, body, i = bytearray(), text[1:-1], 0
+    while i < len(body):
+        char = body[i]
+        if char == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in "01234567":
+                digits = body[i + 1:i + 4]
+                m = re.match(r"[0-7]{1,3}", digits)
+                out.append(int(m.group(0), 8) & 0xFF)
+                i += 1 + len(m.group(0))
+                continue
+            if nxt in _GIT_ESCAPES:
+                out.append(_GIT_ESCAPES[nxt])
+                i += 2
+                continue
+        out += char.encode("utf-8")
+        i += 1
+    return out.decode("utf-8", "replace")
 
 
 def changed_files(log: str) -> list[str] | None:
@@ -721,7 +762,7 @@ def changed_files(log: str) -> list[str] | None:
     lines = [line.rstrip() for line in clean_log(log).splitlines()]
     if "KR_CHANGED_DONE" not in lines:
         return None
-    return [line[len("KR_CHANGED "):] for line in lines if line.startswith("KR_CHANGED ")]
+    return [unquote_git_path(line[len("KR_CHANGED "):]) for line in lines if line.startswith("KR_CHANGED ")]
 
 
 def _task(state: FlowState, task_id: str) -> TaskState:
@@ -926,6 +967,7 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
         return _test_batch(state, testable)
 
     if phase == "test":
+        unchecked: list[str] = []
         for request in requests:
             result = got[request.key]
             task = _task(state, request.task)
@@ -933,14 +975,16 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
             violations = tuple(ownership_violations(
                 next(t for t in state.manifest.tasks if t.id == task.id).files, changed or ()))
             if changed is None and result.job_id is not None:
-                warning = f"[{task.id}] could not list the changed files, so file ownership was not checked"
-                if warning not in state.warnings:
-                    state = dataclasses.replace(state, warnings=state.warnings + (warning,))
+                unchecked.append(task.id)
             state = _with_task(state, dataclasses.replace(task, test_exit=result.exit_code, violations=violations,
                                                           test_tail=result.error or tail(result.log, 1500)))
         failing = [t.id for t in state.tasks if _issues(t)]
         if failing:
             return _fix_or_stop(state, failing)
+        if unchecked:  # an unchecked ownership rule must never end as "integrated"
+            return _finish(state, "unresolved", [
+                f"[{tid}] could not list the changed files (git fetch, ls-remote or diff failed in the test job), "
+                "so file ownership was not checked; check the job log and run the flow again" for tid in unchecked])
         return _reserve(state, [JobRequest(key=f"review:-:{state.fix_rounds}", kind="review", role="board",
                                            prompt=review_prompt(state.manifest, state.plan),
                                            base=state.manifest.base)], "review")
@@ -998,6 +1042,7 @@ class Started:
     error: str | None = None
 
 
+DEAD_SECONDS = 900.0  # no heartbeat for this long and no exit code: the job crashed (kr fan uses the same)
 MAX_READ_ERRORS = 5  # consecutive failed S3 reads before the flow gives up
 
 
@@ -1066,8 +1111,9 @@ def run_flow(manifest: Manifest, max_jobs: int, starter: Starter, reader: Reader
 class S3Reader:
     """Reads exit_code and output.log of a job from the synced job folder in S3 (no session needed)."""
 
-    def __init__(self, s3, bucket: str, developer: str, log_waits: int = 4):
-        self.s3, self.bucket, self.developer = s3, bucket, developer
+    def __init__(self, s3, bucket: str, developer: str, log_waits: int = 4,
+                 now: Callable[[], float] = time.time):
+        self.s3, self.bucket, self.developer, self.now = s3, bucket, developer, now
         self.log_waits = log_waits
         self._waited: dict[str, int] = {}
 
@@ -1081,13 +1127,26 @@ class S3Reader:
                 return None
             raise KrError(f"Can't read job state from S3: {error}") from error
 
+    def _crashed(self, job_id: str, prefix: str) -> JobResult | None:
+        """None while the job may run. A job with a heartbeat that stopped DEAD_SECONDS ago has crashed: report it
+        now instead of waiting for the batch timeout. A job with no heartbeat at all is never judged dead."""
+        try:
+            beat = int((self._get(prefix + "heartbeat") or "").strip() or 0)
+        except ValueError:
+            return None
+        age = self.now() - beat
+        if beat > 0 and age > DEAD_SECONDS:
+            return JobResult(job_id, None, "", f"no exit code and no heartbeat for {int(age // 60)} minutes; "
+                                               "the job probably crashed")
+        return None
+
     def read(self, job_id: str) -> JobResult | None:
         from .aws import job_prefix
 
         prefix = job_prefix(self.developer, job_id)
         code = (self._get(prefix + "exit_code") or "").strip()
         if not code:
-            return None
+            return self._crashed(job_id, prefix)
         try:
             exit_code = int(code)
         except ValueError:
@@ -1201,6 +1260,26 @@ def clone_slugs(exec_repo: dict) -> set:
     return slugs
 
 
+def existing_branches(manifest: Manifest, fetch_from: str) -> list[str] | None:
+    """Branches the flow will create that already exist on the fork, or None when that can't be checked.
+    A leftover task or integration branch from an earlier run would make stale work pass the checks."""
+    git = shutil.which("git")
+    if git is None:
+        return None
+    wanted = [t.branch for t in manifest.tasks] + [manifest.integration_branch]
+    try:
+        result = subprocess.run([git, "ls-remote", "--heads", fetch_from, *[f"refs/heads/{b}" for b in wanted]],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    found = {line.split("\t", 1)[1].removeprefix("refs/heads/") for line in result.stdout.splitlines()
+             if "\t" in line}
+    return [b for b in wanted if b in found]
+
+
 def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_arg: str | None,
              max_jobs: int | None, dry_run: bool) -> int:
     from . import commands as c
@@ -1222,6 +1301,14 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
         raise KrError(f"The test jobs run on the repository you are in ({exec_repo['slug']}), not {repo.slug}. "
                       "Run kr flow from a clone of the repository it works on (any GitHub remote of the clone, such as "
                       "your fork, is accepted).")
+    fetch_from = repo.fork or repo.upstream
+    leftovers = existing_branches(manifest, fetch_from)
+    if leftovers:
+        raise KrError("These branches already exist on " + fetch_from + ": " + ", ".join(leftovers)
+                      + ". They may hold work from an earlier run and would pass the checks. Delete them, or "
+                      "pick other branch names or another flow name, then run the flow again.")
+    if leftovers is None:
+        c.say("Couldn't check the fork for branches left over from an earlier run; continuing.")
     c.say(format_plan(manifest, limit, repo.slug))
     reused = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
     remote = ctx.work_session()
@@ -1236,9 +1323,13 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
 
     try:
         final = run_flow(manifest, limit, starter, reader, on_state=show,
-                         fetch_from=repo.fork or repo.upstream)
+                         fetch_from=fetch_from)
     finally:
-        if reused:
+        live = [r for r in (seen[-1].rows if seen else ()) if r.exit_code == "-" and r.job_id != "-"]
+        if live:
+            c.say("Job(s) " + ", ".join(r.job_id for r in live) + " have no exit code and may still be running, "
+                  "so the session is left running. Check them with kr status; stop it with: kr stop")
+        elif reused:
             c.say("The session was already running before the flow, so it is left running. Stop it with: kr stop")
         else:
             try:

@@ -49,7 +49,10 @@ def _check_stack(session, stack: str, runtime_image: str | None) -> None:
     elif status == "UPDATE_ROLLBACK_COMPLETE":
         _report("warn", label, "The last update failed and was rolled back. Read the stack events in "
                                "CloudFormation, then run `kr upgrade` again.")
-    elif status.endswith("FAILED") or status in ("ROLLBACK_COMPLETE", "DELETE_COMPLETE"):
+    elif status in ("ROLLBACK_COMPLETE", "CREATE_FAILED", "DELETE_COMPLETE"):
+        _report("FAIL", label, "The first deploy failed and nothing is running. Read the stack events in "
+                               "CloudFormation, then run `kr onboard` again (`kr upgrade` can't fix this).")
+    elif status.endswith("FAILED"):
         _report("FAIL", label, "Read the stack events in CloudFormation. Run `kr upgrade`, or `kr onboard` "
                                "again if it keeps failing.")
     elif runtime_image and target and runtime_image != target:

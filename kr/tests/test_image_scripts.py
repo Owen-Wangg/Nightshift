@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -82,8 +83,6 @@ def test_helper_ignores_other_protocols_and_hosts(helper, request_text):
     [
         "protocol=https\nhost=github.com\nhost=evil.example\n\n",  # repeated field
         "protocol=http\nprotocol=https\nhost=github.com\n\n",
-        "protocol=https\nhost=github.com\npassword=x\n\n",  # odd field
-        "protocol=https\nhost=github.com\nurl=http://evil.example\n\n",
         "protocol=https\nhost=github.com\ngarbage\n\n",  # not key=value
     ],
 )
@@ -92,6 +91,14 @@ def test_helper_rejects_odd_requests(helper, request_text):
     assert result.returncode != 0
     assert result.stdout == ""
     assert TOKEN not in result.stderr
+
+
+@posix_only
+def test_helper_ignores_fields_that_newer_git_sends(helper):
+    request = "protocol=https\nhost=github.com\nauthtype=Bearer\nstate[]=a:b\npassword_expiry_utc=1\nusername=me\n\n"
+    result = _ask(helper, request)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"username=dev\npassword={TOKEN}\n"
 
 
 @posix_only
@@ -269,7 +276,7 @@ def _github(tmp_path: Path, helper_body: str, curl_body: str | None):
         _script(fakes / "curl", curl_body)
     return _lib(
         tmp_path,
-        f'KR_GITHUB_HELPER="{helper}"\ncheck_github_token',
+        f'KR_GITHUB_HELPER="{helper}"\nKR_GITHUB_RETRY_DELAY=0\ncheck_github_token',
         {"PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}"},
     )
 
@@ -279,6 +286,22 @@ def test_github_check_fails_closed_when_the_helper_fails(tmp_path):
     result = _github(tmp_path, "exit 1\n", "exit 0\n")
     assert result.returncode == 4
     assert "credential helper" in result.stderr
+
+
+@posix_only
+def test_github_check_retries_the_helper_and_reports_its_error(tmp_path):
+    counter = tmp_path / "count"
+    body = (
+        f'n=$(cat "{counter}" 2>/dev/null || echo 0); echo $((n+1)) > "{counter}"\n'
+        'if [ "$n" -lt 2 ]; then echo "throttled" >&2; exit 1; fi\n'
+        f"printf 'username=x\\npassword={TOKEN}\\n'\n"
+    )
+    ok = _github(tmp_path, body, "cat >/dev/null\nprintf 'HTTP/2 200 \\r\\n\\r\\n'\n")
+    assert ok.returncode == 0, ok.stderr
+    (tmp_path / "second").mkdir()
+    failed = _github(tmp_path / "second", "echo 'ThrottlingException' >&2\nexit 1\n", None)
+    assert failed.returncode == 4
+    assert "ThrottlingException" in failed.stderr
 
 
 @posix_only
@@ -349,7 +372,7 @@ def _launcher(tmp_path: Path, fetch_ok: bool = True):
 
 
 @posix_only
-@pytest.mark.parametrize("args", [["chat", "go", "--model"], ["chat", "--model", "--x"], ["--model", ""]])
+@pytest.mark.parametrize("args", [["--model"], ["--model", "--x", "chat"], ["--model", ""], ["--model="]])
 def test_run_sh_rejects_a_model_flag_without_a_value(tmp_path, args):
     result = _launcher(tmp_path)(*args)
     assert result.returncode == 2
@@ -359,7 +382,7 @@ def test_run_sh_rejects_a_model_flag_without_a_value(tmp_path, args):
 
 @posix_only
 def test_run_sh_rejects_a_model_value_with_odd_characters(tmp_path):
-    result = _launcher(tmp_path)("chat", "--model", 'a"b', "go")
+    result = _launcher(tmp_path)("--model", 'a"b', "chat", "go")
     assert result.returncode == 2
 
 
@@ -405,6 +428,41 @@ def test_github_check_reads_the_last_status_line_behind_a_proxy(tmp_path):
     result = _github(tmp_path, helper, curl)
     assert result.returncode == 4
     assert "rejected the token" in result.stderr
+
+
+@posix_only
+def test_run_sh_reads_model_only_before_the_action(tmp_path):
+    run = _launcher(tmp_path)
+    result = run("whoami", "--model")  # an argument of the passthrough command, not our flag
+    assert result.returncode == 0, result.stderr
+    assert "kiro-cli: whoami --model" in result.stdout.splitlines()
+    equals = run("--model=claude-x", "login")
+    assert equals.returncode == 0, equals.stderr
+
+
+@posix_only
+def test_run_sh_help_needs_no_token_vault_key(tmp_path):
+    result = _launcher(tmp_path, fetch_ok=False)("--help")
+    assert result.returncode == 0
+    assert "Fetching KIRO_API_KEY" not in result.stdout
+    assert "/app/run.sh chat" in result.stdout
+
+
+@posix_only
+def test_run_sh_interactive_merges_the_model_into_settings(tmp_path):
+    run = _launcher(tmp_path)
+    home = tmp_path / "home"
+    (home / ".kiro" / "settings").mkdir(parents=True)
+    settings = home / ".kiro" / "settings" / "cli.json"
+    settings.write_text('{"keep": 1}')
+    script = tmp_path / "run-under-test.sh"
+    text = script.read_text(encoding="utf-8").replace('export HOME="/home/agent"', f'export HOME="{home}"')
+    script.write_text(text, encoding="utf-8", newline="\n")
+    run("--model", "claude-x")
+    assert json.loads(settings.read_text()) == {"keep": 1, "chat.defaultModel": "claude-x"}
+    settings.write_text('{"keep": 2}')
+    run()
+    assert json.loads(settings.read_text()) == {"keep": 2}  # no --model: the file is left alone
 
 
 @posix_only

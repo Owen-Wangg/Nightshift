@@ -147,6 +147,9 @@ def test_download_extracts_into_a_temp_folder_and_cleans_up(tmp_path, monkeypatc
     made = []
 
     class S3:
+        def head_object(self, **kwargs):
+            return {"ContentLength": 10}
+
         def download_file(self, bucket, key, filename):
             made.append(Path(filename).parent)
             with tarfile.open(filename, "w:gz") as tar:

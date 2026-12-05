@@ -18,7 +18,7 @@ kr = "kiro_remote.cli:main"
 dev = ["pytest>=8", "pyyaml>=6", "pytest-cov==7.1.0", "ruff==0.17.6"]
 
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

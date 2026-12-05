@@ -50,6 +50,8 @@ VALUE_SHORT_OPTS = {"cp": "t", "mv": "t", "install": "t", "ln": "t", "curl": "o"
                     "tar": "C", "unzip": "d"}
 # Commands that write where their arguments point but only read a test file. They are checked
 # against kr's own files only, so `tar czf out.tgz tests/` still works with --protect-tests.
+# Only these remove or move the .github directory itself; mkdir, touch and cp into it stay allowed.
+DESTRUCTIVE = ("rm", "mv", "rmdir", "unlink", "shred", "trash", "trash-put", "rimraf", "find", "rsync", "truncate")
 SELF_ONLY_MUTATORS = {"mkdir", "rmdir", "curl", "wget", "tar", "unzip"}
 # Commands a job must not run from its shell: the GitHub token helper, git credential and AWS data calls.
 AWS_BLOCKED_SERVICES = {"secretsmanager", "bedrock-agentcore"}
@@ -84,10 +86,15 @@ SAFE_CONFIG_KEYS = re.compile(
     r"|init\.defaultbranch|pull\.(rebase|ff)|fetch\.(prune|prunetags|parallel)|merge\.(ff|conflictstyle)"
     r"|rebase\.(autostash|autosquash)|rerere\.enabled|commit\.(gpgsign|verbose)|tag\.(sort|gpgsign)"
     r"|diff\.(algorithm|renames|colormoved|context)|apply\.whitespace|gc\.auto|safe\.directory"
-    r"|branch\.sort|branch\.[^.]+\.description|branch\.autosetup(merge|rebase)|i18n\..+)$")
+    r"|branch\.sort|branch\..+\.description|branch\.autosetup(merge|rebase)|i18n\..+)$")
 BAD_GIT_ENV = re.compile(
     r"^(export\s+|declare\s+(-x\s+)?)?(GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
-    r"|GIT_EXEC_PATH|GIT_CONFIG)(=|$)")
+    r"|GIT_EXEC_PATH|GIT_CONFIG"
+    # Variables that make git print or redirect the GitHub token (Authorization header in a trace,
+    # a proxy or CA the job controls, an askpass or ssh program).
+    r"|GIT_TRACE[A-Z_0-9]*|GIT_CURL_VERBOSE|GIT_REDACT[A-Z_]*|GIT_SSL_[A-Z_]+|GIT_ASKPASS|SSH_ASKPASS"
+    r"|GIT_PROXY_COMMAND|GIT_SSH[A-Z_]*|GIT_EXTERNAL_DIFF|GIT_HTTP_[A-Z_]+|GIT_CURL_[A-Z_]+"
+    r"|CURL_CA_BUNDLE|SSL_CERT_[A-Z]+|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS|(?i:(https?|all|no)_proxy))(=|$)")
 GIT_CONTEXT_ENV = {"HOME", "XDG_CONFIG_HOME", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"}
 GIT_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
                          "--show-origin", "--show-scope", "--name-only", "--get-color",
@@ -181,6 +188,11 @@ def is_self_path(p):
             return True
         if rest[0] in ("modules", "worktrees") and (rest[-1] in ("config", "config.worktree") or "hooks" in rest):
             return True
+    # A bare or separate git directory (x.git/hooks, x.git/config) runs code the same way.
+    for gi, x in enumerate(parts):
+        if x.endswith(".git") and x != ".git" and gi + 1 < len(parts) and (
+                parts[gi + 1] == "hooks" or (parts[gi + 1] in ("config", "config.worktree") and gi + 2 == len(parts))):
+            return True
     return False
 
 
@@ -263,7 +275,7 @@ def check_path(raw, cwd, why, self_only=False):
     for cand in {full, os.path.realpath(full)}:
         if is_workflow_path(cand):
             block("%s: %s is under .github/workflows (CI config is read-only for agents)" % (why, raw))
-        if is_github_dir(cand):
+        if is_github_dir(cand) and re.match(r"shell (%s)$" % "|".join(DESTRUCTIVE), why):
             block("%s: %s is the .github directory, which holds the workflows (CI config is read-only for agents)" % (why, raw))
     if self_only:
         return
@@ -413,7 +425,7 @@ def check_push(args, gcwd, indirect=False):
         refspec_dst(r, current)
 
 
-def check_git_config(args):
+def check_git_config(args, cwd=None):
     """git config writes to keys that hide or redirect pushes, in any scope or file."""
     pos, i, read, write = [], 0, False, False
     while i < len(args):
@@ -425,8 +437,14 @@ def check_git_config(args):
             read = True
         elif a in GIT_CONFIG_WRITE_FLAGS:
             write = True
-        elif a in GIT_CONFIG_FILE_OPTS:
-            i += 1
+        elif a in GIT_CONFIG_FILE_OPTS or a.startswith("--file="):
+            # The file is written as config text, so it must not be a workflow or a kr file.
+            if a in ("-f", "--file") and i < len(args):
+                check_path(args[i], cwd or os.getcwd(), "shell git config --file", self_only=True)
+            elif a.startswith("--file="):
+                check_path(a[7:], cwd or os.getcwd(), "shell git config --file", self_only=True)
+            if "=" not in a:
+                i += 1
         elif a == "--":
             pos.extend(args[i:])
             break
@@ -468,7 +486,7 @@ def check_git(tokens, cwd, indirect=False):
         check_push(args, gcwd, indirect)
         return
     if sub == "config":
-        check_git_config(args)
+        check_git_config(args, gcwd)
         return
     alias = git_out(["config", "--get", "alias." + sub], gcwd)
     if alias and re.search(r"\bpush\b|^!", alias):
@@ -897,6 +915,8 @@ def check_script_file(path, cwd, depth):
         block("script %s is written and run in one command, so its content cannot be checked "
               "(create it with the file edit tool first, then run it)" % path)
     try:
+        if os.path.isfile(full) and os.path.getsize(full) > 1000000 and not COMMAND["lenient"]:
+            block("script %s is too large to analyse (over 1 MB)" % path)
         if os.path.isfile(full) and os.path.getsize(full) <= 1000000:
             with open(full, "r", errors="replace") as f:
                 text = f.read()
@@ -1054,6 +1074,11 @@ def check_segment(seg, cwd, depth, indirect=False):
                             r"|\b(shutil|pathlib|os)\b", code)
         # With --protect-tests any dynamic one-liner may reach a test file, so keep the strict rule.
         # Otherwise only workflows, kr's own files and pushes are protected: block dynamic code that hints at them.
+        # Code that starts a program and builds its text at run time can spell "git push" in pieces.
+        if (re.search(r"subprocess|os\.(system|exec|popen|spawn)|\bPopen|child_process|\bsystem\s*\(|\bexec", code)
+                and "git" in code
+                and re.search(r"[\"']\s*\+|\+\s*[\"']|\bjoin\b|\bchr\(|b64|decode|%s|\bformat\b|\[::-1\]", code)):
+            block("interpreter one-liner (%s -c/-e) runs git with a command built at run time" % cmd)
         if mentions_protected_name(code) or (dynamic and (protect_tests() or looks_protected(code))):
             block("interpreter one-liner (%s -c/-e) touches test files, workflows or kr-managed paths, or runs dynamic code" % cmd)
     elif cmd == "tee":

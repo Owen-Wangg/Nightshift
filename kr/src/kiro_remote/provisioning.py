@@ -660,6 +660,8 @@ def cost_guardrail_params(monthly_budget: float | None, budget_email: str | None
     if budget_email is not None and budget_email and not _EMAIL.match(budget_email):
         raise KrError(f"'{budget_email}' doesn't look like an email address (--budget-email).")
     amount = (f"{monthly_budget:.2f}".rstrip("0").rstrip(".")) if monthly_budget is not None else current.get("MonthlyBudgetUsd", "0")
+    if monthly_budget is not None and amount == "0" and monthly_budget > 0:
+        raise KrError("--monthly-budget must be at least 0.01 USD. Use 0 to switch the guardrails off.")
     email = budget_email if budget_email is not None else current.get("BudgetAlertEmail", "")
     if monthly_budget == 0 and budget_email is None:
         email = ""  # switching off clears the address too
@@ -674,7 +676,7 @@ def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, s
                       wait: bool = True) -> DeployResult:
     keep = ["Prefix", "DeveloperName", "RuntimeName", "GitHubUsername", "GitUserName", "GitUserEmail", "ImageUri",
             "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess", "MonthlyBudgetUsd",
-            "BudgetAlertEmail", "ActivityAlarmGbHours"]
+            "BudgetAlertEmail", "ActivityAlarmGbHours", "ActivityAlarmHourlyGbHours", "JobTimeoutSeconds"]
     params: dict[str, str | None] = {k: None for k in keep}
     params.update(changes)
     # Stack updates replace all tags, so carry the existing ones (including who owns the stack).
@@ -722,11 +724,13 @@ def check_name_is_yours(session: boto3.Session, names: Names, takeover: bool) ->
                           "--takeover if it is yours.")
 
 
-def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str | None, memory: int,
-                idle_timeout: int, smoke_test: bool, takeover: bool = False, aws_access: str = "none",
+def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str | None, memory: int | None,
+                idle_timeout: int | None, smoke_test: bool, takeover: bool = False, aws_access: str | None = "none",
                 monthly_budget: float | None = None, budget_email: str | None = None) -> int:
+    """memory, idle_timeout and aws_access may be None: an existing stack keeps its value, a new one
+    gets the template default."""
     low, high = IDLE_TIMEOUT_RANGE
-    if not low <= idle_timeout <= high:
+    if idle_timeout is not None and not low <= idle_timeout <= high:
         raise KrError(f"--idle-timeout must be between {low} and {high} seconds.")
     guardrails = cost_guardrail_params(monthly_budget, budget_email)  # reject bad input before any AWS call
     session = make_session(profile, region)
@@ -754,14 +758,28 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
     git_email = _git_config("user.email") or f"{login}@users.noreply.github.com"
     say(f"Commits will be made as {git_name} <{git_email}>.")
     say("Deploying your runtime (about 3 to 5 minutes)...")
-    outputs = deploy_stack(session, names.stack, _template("developer.yaml"), {
-        "Prefix": prefix, "DeveloperName": developer, "RuntimeName": names.runtime, "GitHubUsername": login,
-        "GitUserName": git_name, "GitUserEmail": git_email, "ImageUri": image, "MemoryMiB": str(memory),
-        "IdleTimeoutSeconds": str(idle_timeout), "MaxLifetimeSeconds": "28800", "AwsAccess": aws_access,
-        # None keeps an existing stack's values; omitting them would reset a re-onboarded stack to the defaults.
-        "MonthlyBudgetUsd": None, "BudgetAlertEmail": None, "ActivityAlarmGbHours": None,
-        **guardrails,
-    }, {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
+    try:
+        existing = _stack_parameters(session, names.stack) if _stack_status(session.client("cloudformation"), names.stack) else {}
+    except ClientError:
+        existing = {}
+    try:
+        outputs = deploy_stack(session, names.stack, _template("developer.yaml"), {
+            "Prefix": prefix, "DeveloperName": developer, "RuntimeName": names.runtime, "GitHubUsername": login,
+            "GitUserName": git_name, "GitUserEmail": git_email, "ImageUri": image,
+            "MemoryMiB": None if memory is None else str(memory),
+            "IdleTimeoutSeconds": None if idle_timeout is None else str(idle_timeout),
+            "AwsAccess": aws_access,
+            # None keeps an existing stack's values; omitting them would reset a re-onboarded stack to the defaults.
+            "MaxLifetimeSeconds": None, "MonthlyBudgetUsd": None, "BudgetAlertEmail": None,
+            "ActivityAlarmGbHours": None, "ActivityAlarmHourlyGbHours": None, "JobTimeoutSeconds": None,
+            **guardrails,
+        }, {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
+    except (KeyboardInterrupt, KrError):
+        say("Your keys are stored, but the runtime isn't ready and no settings were saved. "
+            "Run `kr onboard` again to finish (it asks for the keys again).")
+        raise
+    if idle_timeout is None:
+        idle_timeout = int(existing.get("IdleTimeoutSeconds") or 3600)
     cfg = Config(profile=profile, region=session.region_name, prefix=prefix, developer=developer, github_user=login,
                  bucket=base["BucketName"], runtime_arn=outputs["RuntimeArn"], stack=names.stack,
                  idle_timeout=idle_timeout)

@@ -18,7 +18,9 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 
 **Storage (`base.yaml`)**
 - The shared bucket is versioned, encrypted with SSE-S3, blocks public access, denies non-TLS
-  requests and is retained when the stack is deleted. `exchange/` objects expire after 7 days.
+  requests and is retained when the stack is deleted. `exchange/` objects expire after 7 days and everything under `agents/users/` after 35 days.
+  Replaced versions of those objects expire after 2 days (1 day for `exchange/` and `build/`); other
+  objects keep old versions for 30 days.
 
 **Per-developer isolation (`developer.yaml`)**
 - Each developer has their own runtime, IAM role, Token Vault keys and storage folder.
@@ -50,7 +52,7 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 
 ## Guard layer for jobs
 
-`kr run` and `kr resume` start the agent as `kiro-cli chat --agent kr-guard`. The `kr-guard` agent has one `preToolUse` hook (`/opt/kr/guard/hooks/run-guard.sh`) that checks every tool call and blocks: `git push` to `main`, `master` or `develop` (also inside subshells, groups, `if`/`while`, `$( )`, backticks, `bash -lc`, wrappers such as `timeout`, `env -i` and `nohup`, and scripts it runs), force pushes, git config that hides or redirects a push (`alias.*`, `include.*`, `remote.*.push`, `push.*`, `core.hooksPath`, `branch.*.merge`, the `GIT_CONFIG_*` variables), edits to `.github/workflows`, writes to kr's own files (`~/.kiro` except runtime state, `/app`, `/opt/kr`, `~/.gitconfig`, `/etc/gitconfig`) and to a repository's `.kiro/settings`, `.kiro/hooks`, `.kiro/steering` and `.kiro/agents`, and calls to the git credential helper (`git credential`, `git-credential-tokenvault`), `aws secretsmanager` and `aws bedrock-agentcore`. The full table is in `kiro/guard/README.md`. A sixth rule, no edits to existing test files, is off by default and on only for jobs started with `kr run --protect-tests`, because many tasks legitimately extend existing tests.
+`kr run` and `kr resume` start the agent as `kiro-cli chat --agent kr-guard`. The `kr-guard` agent has one `preToolUse` hook (`/opt/kr/guard/hooks/run-guard.sh`) that checks every tool call and blocks: `git push` to `main`, `master` or `develop` (also inside subshells, groups, `if`/`while`, `$( )`, backticks, `bash -lc`, wrappers such as `timeout`, `env -i` and `nohup`, and scripts it runs), force pushes, git config that hides or redirects a push (`alias.*`, `include.*`, `remote.*.push`, `push.*`, `core.hooksPath`, `branch.*.merge`, the `GIT_CONFIG_*` variables), edits to `.github/workflows`, writes to kr's own files (`~/.kiro` except runtime state, `/app`, `/opt/kr`, `~/.gitconfig`, `/etc/gitconfig`) and to a repository's `.kiro/settings`, `.kiro/hooks`, `.kiro/steering` and `.kiro/agents`, and calls to the git credential helper (`git credential`, `git-credential-tokenvault`), `aws secretsmanager` and `aws bedrock-agentcore`. The full table is in `kiro/guard/README.md`. One more rule, no edits to existing test files, is off by default and on only for jobs started with `kr run --protect-tests`, because many tasks legitimately extend existing tests.
 
 How it is set up (`kiro/Dockerfile`, `kiro/run.sh`, `kiro/guard/`):
 - The guard files are copied to `/opt/kr/guard` in the image, owned by root and not writable by the `agent` user, so a job cannot edit the hook. The launcher files in `/app` are root-owned too (0755, `healthcheck.py` 0644), and the build fails if anything under `/app` or `/opt/kr` is group- or world-writable or owned by `agent`.
@@ -68,7 +70,7 @@ How it is set up (`kiro/Dockerfile`, `kiro/run.sh`, `kiro/guard/`):
 
 A prompt-injected or misbehaving agent has the same access to secrets as the job it runs in. The guard does not prevent this.
 
-- **The GitHub token can be fetched by any process in the runtime.** `git` gets it from the credential helper `/app/git-credential-tokenvault`, registered system-wide, and the helper calls Token Vault with the runtime role each time. The guard blocks the obvious `git credential fill` call and the helper binary, but it is a heuristic, and the runtime role's own permissions (next bullet) let any process get the token another way, for example by calling Token Vault with the role's credentials. The helper never writes the token to disk, but that does not keep a process from asking for it.
+- **The GitHub token can be fetched by any process in the runtime.** `git` gets it from the credential helper `/app/git-credential-tokenvault`, registered system-wide, and the helper calls Token Vault with the runtime role each time. The guard blocks the obvious `git credential fill` call and the helper binary, but it is a heuristic that does not cover every way to make git or curl print request headers (for example git's trace variables), so a process can still see the token as it passes through git, and the runtime role's own permissions (next bullet) let any process get the token another way, for example by calling Token Vault with the role's credentials. The helper never writes the token to disk, but that does not keep a process from asking for it.
 - **The runtime role can read both secrets.** The `developer.yaml` role allows `bedrock-agentcore:GetResourceApiKey` on the developer's `-kiro` and `-github` providers and `secretsmanager:GetSecretValue` on the two Token Vault secrets behind them (statements `OwnIdentity` and `OwnTokenVaultSecrets`). The agent's AWS credentials are enough to read both values directly, without the helper or `KIRO_API_KEY`, whatever `--aws-access` is set to. The scoping keeps other developers' secrets out of reach, not the agent's own.
 - **Outbound traffic is open** (see "Recommended, not configured by kr"), so nothing blocks a leaked value from leaving.
 
@@ -147,10 +149,12 @@ The `MonthlyBudgetUsd` and `BudgetAlertEmail` parameters of `developer.yaml` (`k
 **Implemented**
 - Off by default (`MonthlyBudgetUsd` 0, no email). Existing stacks get no new resources until a developer opts in. Both values are needed; `kr` rejects one without the other.
 - `CostBudget` (`AWS::Budgets::Budget`) filters on the `Owner` cost allocation tag, with email alerts at 80% actual, 100% actual and 100% forecast.
-- `RuntimeActivityAlarm` (`AWS::CloudWatch::Alarm`) on `MemoryUsed-GBHours` of the developer's runtime, published to the SNS topic `CostAlertTopic`, which has one email subscription.
+- `RuntimeActivityAlarm` (`AWS::CloudWatch::Alarm`) on `MemoryUsed-GBHours` of the developer's runtime over 24 hours (`ActivityAlarmGbHours`, default 192), published to the SNS topic `CostAlertTopic`, which has one email subscription.
+- `RuntimeActivityHourlyAlarm`, the same metric over one hour (`ActivityAlarmHourlyGbHours`, default 32), so a runaway session is reported within about an hour. Both thresholds assume an 8 GB session; with a smaller `MemoryMiB` they fire later, so lower them.
 - Both only notify. Neither stops a runtime or changes permissions, and the runtime role gets no new access.
 
 **Limits**
+- The budget covers only resources tagged `Owner` (the developer's runtime and stack resources). The shared NAT gateway, ECR repository, bucket and S3 Files file system carry no `Owner` tag, so they are in no developer's budget. `kr doctor` does not check that the tag is active.
 - The budget sees no spend until the `Owner` tag is activated as a cost allocation tag. Budget data lags by up to a day, so it is not a hard cap.
 - The SNS topic has no customer KMS key: CloudWatch can't publish to a topic that uses the AWS managed key. It carries only the alarm name and the metric. The template skips Checkov `CKV_AWS_26` for it, with a comment.
 

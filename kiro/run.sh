@@ -52,6 +52,7 @@ CREDENTIAL_PROVIDER="${AGENTCORE_CREDENTIAL_PROVIDER:-kiro-api-key}"
 # path in fetch_api_key stays literal: tests substitute it in a copy of this file.)
 KR_GITHUB_HELPER="/app/git-credential-tokenvault"
 KR_GUARD_DIR="/opt/kr/guard"
+KR_GITHUB_RETRY_DELAY=1
 
 # ── Fetch KIRO_API_KEY from AgentCore Identity Token Vault ───
 fetch_api_key() {
@@ -87,11 +88,19 @@ except BaseException as e:
 # message instead of letting git fail later. No token at all stays a warning (jobs on public
 # repositories still work). An expiry check that cannot run is reported, not hidden.
 check_github_token() {
-  local token="" expires="" expires_ts="" days_left response status
-  if ! token="$(printf 'host=github.com\nprotocol=https\n\n' | "$KR_GITHUB_HELPER" get)"; then
-    echo "[github] ERROR: the credential helper $KR_GITHUB_HELPER failed. Run: kr keys (then kr doctor)." >&2
-    exit 4
-  fi
+  local token="" expires="" expires_ts="" days_left response status attempt=1 errfile
+  errfile="$(mktemp)"
+  # A throttle or timeout in Token Vault is usually gone a second later: try three times.
+  until token="$(printf 'host=github.com\nprotocol=https\n\n' | "$KR_GITHUB_HELPER" get 2>"$errfile")"; do
+    if [ "$attempt" -ge 3 ]; then
+      echo "[github] ERROR: the credential helper $KR_GITHUB_HELPER failed: $(tr '\n' ' ' < "$errfile" | cut -c1-300). Run: kr keys (then kr doctor)." >&2
+      rm -f "$errfile"
+      exit 4
+    fi
+    attempt=$((attempt + 1))
+    sleep "$KR_GITHUB_RETRY_DELAY"
+  done
+  rm -f "$errfile"
   token="$(printf '%s\n' "$token" | sed -n 's/^password=//p')"
   if [ -z "$token" ]; then
     echo "[github] WARNING: Could not retrieve GitHub PAT from Token Vault"
@@ -198,29 +207,37 @@ if [ -n "${KR_RUN_SH_LIB:-}" ]; then return 0; fi
 # ── Parse --model flag and the action ────────────────────────
 # Arguments are read before anything touches the network, so a bad call fails at once and
 # login does not need a Token Vault key.
+# --model is read only in front of the action word (kr-remote puts it there), so a prompt
+# that mentions "--model" is left alone. "--model=x" works too; "--" ends the options.
 MODEL="auto"
-REMAINING_ARGS=()
+MODEL_SET=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --model)
-      if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+    --model|--model=*)
+      if [ "$1" = "--model" ]; then
+        if [ $# -lt 2 ]; then value=""; else value="$2"; fi
+        used=2
+      else
+        value="${1#--model=}"
+        used=1
+      fi
+      if [ -z "$value" ] || [ "${value#-}" != "$value" ]; then
         echo "[args] --model needs a value" >&2
         exit 2
       fi
-      if ! [[ $2 =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+      if ! [[ $value =~ ^[A-Za-z0-9._:/-]+$ ]]; then
         echo "[args] --model value has characters that are not allowed" >&2
         exit 2
       fi
-      MODEL="$2"
-      shift 2
+      MODEL="$value"
+      MODEL_SET=1
+      shift "$used"
       ;;
-    *)
-      REMAINING_ARGS+=("$1")
-      shift
-      ;;
+    --) shift; break ;;
+    *) break ;;
   esac
 done
-set -- ${REMAINING_ARGS[@]+"${REMAINING_ARGS[@]}"}
+unset value used
 
 # The model goes on the command line for jobs. A shared settings file would let parallel
 # jobs overwrite each other's choice; it is only written for interactive sessions.
@@ -229,10 +246,12 @@ if [ "$MODEL" != "auto" ]; then MODEL_ARGS=(--model "$MODEL"); fi
 
 # ── Determine the action ─────────────────────────────────────
 ACTION="${1:-interactive}"
-if [ "$ACTION" = "interactive" ]; then
-  mkdir -p "$HOME/.kiro/settings"
-  printf '{\n  "chat.defaultModel": "%s"\n}\n' "$MODEL" > "$HOME/.kiro/settings/cli.json"
-fi
+case "$ACTION" in
+  -h|--help|help)
+    sed -n '/^# Usage/,/^# =====/p' "$0" | sed '$d; s/^# \{0,1\}//'
+    exit 0
+    ;;
+esac
 shift 2>/dev/null || true
 PROMPT="$*"
 case "$ACTION" in
@@ -308,6 +327,14 @@ esac
 # ── Launch kiro-cli ──────────────────────────────────────────
 case "$ACTION" in
   interactive)
+    # Only an explicit --model touches the settings file, and it keeps the other keys.
+    if [ -n "$MODEL_SET" ]; then
+      mkdir -p "$HOME/.kiro/settings"
+      settings="$HOME/.kiro/settings/cli.json"
+      [ -s "$settings" ] || echo '{}' > "$settings"
+      jq --arg m "$MODEL" '. + {"chat.defaultModel": $m}' "$settings" > "$settings.tmp.$$" \
+        && mv -f "$settings.tmp.$$" "$settings" || rm -f "$settings.tmp.$$"
+    fi
     exec kiro-cli
     ;;
   chat)

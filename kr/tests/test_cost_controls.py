@@ -405,6 +405,30 @@ def test_stop_when_done_waits_a_grace_period_before_stopping(ctx, monkeypatch, t
     assert c.FAN_GRACE_SECONDS == 20
 
 
+def test_a_job_is_only_called_dead_when_two_polls_agree(ctx, monkeypatch, tmp_path):
+    remote, s3 = start_fan(ctx, monkeypatch, tmp_path)
+
+    def late_exit(n, clock):  # the S3 copy of exit_code arrives after the first stale verdict
+        if n == 1:
+            [finish(s3, j) for j in fan_jobs(ctx)]
+
+    record = ctx.record
+    monkeypatch.setattr(ctx, "record", lambda *a: (record(*a), setattr(ctx.state.jobs[-1], "started", time.time() - 7200)))
+    Clock(monkeypatch, late_exit)
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 0
+    assert remote.stopped
+
+
+def test_the_grace_wait_runs_to_the_log_settle_window_after_the_exit_code(ctx, monkeypatch):
+    s3 = use_s3(ctx, monkeypatch, FakeS3({f"{BASE}j1/exit_code": "0"}))
+    s3.modified = time.time() - 45
+    assert 14 <= c._grace_seconds(ctx, ["j1"]) <= 15
+    s3.modified = time.time() - 600
+    assert c._grace_seconds(ctx, ["j1"]) == 0
+    s3.modified = None
+    assert c._grace_seconds(ctx, ["j1"]) == c.FAN_GRACE_SECONDS
+
+
 def test_stop_when_done_ignores_a_crashed_job_of_the_session(ctx, monkeypatch, tmp_path, capsys):
     # An older job on this session has no exit_code and its heartbeat stopped an hour ago.
     add_job(ctx, "j20250101-000000-dead", session="sess-fan-aaaaaa")
@@ -439,7 +463,7 @@ def test_stop_when_done_gives_up_on_a_job_whose_heartbeat_is_long_stale(ctx, mon
 
     monkeypatch.setattr(ctx, "record", record_as_started_two_hours_ago)
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 1
-    assert clock.sleeps == []  # gave up at the first poll, not after 480 minutes
+    assert clock.sleeps == [c.FAN_POLL_SECONDS]  # gave up at the second poll (one to confirm), not after 450 minutes
     assert not remote.stopped
     err = capsys.readouterr().err
     assert "looks dead" in err and "kr stop --session sess-fan-aaaaaa" in err
@@ -488,11 +512,11 @@ def test_stop_when_done_does_not_stop_while_a_job_runs_and_times_out(ctx, monkey
     assert State.load().session == "sess-fan-aaaaaa"
 
 
-def test_the_default_timeout_is_the_eight_hour_job_limit(ctx, monkeypatch, tmp_path):
+def test_the_default_timeout_is_the_seven_and_a_half_hour_job_limit(ctx, monkeypatch, tmp_path):
     start_fan(ctx, monkeypatch, tmp_path)
     clock = Clock(monkeypatch)
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 1
-    assert sum(clock.sleeps) == 8 * 3600 and c.FAN_TIMEOUT_MINUTES == 480
+    assert sum(clock.sleeps) == 27000 and c.FAN_TIMEOUT_MINUTES == 450
 
 
 def test_ctrl_c_while_waiting_leaves_the_session_running_and_asks_nothing(ctx, monkeypatch, tmp_path, capsys):

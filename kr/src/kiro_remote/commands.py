@@ -33,7 +33,7 @@ from .gitlocal import (
     repo_spec,
     snapshot_bundle,
 )
-from .remote import MAX_STDIN, Remote, new_session_id
+from .remote import MAX_STDIN, Remote, new_session_id, parse_json_output
 from .sessions import session_ended, within_lifetime
 
 EXIT_MARKER = "__KR_EXIT__"  # runtimes before framed logs
@@ -485,10 +485,7 @@ def _start_many(remote: Remote, jobs: list[tuple[str, dict]]) -> list[dict] | No
     if _start_many_unsupported(rc, out):
         return None
     text = out.strip()
-    try:
-        data = json.loads(text[text.find("{"):])
-    except ValueError:
-        data = None
+    data = parse_json_output(text)
     if isinstance(data, dict) and data.get("ok") is False and data.get("error"):
         raise StartRejected(data["error"])
     try:
@@ -643,9 +640,9 @@ def _record_started_after_interrupt(ctx: Context, remote: Remote, slug: str, job
         (started if sure else unconfirmed).append(job_id)
 
 
-FAN_TIMEOUT_MINUTES = 8 * 60  # the job time limit of kr-remote
+FAN_TIMEOUT_MINUTES = 7 * 60 + 30  # the default job time limit (JobTimeoutSeconds, 27000 s)
 FAN_POLL_SECONDS = 30
-FAN_GRACE_SECONDS = 20  # after the last exit_code: the final log lines can still be on their way to S3
+FAN_GRACE_SECONDS = 20  # used when S3 gives no exit_code time; else the wait runs to LOG_SETTLE_WINDOW after it
 FAN_DEAD_SECONDS = 10 * HEARTBEAT_STALE_SECONDS  # no exit_code and no heartbeat for this long: the job is dead
 FAN_MAX_READ_ERRORS = 5  # consecutive polls that fail to read S3 before kr stops waiting
 
@@ -671,6 +668,20 @@ def _heartbeat_stale(ctx: Context, job_id: str, started: float) -> bool:
     return bool(reference) and now - reference >= FAN_DEAD_SECONDS
 
 
+def _grace_seconds(ctx: Context, job_ids: list[str]) -> float:
+    """How long to wait before stopping: the log is synced separately from exit_code, so wait until
+    LOG_SETTLE_WINDOW after the newest exit_code (FAN_GRACE_SECONDS when S3 gives no time)."""
+    newest = 0.0
+    try:
+        for job_id in job_ids:
+            newest = max(newest, _s3_get(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id) + "exit_code")[1] or 0.0)
+    except (BotoCoreError, ClientError):
+        newest = 0.0
+    if not newest:
+        return FAN_GRACE_SECONDS
+    return min(max(LOG_SETTLE_WINDOW - (time.time() - newest), 0.0), LOG_SETTLE_WINDOW)
+
+
 def _leave_running(session_id: str, why: str) -> None:
     say(f"{why} The session keeps running (and billing). Stop it with: kr stop --session {session_id}")
 
@@ -687,6 +698,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     dead: list[str] = []
     failed: list[str] = []
     began = {job.id: job.started for job in ctx.state.jobs}
+    suspects: set[str] = set()  # looked dead on the last pass; dead only when the next pass agrees
     deadline = time.monotonic() + timeout_minutes * 60
     errors = 0
     say(f"Waiting for {len(pending)} job(s); checking S3 every {FAN_POLL_SECONDS} s, for up to "
@@ -705,12 +717,17 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
                         if exit_status(code) != 0:
                             new_failed.append(f"{job_id[-4:]} (exit {code})")
                         continue
-                    if _heartbeat_stale(ctx, job_id, began.get(job_id, 0.0)):
+                    stale = _heartbeat_stale(ctx, job_id, began.get(job_id, 0.0))
+                    if not stale:
+                        suspects.discard(job_id)
+                        alive.append(job_id)
+                    elif job_id not in suspects:
+                        suspects.add(job_id)  # the S3 copy can lag: look once more after the next poll
+                        alive.append(job_id)
+                    else:
                         new_dead.append(job_id)
                         say(f"Job {job_id[-4:]} has no exit code and no heartbeat for {FAN_DEAD_SECONDS // 60} min; "
                             "it looks dead, so kr stops waiting for it.")
-                    else:
-                        alive.append(job_id)
                 pending = alive
                 failed += new_failed
                 dead += new_dead
@@ -729,7 +746,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
                 return 1
             time.sleep(min(FAN_POLL_SECONDS, remaining))
         if len(dead) < len(job_ids):
-            time.sleep(FAN_GRACE_SECONDS)  # the last log lines can arrive in S3 a little after exit_code
+            time.sleep(_grace_seconds(ctx, [j for j in job_ids if j not in dead]))
         # Other jobs on this session (an earlier kr run, kr exec ...) must not be killed with it.
         others = [job for job in State.load().jobs if job.session == sid and job.id not in job_ids]
         running = []
@@ -870,11 +887,15 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
         snap = _upload_snapshot(ctx, root, key, kind)
         tried.add(snap.kind)
         spec = json.dumps({"repo": repo, "bundle": {"key": key, "ref": snap.ref}}).encode()
-        result = remote.run_json(f"{KR_REMOTE} import-bundle {job_id}", stdin=spec)
+        # Not run_json: it raises on ok:false, and the reason is what picks the next bundle.
+        rc, out = remote.run(f"{KR_REMOTE} import-bundle {job_id}", stdin=spec)
+        result = parse_json_output(out.strip())
+        if not isinstance(result, dict):
+            raise KrError(f"Unexpected output from the runtime (exit {rc}):\n{out.strip()[-2000:]}")
         if result.get("ok"):
             return
-        if snap.kind == "files":
-            break
+        if snap.kind == "files" or result.get("reason") not in ("missing-prerequisites", "invalid-bundle"):
+            break  # a bigger bundle can't help (and costs another upload)
         reason = ("couldn't fetch the commits your changes build on"
                   if result.get("reason") == "missing-prerequisites" else "couldn't use that bundle")
         say(f"The runtime {reason}; trying a self-contained one.")
@@ -1122,10 +1143,17 @@ def cmd_status(ctx: Context) -> int:
     return 0
 
 
+MAX_FETCH_BYTES = 2 * 1024**3  # the largest fetch archive kr downloads
+
+
 def _download_and_extract(ctx: Context, key: str, dest: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / "fetch.tar.gz"
         s3 = ctx.s3()
+        size = s3.head_object(Bucket=ctx.cfg.bucket, Key=key).get("ContentLength")
+        if isinstance(size, int) and size > MAX_FETCH_BYTES:
+            raise KrError(f"The fetch archive is {size / 2**20:.0f} MB, over the {MAX_FETCH_BYTES // 2**20} MB limit. "
+                          "Fetch fewer or smaller paths.")
         s3.download_file(ctx.cfg.bucket, key, str(archive))
         _extract(archive, dest)
         # Only after a successful unpack: on failure the S3 copy stays for a retry (exchange/ has its own cleanup).
@@ -1206,6 +1234,18 @@ def cmd_attach(ctx: Context, job_ref: str | None, new_session: bool) -> int:
     return 0
 
 
+def _unfinished_jobs(ctx: Context, session_id: str) -> list[str]:
+    """Tracked jobs of this session with no exit_code in S3. Best effort: unreadable S3 gives []."""
+    found = []
+    try:
+        for job in ctx.state.jobs:
+            if job.session == session_id and _exit_code(ctx, job.id) is None:
+                found.append(job.id)
+    except Exception:  # noqa: BLE001 - only informational
+        return []
+    return found
+
+
 def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -> int:
     if all_sessions:
         if session_id:
@@ -1220,6 +1260,7 @@ def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -
             say(f"{len(ctx.state.sessions)} other tracked session(s) may still be running: see `kr sessions`, "
                 "or end them with `kr stop --all`.")
         return 0
+    running = _unfinished_jobs(ctx, target)
     try:
         stopped = ctx.remote(target).stop()
     except Exception as error:  # noqa: BLE001 - same as stop_all: report and keep the session listed
@@ -1227,6 +1268,9 @@ def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -
             f"It is still listed. It ends at the idle timeout, or retry: kr stop --session {target}")
         return 1
     say(f"Stopped session ...{target[-6:]}." if stopped else f"Session ...{target[-6:]} had already ended.")
+    if stopped and running:
+        say(f"{len(running)} job(s) had not finished and were stopped with it: "
+            f"{', '.join(job_id[-4:] for job_id in running)}. Their logs are kept; resume with `kr resume`.")
     say("Job logs and pushed branches are kept; workspaces on that session's disk are gone.")
     ctx.state.forget_session(target)
     ctx.state.save()

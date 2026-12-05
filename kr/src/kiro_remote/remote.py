@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable
 
 import boto3
+import botocore.exceptions as boto_errors
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
@@ -292,6 +293,21 @@ def parse_json_output(text: str) -> dict | list | None:
     return None
 
 
+_TRANSIENT_CODES = frozenset({"ThrottlingException", "ServiceUnavailableException", "InternalServerException",
+                              "RetryableConflictException", "ThrottledException", "RequestTimeout"})
+
+
+def _transient(error: BaseException) -> bool:
+    """A failure a reconnecting caller (kr logs --follow) should retry. Login and config errors are not."""
+    if isinstance(error, ClientError):
+        meta = error.response.get("ResponseMetadata", {})
+        return (error.response.get("Error", {}).get("Code") in _TRANSIENT_CODES
+                or meta.get("HTTPStatusCode", 0) >= 500)
+    if isinstance(error, boto_errors.BotoCoreError):
+        return isinstance(error, (boto_errors.ConnectionError, boto_errors.HTTPClientError))
+    return isinstance(error, OSError)
+
+
 class Remote:
     """One developer runtime session (one microVM)."""
 
@@ -351,10 +367,15 @@ class Remote:
         if stdin is not None and len(stdin) > MAX_STDIN:
             raise KrError(f"That input is {len(stdin) // 1024} KB; the limit is {MAX_STDIN // 1024} KB. "
                           "Shorten the prompt or put the details in a file in the repository.")
-        self.wake()
         flt = OutputFilter(on_text)
         script = build_script(command, flt.token, stdin, tty_stdin)
-        asyncio.run(self._run_script(script, flt))
+        try:
+            self.wake()
+            asyncio.run(self._run_script(script, flt))
+        except Exception as error:
+            if isinstance(error, KrError) or not _transient(error):
+                raise
+            raise KrError(f"The connection to the runtime failed ({type(error).__name__}: {error}).") from error
         if flt.rc is None:
             raise KrError("The connection to the runtime closed before the command finished. "
                           "If it was a job, it is still running: check `kr status`.")

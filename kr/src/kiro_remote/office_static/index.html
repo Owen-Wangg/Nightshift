@@ -19,10 +19,10 @@
   .dot { width: 9px; height: 9px; display: inline-block; border: 1px solid #0006; }
   #age { margin-left: auto; color: #b9acc7; }
   #banner { display: none; padding: 6px 12px; background: #8c2222; color: #fff; font-weight: bold; }
-  main { flex: 1; display: flex; min-height: 0; }
-  #stage { flex: 1; min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center;
-    padding: 4px; background: #14101a; overflow: hidden; }
-  #world { position: relative; flex: none; --u: 2px; }
+  main { flex: 1; display: flex; min-height: 0; position: relative; }
+  #stage { flex: 1; min-width: 0; min-height: 0; display: flex;
+    padding: 4px; background: #14101a; overflow: auto; }
+  #world { position: relative; flex: none; margin: auto; --u: 2px; }
   canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edges;
     cursor: default; outline: none; }
   canvas:focus-visible { outline: 2px solid #ffd58a; }
@@ -80,8 +80,10 @@
   #term { flex: 1; min-height: 120px; margin: 0; overflow: auto; background: #0b0d10; color: #b8f0b0;
     border: 1px solid #3d3247; padding: 6px; white-space: pre-wrap; word-break: break-all;
     font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #pTitle:focus-visible { outline: 2px solid #ffd58a; }
+  #copyInfo { color: #b8f0b0; font-size: 11px; min-height: 1.3em; }
   #termInfo { color: #9d8fb0; font-size: 11px; min-height: 1.3em; }
-  @media (max-width: 800px) { #panel { width: 100%; max-width: none; position: fixed; inset: 40px 0 0 0; } }
+  @media (max-width: 800px) { #panel { width: 100%; max-width: none; position: absolute; inset: 0; z-index: 5; } }
 </style>
 </head>
 <body>
@@ -94,19 +96,20 @@
 <div id="banner" role="alert"></div>
 <main>
   <div id="stage"><div id="world">
-    <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job"></canvas>
+    <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job. Press 1 to 9 to open a job."></canvas>
     <div id="boards">
       <section class="board" id="wb" aria-label="Task whiteboard"><h2>TASKS</h2><div id="cols"></div></section>
       <section class="board" id="pr" aria-label="Pull request board"><h2>PULL REQUESTS</h2><div class="cards" id="prCards"></div></section>
     </div>
   </div></div>
   <aside id="panel" aria-label="Job details">
-    <div id="panelHead"><span id="pTitle"></span><button id="pClose" title="Close (Esc)">close</button></div>
+    <div id="panelHead"><span id="pTitle" tabindex="-1"></span><button id="pClose" title="Close (Esc)">close</button></div>
     <p id="pSummary"></p>
     <dl id="pInfo"></dl>
     <div id="pBtns"><button id="bAttach"></button><button id="bLogs"></button></div>
+    <div id="copyInfo" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="termInfo" role="status" aria-live="polite" aria-atomic="true"></div>
-    <pre id="term" tabindex="0"></pre>
+    <pre id="term" tabindex="0" role="log" aria-label="Job log"></pre>
   </aside>
 </main>
 <script nonce="__KR_NONCE__">
@@ -124,6 +127,7 @@ if (params.has('token')) {
   history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + location.hash);
 }
 const DEMO = params.get('demo') === '1';
+if (DEMO) document.title = 'kr office (DEMO data)';
 const TTL = (DEMO && Number(params.get('ttl'))) || 600; // seconds a finished job stays
 const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
 let REDUCED = motionQuery.matches;
@@ -651,16 +655,27 @@ function render(t) {
 }
 
 /* ------------------------------------------------------------ header / panel */
+const chipText = {};
+const hiddenChip = document.createElement('span');
+(function () {
+  const box = $('counts');
+  ROLES.forEach(r => {
+    const sp = document.createElement('span'); sp.className = 'chip'; sp.style.marginRight = '10px';
+    const d = document.createElement('span'); d.className = 'dot'; d.style.background = ROLE_COL[r];
+    chipText[r] = document.createTextNode(r + ' 0');
+    sp.appendChild(d); sp.appendChild(chipText[r]); box.appendChild(sp);
+  });
+  hiddenChip.className = 'chip'; box.appendChild(hiddenChip);
+})();
 function updateHeader() {
   $('dev').textContent = 'developer: ' + developer;
-  const box = $('counts'); box.textContent = '';
   const counts = {}; ROLES.forEach(r => counts[r] = 0);
-  chars.forEach(c => { counts[normRole(c.job.role)]++; });
-  ROLES.forEach(r => {
-    const s = document.createElement('span'); s.className = 'chip'; s.style.marginRight = '10px';
-    const d = document.createElement('span'); d.className = 'dot'; d.style.background = ROLE_COL[r];
-    s.appendChild(d); s.appendChild(document.createTextNode(r + ' ' + counts[r])); box.appendChild(s);
-  });
+  jobsById.forEach(j => { counts[normRole(j.role)]++; });   // every listed job, with or without a desk character
+  let hidden = 0;
+  jobsById.forEach((j, id) => { if (!chars.has(id) && !left.has(id)) hidden++; });
+  ROLES.forEach(r => { const t = chipText[r]; const v = r + ' ' + counts[r]; if (t.data !== v) t.data = v; });
+  const hv = hidden ? '+' + hidden + ' not shown (no free desk)' : '';
+  if (hiddenChip.textContent !== hv) hiddenChip.textContent = hv;
   const a = $('age');
   a.textContent = lastOk ? 'updated ' + Math.max(0, Math.floor((Date.now() - lastOk) / 1000)) + 's ago' : 'waiting for data';
   const b = $('banner');
@@ -706,16 +721,31 @@ function fillPanel() {
   $('bAttach').textContent = 'copy: kr attach --job ' + shortOf(j);
   $('bLogs').textContent = 'copy: kr logs ' + shortOf(j);
 }
+let opener = null;   // what had focus before the panel opened: a DOM node, or a data-focus-key
 function select(id) {
   if (!jobsById.has(id)) return;
+  const wasOpen = $('panel').classList.contains('open');
+  const ae = document.activeElement;
+  if (!wasOpen && ae && !$('panel').contains(ae)) opener = ae.dataset && ae.dataset.focusKey ? ae.dataset.focusKey : ae;
   selected = id; $('panel').classList.add('open');
   fillPanel(); renderBoards(); layout();
+  if (!wasOpen || logFor !== id) $('pTitle').focus({ preventScroll: true });
   if (logFor !== id) {
     logFor = id; logOff = -1; resetLog(); stick = true; logGen++;
     clearTimeout(logTimer); pollLog(logGen);
   }
 }
-function closePanel() { if (!selected && !logFor) return; selected = null; logFor = null; logGen++; clearTimeout(logTimer); $('panel').classList.remove('open'); renderBoards(); layout(); }
+function closePanel() {
+  if (!selected && !logFor) return;
+  const panel = $('panel'), inside = panel.contains(document.activeElement);
+  selected = null; logFor = null; logGen++; clearTimeout(logTimer); panel.classList.remove('open'); renderBoards(); layout();
+  if (inside) {   // focus must not fall back to <body>
+    let back = typeof opener === 'string' ? Array.from(document.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === opener) : opener;
+    if (!back || !back.isConnected) back = cv;
+    back.focus({ preventScroll: true });
+  }
+  opener = null;
+}
 function resetLog() { term.textContent = ''; logNode = document.createTextNode(''); term.appendChild(logNode); logLen = 0; }
 function appendLog(text) {   // one text node and a running length: no textContent read per poll
   if (!logNode) resetLog();
@@ -747,7 +777,7 @@ function pollLog(gen) {
   });
 }
 function copy(text) {
-  const done = () => { $('termInfo').textContent = 'copied: ' + text; };
+  const done = () => { $('copyInfo').textContent = 'copied: ' + text; };
   if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
   else fallbackCopy(text, done);
 }
@@ -756,7 +786,7 @@ function fallbackCopy(text, done) {
   document.body.appendChild(ta); ta.select();
   let ok = false;
   try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-  if (ok) done(); else $('termInfo').textContent = 'copy failed';
+  if (ok) done(); else $('copyInfo').textContent = 'copy failed';
   document.body.removeChild(ta);
 }
 $('bAttach').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr attach --job ' + shortOf(j)); });
@@ -800,7 +830,11 @@ function pinState(j) {
   if (b === 'block') return ['blocked', 's-block'];
   return [j.state === 'stale' ? 'stale' : 'running', 's-prog'];
 }
+let boardsKey = '';
 function renderBoards() {
+  const key = selected + '|' + JSON.stringify(Array.from(jobsById.values()));
+  if (key === boardsKey) return;   // nothing changed: keep hover and focus state
+  boardsKey = key;
   const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
   const jobs = Array.from(jobsById.values());
   const by = { prog: [], block: [], done: [], fail: [] };
@@ -864,7 +898,7 @@ function layout() {
   const availW = st.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
   const availH = st.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
   DPR = window.devicePixelRatio || 1;
-  const fit = Math.max(0.5, Math.min(availW * DPR / W, availH * DPR / H));
+  const fit = Math.max(DPR, Math.min(availW * DPR / W, availH * DPR / H));   // never below 1 CSS px per logical px: the stage scrolls instead of clipping
   const k = Math.floor(fit);
   // keep an integer factor when it uses most of the room, else fill the window with a fractional one
   let s = k >= 1 && (k / fit) * (k / fit) >= 0.8 ? k : fit;

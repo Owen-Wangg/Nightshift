@@ -420,6 +420,13 @@ def test_failed_stack_fails(env, status, capsys):
     assert f"[FAIL] Stack kr-alice: {status}" in capsys.readouterr().out
 
 
+def test_first_deploy_failure_points_to_onboard_not_upgrade(env, capsys):
+    env["clients"]["cloudformation"] = Stub(describe_stacks=stack_reply("ROLLBACK_COMPLETE"))
+    assert run() == 1
+    out = capsys.readouterr().out
+    assert "kr onboard" in out and "`kr upgrade` can't fix this" in out
+
+
 def test_rolled_back_update_warns(env, capsys):
     env["clients"]["cloudformation"] = Stub(describe_stacks=stack_reply("UPDATE_ROLLBACK_COMPLETE"))
     assert run() == 0

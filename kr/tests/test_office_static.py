@@ -141,3 +141,24 @@ def test_page_handles_vanished_jobs_overlapping_polls_and_failed_copy():
     assert "if (jobsBusy) return;" in text and "AbortSignal.timeout(" in text
     assert "if (c.leaving && job.state !== 'finished')" in text
     assert "ok = document.execCommand('copy');" in text and "if (!selected && !logFor) return;" in text
+
+
+def test_page_counts_all_jobs_reports_hidden_ones_and_never_clips():
+    text = PAGE.read_text(encoding="utf-8")
+    assert "jobsById.forEach(j => { counts[normRole(j.role)]++; });" in text and "not shown (no free desk)" in text
+    assert "Math.max(DPR, Math.min(availW" in text and "overflow: auto" in text and "margin: auto" in text
+    assert "position: absolute; inset: 0; z-index: 5;" in text and "inset: 40px" not in text
+
+
+def test_page_manages_focus_and_labels_and_keeps_copy_status_separate():
+    text = PAGE.read_text(encoding="utf-8")
+    assert 'id="pTitle" tabindex="-1"' in text and "$('pTitle').focus(" in text and "back.focus(" in text
+    assert 'role="log" aria-label="Job log"' in text and "Press 1 to 9" in text
+    assert 'id="copyInfo" role="status"' in text and "$('copyInfo').textContent = 'copied: '" in text
+    assert "$('termInfo').textContent = 'copied" not in text
+
+
+def test_page_skips_unchanged_board_rebuilds_and_marks_demo():
+    text = PAGE.read_text(encoding="utf-8")
+    assert "if (key === boardsKey) return;" in text and "chipText[r]" in text
+    assert "kr office (DEMO data)" in text

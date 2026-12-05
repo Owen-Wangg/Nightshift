@@ -94,7 +94,13 @@ ARG AWSCURL_VERSION=0.45
 # One layer for both installs; --no-cache-dir keeps pip's download cache out of the image.
 RUN pip3 install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}" "awscurl==${AWSCURL_VERSION}" \
     && python3 -m venv /opt/kr \
-    && /opt/kr/bin/pip install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}"
+    && /opt/kr/bin/pip install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}" \
+    && awscurl --help >/dev/null && aws --version && /opt/kr/bin/python -c 'import boto3'
+
+# Fail the build if the agent user cannot run the browser CLI the steering tells it to use.
+USER agent
+RUN playwright-cli --version
+USER root
 
 # kr's launcher and tools are root-owned and not writable by the agent user, so a job cannot rewrite
 # run.sh (which starts the guard) for later jobs on the same microVM. healthcheck.py is only read

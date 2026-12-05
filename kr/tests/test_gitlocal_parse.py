@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
@@ -81,10 +82,10 @@ def test_snapshot_skips_secret_names_and_big_files_but_keeps_the_rest(repo, caps
         files = bundled_files(repo, snap)
     finally:
         snap.path.unlink()
-    assert files == {"a.txt", ".env.example", "notes.txt"}
-    assert len(snap.skipped) == 11
+    assert files == {"a.txt", ".env.example", "notes.txt", "id_rsa.pub"}  # a public key is not a secret
+    assert len(snap.skipped) == 10
     err = capsys.readouterr().err
-    assert err.count("not sending 11 untracked") == 1
+    assert err.count("not sending 10 untracked") == 1
 
 
 def test_snapshot_keeps_tracked_files_even_with_secret_names(repo):
@@ -137,3 +138,74 @@ def test_snapshot_ignores_gpgsign_config(repo):
     snap = snapshot_bundle(repo, "history")
     snap.path.unlink()
     assert snap.commit
+
+
+def test_secret_patterns_cover_more_names_and_spare_source_files(repo):
+    secret = ["key.p8", "a.gpg", "b.asc", "prod.auto.tfvars", "x.tfvars.json", "kubeconfig", ".dockercfg",
+              "secrets.yaml", "service-account-prod.json", ".aws/config", ".ssh/known", "deep/.gnupg/x"]
+    fine = ["credentials.py", "credentials.test.ts", "id_rsa.pub", "keys.md"]
+    for name in secret + fine:
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("x")
+    snap = snapshot_bundle(repo, "history")
+    try:
+        files = bundled_files(repo, snap)
+    finally:
+        snap.path.unlink()
+    assert files == {"a.txt", *fine}
+    assert sorted(snap.skipped) == sorted(secret)
+
+
+def test_snapshot_caps_total_untracked_size(repo):
+    for i in range(5):
+        (repo / f"f{i}.bin").write_bytes(b"x" * 600)
+    snap = snapshot_bundle(repo, "history", max_untracked_bytes=1000, max_untracked_total=1500)
+    try:
+        files = bundled_files(repo, snap)
+    finally:
+        snap.path.unlink()
+    assert len(files - {"a.txt"}) == 2
+    assert len(snap.skipped) == 3
+
+
+def test_snapshot_leaves_out_nested_repositories(repo, capsys):
+    nested = repo / "vendor" / "lib"
+    nested.mkdir(parents=True)
+    git(nested, "init", "-q")
+    (nested / "x.txt").write_text("x")
+    snap = snapshot_bundle(repo, "history")
+    try:
+        files = bundled_files(repo, snap)
+    finally:
+        snap.path.unlink()
+    assert files == {"a.txt"}
+    assert snap.skipped == ["vendor/lib/"]
+
+
+def test_snapshot_warns_about_dirty_submodule(repo, tmp_path_factory, capsys):
+    sub = tmp_path_factory.mktemp("sub")
+    git(sub, "init", "-q")
+    (sub / "s.txt").write_text("s")
+    git(sub, "add", ".")
+    git(sub, "commit", "-qm", "s")
+    subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "mod"],
+                   cwd=repo, check=True, capture_output=True)
+    git(repo, "commit", "-qm", "sub")
+    (repo / "mod" / "s.txt").write_text("changed")
+    snap = snapshot_bundle(repo, "history")
+    snap.path.unlink()
+    assert snap.notes == ["submodule mod has uncommitted changes that are not sent"]
+    assert "submodule mod has uncommitted" in capsys.readouterr().err
+
+
+def test_snapshot_sweeps_stale_snapshot_refs_only(repo):
+    old = subprocess.run(["git", "commit-tree", "HEAD^{tree}", "-m", "old"], cwd=repo, capture_output=True,
+                         text=True, check=True,
+                         env={**os.environ, "GIT_COMMITTER_DATE": "2001-01-01T00:00:00",
+                              "GIT_AUTHOR_DATE": "2001-01-01T00:00:00"}).stdout.strip()
+    git(repo, "update-ref", "refs/kr/exec-stale", old)
+    git(repo, "update-ref", "refs/kr/exec-fresh", "HEAD")
+    snapshot_bundle(repo, "history").path.unlink()
+    refs = subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/kr"], cwd=repo,
+                          capture_output=True, text=True, check=True).stdout.split()
+    assert refs == ["refs/kr/exec-fresh"]

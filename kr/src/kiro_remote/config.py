@@ -330,9 +330,10 @@ class State:
             for record in self.sessions:
                 other = merged.get(record.id)
                 if other is not None:
-                    record = SessionRecord(record.id, min(record.started, other.started) or record.started,
-                                           max(record.last_used, other.last_used),
-                                           record.mode if record.started <= other.started else other.mode)
+                    # An unknown start (0) never beats a known one; the record with the earlier known start names the mode.
+                    known = [r for r in (record, other) if r.started > 0]
+                    first = min(known, key=lambda r: r.started) if known else record
+                    record = SessionRecord(record.id, first.started, max(record.last_used, other.last_used), first.mode)
                 merged[record.id] = record
             self.sessions = sorted((r for r in merged.values() if r.id not in self.stopped),
                                    key=lambda record: record.started)[-MAX_SESSIONS:]

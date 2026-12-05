@@ -36,6 +36,9 @@ Mappings:
 Resources:
   # ------------------------------------------------------------------ storage
 
+  # The bucket is retained when this stack is deleted and its name is fixed. Redeploying the base stack with
+  # the same prefix, account and Region then fails with AlreadyExists: import the retained bucket into the
+  # stack, or empty and delete it by hand first.
   Bucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain
@@ -343,9 +346,10 @@ Resources:
               # The file system mounts only the agents/ prefix (FileSystem.Prefix), so object access stops
               # there: exchange/ and build/ are not reachable through this role. Listing stays on the bucket
               # because the documented S3 Files policy lists without a prefix condition (names only).
-              # s3:DeleteObject* is narrowed to s3:DeleteObject: a file delete on the mount only needs a delete
-              # marker, and the lifecycle rules expire old versions. Not verified against a live mount: if
-              # deletes on the mount fail to sync, add s3:DeleteObjectVersion on agents/* first.
+              # Object actions use the wildcards of the documented S3 Files policy (s3:GetObject*, s3:PutObject*,
+              # s3:DeleteObject*): S3 Files also calls s3:GetObjectVersionTagging and other version-specific
+              # actions on this versioned bucket, so a shorter explicit list can fail with AccessDenied. The
+              # aws:ResourceAccount condition is from the same policy.
               - Sid: BucketList
                 Effect: Allow
                 Action:
@@ -353,16 +357,19 @@ Resources:
                   - s3:ListBucketVersions
                   - s3:GetBucketLocation
                 Resource: !GetAtt Bucket.Arn
+                Condition:
+                  StringEquals: { "aws:ResourceAccount": !Ref "AWS::AccountId" }
               - Sid: AgentsObjects
                 Effect: Allow
                 Action:
-                  - s3:GetObject
-                  - s3:GetObjectVersion
-                  - s3:PutObject
-                  - s3:DeleteObject
+                  - s3:GetObject*
+                  - s3:PutObject*
+                  - s3:DeleteObject*
                   - s3:AbortMultipartUpload
                   - s3:ListMultipartUploadParts
                 Resource: !Sub "${Bucket.Arn}/agents/*"
+                Condition:
+                  StringEquals: { "aws:ResourceAccount": !Ref "AWS::AccountId" }
               - Sid: EventBridgeManage
                 Effect: Allow
                 Action:
@@ -424,7 +431,8 @@ Resources:
         ScanOnPush: true
       EncryptionConfiguration:
         EncryptionType: AES256
-      # Images are rebuilt from source; nothing here is irreplaceable.
+      # Images are rebuilt from source, but deleting this stack deletes every image, including the ones
+      # developer runtimes are pinned to (the exports block deletion while developer stacks exist).
       EmptyOnDelete: true
       LifecyclePolicy:
         LifecyclePolicyText: |

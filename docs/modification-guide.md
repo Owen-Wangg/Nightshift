@@ -10,14 +10,9 @@ The agent's behavior is controlled by `kiro/steering/agent.md`. Key rules:
 - Commits attributed to the configured git user
 - Works fork-based: fetches from the upstream repo, pushes branches to your fork, and prints a compare link so you can open the PR yourself. It never merges.
 
-`agent.md` uses the placeholders `<FORK_OWNER>` and `<UPSTREAM_OWNER>`. Fill them in, plus your default repository and its build and test commands, in `kiro/steering/project.md`:
+`agent.md` uses the placeholders `<FORK_OWNER>` and `<UPSTREAM_OWNER>`. For `kr run` and `kr resume` jobs, `kr` fills them in: each task starts with a block named "Context for this task (from kr)" that names the repository, the upstream and fork remotes and the working directory. You do not need to edit `agent.md` for that.
 
-```bash
-cp kiro/steering/project.example.md kiro/steering/project.md
-# edit project.md, then run `kr admin build-image` and `kr upgrade`
-```
-
-`project.md` is git-ignored so your personal settings stay out of the repo, but every file in `kiro/steering/` is copied into the image. The same applies to organization standards you copy in (for example `ubc-cic-*.md`).
+`kiro/steering/project.example.md` is a template for your own defaults (repository, build and test commands). `project.md` and `project.example.md` are **not** copied into the image: `kiro/.dockerignore` and `kr admin build-image` leave them out, so the agent never sees them. Put project defaults in the prompt or in the repository's own `.kiro/steering/` instead. Organization standards you copy into `kiro/steering/` (for example `ubc-cic-*.md`) are git-ignored but are copied into the image, so they need a rebuild: `kr admin build-image`, then `kr upgrade`.
 
 ## Adding a tool to the image
 

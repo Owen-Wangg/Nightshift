@@ -1692,3 +1692,42 @@ def test_failed_build_reports_itself_when_the_log_cannot_be_read(image_source, m
     monkeypatch.setattr(p, "make_session", lambda *a: session)
     with pytest.raises(KrError, match="Image build FAILED"):
         p.admin_build_image(None, None, "kr", str(image_source))
+
+
+# ------------------------------------------------------------------ round 3
+
+
+def test_reonboarding_keeps_every_parameter_the_user_did_not_give(onboarding):
+    p.cmd_onboard(None, None, "kr", None, None, None, False, aws_access=None)
+    params = onboarding["deploys"][0][1]
+    for key in ("MemoryMiB", "IdleTimeoutSeconds", "AwsAccess", "MaxLifetimeSeconds",
+                "ActivityAlarmHourlyGbHours", "JobTimeoutSeconds", "ActivityAlarmGbHours"):
+        assert key in params and params[key] is None, key
+    assert Config.load().idle_timeout == 3600
+
+
+def test_upgrade_keeps_the_hourly_alarm_and_job_timeout(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(p, "_stack_tags", lambda *a: {})
+    monkeypatch.setattr(p, "ensure_log_retention", lambda *a: True)
+    monkeypatch.setattr(p, "deploy_stack", lambda session, stack, template, params, tags, **kw:
+                        seen.update(params) or {"RuntimeArn": "arn:x:runtime/r"})
+    p._deploy_developer(MagicMock(), p.Names("kr", "jane"), {"ImageUri": "i"})
+    assert seen["ActivityAlarmHourlyGbHours"] is None and seen["JobTimeoutSeconds"] is None
+
+
+@pytest.mark.parametrize("budget", [0.004, 0.001])
+def test_a_budget_that_rounds_to_zero_is_rejected_clearly(budget):
+    with pytest.raises(KrError, match="at least 0.01"):
+        p.cost_guardrail_params(budget, "a@b.ca")
+
+
+def test_a_failed_first_deploy_tells_the_user_to_run_onboard_again(onboarding, monkeypatch, capsys):
+    def boom(*a, **k):
+        raise KrError("Stack ended in ROLLBACK_COMPLETE")
+
+    monkeypatch.setattr(p, "deploy_stack", boom)
+    with pytest.raises(KrError):
+        p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    captured = capsys.readouterr()
+    assert "Run `kr onboard` again" in captured.out + captured.err

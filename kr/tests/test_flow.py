@@ -271,7 +271,7 @@ def ok(key, log="", code=0, job="j-0000"):
 
 
 def results_for(state, code=0, logs=None):
-    logs = logs or {}
+    logs = {"test": "KR_CHANGED_DONE", **(logs or {})}
     return {r.key: ok(r.key, logs.get(r.kind, ""), code, "job-" + r.key) for r in state.pending}
 
 
@@ -336,7 +336,7 @@ def fail(code=1, log="boom"):
 
 
 def good(log=""):
-    return lambda r: f.JobResult("jid-" + r.key, 0, log)
+    return lambda r: f.JobResult("jid-" + r.key, 0, log or ("KR_CHANGED_DONE" if r.kind == "test" else ""))
 
 
 def test_failing_test_starts_a_fix_round_for_that_task_only_and_counts_it():
@@ -549,7 +549,8 @@ class FakeStarter:
                 continue
             job_id = "job-" + r.key
             code, log = self.script.get(r.key) or self.script.get(r.kind) or (0, {
-                "plan": PLAN_LOG, "review": REVIEW_OK, "integrate": INTEGRATE_OK}.get(r.kind, ""))
+                "plan": PLAN_LOG, "review": REVIEW_OK, "integrate": INTEGRATE_OK,
+                "test": "KR_CHANGED_DONE"}.get(r.kind, ""))
             self.store.finished[job_id] = (code, log)
             out[r.key] = f.Started(job_id)
         return out
@@ -729,12 +730,19 @@ def test_test_jobs_list_changed_files_and_a_violation_blocks_integration():
     assert state.phase == "review" and not state.warnings
 
 
-def test_a_missing_changed_file_list_is_only_a_warning():
+def test_a_missing_changed_file_list_stops_the_flow_instead_of_skipping_the_check():
     state = f.new_state(manifest(), 30)
     state = f.advance(state, results_for(state))
+    state = f.advance(state, {r.key: f.JobResult("t", 0, "") for r in state.pending})
+    assert state.outcome == "unresolved" and state.phase == "done"
+    assert len(state.unresolved) == 2 and "ownership was not checked" in state.unresolved[0]
+
+
+def test_a_failing_test_with_no_changed_file_list_still_gets_a_fix_round():
+    state = f.new_state(manifest(), 30)
     state = f.advance(state, results_for(state))
-    assert state.phase == "review" and len(state.warnings) == 2
-    assert "Warnings:" in f.format_summary(dataclass_replace(state, outcome="unresolved"))
+    state = f.advance(state, {r.key: f.JobResult("t", 1, "fetch failed") for r in state.pending})
+    assert state.phase == "fix" and state.outcome is None
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs sh")
@@ -948,6 +956,7 @@ def prepare_command(ctx, monkeypatch, script=None, reused=False, slug="o/r"):
     monkeypatch.setattr(f, "RuntimeStarter", lambda *a: starter)
     monkeypatch.setattr(f, "S3Reader", lambda *a: store)
     monkeypatch.setattr(f.time, "sleep", lambda s: None)
+    monkeypatch.setattr(f, "existing_branches", lambda manifest, url: [])
     return remote, starter
 
 
@@ -1010,6 +1019,27 @@ def test_command_refuses_a_repo_that_is_not_the_one_you_are_in_before_starting_a
     with pytest.raises(KrError, match="clone of the repository"):
         f.cmd_flow(None, None, manifest_file, "o/r", 20, False)
     assert starter.started == []
+
+
+def test_command_refuses_leftover_branches_before_starting_anything(ctx, manifest_file, monkeypatch):
+    _, starter = prepare_command(ctx, monkeypatch)
+    monkeypatch.setattr(f, "existing_branches", lambda manifest, url: ["agent/api"])
+    with pytest.raises(KrError, match="already exist.*agent/api"):
+        f.cmd_flow(None, None, manifest_file, "o/r", 20, False)
+    assert starter.started == []
+
+
+def test_command_leaves_the_session_running_when_a_job_has_no_exit_code(ctx, manifest_file, monkeypatch, capsys):
+    remote, _ = prepare_command(ctx, monkeypatch)
+    ctx.state.session = remote.session_id
+
+    class Hung(FakeS3Jobs):
+        def read(self, job_id):
+            return f.JobResult(None, None, "", "no exit code after 300 minutes")
+
+    monkeypatch.setattr(f, "S3Reader", lambda *a: Hung())
+    assert f.cmd_flow(None, None, manifest_file, "o/r", 20, False) == 1
+    assert not remote.stopped and "may still be running" in capsys.readouterr().err
 
 
 def test_clone_slugs_accept_the_clone_and_every_github_remote_such_as_a_fork():

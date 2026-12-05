@@ -12,7 +12,7 @@ Run it from a clone of the repository the flow works on. The test jobs upload a 
 
 ## Manifest
 
-YAML (a small subset: maps, lists, plain or quoted values, `[a, b]` lists and `|` text blocks) or JSON.
+YAML (a small subset: maps, lists, plain or quoted values, `[a, b]` lists and `|` text blocks) or JSON. Quote `name`, `id` and `branch` values that are only digits (`id: "007"`); unquoted they are numbers and are refused. Nested lists (`- - a`) are not supported. Start a glob that begins with `*` with a quote.
 
 ```yaml
 name: login-fix                 # integration branch: agent/integration-login-fix
@@ -45,7 +45,7 @@ kr checks the manifest before anything starts and lists every problem at once:
 - A task branch may not equal, or differ only by case from, `agent/integration-<name>` or the `base`, and may not be a folder of one of them (`agent/a` and `agent/a/b`). Ref names git refuses (a part ending in `.lock` or starting with `.`) are rejected.
 - At most 8 tasks, 50 files per task, 8000 characters per text.
 
-The file lists go into each worker's prompt. kr also checks them after the worker: each test job first lists the files its branch changed against the base (`git diff --name-only <base>...<branch>`, the base being `base` or the remote's default branch). A changed file outside the task's `files` is a violation. It counts as a failed task: there is a fix round with the file names in the prompt, and nothing is integrated while one remains. If the list can't be produced (for example the base can't be fetched), kr can't check, prints a warning in the summary and carries on; that case does not block. The check runs inside the test job, so it adds no job.
+The file lists go into each worker's prompt. kr also checks them after the worker: each test job first lists the files its branch changed against the base (`git diff --name-only <base>...<branch>`, the base being `base` or the remote's default branch). A changed file outside the task's `files` is a violation. It counts as a failed task: there is a fix round with the file names in the prompt, and nothing is integrated while one remains. Paths are compared unquoted (`core.quotepath=off`, and git's C-style quoting is undone). If the list can't be produced (for example the base can't be fetched) and the tests otherwise pass, the flow stops as unresolved with that task listed, because it never integrates with the ownership rule unchecked. The check runs inside the test job, so it adds no job.
 
 ## Steps
 
@@ -65,12 +65,14 @@ These are checked in Python by the orchestrator, not left to an agent prompt:
 
 - **Fix rounds.** `max_fix_rounds` (default 2, hard maximum 5, 0 allowed) caps how many fix rounds start. When failures or findings remain after the last round, the flow stops and prints them under "Unresolved". A finding for a task id that is not in the manifest cannot be given to a worker, so it also stops the flow.
 - **Jobs.** At most 8 jobs per flow unless you pass `--max-jobs N`. A flow whose minimum (every step once, no fix round) is over the limit is refused before anything starts, also with `--dry-run`. If fix rounds would pass the limit later, the flow stops before that step and reports it.
-- **Waiting.** kr polls S3 every 15 seconds. A failed S3 read is retried on the next poll; 5 failed reads in a row abort the flow. A batch whose jobs have no exit code after 5 hours counts those jobs as failed, but such a job may still be running and pushing. For a worker, kr starts no fix round on its branch and stops with the task under "Unresolved"; check it with `kr status` and run the flow again. kr does not read the heartbeat to confirm the job is dead.
+- **Waiting.** kr polls S3 every 15 seconds. A failed S3 read is retried on the next poll; 5 failed reads in a row abort the flow. A batch whose jobs have no exit code after 5 hours counts those jobs as failed, but such a job may still be running and pushing. For a worker, kr starts no fix round on its branch and stops with the task under "Unresolved"; check it with `kr status` and run the flow again. A job with no exit code whose heartbeat has been missing for 15 minutes is reported at once as probably crashed, without waiting for the 5 hours. A job with no heartbeat at all is still waited for. Such jobs leave the session running, so you can inspect them.
 - **Long logs.** kr keeps the first 50,000 and last 150,000 characters of a job log, plus every `KR_` marker line and `KR_PLAN` block from the middle (up to 50,000 characters), so markers printed early in a long run are still read.
 
 ## Session and output
 
-If no session was running, `kr flow` opens one, and stops it at the end (also after an error or Ctrl+C). A session that was already running is left running, with a reminder to run `kr stop`. Job logs and pushed branches stay.
+Before it starts, kr refuses to run when `agent/<task>` branches or the integration branch already exist on your fork (they may hold work from an earlier run). Delete them or change the names. If kr can't check, it says so and goes on.
+
+If no session was running, `kr flow` opens one, and stops it at the end (also after an error or Ctrl+C), unless a job has no exit code and may still be running; then it is left running. A session that was already running is left running, with a reminder to run `kr stop`. Job logs and pushed branches stay.
 
 At the end kr prints a table with one row per job (step, task, last 4 characters of the job ID, exit code, note), the result, the number of jobs started and fix rounds used, and the unresolved items. The exit code is 0 only when the final test on the integration branch passed. Each job is also listed in `kr status`, `kr logs` and `kr office`.
 

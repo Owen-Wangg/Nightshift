@@ -2,6 +2,16 @@
 
 How to use `kr` from a developer's laptop. Setup is in the [Deployment Guide](deployment-guide.md).
 
+## First 15 minutes
+
+1. Install `kr` (step 1 below).
+2. Create the two keys (step 2) and run `kr onboard` (step 3, about 5 minutes).
+3. In any git repository, run `kr exec "echo hi"`. It runs on your current files, uses no Kiro credits and prints `hi`.
+4. Run `kr run "Explain what this repository does"`. When it ends, `kr logs` shows the output. A task that changes code ends with an `agent/*` branch on your fork and a compare link.
+5. Run `kr stop` so the session stops billing. If a command misbehaves, run `kr doctor`.
+
+Everything else is reference. The command table is in step 4 of the quick start, and the limits are at the end of this page.
+
 ## kr quick start
 
 Your team lead has set up the account once (see [Setting up an account](deployment-guide.md#kr-setting-up-an-account-leads)). Then, on your laptop:
@@ -11,6 +21,8 @@ Your team lead has set up the account once (see [Setting up an account](deployme
 ```bash
 uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"
 ```
+
+If you install from a fork, replace `UBC-CIC` with the fork's owner, or you get the upstream code.
 
 **2. Get two keys:**
 
@@ -40,7 +52,10 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr run --protect-tests "..."` | Same as `kr run`, and also asks the guard to block edits to existing test files for this job. Also accepted by `kr resume` and `kr fan`. See [Protecting existing tests](#protecting-existing-tests). |
 | `kr run --role qa "..."` | Records the job's role (`ceo`, `board`, `dev`, `qa`, `research`, `ops`, or `judge` stored as `board`) for [kr office](#kr-office). Also accepted by `kr resume` and `kr fan`; in `kr fan` files a line can start with `<role>:`. |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`). If the session that ran the job has ended, it starts a new one and restores the conversation and the saved work ([details](#what-survives-when-a-job-ends)). |
-| `kr status` | Lists your recent jobs and their state. With no current session that is probably still running, it reads the job folders synced to S3 and starts no microVM: a job with an `exit_code` file is finished, otherwise it is `running` if its `heartbeat` is under 90 seconds old and `stale` if not (the job stopped or the S3 copy is behind). A `stale` job whose session kr knows was stopped, or is past 8 hours, shows `stopped`. The S3 copy can lag the live state by a short time, so a job may briefly show an older state. If S3 can't be read (for example `AccessDenied`) or holds no job folders, kr says so in one line and uses a short-lived session as before. With a current session it asks that session. |
+| `kr status` | Lists your recent jobs and their state. With no current session that is probably still running, it reads the job folders synced to S3 and starts no microVM: a job with an `exit_code` file is finished, otherwise it is `running` if its `heartbeat` is under 90 seconds old and `stale` if not (the job stopped or the S3 copy is behind). A `stale` job whose session kr knows was stopped, or is past 8 hours, shows `stopped`. The S3 copy can lag the live state by a short time, so a job may briefly show an older state. If S3 can't be read (for example `AccessDenied`) or holds no job folders, kr says so in one line and uses a short-lived session as before. With a current session it asks that session. `--running` and `--failed` keep only running jobs, or jobs that exited non-zero or stopped, among the ones listed. |
+| `kr cancel [job]` | Stops one job (default: the latest) and leaves the session and its other jobs running. It sends SIGTERM to the job's runner, which saves its work and records exit 143. If kr knows the job's session ended, it starts nothing. |
+| `kr whoami` | Prints the developer, GitHub user, AWS profile, Region, stack, bucket, runtime and current session kr will use. It reads local files only. |
+| `kr completion bash` | Prints a tab-completion script for commands and options (`zsh` works too). Install it with `kr completion bash >> ~/.bashrc`. |
 | `kr logs [job]` | Follows a job's output (`--no-follow` to just print it). If the job has finished (its `exit_code` is in S3), kr prints `output.log` from S3 and starts no microVM; the copy can lag the live log by a short time. A job still running, or an S3 read that fails, goes through the session as before (a current session, else a short-lived one). If kr knows the job's session ended (`kr stop`, or past 8 hours), it prints the S3 log if there is one and never starts a session. |
 | `kr fetch <path> --job <job>` | Downloads files from a job's workspace, or from `/mnt/s3files/...` |
 | `kr attach` | Live Kiro session in tmux. Detach with Ctrl+B then D, and reattach with `kr attach`. |
@@ -94,11 +109,11 @@ kr office                      # random free port, opens your browser
 kr office --port 8765 --no-browser
 ```
 
-- **Read-only.** It never starts a session, a job or a microVM. It reads the S3 copy of your job folders (`spec.json`, `exit_code`, `heartbeat`, `started_at`, `output.log`), so what you see can lag the live job by a few seconds. The job list is cached for 5 seconds and the page polls every 5 seconds, so extra browser tabs do not add S3 reads. A tab that is hidden stops polling. If S3 fails for one job, the list still loads and that job shows an `error` field (in its panel and as `!` on its note); a failed listing is still an error banner.
+- **Read-only.** It never starts a session, a job or a microVM. It reads the S3 copy of your job folders (`spec.json`, `exit_code`, `heartbeat`, `started_at`, `output.log`), so what you see can lag the live job by a few seconds. The job list is cached for 5 seconds and the page polls every 5 seconds, so extra browser tabs share one job-list read. Log reads are cached for 60 seconds only once a job has finished, so an open panel on a running job reads S3 on every poll. A tab that is hidden stops polling. If S3 fails for one job, the list still loads and that job shows an `error` field (in its panel and as `!` on its note); a failed listing is still an error banner.
 - **Local only.** The server binds `127.0.0.1` and prints a URL with a random token (`http://127.0.0.1:PORT/?token=...`). Pages and API calls without the token get 403, and so do requests whose `Host` header is not `127.0.0.1:PORT` or `localhost:PORT`. The page removes the token from the address bar after it loads and keeps it in memory and in `sessionStorage`; the server also sets an `HttpOnly`, `SameSite=Strict` cookie so a reload without the token still opens the page. API calls still need the token header. Responses carry a Content-Security-Policy (inline script and style only, no other sources), `X-Frame-Options: DENY` and `Cross-Origin-Resource-Policy: same-origin`. The server closes the connection after a non-GET request, drops a stalled connection after 15 seconds and queues at most 16 pending connections. Press Ctrl+C to stop it.
 - **Roles.** Each job has a role that decides where its character sits: `ceo` (planner, orchestrator), `board` (reviewers and judges, who sit as a board of directors), `dev` (worker), `qa` (tester, verifier), `research` (investigations and probes) and `ops` (`kr exec` command runner). Set it with `--role` on `kr run`, `kr resume` and `kr fan`; `judge` is accepted and stored as `board`. A job with no role gets one inferred from its prompt or command text (see below); the API reports `role_source` as `set` or `inferred`.
 - **Inferred roles.** Without a role, `kr exec` jobs are `ops`. Other jobs are matched case-insensitively against the prompt, and the first match wins: `board` for the whole words review, reviewer, judge, council, audit or critique (and their plain forms such as reviewing or audits); `ceo` for plan, planner, planning, orchestrate, orchestration, coordinate or integrate and their forms; `qa` for smoke test, verify, verification, qa or test suite; `research` for research, probe, investigate, assess or survey and their forms. Whole words only, so "preview" is not `board` and "explanation" is not `ceo`; otherwise `dev`. To choose the role yourself, pass `--role` (or a `<role>:` prefix in `kr fan`); a role set that way is never overridden.
-- **Task whiteboard and PR board.** The office page lists each job's task on a whiteboard and its pull request on a PR board. They use two fields per job read from the last 16 KB of its log, and for a longer log also from its first 8 KB (read once per job; a link in the last 16 KB wins): `branch`, the `agent/*` branch it pushed (from `refs/heads/agent/...` in `git ls-remote` output, else from a compare or `pull/new` link), and `links`, the last `https://github.com` compare or `pull/new` URL and the last `pull/<number>` URL, each `null` when absent. Only links to the job's own repository or your fork are used (compared case-insensitively), so a link to another repository in the log never becomes the Open button. kr never opens a PR; you open it from the compare link.
+- **Task whiteboard and PR board.** The office page lists each job's task on a whiteboard and its pull request on a PR board. They use two fields per job read from the last 16 KB of its log, and for a longer log also from its first 8 KB (read once per job; a link in the last 16 KB wins): `branch`, the `agent/*` branch it pushed (from `refs/heads/agent/...` in `git ls-remote` output, else from a compare or `pull/new` link), and `links`, the last `https://github.com` compare or `pull/new` URL and the last `pull/<number>` URL, each `null` when absent. Only links to the job's own repository or your fork are used (compared case-insensitively), so a link to another repository in the log never becomes the Open button. A branch name read from a `refs/heads/agent/...` line is not filtered by repository. kr never opens a PR; you open it from the compare link.
 - **Role prefixes in `kr fan` files.** A line may start with `<role>:` (any role name or `judge`) to set that line's role. The prefix is removed from the prompt and overrides `--role`. For example `qa: Run the full suite and report failures` or `judge: Review branch agent/x against the task`.
 - **What a character does.** `thinking`, `tool`, `subagent`, `blocked` (a kr-guard block in the last 5 log lines), `done` (exit 0) or `failed`, worked out from the last 16 KB of the log.
 
@@ -114,6 +129,7 @@ Start with one `kr run` agent. Use several only when the work splits into parts 
 6. **Integrate.** Merge the branches into an `integration/*` branch yourself, run the full tests with `kr exec`, then open the PR.
 
 Agents push only `agent/*` branches, and the steering in `kiro/steering/agent.md` asks them to check their own push with `git ls-remote` and to report failures instead of claiming success. Both are instructions to the model, not technical controls. Check `git ls-remote --heads fork 'agent/*'` yourself before you rely on a branch.
+
 ## Windows and macOS notes
 
 - Progress lines go to stderr on macOS and Linux and to stdout on Windows, so Windows PowerShell 5.1 doesn't report `NativeCommandError`. Set `KR_PROGRESS=stdout` or `KR_PROGRESS=stderr` to choose. Errors always use stderr.

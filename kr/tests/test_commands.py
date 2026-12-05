@@ -465,16 +465,35 @@ def snapshots(tmp_path, monkeypatch):
     return kinds
 
 
+def ok_reply():
+    return 0, json.dumps({"ok": True})
+
+
+def refused(reason, detail=None):
+    return 1, "noise\n" + json.dumps({"ok": False, "reason": reason, "detail": detail})
+
+
+def test_import_changes_does_not_upload_bigger_bundles_for_an_unrelated_failure(ctx, snapshots):
+    remote = FakeRemote(run_replies=[refused("internal", "boom")])
+    with pytest.raises(KrError, match="boom"):
+        c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=False)
+    assert snapshots == ["changes"]
+
+
+def test_import_changes_rejects_output_without_json(ctx, snapshots):
+    with pytest.raises(KrError, match="Unexpected output"):
+        c._import_changes(ctx, FakeRemote(run_replies=[(1, "Traceback")]), Path("."), JOB, {"slug": "o/r"}, history=False)
+
+
 def test_import_changes_stops_at_the_first_bundle_the_runtime_accepts(ctx, snapshots):
-    remote = FakeRemote(json_replies=[{"ok": True}])
+    remote = FakeRemote(run_replies=[ok_reply()])
     c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=False)
     assert snapshots == ["changes"]
     ctx.boto_mock.client.return_value.upload_file.assert_called_once()
 
 
 def test_import_changes_falls_back_to_bigger_bundles(ctx, snapshots, capsys):
-    remote = FakeRemote(json_replies=[{"ok": False, "reason": "missing-prerequisites"},
-                                      {"ok": False, "reason": "bad"}, {"ok": True}])
+    remote = FakeRemote(run_replies=[refused("missing-prerequisites"), refused("invalid-bundle"), ok_reply()])
     c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=False)
     assert snapshots == ["changes", "history", "files"]
     err = capsys.readouterr().err
@@ -482,13 +501,13 @@ def test_import_changes_falls_back_to_bigger_bundles(ctx, snapshots, capsys):
 
 
 def test_import_changes_with_history_skips_the_small_bundle(ctx, snapshots):
-    remote = FakeRemote(json_replies=[{"ok": True}])
+    remote = FakeRemote(run_replies=[ok_reply()])
     c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=True)
     assert snapshots == ["history"]
 
 
 def test_import_changes_fails_when_even_the_files_are_refused(ctx, snapshots):
-    remote = FakeRemote(json_replies=[{"ok": False, "reason": "x", "detail": "disk full"}] * 3)
+    remote = FakeRemote(run_replies=[refused("invalid-bundle", "disk full")] * 3)
     with pytest.raises(KrError, match="disk full"):
         c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=False)
 
@@ -501,7 +520,7 @@ def test_import_changes_skips_a_kind_the_snapshot_already_upgraded_to(ctx, tmp_p
         return FakeSnapshot(tmp_path, "history")  # always returns history, even when "changes" was asked for
 
     monkeypatch.setattr(c, "snapshot_bundle", upgrading)
-    remote = FakeRemote(json_replies=[{"ok": False, "reason": "x"}, {"ok": False, "reason": "x"}])
+    remote = FakeRemote(run_replies=[refused("invalid-bundle"), refused("invalid-bundle")])
     with pytest.raises(KrError):
         c._import_changes(ctx, remote, Path("."), JOB, {"slug": "o/r"}, history=False)
     assert kinds == ["changes", "files"]
@@ -582,21 +601,31 @@ class FakeS3:
         self.objects = objects or {}
         self.error_code = error_code
         self.gets: list[str] = []
+        self.sizes: dict[str, int] = {}  # key -> ContentLength for head_object
         self.modified = None  # epoch seconds reported as LastModified of every object
 
     def _fail(self, op):
         raise ClientError({"Error": {"Code": self.error_code, "Message": "x"}}, op)
 
-    def get_object(self, Bucket, Key):
+    def get_object(self, Bucket, Key, Range=None):
         self.gets.append(Key)
         if self.error_code:
             self._fail("GetObject")
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "x"}}, "GetObject")
-        reply = {"Body": io.BytesIO(self.objects[Key].encode())}
+        data = self.objects[Key].encode()
+        if Range is not None:  # "bytes=start-" or "bytes=start-end"
+            start, _, end = Range.removeprefix("bytes=").partition("-")
+            data = data[int(start):int(end) + 1 if end else None]
+        reply = {"Body": io.BytesIO(data)}
         if self.modified is not None:
             reply["LastModified"] = datetime.datetime.fromtimestamp(self.modified, datetime.timezone.utc)
         return reply
+
+    def head_object(self, Bucket, Key):
+        if self.error_code:
+            self._fail("HeadObject")
+        return {"ContentLength": self.sizes.get(Key, 1)}
 
     def get_paginator(self, name):
         fake = self
@@ -946,6 +975,26 @@ def test_stop_reports_a_failed_stop_and_forgets_nothing(ctx, monkeypatch, capsys
         assert "sess-current-1" not in state.stopped
 
 
+def test_stop_lists_the_jobs_it_ended_before_they_finished(ctx, monkeypatch, capsys):
+    ctx.state.touch_session("sess-current-1")
+    add_job(ctx, "j20250101-000000-run1", session="sess-current-1")
+    add_job(ctx, "j20250101-000000-done", session="sess-current-1")
+    add_job(ctx, "j20250101-000000-else", session="sess-other-12")
+    use_s3(ctx, monkeypatch, FakeS3({f"{BASE}j20250101-000000-done/exit_code": "0"}))
+    use_remote(ctx, monkeypatch, FakeRemote("sess-current-1"))
+    assert c.cmd_stop(ctx, None) == 0
+    err = capsys.readouterr().err
+    assert "1 job(s) had not finished" in err and "run1" in err and "done" not in err and "else" not in err
+
+
+def test_fetch_refuses_an_archive_over_the_size_cap_without_downloading(ctx, monkeypatch, tmp_path):
+    s3 = use_s3(ctx, monkeypatch, FakeS3())
+    s3.sizes["k"] = c.MAX_FETCH_BYTES + 1
+    s3.download_file = lambda *a: pytest.fail("must not download")
+    with pytest.raises(KrError, match="over the"):
+        c._download_and_extract(ctx, "k", tmp_path / "d")
+
+
 def test_stop_reports_a_session_that_had_already_ended(ctx, monkeypatch, capsys):
     remote = use_remote(ctx, monkeypatch, FakeRemote("sess-other-12"))
     remote.stop_result = False
@@ -1180,6 +1229,18 @@ def test_fan_fallback_does_not_open_a_second_session_and_reports_its_own_ids(ctx
     assert all(job_id in err for job_id in ours[-2:])
 
 
+def test_fan_reads_start_many_output_with_noise_around_the_json(ctx, monkeypatch, tmp_path):
+    def noisy(command, on_text=None, stdin=None, **_):
+        jobs = json.loads(stdin)
+        reply = json.dumps({"ok": True, "results": [{"job": j["job"], "ok": True} for j in jobs]})
+        return 0, "warning: {not json}\r\n" + reply + "\nbye"
+
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    remote.run = noisy
+    c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False)
+    assert len(State.load().jobs) == 1
+
+
 def test_fan_rejects_garbled_start_many_output(ctx, monkeypatch, tmp_path):
     use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "garbage")]))
     with pytest.raises(KrError, match="Unexpected output"):
@@ -1405,3 +1466,9 @@ def test_status_marks_a_stale_job_of_a_stopped_session_as_stopped(ctx, monkeypat
     monkeypatch.setattr(ctx, "tool_session", no_session)
     assert c.cmd_status(ctx) == 0
     assert "stopped" in capsys.readouterr().out
+
+
+def test_fake_s3_honours_ranged_reads():
+    fake = FakeS3({"k": "abcdef"})
+    assert fake.get_object("b", "k", Range="bytes=2-")["Body"].read() == b"cdef"
+    assert fake.get_object("b", "k", Range="bytes=1-2")["Body"].read() == b"bc"

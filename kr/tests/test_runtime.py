@@ -167,12 +167,24 @@ def test_health_is_busy_only_for_markers_with_a_live_job(healthcheck, tmp_path):
     markers.mkdir()
     (markers / "job-a").touch()
     (markers / "job-b").touch()
+    old = time.time() - 3600
+    os.utime(markers / "job-a", (old, old))
+    os.utime(markers / "job-b", (old, old))
     _fake_process(tmp_path, 40, "/usr/bin/tmux", "new-session")
     _fake_process(tmp_path, 41, "/opt/kr/bin/python", "-s", "-E", "/app/kr-remote", "_run", "job-b")
     assert healthcheck._running_job_ids() == {"job-b"}
     assert healthcheck._job_running()
     (markers / "job-b").unlink()  # job-b's marker is gone, job-a's process isn't running
     assert not healthcheck._job_running()
+    assert not (markers / "job-a").exists()  # the stale marker was removed
+
+
+def test_health_counts_a_fresh_marker_before_its_process_exists(healthcheck, tmp_path):
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    (markers / "job-new").touch()
+    assert healthcheck._job_running()
+    assert (markers / "job-new").exists()
 
 
 def test_health_is_idle_without_markers(healthcheck):
@@ -751,7 +763,9 @@ def test_resume_reuses_the_earlier_workspace_only_when_it_is_under_the_work_root
     old_job.mkdir()
     (old_job / "workdir").write_text(str(earlier))
     spec = {"mode": "resume", "resume_job": "job-old"}
-    assert kr_remote.prepare("job-new", spec, lambda m: None) == (earlier, None)
+    workdir, lock = kr_remote.prepare("job-new", spec, lambda m: None)
+    assert workdir == earlier
+    lock.close()
     (old_job / "workdir").write_text(str(tmp_path))  # outside the work root
     with pytest.raises(kr_remote.JobError, match="workspace is gone") as raised:
         kr_remote.prepare("job-new", spec, lambda m: None)
