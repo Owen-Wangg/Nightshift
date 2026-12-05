@@ -10,6 +10,7 @@ import concurrent.futures
 import hmac
 import json
 import mimetypes
+import os
 import re
 import secrets
 import threading
@@ -41,8 +42,10 @@ LAST_LINE_CHARS = 160
 BLOCKED_MARK = "kr-guard BLOCKED"
 SOCKET_TIMEOUT_SECONDS = 15
 REQUEST_QUEUE_SIZE = 16
-CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
+CSP = ("default-src 'none'; script-src {script}; style-src 'unsafe-inline'; connect-src 'self'; "
        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+INDEX_TOKEN = "__KR_TOKEN__"  # placeholders in index.html, filled in when the page is served
+INDEX_NONCE = "__KR_NONCE__"
 
 
 # ------------------------------------------------------------------ reading S3
@@ -387,13 +390,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:  # request lines hold the token; keep the terminal quiet
         pass
 
-    def _send(self, status: int, body: bytes, content_type: str, no_store: bool = False, cookie: bool = False) -> None:
+    def _send(self, status: int, body: bytes, content_type: str, no_store: bool = False, cookie: bool = False,
+              script_src: str = "'none'") -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Content-Security-Policy", CSP.format(script=script_src))
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         if self.close_connection:
@@ -458,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             if not self._token_ok((query.get("token") or [None])[0] or self._cookie_token()):
                 return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
-            return self._static("index.html", no_store=True, cookie=True)
+            return self._index()
         if path.startswith("/static/"):
             name = path[len("/static/"):]
             if not STATIC_NAME.fullmatch(name) or not name.strip("."):
@@ -486,6 +490,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(HTTPStatus.BAD_REQUEST, "offset must be -1 or more.")
         self._json(HTTPStatus.OK, self.server.data.log(job_id, offset))
 
+    def _index(self) -> None:
+        """The page, with the token and a per-response script nonce filled in (so a cookie-only reload works)."""
+        target = resources.files("kiro_remote").joinpath("office_static", "index.html")
+        nonce = secrets.token_urlsafe(16)
+        page = target.read_text(encoding="utf-8").replace(INDEX_TOKEN, self.server.token).replace(INDEX_NONCE, nonce)
+        self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8", no_store=True, cookie=True,
+                   script_src=f"'nonce-{nonce}'")
+
     def _static(self, name: str, no_store: bool = False, cookie: bool = False) -> None:
         folder = resources.files("kiro_remote").joinpath("office_static")
         target = folder.joinpath(name)
@@ -499,7 +511,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class OfficeServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"  # on Windows SO_REUSEADDR lets another process share the port
     request_queue_size = REQUEST_QUEUE_SIZE
 
     def __init__(self, port: int, data: OfficeData, token: str):

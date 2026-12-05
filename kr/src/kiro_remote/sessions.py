@@ -53,8 +53,21 @@ def within_lifetime(state: State, session_id: str, now: float) -> bool:
     A session running a job stays up through the runtime's health check, so kr's own idle time says nothing
     about it. Only the 8 hour cap ends it for sure. With no evidence at all, it counts as ended.
     """
+    if session_id in state.stopped:
+        return False  # kr stopped it; touching it again would only start a new, empty microVM
     started = session_started(state, session_id)
     return started is not None and now - started < SESSION_MAX_SECONDS
+
+
+def session_ended(state: State, session_id: str, idle_timeout: int, now: float) -> bool:
+    """True when kr knows the session is gone: stopped by kr, or past the 8 hour cap. Touching it would
+    only start a new, empty (billed) microVM."""
+    if session_id in state.stopped:
+        return True
+    if session_id == state.session and state.session_is_fresh(idle_timeout):
+        return False
+    started = session_started(state, session_id)
+    return started is not None and now - started >= SESSION_MAX_SECONDS
 
 
 def describe(records: list[SessionRecord], current: str | None, idle_timeout: int, now: float) -> list[str]:

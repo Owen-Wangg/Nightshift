@@ -104,3 +104,26 @@ def test_runtime_secret_access_stays_on_the_developers_own_secrets(dev):
     resources = statements["OwnTokenVaultSecrets"]["Resource"]
     assert len(resources) == 2
     assert all("${Prefix}-${DeveloperName}-" in r["Fn::Sub"] and r["Fn::Sub"].endswith("-????????-??????") for r in resources)
+
+
+def test_s3_files_role_uses_exact_object_actions(base):
+    actions = _statements(base["S3FilesRole"])["AgentsObjects"]["Action"]
+    assert not any(a.endswith("*") for a in actions)
+
+
+def test_nfs_is_open_only_to_the_security_group_itself(base):
+    sg = base["SecurityGroup"]["Properties"]
+    assert not sg.get("SecurityGroupIngress")
+    rule = base["SecurityGroupNfsIngress"]["Properties"]
+    assert rule["SourceSecurityGroupId"] == {"Ref": "SecurityGroup"}
+    assert "CidrIp" not in rule
+    assert rule["FromPort"] == rule["ToPort"] == 2049
+
+
+def test_image_builds_run_one_at_a_time(base):
+    assert base["ImageBuild"]["Properties"]["ConcurrentBuildLimit"] == 1
+
+
+@pytest.mark.parametrize("name", ["base.yaml", "developer.yaml"])
+def test_arns_use_the_partition_pseudo_parameter(name):
+    assert "arn:aws:" not in (TEMPLATES / name).read_text(encoding="utf-8")

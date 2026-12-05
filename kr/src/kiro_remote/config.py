@@ -35,6 +35,7 @@ def config_dir() -> Path:
     return Path(os.environ.get("KR_CONFIG_DIR") or Path.home() / ".kiro-remote")
 
 
+IDLE_TIMEOUT_RANGE = (60, 28800)  # seconds; the same bounds as the developer template
 _CONFIG_TEXT_KEYS = ("region", "prefix", "developer", "github_user", "bucket", "runtime_arn", "stack")
 
 
@@ -44,10 +45,10 @@ def _check_config_types(path: Path, data: dict) -> None:
     if "profile" in data and data["profile"] is not None and not isinstance(data["profile"], str):
         bad.append("profile")
     timeout = data.get("idle_timeout", 3600)
-    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not IDLE_TIMEOUT_RANGE[0] <= timeout <= IDLE_TIMEOUT_RANGE[1]:
         bad.append("idle_timeout")
     if bad:
-        raise KrError(f"{path} has a wrong value for {', '.join(bad)}. Delete it and run `kr onboard` again.")
+        raise KrError(f"{path} has a wrong value for {', '.join(bad)}. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
 
 
 @dataclass
@@ -70,13 +71,13 @@ class Config:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            raise KrError(f"{path} is unreadable or corrupt. Delete it and run `kr onboard` again.") from None
+            raise KrError(f"{path} is unreadable or corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.") from None
         if not isinstance(data, dict):
-            raise KrError(f"{path} is corrupt. Delete it and run `kr onboard` again.")
+            raise KrError(f"{path} is corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
         known = {f.name for f in fields(cls)}
         missing = [f.name for f in fields(cls) if f.default is MISSING and f.name not in data]
         if missing:
-            raise KrError(f"{path} is missing {', '.join(missing)}. Delete it and run `kr onboard` again.")
+            raise KrError(f"{path} is missing {', '.join(missing)}. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
         _check_config_types(path, data)
         return cls(**{k: v for k, v in data.items() if k in known})
 
@@ -94,7 +95,14 @@ def atomic_write(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:  # Windows: another process has the target open
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -260,8 +268,9 @@ class State:
             else:
                 dropped += 1
         if dropped:
-            print(f"kr: ignored {dropped} damaged job record(s) in {path}", file=sys.stderr)
-        stopped = [s for s in data.get("stopped") or [] if isinstance(s, str)]
+            print(f"kr: ignored {dropped} damaged job record(s) in {path}", file=progress_stream())
+        raw_stopped = data.get("stopped")
+        stopped = [s for s in raw_stopped if isinstance(s, str)] if isinstance(raw_stopped, list) else []
         session = data.get("session") if isinstance(data.get("session"), str) else None
         session_used = _number(data.get("session_used"))
         sessions: list[SessionRecord] = []
@@ -294,7 +303,7 @@ class State:
         except OSError:
             raise KrError(f"{path} can't be read, so kr won't overwrite it. Close whatever has it open "
                           "and try again.") from None
-        print(f"kr: {path} couldn't be read; moved it to {path.with_suffix('.json.bad').name}", file=sys.stderr)
+        print(f"kr: {path} couldn't be read; moved it to {path.with_suffix('.json.bad').name}", file=progress_stream())
 
     def save(self) -> None:
         path = self._path()

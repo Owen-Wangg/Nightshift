@@ -484,3 +484,8 @@ def test_guard_known_gaps_are_still_documented_gaps(guard_repo: dict, command: s
     readme = (KIRO / "guard" / "README.md").read_text(encoding="utf-8")
     assert "Known gaps" in readme
     assert _guard(command, cwd=guard_repo["repo"], home=guard_repo["home"]).returncode == 0
+
+
+def test_agent_writable_bin_dir_is_last_on_path():
+    line = next(ln for ln in DOCKERFILE.splitlines() if ln.startswith("ENV PATH="))
+    assert line.index("${PATH}") < line.index("/home/agent/.local/bin")

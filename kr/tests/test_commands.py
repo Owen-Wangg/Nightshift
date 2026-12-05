@@ -1042,12 +1042,13 @@ def test_fan_reports_a_missing_file_and_a_bad_limit(ctx, tmp_path):
 
 
 def test_fan_lists_the_jobs_started_before_a_failure(ctx, monkeypatch, capsys, tmp_path):
-    remote = FakeRemote(json_replies=[{}, KrError("boom")])
+    remote = FakeRemote(json_replies=[{}, KrError("boom"), []])  # [] answers the "did it start?" check: no
     remote.old_image = True  # the per-job path
     use_remote(ctx, monkeypatch, remote)
     with pytest.raises(KrError, match="boom"):
         c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\nc\n"), "o/r", None, None, False)
-    assert "Started 1 of 3 jobs" in capsys.readouterr().err
+    # A failed job no longer ends the fallback loop: the third prompt is still started.
+    assert "Started 2 of 3 jobs" in capsys.readouterr().err
 
 
 def test_fan_passes_protect_tests_to_every_job(ctx, monkeypatch, tmp_path):
@@ -1202,17 +1203,17 @@ def test_fan_with_a_new_session_opens_it_once(ctx, monkeypatch, tmp_path):
     assert remote.woken == 1 and len(remote.start_many_calls) == 1
 
 
-def test_run_with_new_session_records_the_job_even_if_the_start_call_fails(ctx, monkeypatch):
+def test_run_with_new_session_drops_the_job_if_the_start_call_fails_and_the_job_is_absent(ctx, monkeypatch):
     ctx.work_session()
     old = ctx.state.session
     new_id = "kr-jane-doe-" + "b" * 32
-    remote = FakeRemote(session_id=new_id, json_replies=[c.KrError("boot timed out")])
+    remote = FakeRemote(session_id=new_id, json_replies=[c.KrError("boot timed out"), []])
     monkeypatch.setattr(c, "new_session_id", lambda developer: new_id)
     use_remote(ctx, monkeypatch, remote)
     with pytest.raises(c.KrError):
         c.cmd_run(ctx, "Fix it", "o/r", None, None, True, True)
     saved = State.load()
-    assert [job.session for job in saved.jobs] == [new_id]
+    assert saved.jobs == []  # the runtime did not have the job, so it is not left in the record
     assert saved.session == new_id != old  # --new-session becomes the current session
 
 
@@ -1366,3 +1367,41 @@ def test_new_job_ids_have_six_random_hex_characters_and_old_ids_still_resolve(ct
         ctx.state.find_job("abcd")
     assert ctx.state.find_job("12abcd").id.endswith("12abcd")
     assert ctx.state.find_job("j20260101-000000-abcd").id == "j20260101-000000-abcd"
+
+
+def test_run_keeps_the_job_when_the_start_call_fails_but_the_job_exists(ctx, monkeypatch):
+    remote = FakeRemote(json_replies=[c.KrError("dropped"), [{"id": "x"}]])
+    use_remote(ctx, monkeypatch, remote)
+    monkeypatch.setattr(c, "new_job_id", lambda: "x")
+    c.cmd_run(ctx, "Fix it", "o/r", None, None, True, False)
+    assert [job.id for job in State.load().jobs] == ["x"]
+
+
+def test_fan_fallback_continues_after_a_failed_start(ctx, monkeypatch, tmp_path):
+    remote = FakeRemote(json_replies=[KrError("boom"), [], {}])
+    remote.old_image = True
+    use_remote(ctx, monkeypatch, remote)
+    with pytest.raises(KrError, match="1 of 2 jobs did not start"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False)
+    assert len(State.load().jobs) == 1
+
+
+def test_logs_never_start_a_session_for_a_stopped_one(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    ctx.state.forget_session(ctx.state.jobs[-1].session)
+    ctx.state.save()
+    objects = s3_job(JOB, beat=time.time() - 5000)
+    use_s3(ctx, monkeypatch, FakeS3(objects))
+    monkeypatch.setattr(ctx, "tool_session", no_session)
+    assert c.cmd_logs(ctx, None, True) == 1
+    assert "did not start a session" in capsys.readouterr().err
+
+
+def test_status_marks_a_stale_job_of_a_stopped_session_as_stopped(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    ctx.state.forget_session(ctx.state.jobs[-1].session)
+    ctx.state.save()
+    use_s3(ctx, monkeypatch, FakeS3(s3_job(JOB, beat=time.time() - 5000)))
+    monkeypatch.setattr(ctx, "tool_session", no_session)
+    assert c.cmd_status(ctx) == 0
+    assert "stopped" in capsys.readouterr().out

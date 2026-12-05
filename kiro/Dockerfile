@@ -139,7 +139,9 @@ RUN set -eu; \
     bad="$(find /app /opt/kr ! -type l \( -perm /022 -o -user agent -o -group agent \) -print)"; \
     if [ -n "$bad" ]; then echo "ERROR: writable by group/others or owned by agent:" >&2; echo "$bad" >&2; exit 1; fi
 
-ENV PATH="/home/agent/.local/bin:${PATH}"
+# Appended, not prepended: ~/.local/bin is writable by the agent, so it must never shadow /usr/bin tools
+# (python3, timeout, git) that the guard hooks and run.sh call by bare name.
+ENV PATH="${PATH}:/home/agent/.local/bin"
 WORKDIR /app
 EXPOSE 8080
 USER agent

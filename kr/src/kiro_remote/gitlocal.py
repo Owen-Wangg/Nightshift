@@ -143,14 +143,19 @@ class Snapshot:
 
 
 # Untracked files with these names are not bundled: they usually hold secrets.
-_SECRET_NAME = re.compile(r"^(\.env(\..*)?|.*\.pem|.*\.key|id_rsa.*|credentials.*|\.npmrc|\.pypirc)$", re.IGNORECASE)
+_SECRET_NAME = re.compile((r"^(\.env(\..*)?|.*\.(pem|key|p12|pfx|jks|keystore|tfvars)|id_(rsa|dsa|ecdsa|ed25519).*"
+                          r"|credentials.*|\.(npmrc|pypirc|netrc|git-credentials|htpasswd)|terraform\.tfstate.*)$"), re.IGNORECASE)
 _SECRET_OK = re.compile(r"^\.env\.(example|sample|template|dist)$", re.IGNORECASE)
 MAX_UNTRACKED_BYTES = 10 * 1024 * 1024
 
 
-def _skip_untracked(root: Path, max_bytes: int) -> list[str]:
-    """Untracked, not git-ignored files that kr exec should not bundle."""
-    out = _git("ls-files", "--others", "--exclude-standard", "-z", cwd=root, check=False)
+def _skip_untracked(root: Path, max_bytes: int, env: dict | None = None) -> list[str]:
+    """Files new since HEAD (untracked, or staged with git add) that kr exec should not bundle.
+
+    Run after `git add --all` on the temporary index, so a secret you staged is seen too.
+    Files already in HEAD are not listed: they are sent as before.
+    """
+    out = _git("diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z", cwd=root, env=env, check=False)
     skipped = []
     for rel in filter(None, out.split("\0")):
         name = rel.rsplit("/", 1)[-1]
@@ -170,8 +175,8 @@ def is_shallow(root: Path) -> bool:
 
 def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int = MAX_UNTRACKED_BYTES) -> Snapshot:
     """Bundle the working tree as it is now: committed work, uncommitted changes and
-    untracked files that aren't git-ignored, except likely secrets (.env*, *.pem, *.key, id_rsa*,
-    credentials*, .npmrc, .pypirc) and untracked files over max_untracked_bytes. Your branch, index and files are untouched.
+    untracked files that aren't git-ignored, except likely secrets (.env*, *.pem, *.key, id_*, credentials*,
+    .npmrc, .pypirc, .netrc, ...), also when staged, and untracked files over max_untracked_bytes. Your branch, index and files are untouched.
 
     The snapshot is a commit built with a temporary index. kind decides what else goes in:
       changes  on top of HEAD, leaving out everything reachable from your remote-tracking
@@ -198,7 +203,7 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
             shutil.copyfile(index, tmp_index)
         env["GIT_INDEX_FILE"] = str(tmp_index)
         _git("add", "--all", cwd=root, env=env)
-        skipped = _skip_untracked(root, max_untracked_bytes)
+        skipped = _skip_untracked(root, max_untracked_bytes, env)
         for i in range(0, len(skipped), 100):
             _git("--literal-pathspecs", "rm", "--cached", "-q", "--ignore-unmatch", "--", *skipped[i:i + 100], cwd=root, env=env)
         tree = _git("write-tree", cwd=root, env=env)

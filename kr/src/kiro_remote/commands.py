@@ -33,7 +33,7 @@ from .gitlocal import (
     snapshot_bundle,
 )
 from .remote import MAX_STDIN, Remote, new_session_id
-from .sessions import within_lifetime
+from .sessions import session_ended, within_lifetime
 
 EXIT_MARKER = "__KR_EXIT__"  # runtimes before framed logs
 BLOCK_MARKER = "__KR_BLK__"
@@ -409,10 +409,9 @@ def _run_job(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, 
     if role:
         spec["role"] = role
     say(f"Starting job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
-    # Record first: the first call on a new session boots a microVM and can time out or fail
-    # after the job was already accepted, and the job must stay findable for `kr logs`.
-    ctx.record(job_id, remote.session_id, "run", repo.slug, prompt)
-    remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
+    # Recorded first (the first call on a new session boots a microVM and can time out after the job was
+    # accepted); a start the runtime rejects is taken out of the record again.
+    _start_recorded(ctx, remote, job_id, "run", repo.slug, prompt, spec)
     return _after_start(ctx, remote, job_id, background, follow_up=True), job_id
 
 
@@ -568,7 +567,11 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
         elif results is None:
             for job_role, prompt in entries:
                 # The session was opened above; the fallback jobs must not open another one.
-                _, job_id = _run_job(ctx, prompt, repo_arg, base, model, True, False, protect_tests, job_role)
+                try:
+                    _, job_id = _run_job(ctx, prompt, repo_arg, base, model, True, False, protect_tests, job_role)
+                except KrError as error:
+                    failures.append(f"{prompt[:40]!r}: {error}")
+                    continue
                 started.append(job_id)
         else:
             for (job_id, spec), result in zip(jobs, results):
@@ -642,10 +645,10 @@ FAN_DEAD_SECONDS = 10 * HEARTBEAT_STALE_SECONDS  # no exit_code and no heartbeat
 FAN_MAX_READ_ERRORS = 5  # consecutive polls that fail to read S3 before kr stops waiting
 
 
-def _exit_code_present(ctx: Context, job_id: str) -> bool:
-    """True once the job's exit_code is in S3 (the same read `kr status` uses). S3 errors are raised."""
+def _exit_code(ctx: Context, job_id: str) -> str | None:
+    """The job's exit_code from S3 (the same read `kr status` uses), or None while there is none. S3 errors are raised."""
     code = _s3_text(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id) + "exit_code")
-    return bool(code and code.strip())
+    return code.strip() if code and code.strip() else None
 
 
 def _heartbeat_stale(ctx: Context, job_id: str, started: float) -> bool:
@@ -677,6 +680,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     sid = remote.session_id
     pending = list(job_ids)
     dead: list[str] = []
+    failed: list[str] = []
     began = {job.id: job.started for job in ctx.state.jobs}
     deadline = time.monotonic() + timeout_minutes * 60
     errors = 0
@@ -687,7 +691,10 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
             try:
                 alive = []
                 for job_id in pending:
-                    if _exit_code_present(ctx, job_id):
+                    code = _exit_code(ctx, job_id)
+                    if code is not None:
+                        if exit_status(code) != 0:
+                            failed.append(f"{job_id[-4:]} (exit {code})")
                         continue
                     if _heartbeat_stale(ctx, job_id, began.get(job_id, 0.0)):
                         dead.append(job_id)
@@ -717,13 +724,13 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
         running = []
         for job in others:
             try:
-                if not _exit_code_present(ctx, job.id) and not _heartbeat_stale(ctx, job.id, job.started):
+                if _exit_code(ctx, job.id) is None and not _heartbeat_stale(ctx, job.id, job.started):
                     running.append(job.id)
             except (BotoCoreError, ClientError):
                 running.append(job.id)  # can't tell: assume it runs
         if running:
             _leave_running(sid, f"Another job on this session may still be running ({', '.join(running[-3:])}).")
-            return 1 if dead else 0
+            return 1 if dead or failed else 0
         if dead:
             _leave_running(sid, f"{len(dead)} job(s) look dead ({', '.join(job_id[-4:] for job_id in dead)}); "
                            "check them with `kr logs JOB`.")
@@ -732,7 +739,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
         say("")
         _leave_running(sid, "Stopped waiting.")
         return 130
-    say("All jobs finished.")
+    say("All jobs finished." if not failed else f"All jobs finished; {len(failed)} failed: {', '.join(failed)}.")
     try:
         ended = remote.stop()
     except Exception as error:  # noqa: BLE001 - keep the job results; say how to retry
@@ -741,7 +748,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     say(f"Stopped session ...{sid[-6:]}." if ended else f"Session ...{sid[-6:]} had already ended.")
     ctx.state.forget_session(sid)
     ctx.state.save()
-    return 0
+    return 1 if failed else 0
 
 
 class WorkspaceGone(KrError):
@@ -971,6 +978,17 @@ def cmd_logs(ctx: Context, job_ref: str | None, keep_following: bool) -> int:
     from_s3 = _logs_from_s3(ctx, job.id)
     if from_s3 is not None:
         return from_s3
+    if session_ended(ctx.state, job.session, ctx.cfg.idle_timeout, time.time()):
+        # Never wake an ended session just to look: it would start a new, empty microVM.
+        log = None
+        with contextlib.suppress(BotoCoreError, ClientError):
+            log = _s3_text(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job.id) + "output.log")
+        if log:
+            sys.stdout.write(log)
+            sys.stdout.flush()
+        say("\nThis job stopped before it finished: its session ended (maximum lifetime or `kr stop`). "
+            "kr did not start a session to look." + ("" if log else " No log was saved in S3."))
+        return exit_status("stopped")
     with ctx.tool_session(job.session) as remote:
         try:
             state = follow(remote, job.id, keep_following=keep_following)
@@ -1055,6 +1073,12 @@ def cmd_status(ctx: Context) -> int:
             jobs = remote.run_json(f"{KR_REMOTE} status")
     else:
         say("(From the S3 copy of the job folders; it can lag the live state by a short time.)")
+        sessions = {record.id: record.session for record in ctx.state.jobs}
+        now = time.time()
+        for job in jobs:
+            session = sessions.get(job["id"])
+            if job["state"] == "stale" and session and session_ended(ctx.state, session, ctx.cfg.idle_timeout, now):
+                job["state"] = "stopped"
         if any(job["state"] == "stale" for job in jobs):
             say("stale: no exit code and no recent heartbeat in S3. The job stopped, or the copy is behind; "
                 "`kr logs <job>` checks it live.")
@@ -1148,6 +1172,9 @@ def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -
     target = session_id or ctx.state.session
     if not target:
         say("No current session.")
+        if ctx.state.sessions:
+            say(f"{len(ctx.state.sessions)} other tracked session(s) may still be running: see `kr sessions`, "
+                "or end them with `kr stop --all`.")
         return 0
     try:
         stopped = ctx.remote(target).stop()

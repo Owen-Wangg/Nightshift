@@ -98,3 +98,16 @@ def test_snapshot_keeps_tracked_files_even_with_secret_names(repo):
     finally:
         snap.path.unlink()
     assert not snap.skipped
+
+
+def test_snapshot_skips_staged_secrets_and_more_credential_names(repo):
+    for name in (".env", "id_ed25519", ".git-credentials", ".netrc", "deploy.p12", "terraform.tfstate"):
+        (repo / name).write_text("secret")
+    git(repo, "add", "-f", ".")
+    snap = snapshot_bundle(repo, "history")
+    try:
+        files = bundled_files(repo, snap)
+    finally:
+        snap.path.unlink()
+    assert files == {"a.txt"}
+    assert len(snap.skipped) == 6

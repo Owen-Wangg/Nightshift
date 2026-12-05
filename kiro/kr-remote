@@ -69,7 +69,7 @@ PUSH_TIMEOUT_SECONDS = 120  # for the safety branch push
 GIT_TIMEOUT_SECONDS = 60  # every other git call of the runner (git_safe, git_read)
 SHUTDOWN_BUDGET_SECONDS = 600  # the whole end-of-job path (push check, safety push, result.json, state copy)
 # A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
-JOB_TIMEOUT_SECONDS = int(os.environ.get("KR_JOB_TIMEOUT", str(8 * 3600)))
+JOB_TIMEOUT_SECONDS = 8 * 3600  # apply_job_timeout() overrides it from KR_JOB_TIMEOUT
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 EXIT_MARKER = "__KR_EXIT__"
@@ -112,6 +112,9 @@ def apply_job_timeout() -> None:
         return
     if seconds > 0:
         JOB_TIMEOUT_SECONDS = seconds
+
+
+apply_job_timeout()  # also at import, where an unusable value must not crash the tool
 
 
 def timeout_text(seconds: int) -> str:
@@ -202,8 +205,16 @@ def job_state(job_id: str) -> str:
     return "running" if job_process_alive(d, job_id) else "stopped"
 
 
+GIT_TIMEOUT_SECONDS = 300
+
+
 def git(*args: str, cwd: Optional[Path] = None, check: bool = True, log=None) -> subprocess.CompletedProcess:
-    result = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=False)
+    """Run git with a time limit, so a stalled network or credential helper cannot hang job preparation."""
+    try:
+        result = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, text=True,
+                                check=False, timeout=GIT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        result = subprocess.CompletedProcess(["git", *args], 124, "", f"timed out after {GIT_TIMEOUT_SECONDS}s")
     if log is not None and (result.returncode != 0 or result.stderr.strip()):
         log(f"git {' '.join(args)}: {result.stderr.strip()}")
     if check and result.returncode != 0:

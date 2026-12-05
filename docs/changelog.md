@@ -23,7 +23,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 - `kr exec` no longer bundles untracked `.env*` (except `.env.example`, `.sample`, `.template`, `.dist`), `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `.npmrc`, `.pypirc` or untracked files over 10 MB, and prints one line listing what it skipped. Tracked files are sent as before.
 - `kr doctor` no longer calls an image "latest" or "newer" by comparing build numbers of two different repositories.
 - Templates: the runtime role trust policy accepts only `runtime/<RuntimeName>-*` instead of any AgentCore resource in the account; the S3 Files role reads and writes only `agents/*` objects and no longer has `s3:DeleteObjectVersion`; the bucket expires everything under `agents/users/` after 35 days and aborts incomplete multipart uploads; `kr onboard` stacks with a budget get a second, 1-hour cost alarm (`ActivityAlarmHourlyGbHours`, default 32, email only). Not tested against a live deployment.
-- Developer stack sets `KR_JOB_TIMEOUT` (`JobTimeoutSeconds`, default 27000 s = 7 h 30 min). `kiro/kr-remote` does not read it from the runtime environment yet (it is missing from `RUNTIME_ENV_KEYS` and is read at import), so the 8-hour job limit still applies until that is fixed.
+- Developer stack sets `KR_JOB_TIMEOUT` (`JobTimeoutSeconds`, default 27000 s = 7 h 30 min).
 
 
 

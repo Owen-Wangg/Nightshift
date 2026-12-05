@@ -242,12 +242,6 @@ Resources:
     Properties:
       GroupDescription: kr agent runtimes and S3 Files mount targets
       VpcId: !Ref VPC
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 2049
-          ToPort: 2049
-          CidrIp: !Ref VpcCidr
-          Description: NFS for the S3 Files mount
       SecurityGroupEgress:
         - IpProtocol: "-1"
           CidrIp: "0.0.0.0/0"
@@ -255,6 +249,18 @@ Resources:
       Tags:
         - { Key: Name, Value: !Sub "${Prefix}-agents" }
         - { Key: Project, Value: !Ref Prefix }
+
+  # NFS only from members of this group (runtimes and mount targets), not from the whole VPC.
+  # A separate resource, because a rule that references its own group cannot be inline.
+  SecurityGroupNfsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SecurityGroup
+      SourceSecurityGroupId: !Ref SecurityGroup
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      Description: NFS for the S3 Files mount
 
   FlowLogGroup:
     Type: AWS::Logs::LogGroup
@@ -329,10 +335,12 @@ Resources:
               - Sid: AgentsObjects
                 Effect: Allow
                 Action:
-                  - s3:GetObject*
-                  - s3:PutObject*
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
                   - s3:DeleteObject
                   - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
                 Resource: !Sub "${Bucket.Arn}/agents/*"
               - Sid: EventBridgeManage
                 Effect: Allow
@@ -346,7 +354,7 @@ Resources:
                 Condition:
                   StringEquals:
                     events:ManagedBy: elasticfilesystem.amazonaws.com
-                Resource: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/DO-NOT-DELETE-S3-Files*"
+                Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/DO-NOT-DELETE-S3-Files*"
               - Sid: EventBridgeRead
                 Effect: Allow
                 Action:
@@ -354,11 +362,10 @@ Resources:
                   - events:ListRuleNamesByTarget
                   - events:ListRules
                   - events:ListTargetsByRule
-                Resource: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/*"
+                Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/*"
 
   FileSystem:
     Type: AWS::S3Files::FileSystem
-    DependsOn: S3FilesRole
     Properties:
       Bucket: !GetAtt Bucket.Arn
       Prefix: agents/
@@ -472,6 +479,8 @@ Resources:
       Description: Builds the shared arm64 agent image (kr admin build-image)
       ServiceRole: !GetAtt ImageBuildRole.Arn
       TimeoutInMinutes: 30
+      # One build at a time, so the image pointer is written in build order (get, compare, put is not atomic).
+      ConcurrentBuildLimit: 1
       Source:
         Type: S3
         Location: !Sub "${Bucket}/build/agent-image.zip"

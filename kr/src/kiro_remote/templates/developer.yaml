@@ -135,7 +135,7 @@ Resources:
               ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${RuntimeName}-*" }
       ManagedPolicyArns: !If
         - AwsView
-        - [arn:aws:iam::aws:policy/job-function/ViewOnlyAccess]
+        - [!Sub "arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess"]
         - !Ref AWS::NoValue
       Policies:
         - PolicyName: kr-runtime
@@ -153,12 +153,12 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                   - logs:DescribeLogStreams
-                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*"
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*"
               # AgentCore's documented runtime policy grants DescribeLogGroups on log-group:*; it only lists names.
               - Sid: LogsDescribe
                 Effect: Allow
                 Action: logs:DescribeLogGroups
-                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
               - Sid: XRay
                 Effect: Allow
                 Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
@@ -234,11 +234,11 @@ Resources:
                   - bedrock-agentcore:GetWorkloadAccessToken
                   - bedrock-agentcore:GetResourceApiKey
                 Resource:
-                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
-                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${Prefix}-${DeveloperName}"
-                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default"
-                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-kiro"
-                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-github"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${Prefix}-${DeveloperName}"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-kiro"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-github"
               # Residual risk: agent shell commands run as this role, so a prompt-injected agent can read the
               # developer's own GitHub PAT and Kiro key through GetResourceApiKey or this secret read. Both are
               # kept: kr-remote and run.sh fetch the keys with GetResourceApiKey, and AgentCore Identity
@@ -252,8 +252,8 @@ Resources:
                   # Token Vault names its secrets <provider>-<8 characters>-<6 characters>. A "-*" wildcard
                   # would also match developer "bob-kiro"'s secrets for developer "bob"; the fixed-length
                   # "-????????-??????" cannot, because the longer name has more characters.
-                  - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/apikey/${Prefix}-${DeveloperName}-kiro-????????-??????"
-                  - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/apikey/${Prefix}-${DeveloperName}-github-????????-??????"
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/apikey/${Prefix}-${DeveloperName}-kiro-????????-??????"
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/apikey/${Prefix}-${DeveloperName}-github-????????-??????"
       Tags:
         - { Key: Project, Value: !Ref Prefix }
         - { Key: Owner, Value: !Ref DeveloperName }

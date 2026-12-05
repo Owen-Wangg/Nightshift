@@ -228,7 +228,9 @@ def _fake_python(tmp_path: Path, boto3_source: str) -> Path:
     (fake / "botocore").mkdir(parents=True)
     (fake / "boto3.py").write_text(boto3_source, encoding="utf-8")
     (fake / "botocore/__init__.py").write_text("", encoding="utf-8")
-    (fake / "botocore/config.py").write_text("class Config:\n    def __init__(self, **k):\n        pass\n", encoding="utf-8")
+    (fake / "botocore/config.py").write_text(
+        "class Config:\n    def __init__(self, **k):\n        pass\n", encoding="utf-8"
+    )
     return _script(
         tmp_path / "py",
         'args=()\nfor a in "$@"; do [ "$a" = "-E" ] || args+=("$a"); done\n'
@@ -315,3 +317,82 @@ def test_github_check_without_a_token_only_warns(tmp_path):
     result = _github(tmp_path, "exit 0\n", None)
     assert result.returncode == 0
     assert "Could not retrieve GitHub PAT" in result.stdout
+
+
+def _launcher(tmp_path: Path, fetch_ok: bool = True):
+    """A copy of run.sh that talks to fakes: python (key fetch), kiro-cli (prints its arguments), curl."""
+    fakes = tmp_path / "fakes"
+    fakes.mkdir()
+    python = _script(fakes / "py", 'printf "key" ; exit 0\n' if fetch_ok else "exit 1\n")
+    _script(fakes / "kiro-cli", 'echo "kiro-cli: $*"\n')
+    _script(fakes / "curl", 'echo "curl was called" >&2\ncat >/dev/null\nprintf "HTTP/2 401 \\r\\n\\r\\n"\n')
+    helper = _script(fakes / "helper", f"printf 'username=x\\npassword={TOKEN}\\n'\n")
+    text = RUN_SH.read_text(encoding="utf-8").replace("/opt/kr/bin/python", str(python))
+    text = text.replace("/app/git-credential-tokenvault", str(helper))
+    script = tmp_path / "run-under-test.sh"
+    script.write_text(text, encoding="utf-8", newline="\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    env = {
+        "PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}",
+        "KIRO_WORKDIR": str(work),
+        "AWS_REGION": "us-west-2",
+        "GITHUB_USERNAME": "u",
+    }
+
+    def run(*args: str):
+        return subprocess.run(
+            ["bash", str(script), *args], capture_output=True, text=True, env=env, check=False, stdin=subprocess.DEVNULL
+        )
+
+    return run
+
+
+@posix_only
+@pytest.mark.parametrize("args", [["chat", "go", "--model"], ["chat", "--model", "--x"], ["--model", ""]])
+def test_run_sh_rejects_a_model_flag_without_a_value(tmp_path, args):
+    result = _launcher(tmp_path)(*args)
+    assert result.returncode == 2
+    assert "--model needs a value" in result.stderr
+    assert "unbound variable" not in result.stderr
+
+
+@posix_only
+def test_run_sh_rejects_a_model_value_with_odd_characters(tmp_path):
+    result = _launcher(tmp_path)("chat", "--model", 'a"b', "go")
+    assert result.returncode == 2
+
+
+@posix_only
+def test_run_sh_login_needs_no_token_vault_key(tmp_path):
+    result = _launcher(tmp_path, fetch_ok=False)("login")
+    assert result.returncode == 0, result.stderr
+    assert "kiro-cli: login --use-device-flow" in result.stdout
+    assert "Fetching KIRO_API_KEY" not in result.stdout
+
+
+@posix_only
+def test_run_sh_passthrough_forwards_its_own_arguments_and_skips_the_github_check(tmp_path):
+    result = _launcher(tmp_path)("whoami", "--format", "json")
+    assert result.returncode == 0, result.stderr
+    assert "kiro-cli: whoami --format json" in result.stdout
+    assert "curl was called" not in result.stderr
+    assert "kiro-cli: whoami --format json" in result.stdout.splitlines()
+    (tmp_path / "again").mkdir()
+    bare = _launcher(tmp_path / "again")("whoami")
+    assert "kiro-cli: whoami" in bare.stdout.splitlines()  # the prompt is not passed as an empty argument
+
+
+@posix_only
+def test_run_sh_chat_still_checks_the_github_token(tmp_path):
+    result = _launcher(tmp_path)("chat", "go")
+    assert result.returncode == 4
+    assert "rejected the token" in result.stderr
+
+
+@posix_only
+def test_github_check_warns_on_other_http_errors(tmp_path):
+    helper = f"printf 'username=x\\npassword={TOKEN}\\n'\n"
+    result = _github(tmp_path, helper, "cat >/dev/null\nprintf 'HTTP/2 503 \\r\\n\\r\\n'\n")
+    assert result.returncode == 0
+    assert "HTTP 503" in result.stdout

@@ -108,6 +108,10 @@ check_github_token() {
     echo "[github] ERROR: GitHub rejected the token (HTTP 401): it is expired or revoked. Rotate it with: kr keys." >&2
     exit 4
   fi
+  case "$status" in
+    2??) ;;
+    *) echo "[github] WARNING: api.github.com answered HTTP ${status:-?} to the token check; expiry not checked" ;;
+  esac
   expires="$(printf '%s\n' "$response" | sed -n 's/^github-authentication-token-expiration: *//Ip' | tr -d '\r')"
   if [ -n "$expires" ] && expires_ts="$(date -d "$expires" +%s 2>/dev/null)"; then
     days_left=$(( (expires_ts - $(date +%s)) / 86400 ))
@@ -188,27 +192,22 @@ install_guard() {
 # Tests source this file for the functions above and stop here (executing it fails closed).
 if [ -n "${KR_RUN_SH_LIB:-}" ]; then return 0; fi
 
-echo "[auth] Fetching KIRO_API_KEY from AgentCore Identity Token Vault..."
-KIRO_API_KEY="$(fetch_api_key)" || KIRO_API_KEY=""
-export KIRO_API_KEY
-
-if [ -n "$KIRO_API_KEY" ]; then
-  echo "[auth] KIRO_API_KEY retrieved successfully (Pro+ headless mode)"
-elif [ -t 0 ]; then
-  echo "[auth] WARNING: Could not retrieve KIRO_API_KEY from Token Vault"
-  echo "[auth] Falling back to device-flow login..."
-else
-  # A detached job has no terminal: device-flow login would wait for a person forever.
-  echo "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: kr keys (then kr doctor)." >&2
-  exit 3
-fi
-
-# ── Parse --model flag ───────────────────────────────────────
+# ── Parse --model flag and the action ────────────────────────
+# Arguments are read before anything touches the network, so a bad call fails at once and
+# login does not need a Token Vault key.
 MODEL="auto"
 REMAINING_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --model)
+      if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+        echo "[args] --model needs a value" >&2
+        exit 2
+      fi
+      if ! [[ $2 =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+        echo "[args] --model value has characters that are not allowed" >&2
+        exit 2
+      fi
       MODEL="$2"
       shift 2
       ;;
@@ -218,7 +217,7 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
-set -- "${REMAINING_ARGS[@]}"
+set -- ${REMAINING_ARGS[@]+"${REMAINING_ARGS[@]}"}
 
 # The model goes on the command line for jobs. A shared settings file would let parallel
 # jobs overwrite each other's choice; it is only written for interactive sessions.
@@ -233,6 +232,28 @@ if [ "$ACTION" = "interactive" ]; then
 fi
 shift 2>/dev/null || true
 PROMPT="$*"
+
+# ── Fetch KIRO_API_KEY (every action except an explicit login) ──
+if [ "$ACTION" = "login" ]; then
+  KIRO_API_KEY=""
+else
+  echo "[auth] Fetching KIRO_API_KEY from AgentCore Identity Token Vault..."
+  KIRO_API_KEY="$(fetch_api_key)" || KIRO_API_KEY=""
+fi
+export KIRO_API_KEY
+
+if [ -n "$KIRO_API_KEY" ]; then
+  echo "[auth] KIRO_API_KEY retrieved successfully (Pro+ headless mode)"
+elif [ "$ACTION" = "login" ]; then
+  :
+elif [ -t 0 ]; then
+  echo "[auth] WARNING: Could not retrieve KIRO_API_KEY from Token Vault"
+  echo "[auth] Falling back to device-flow login..."
+else
+  # A detached job has no terminal: device-flow login would wait for a person forever.
+  echo "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: kr keys (then kr doctor)." >&2
+  exit 3
+fi
 
 # kr sets KIRO_WORKDIR to the job's git worktree; Kiro keeps conversations per directory.
 cd "${KIRO_WORKDIR:-$HOME}"
@@ -261,7 +282,11 @@ fi
 # system-wide in the Dockerfile), so the token is never written to disk. Remove a file left
 # by older images.
 rm -f "$HOME/.git-credentials"
-check_github_token
+# Only jobs that use git need a valid token; an interactive shell or a passthrough command
+# must not fail (or wait for api.github.com) because of it.
+case "$ACTION" in
+  chat|resume) check_github_token ;;
+esac
 
 # ── Launch kiro-cli ──────────────────────────────────────────
 case "$ACTION" in
@@ -270,15 +295,15 @@ case "$ACTION" in
     ;;
   chat)
     install_guard
-    exec kiro-cli chat "${MODEL_ARGS[@]}" --agent kr-guard --no-interactive --trust-all-tools -- "$PROMPT"
+    exec kiro-cli chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent kr-guard --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
   resume)
     # Continue the most recent conversation of this directory. kr-remote restored the saved conversation
     # files from the job folder (shared storage) before calling this, so it also works on a fresh session.
     install_guard
-    exec kiro-cli chat "${MODEL_ARGS[@]}" --agent kr-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
+    exec kiro-cli chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent kr-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
     ;;
   *)
-    exec kiro-cli "$ACTION" "$PROMPT"
+    exec kiro-cli "$ACTION" "$@"
     ;;
 esac

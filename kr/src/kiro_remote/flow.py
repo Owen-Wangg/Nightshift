@@ -313,7 +313,8 @@ def files_overlap(a: str, b: str) -> bool:
         return pa.startswith(pb) or pb.startswith(pa)
     if ga or gb:
         glob_prefix, literal = (pa, pb) if ga else (pb, pa)
-        return (literal + "/").startswith(glob_prefix) or literal.startswith(glob_prefix)
+        return ((literal + "/").startswith(glob_prefix) or literal.startswith(glob_prefix)
+                or glob_prefix.startswith(literal + "/") or glob_prefix.rstrip("/") == literal)
     return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
 
 
@@ -384,7 +385,8 @@ def _files(value, errors: list[str], where: str) -> tuple[str, ...]:
             norm = normalize_entry(text)
             if norm is None:
                 problem = "must be a path relative to the repository root"
-            elif norm == ".github" or norm.startswith(".github/workflows"):
+            elif (norm == ".github" or norm.startswith(".github/workflows")
+                  or owns(norm, ".github/workflows/x.yml")):
                 problem = "is under .github/workflows, which agents may not edit"
             else:
                 text = norm + "/" if text.endswith("/") and norm != "." else norm
@@ -620,7 +622,7 @@ def tail(text: str, size: int = 1500) -> str:
 
 def _bare(line: str) -> str:
     """A log line without spacing and Markdown decoration (`code`, **bold**, > quote, - bullet), for markers."""
-    return line.strip().strip("`*_> -").strip()
+    return re.sub(r"^[^A-Za-z0-9]+", "", line.strip().strip("`*_> -")).strip()
 
 
 def parse_plan(log: str) -> str | None:

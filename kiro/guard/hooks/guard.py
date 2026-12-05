@@ -25,9 +25,11 @@ TEST_FILE_GLOBS = ["test_*", "*_test.*", "*.test.*", "*.spec.*", "*Test.java",
 TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "e2e", "__mocks__"}
 # Tools that only read. Every other non-shell tool that carries a path is
 # treated as a write, so unknown edit tools are covered by default.
-READ_ONLY_TOOLS = {"read_file", "fs_read", "read", "grep", "glob", "code",
+READ_ONLY_TOOLS = {"read_file", "fs_read", "read", "grep", "glob",
                    "knowledge", "load_resource", "web_fetch", "invoke_sub_agent",
                    "update_session_information"}
+# The code tool reads, except for these operations, which can rewrite a file.
+CODE_WRITE_OPS = {"rename_symbol", "format_code", "pattern_rewrite"}
 PATH_KEYS = ("path", "file_path", "filePath", "filename", "file", "paths",
              "target", "destination", "dest")
 SHELL_TOOLS = {"execute_bash", "shell", "bash", "execute_command"}
@@ -83,13 +85,13 @@ SAFE_CONFIG_KEYS = re.compile(
 BAD_GIT_ENV = re.compile(
     r"^(export\s+|declare\s+(-x\s+)?)?(GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
     r"|GIT_EXEC_PATH|GIT_CONFIG)(=|$)")
-GIT_CONTEXT_ENV = {"HOME", "XDG_CONFIG_HOME"}
+GIT_CONTEXT_ENV = {"HOME", "XDG_CONFIG_HOME", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"}
 GIT_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
                          "--show-origin", "--show-scope", "--name-only", "--get-color",
                          "--get-colorbool"}
 GIT_CONFIG_WRITE_SUBS = {"set", "unset"}
 GIT_CONFIG_WRITE_FLAGS = {"--add", "--unset", "--unset-all", "--replace-all"}
-GIT_CONFIG_FILE_OPTS = {"-f", "--file", "--blob", "-t", "--type", "--default"}
+GIT_CONFIG_FILE_OPTS = {"-f", "--file", "--blob", "-t", "--type", "--default", "--comment"}
 
 
 def protect_tests():
@@ -252,8 +254,6 @@ def git_out(args, cwd):
 
 
 def check_config_key(key, via):
-    if COMMAND["lenient"] and re.search(r"[$`]", key):
-        return  # a script file run from disk: a variable key cannot be resolved, aliases are still checked when used
     if not SAFE_CONFIG_KEYS.match(key.strip().lower()):
         block("git config key %r is not on the allowlist of harmless keys (it could change aliases, "
               "push targets, remotes, hooks, credentials or run a program) %s" % (key, via))
@@ -293,6 +293,9 @@ def refspec_dst(r, current):
         block("force push via '+refspec' is not allowed")
     if "*" in r:
         block("git push with a wildcard refspec is not allowed")
+    if re.search(r"[?\[\\]", r):
+        # Not valid in a ref name, but the shell expands them against file names (HEAD:ma[i]n).
+        block("git push refspec %r has a shell pattern character, so the target branch cannot be checked" % r)
     src, dst = (r.split(":", 1) + [""])[:2] if ":" in r else (r, r)
     if ":" in r and src == "":
         block("git push deleting remote ref %r is not allowed" % dst)
@@ -311,7 +314,8 @@ def check_push(args, gcwd, indirect=False):
         block("git push run through xargs or find -exec is not allowed (the arguments cannot be checked)")
     force, positional, repo, i = False, [], None, 0
     for a in args:
-        if not COMMAND["lenient"] and (re.search(r"[$`]", a) or re.search(r"\{[^{}]*(,|\.\.)[^{}]*\}", a)):
+        # Also inside script files: fs_write can plant a script whose variable holds "main".
+        if re.search(r"[$`]", a) or re.search(r"\{[^{}]*(,|\.\.)[^{}]*\}", a):
             block("git push argument %r uses a variable, substitution or brace expansion, so the target "
                   "branch cannot be checked (name the branch literally)" % a)
     while i < len(args):
@@ -405,6 +409,12 @@ def check_git(tokens, cwd, indirect=False):
         block("git credential (GitHub token helper) cannot be run from the agent shell")
     if sub == "remote" and not COMMAND["lenient"] and args and args[0] in ("add", "set-url", "rename", "set-branches", "remove", "rm"):
         block("git remote %s could redirect pushes to another repository and is not allowed" % args[0])
+    if sub in ("push", "config"):
+        for t in tokens[:len(tokens) - len(args) - 1]:
+            if t.split("=", 1)[0] in ("--git-dir", "--work-tree"):
+                # git would read its config from another repository than the one the guard inspects
+                block("git %s with %s cannot be checked (the configuration is read from another repository)"
+                      % (sub, t.split("=", 1)[0]))
     if sub == "push":
         check_push(args, gcwd, indirect)
         return
@@ -471,6 +481,34 @@ def _match_paren(s, i):
                 return i
         i += 1
     raise ValueError("unterminated command substitution")
+
+
+def _match_brace(s, i):
+    """s[i] is the char after '${'. Returns the index of the closing '}', skipping quoted text and
+    nested ${...}, as in ${arr[@]+"${arr[@]}"}."""
+    depth, n = 1, len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'" or c == '"':
+            j = s.find(c, i + 1) if c == "'" else i + 1
+            if c == '"':
+                while j < n and s[j] != '"':
+                    j += 2 if s[j] == "\\" else 1
+            if j < 0 or j >= n:
+                raise ValueError("unterminated ${")
+            i = j + 1
+            continue
+        if c == "{" and s[i - 1] == "$":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise ValueError("unterminated ${")
 
 
 def _match_backtick(s, i):
@@ -571,9 +609,7 @@ def tokenize(cmd, subs, heredocs):
             has = True
             i = j + 1
         elif c == "$" and nxt == "{":
-            j = cmd.find("}", i)
-            if j < 0:
-                raise ValueError("unterminated ${")
+            j = _match_brace(cmd, i + 2)
             cur.append(cmd[i:j + 1])
             has = True
             i = j + 1
@@ -785,6 +821,11 @@ def check_script_file(path, cwd, depth):
         if dynamic_target_is_risky(path):
             block("shell script %r is chosen at run time and cannot be checked" % path)
         return
+    if full in COMMAND["written"] and not COMMAND["lenient"]:
+        # The file does not hold its final content yet, so it cannot be read. Any text that is
+        # assembled at run time (split words, decoded data) would pass a text check.
+        block("script %s is written and run in one command, so its content cannot be checked "
+              "(create it with the file edit tool first, then run it)" % path)
     try:
         if os.path.isfile(full) and os.path.getsize(full) <= 1000000:
             with open(full, "r", errors="replace") as f:
@@ -801,8 +842,6 @@ def check_script_file(path, cwd, depth):
         finally:
             COMMAND["text"], COMMAND["lenient"] = saved
         return
-    if full in COMMAND["written"] and looks_protected(COMMAND["text"]):
-        block("script %s is written and run in one command, and the command mentions a push or a protected path" % path)
 
 
 def is_shell_script_file(path, cwd):
@@ -836,6 +875,7 @@ def check_segment(seg, cwd, depth, indirect=False):
             block("git config environment variable %r is not allowed (it can inject aliases or hooks)" % t.split("=")[0])
     check_redirects(seg, cwd)
     orig = seg
+    check_secret_words(orig)
     seg = [t for i, t in enumerate(seg)
            if not (is_op(t) or (i > 0 and is_op(seg[i - 1]) and seg[i - 1] not in ("(", ")")))]
     assigns = []
@@ -856,15 +896,27 @@ def check_segment(seg, cwd, depth, indirect=False):
                 indirect = True
             rest, more = strip_wrapper(name, seg[1:], cwd, depth, indirect or name == "xargs")
             assigns.extend(more)
+            if name == "env" and rest == [] and not COMMAND["lenient"]:
+                block("printing the environment is not allowed (it holds the API key); name the variable you need")
             if rest is None:
                 return cwd
             seg = rest
             continue
         break
+    if not COMMAND["lenient"]:
+        # `HOME=/tmp/h; git push` and `export HOME=/tmp/h` change where later git commands read
+        # their configuration, without any assignment in front of git itself.
+        set_here = list(assigns) if not seg else (
+            [a for a in seg[1:] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", a)]
+            if os.path.basename(seg[0]) in ("export", "declare", "typeset", "readonly", "local") else [])
+        for a in set_here:
+            if a.split("=", 1)[0] in GIT_CONTEXT_ENV:
+                block("git config source %r cannot be changed in the shell (it hides config from the guard)" % a.split("=", 1)[0])
     if not seg:
         return cwd
     cmd, args = os.path.basename(seg[0]), seg[1:]
     plain = [a for a in args if not a.startswith("-")]
+    check_secret_env(cmd, args)
     if re.search(r"[$`]|<\(|>\(", seg[0]) and not COMMAND["lenient"]:
         block("command word %r is built by expansion and cannot be analysed (name the command literally)" % seg[0])
     if cmd.startswith("git-credential") or cmd == "git-credential-tokenvault":
@@ -883,6 +935,8 @@ def check_segment(seg, cwd, depth, indirect=False):
         if isinstance(cwd, UnknownCwd) and not os.path.isabs(target) and not target.startswith("~"):
             return cwd
         return resolve(target, cwd)
+    if cmd in EXTRA_WRAPPERS:
+        check_extra_wrapper(cmd, args, cwd, depth, indirect)
     if cmd == "git":
         for a in assigns:
             if a.split("=", 1)[0] in GIT_CONTEXT_ENV:
@@ -964,6 +1018,56 @@ def check_segment(seg, cwd, depth, indirect=False):
     return cwd
 
 
+ENVIRON_FILE = re.compile(r"/proc/(self|thread-self|\d+|\*|\$[^/]*)/(task/[^/]+/)?environ\b")
+
+
+def check_secret_words(seg):
+    """Words (redirect targets included) that read the process environment or the key variable."""
+    lenient = COMMAND["lenient"]  # a script's quoted test strings must not count as a read
+    for w in seg:
+        if is_op(w):
+            continue
+        if (ENVIRON_FILE.fullmatch(w) if lenient else ENVIRON_FILE.search(w)) or (
+                not lenient and re.search(r"\$\{?KIRO_API_KEY", w)):
+            block("reading the process environment (/proc/*/environ, $KIRO_API_KEY) is not allowed (it holds the API key)")
+
+
+def check_secret_env(cmd, args):
+    """KIRO_API_KEY lives in the environment of every tool process. Block the plain ways to dump it.
+    A heuristic: a script can still read it."""
+    lenient = COMMAND["lenient"]
+    if not lenient and (cmd == "printenv" and (not args or any("KIRO_API_KEY" in a for a in args))):
+        block("printing the environment is not allowed (it holds the API key); name the variable you need")
+    if not lenient and cmd in ("export", "declare", "typeset") and any(a in ("-p", "-x", "-px", "-xp") for a in args) and not [
+            a for a in args if not a.startswith("-")]:
+        block("printing the environment is not allowed (it holds the API key)")
+    if not lenient and cmd == "compgen" and "-e" in args:
+        block("listing the environment is not allowed")
+
+
+# Commands that run another command given as arguments, or as one string.
+EXTRA_WRAPPERS = {"fakeroot", "fakeroot-sysv", "fakeroot-tcp", "strace", "ltrace", "unshare", "setpriv",
+                  "chroot", "runuser", "script", "parallel", "busybox", "systemd-run", "nsenter",
+                  "proxychains", "proxychains4", "numactl", "nsjail", "firejail", "bwrap", "gosu",
+                  "su-exec", "setarch", "linux64", "linux32", "eatmydata", "catchsegv", "valgrind",
+                  "tsocks", "torsocks", "dumb-init", "tini", "sg", "newgrp", "pkexec", "ssh-agent",
+                  "capsh", "prlimit", "daemonize", "start-stop-daemon", "time-limit", "cpulimit"}
+
+
+def check_extra_wrapper(name, args, cwd, depth, indirect):
+    """An unknown wrapper: run the command it was given through the same rules."""
+    if depth >= MAX_DEPTH:
+        block("shell nesting is too deep to analyse")
+    for i, a in enumerate(args):
+        if is_op(a):
+            continue
+        base = os.path.basename(a)
+        if base == "git" or base in SHELLS or base in WRAPPER_OPTS or base == "env":
+            check_segment(args[i:], cwd, depth + 1, indirect)
+        elif re.search(r"\s", a) and re.search(r"\bgit\b|\b(ba|z|da|k)?sh\b", a):
+            check_command(a, cwd, depth + 1, indirect)
+
+
 def option_paths(cmd, args):
     """Path-like words of a mutator's arguments: positionals, dd's of=, a long option's =VALUE
     (cp --target-directory=DIR) and a short option's attached value (cp -tDIR, tar -CDIR)."""
@@ -988,6 +1092,8 @@ def is_script_command(cmd, word, cwd):
         return False
     if re.search(r"[$`]", word):
         return False
+    if resolve(expand_home(word), cwd) in COMMAND["written"] and not COMMAND["lenient"]:
+        return True  # written earlier in this command: check_script_file blocks it
     return is_shell_script_file(word, cwd)
 
 
@@ -1042,7 +1148,30 @@ def main():
             block("shell tool call without a command string")
         check_command(cmd, ti.get("cwd") or cwd)
         return
+    check_tool(tool, ti, cwd, 0)
+
+
+def check_tool(tool, ti, cwd, depth):
+    """Non-shell tools. tool_call carries the real tool name and its arguments one level down."""
+    if tool == "tool_call":
+        args = ti.get("arguments")
+        name = ti.get("tool_id")
+        if not isinstance(name, str) or not isinstance(args, dict) or depth > 2:
+            block("tool_call without a tool_id and arguments object cannot be checked")
+        name = name.split("::")[-1]
+        if name.startswith("subagent_"):
+            return
+        if name in SHELL_TOOLS:
+            cmd = args.get("command")
+            if not isinstance(cmd, str):
+                block("shell tool call without a command string")
+            check_command(cmd, args.get("cwd") or cwd)
+            return
+        check_tool(name, args, cwd, depth + 1)
+        return
     if tool in READ_ONLY_TOOLS:
+        return
+    if tool == "code" and ti.get("operation") not in CODE_WRITE_OPS:
         return
     for k in PATH_KEYS:
         v = ti.get(k)

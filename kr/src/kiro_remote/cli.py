@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+
+from botocore.exceptions import BotoCoreError, ClientError
 
 from . import __version__
 from .aws import login_hint
@@ -170,6 +173,8 @@ def _parser() -> argparse.ArgumentParser:
     p = admin_sub.add_parser("build-image", parents=[common], help="Build and publish the agent image on CodeBuild")
     p.add_argument("--prefix", default="kr")
     p.add_argument("--source", help="Image source folder (default: kiro/ in this repository)")
+    p.add_argument("--allow-dirty", action="store_true",
+                   help="Build even though the image source has uncommitted changes")
     return parser
 
 
@@ -206,7 +211,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "admin":
         if args.admin_command == "deploy-base":
             return p.admin_deploy_base(args.profile, args.region, args.prefix)
-        return p.admin_build_image(args.profile, args.region, args.prefix, args.source)
+        return p.admin_build_image(args.profile, args.region, args.prefix, args.source, args.allow_dirty)
     if args.command == "doctor":
         from .doctor import run_doctor
 
@@ -279,6 +284,12 @@ def main(argv: list[str] | None = None) -> int:
             except KrError:
                 pass
         hint = login_hint(error, profile)
+        if hint is None and isinstance(error, (ClientError, BotoCoreError)):
+            if os.environ.get("KR_DEBUG"):
+                raise
+            code = error.response.get("Error", {}).get("Code", "AWS error") if isinstance(error, ClientError) else "AWS error"
+            print(f"kr: {code}: {error}", file=sys.stderr)
+            return 2
         if hint is None:
             raise
         print(f"kr: {hint}", file=sys.stderr)

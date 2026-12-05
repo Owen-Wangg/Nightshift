@@ -41,7 +41,8 @@ def test_page_validates_github_links_by_parsing():
 def test_page_removes_the_token_from_the_address_bar_but_keeps_it():
     text = PAGE.read_text(encoding="utf-8")
     assert "history.replaceState" in text and "params.delete('token')" in text
-    assert "sessionStorage.setItem('kr-office-token'" in text and "sessionStorage.getItem('kr-office-token')" in text
+    assert "sessionStorage" not in text and 'name="kr-token" content="__KR_TOKEN__"' in text
+    assert '<script nonce="__KR_NONCE__">' in text
 
 
 def test_page_polls_every_five_seconds_and_pauses_when_hidden():
@@ -129,6 +130,6 @@ def test_boards_restore_keyboard_focus_after_a_rebuild():
 def test_csp_stays_strict_and_text_is_never_html():
     from kiro_remote import office
     assert "default-src 'none'" in office.CSP and "connect-src 'self'" in office.CSP
-    assert "unsafe-eval" not in office.CSP and "script-src 'unsafe-inline'" in office.CSP
+    assert "unsafe-eval" not in office.CSP and "script-src {script}" in office.CSP and "script-src 'unsafe-inline'" not in office.CSP
     text = PAGE.read_text(encoding="utf-8")
     assert not re.search(r"\b(?:outerHTML|document\.write|eval\(|new Function)", text)

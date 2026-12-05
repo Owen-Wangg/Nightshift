@@ -23,10 +23,10 @@ from importlib import resources
 from pathlib import Path
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from .aws import make_session
-from .config import Config, KrError, config_dir, progress_stream
+from .config import IDLE_TIMEOUT_RANGE, Config, KrError, config_dir, progress_stream
 from .gitlocal import _git
 
 _TERMINAL_OK = {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
@@ -417,6 +417,18 @@ def steering_digest(hashes: dict[str, str]) -> str:
     return whole.hexdigest()[:8]
 
 
+def _poll_build(codebuild, build_id: str, tries: int = 4) -> dict:
+    """The build's current state, retrying throttling and network drops."""
+    for attempt in range(tries):
+        try:
+            return codebuild.batch_get_builds(ids=[build_id])["builds"][0]
+        except (ClientError, BotoCoreError):
+            if attempt == tries - 1:
+                raise
+            time.sleep(5 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None,
                       allow_dirty: bool = False) -> int:
     src = _find_image_source(source)
@@ -460,13 +472,13 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
     try:
         while True:
             time.sleep(10)
-            build = codebuild.batch_get_builds(ids=[build_id])["builds"][0]
+            build = _poll_build(codebuild, build_id)
             if build["currentPhase"] != phase:
                 phase = build["currentPhase"]
                 say(f"  {phase}")
             if build["buildStatus"] != "IN_PROGRESS":
                 break
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ClientError, BotoCoreError):
         say(f"\nStopped waiting. Build {build_id} keeps running on CodeBuild, and when it succeeds it "
             f"publishes the image itself. Follow it with `aws codebuild batch-get-builds --ids {build_id}`.")
         raise
@@ -608,8 +620,9 @@ def cmd_keys(profile: str | None, region: str | None) -> int:
 
 def _git_config(key: str) -> str | None:
     try:
-        value = subprocess.run(["git", "config", "--global", key], capture_output=True, text=True, check=False).stdout.strip()
-    except FileNotFoundError:
+        value = subprocess.run(["git", "config", "--global", key], capture_output=True, encoding="utf-8",
+                               errors="replace", check=False).stdout.strip()
+    except OSError:
         return None
     return value or None
 
@@ -695,6 +708,9 @@ def check_name_is_yours(session: boto3.Session, names: Names, takeover: bool) ->
 def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str | None, memory: int,
                 idle_timeout: int, smoke_test: bool, takeover: bool = False, aws_access: str = "none",
                 monthly_budget: float | None = None, budget_email: str | None = None) -> int:
+    low, high = IDLE_TIMEOUT_RANGE
+    if not low <= idle_timeout <= high:
+        raise KrError(f"--idle-timeout must be between {low} and {high} seconds.")
     guardrails = cost_guardrail_params(monthly_budget, budget_email)  # reject bad input before any AWS call
     session = make_session(profile, region)
     if not session.region_name:
@@ -729,13 +745,12 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
         "MonthlyBudgetUsd": None, "BudgetAlertEmail": None, "ActivityAlarmGbHours": None,
         **guardrails,
     }, {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
-    ensure_log_retention(session, outputs["RuntimeArn"])
-
     cfg = Config(profile=profile, region=session.region_name, prefix=prefix, developer=developer, github_user=login,
                  bucket=base["BucketName"], runtime_arn=outputs["RuntimeArn"], stack=names.stack,
                  idle_timeout=idle_timeout)
     path = cfg.save()
     say(f"Saved settings to {path}.")
+    ensure_log_retention(session, outputs["RuntimeArn"])
     if smoke_test:
         from .doctor import run_doctor
 
@@ -768,7 +783,12 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
     cfg = Config.load()
     session = make_session(profile or cfg.profile, region or cfg.region)
     names = Names(cfg.prefix, cfg.developer)
-    image = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
+    try:
+        image = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
+    except ClientError as error:
+        raise KrError("Can't read the published agent image "
+                      f"({error.response.get('Error', {}).get('Code', 'error')}). Ask your lead to run "
+                      "`kr admin build-image`, or to give you read access to it.") from None
     if image_tag:  # roll back (or forward) to a specific build instead of the latest
         image = pinned_image_uri(image, image_tag)
         verify_image_exists(session, image)

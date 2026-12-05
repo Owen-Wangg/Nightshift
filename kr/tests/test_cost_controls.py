@@ -385,11 +385,12 @@ def test_stop_when_done_waits_for_every_job_then_stops_the_fan_session(ctx, monk
             finish(s3, ids[1], "1")
 
     clock = Clock(monkeypatch, on_sleep)
-    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False, stop_when_done=True) == 0
+    # job b exits 1: the session is still stopped, but kr reports the failure
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False, stop_when_done=True) == 1
     assert clock.sleeps == [c.FAN_POLL_SECONDS, c.FAN_POLL_SECONDS, c.FAN_GRACE_SECONDS]
     assert remote.stopped
     err = capsys.readouterr().err
-    assert "All jobs finished." in err and "Stopped session ...aaaaaa" in err
+    assert "All jobs finished; 1 failed" in err and "Stopped session ...aaaaaa" in err
     state = State.load()
     assert state.session is None and state.sessions == []
 
@@ -637,3 +638,14 @@ def test_cli_passes_stop_when_done_and_timeout_to_fan(ctx, monkeypatch, tmp_path
     seen.clear()
     assert main(["fan", "p.txt"]) == 0
     assert "stop_when_done" not in seen and "timeout_minutes" not in seen
+
+
+def test_within_lifetime_is_false_for_a_session_kr_stopped():
+    from kiro_remote.config import JobRecord
+    from kiro_remote.sessions import within_lifetime
+
+    state = State()
+    state.add_job(JobRecord(id="j1", session="S1", mode="run", repo=None, summary="", started=time.time()))
+    assert within_lifetime(state, "S1", time.time())
+    state.forget_session("S1")
+    assert not within_lifetime(state, "S1", time.time())

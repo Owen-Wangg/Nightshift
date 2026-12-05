@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="kr-token" content="__KR_TOKEN__">
 <title>kr office</title>
 <link rel="icon" href="data:,">
 <style>
@@ -108,16 +109,15 @@
     <pre id="term" tabindex="0"></pre>
   </aside>
 </main>
-<script>
+<script nonce="__KR_NONCE__">
 'use strict';
 (function () {
 const W = 800, H = 480;   // logical size of the office; SC device pixels per logical pixel
 let SC = 2, DPR = 1;
 const params = new URLSearchParams(location.search);
-let TOKEN = params.get('token') || '';
-try {   // keep the token in memory and sessionStorage, not in the address bar, history or a copied URL
-  if (TOKEN) sessionStorage.setItem('kr-office-token', TOKEN); else TOKEN = sessionStorage.getItem('kr-office-token') || '';
-} catch (e) { /* storage blocked: the token stays in memory for this load */ }
+// The server writes the token into this meta tag when it serves "/", so a cookie-only reload works too.
+const metaToken = (document.querySelector('meta[name="kr-token"]') || {}).content || '';
+const TOKEN = metaToken.startsWith('__KR_') ? '' : metaToken;
 if (params.has('token')) {
   params.delete('token');
   const rest = params.toString();

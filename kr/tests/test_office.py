@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -344,7 +346,9 @@ def test_index_needs_the_token_in_the_query(server):
     assert call(server, "/?token=bad")[0] == 403
     status, headers, body = call(server, "/?token=tok")
     assert status == 200 and headers["Content-Type"].startswith("text/html")
-    assert body == resources.files("kiro_remote").joinpath("office_static/index.html").read_bytes()
+    raw = resources.files("kiro_remote").joinpath("office_static/index.html").read_text(encoding="utf-8")
+    nonce = re.search(r"script-src 'nonce-([\w-]+)'", headers["Content-Security-Policy"]).group(1)
+    assert body.decode() == raw.replace("__KR_TOKEN__", "tok").replace("__KR_NONCE__", nonce)
 
 
 def test_static_files_need_no_token_but_only_safe_names(server, tmp_path):
@@ -647,10 +651,30 @@ def test_security_headers_on_every_response(server):
     for path, headers in (("/?token=tok", {}), ("/api/jobs", {"X-Kr-Token": "tok"}), ("/api/jobs", {}),
                           ("/static/index.html", {}), ("/nope", {})):
         _, got, _ = call(server, path, headers)
-        assert got["Content-Security-Policy"] == (
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
-            "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"), path
+        csp = got["Content-Security-Policy"]
+        assert "unsafe-inline'; style" not in csp and "script-src 'unsafe-inline'" not in csp, path
+        if path.startswith("/?"):
+            assert re.search(r"script-src 'nonce-[\w-]+'; style-src 'unsafe-inline'", csp), path
+        else:
+            assert "script-src 'none'; style-src 'unsafe-inline'" in csp, path
         assert got["X-Frame-Options"] == "DENY" and got["Cross-Origin-Resource-Policy"] == "same-origin"
+
+
+def test_index_gets_the_token_and_a_matching_fresh_nonce(server):
+    pair = call(server, "/?token=tok")[1]["Set-Cookie"].split(";")[0]
+    seen = set()
+    for headers, path in (({}, "/?token=tok"), ({"Cookie": pair}, "/")):  # a cookie-only load must carry the token too
+        _, got, body = call(server, path, headers)
+        text = body.decode()
+        nonce = re.search(r"script-src 'nonce-([\w-]+)'", got["Content-Security-Policy"]).group(1)
+        assert f'<script nonce="{nonce}">' in text and 'name="kr-token" content="tok"' in text
+        assert "__KR_TOKEN__" not in text and "__KR_NONCE__" not in text
+        seen.add(nonce)
+    assert len(seen) == 2
+
+
+def test_the_listener_does_not_share_its_port_on_windows():
+    assert office.OfficeServer.allow_reuse_address == (os.name != "nt")
 
 
 def test_reload_works_from_the_page_cookie_after_the_token_leaves_the_url(server):

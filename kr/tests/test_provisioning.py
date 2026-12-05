@@ -1457,8 +1457,8 @@ def test_trust_policies_name_the_source_arn_where_it_is_known():
 
 def test_s3_files_role_events_are_limited_to_this_region_and_account():
     text = (TEMPLATES / "base.yaml").read_text()
-    assert "arn:aws:events:*" not in text
-    assert text.count("arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/") == 2
+    assert "arn:${AWS::Partition}:events:*" not in text
+    assert text.count("arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/") == 2
 
 
 def test_runtime_role_lists_exact_s3_actions_and_denies_version_deletion():
