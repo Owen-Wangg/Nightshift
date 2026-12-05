@@ -437,7 +437,7 @@ def test_scanner_table_matches_ci() -> None:
     for row in rows:
         assert len(row.strip().strip("|").split("|")) == 3, f"malformed row: {row}"
     assert {row.split("|")[1].strip() for row in rows} == skipped
-    ignored = re.search(r"cfn-lint==[\d.]+ -i ([A-Z0-9 ]+) --", ci).group(1).split()
+    ignored = re.search(r"cfn-lint -i ([A-Z0-9 ]+) --", ci).group(1).split()
     for rule in ignored:
         assert rule in section, f"cfn-lint ignore {rule} is not documented"
 
