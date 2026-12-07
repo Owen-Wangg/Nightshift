@@ -43,7 +43,7 @@ import threading
 import zlib
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 JOBS_DIR = Path(os.environ.get("KR_JOBS_DIR", "/mnt/s3files/jobs"))
 WORK_ROOT = Path(os.environ.get("KR_WORK_ROOT", "/home/agent/work"))
@@ -53,6 +53,7 @@ SELF = "/app/kr-remote"
 HEARTBEAT_SECONDS = 30
 HEARTBEAT_STALE_SECONDS = 90
 HEARTBEAT_LIVE_SECONDS = 60  # how often the heartbeat-live object is put straight to S3 (see heartbeat_live)
+LOG_TAIL_LIVE_BYTES = 64 * 1024  # the last bytes of output.log that log-tail-live holds (see heartbeat_live)
 SWEEP_GRACE_SECONDS = 2  # escaped job processes get this long after SIGTERM, then SIGKILL
 STATUS_LIMIT = 50  # `status` reads at most this many of the newest job folders
 FETCH_BACKOFF_SECONDS = (1, 3, 9)  # waits before retries 1, 2 and 3 of a failed fetch
@@ -965,6 +966,30 @@ def preserve_work(workdir: Path, job_id: str, problems: List[str], log) -> dict:
     return record
 
 
+DIFF_MAX_LINES = 20000  # `git diff --numstat` lines summed for result.json; a bigger change is counted by its lines
+
+
+def diff_summary(workdir: Path, start_commit: str) -> Optional[dict]:
+    """What the job committed since it started, for result.json and kr office: {"files", "added", "deleted",
+    "commits", "subject"} (subject: the newest commit's first line). None when nothing was committed or git
+    could not say. Binary files count as a file and add no lines. Never raises."""
+    count = git_safe("rev-list", "--count", f"{start_commit}..HEAD", cwd=workdir)
+    if count.returncode != 0 or not count.stdout.strip().isdigit() or int(count.stdout) == 0:
+        return None
+    stat = git_safe("diff", "--numstat", start_commit, "HEAD", cwd=workdir)
+    if stat.returncode != 0:
+        return None
+    lines = stat.stdout.splitlines()
+    added = deleted = 0
+    for line in lines[:DIFF_MAX_LINES]:
+        first, _, rest = line.partition("\t")
+        second, _, _path = rest.partition("\t")
+        added += int(first) if first.isdigit() else 0
+        deleted += int(second) if second.isdigit() else 0
+    subject = git_safe("log", "-1", "--format=%s", cwd=workdir).stdout.strip()[:120]
+    return {"files": len(lines), "added": added, "deleted": deleted, "commits": int(count.stdout), "subject": subject}
+
+
 def previous_repo(previous: str) -> dict:
     """The repository of an earlier job; a resume job's spec carries only the slug, so follow the chain."""
     for _ in range(50):
@@ -1255,6 +1280,26 @@ def heartbeat_live_key(job_id: str) -> str:
     return f"agents/users/{developer}/jobs/{job_id}/heartbeat-live"
 
 
+def log_tail_live_key(job_id: str) -> str:
+    """Where the live log tail goes: the same folder as heartbeat-live, under a name the mount never writes."""
+    return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/log-tail-live"
+
+
+def read_log_tail(job_id: str, limit: int = LOG_TAIL_LIVE_BYTES) -> Optional[Tuple[bytes, int]]:
+    """(the last `limit` bytes of the job's output.log, the log's size), or None when it has no log yet.
+
+    The size is read first and exactly the bytes up to it are returned, so a log that grows meanwhile cannot
+    make the bytes and the size disagree."""
+    try:
+        with open(job_dir(job_id) / "output.log", "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            start = max(0, size - limit)
+            f.seek(start)
+            return f.read(size - start), size
+    except (OSError, JobError):  # no log yet, or not a valid job id
+        return None
+
+
 def heartbeat_live(job_id: str, stop: threading.Event, log=None, interval: float = HEARTBEAT_LIVE_SECONDS) -> None:
     """Put the current unix time to S3 as heartbeat-live every `interval` seconds, until stop is set.
 
@@ -1262,9 +1307,15 @@ def heartbeat_live(job_id: str, stop: threading.Event, log=None, interval: float
     `heartbeat` file never reaches S3 while the job runs. This object is written through the S3 API only
     (never through the mount), so the two never write the same key. A failed put never affects the job: it is
     logged once and tried again at the next interval. Runs in its own thread so a slow S3 call cannot delay
-    the mount heartbeat."""
-    warned = False
+    the mount heartbeat.
+
+    The same thread puts the last LOG_TAIL_LIVE_BYTES of output.log as log-tail-live (metadata log-size: the
+    log's full size) whenever the log has grown, and once more when the job stops. `output.log` itself reaches
+    S3 late for the same reason as the heartbeat, so `kr office` reads the tail to show a running job's
+    activity. Its failures are logged once, separately, and never affect the heartbeat or the job."""
+    warned = tail_warned = False
     client = None
+    tail_size = -1  # size of the log at the last successful put
     while True:
         try:
             if client is None:
@@ -1280,7 +1331,30 @@ def heartbeat_live(job_id: str, stop: threading.Event, log=None, interval: float
                     log(f"live heartbeat put failed ({error!r}); the job keeps running")
                 except Exception:  # noqa: BLE001
                     pass
+        try:
+            tail = read_log_tail(job_id) if client is not None else None
+            if tail is not None and tail[1] != tail_size:
+                client.put_object(Bucket=os.environ["KR_BUCKET"], Key=log_tail_live_key(job_id), Body=tail[0],
+                                  Metadata={"log-size": str(tail[1])})
+                tail_size = tail[1]
+        except BaseException as error:  # noqa: BLE001 - nothing here may reach the job
+            if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+                raise
+            if log is not None and not tail_warned:
+                tail_warned = True
+                try:
+                    log(f"live log tail put failed ({error!r}); the job keeps running")
+                except Exception:  # noqa: BLE001
+                    pass
         if stop.wait(interval):
+            if client is not None:
+                try:  # one last put so the end of the log is there before the mount exports the file
+                    tail = read_log_tail(job_id)
+                    if tail is not None and tail[1] != tail_size:
+                        client.put_object(Bucket=os.environ["KR_BUCKET"], Key=log_tail_live_key(job_id),
+                                          Body=tail[0], Metadata={"log-size": str(tail[1])})
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
             return
 
 
@@ -1625,8 +1699,12 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
                 log(f"couldn't check for a push: {error!r}")
         record = dict(preserve_work(workdir, job_id, problems, log), job=job_id, mode=spec.get("mode"),
                       exit_code=code, start_commit=start_commit)
+        summary = diff_summary(workdir, start_commit)
+        if summary:
+            record["diff"] = summary
     elif workdir is not None:
         record["reason"] = "exec jobs have no branch to save; their workspace is a copy of your local changes"
+    record.update(began_at=int(began), ended_at=int(time.time()))  # kr office shows how long the job ran
     try:
         write_atomic(d / RESULT_FILE, json.dumps(record, indent=1, sort_keys=True))
     except OSError as error:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from importlib import resources
 
-PAGE = resources.files("kiro_remote").joinpath("office_static", "index.html").read_text(encoding="utf-8")
+PAGE = resources.files("kiro_remote").joinpath("office_static", "office.js").read_text(encoding="utf-8")
 
 
 def const(name: str) -> int:

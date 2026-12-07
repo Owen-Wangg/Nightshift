@@ -6,6 +6,7 @@ and never starts an AgentCore session: every byte comes from s3://<bucket>/agent
 
 from __future__ import annotations
 
+import calendar
 import concurrent.futures
 import hmac
 import json
@@ -22,14 +23,24 @@ from urllib.parse import parse_qs, urlsplit
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, read_beat
+from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, read_beat
 from .commands import ROLES, _s3_text, say
 from .config import KrError
 
 MAX_JOBS = 30
+MAX_JOBS_LIMIT = 100  # the most `kr office --limit` accepts: every job costs several S3 reads per poll
 TAIL_BYTES = 16 * 1024
 HEAD_BYTES = 8 * 1024  # the start of a long log, read once per job for a branch or link printed early
 MAX_LOG_BYTES = 64 * 1024
+LIVE_TAIL_NAME = "log-tail-live"  # put to S3 by kr-remote every 60 s while a job runs (the mount exports late)
+LIVE_GRACE_SECONDS = 300  # after the exit code, the live tail still fills in for a log the mount has not exported
+RESULT_NAME = "result.json"
+RESULT_RETRY_SECONDS = 600  # a missing result.json is looked for until the job ended this long ago
+RESULT_MAX_TRIES = 12
+RESULT_TEXT_CHARS = 300
+BATCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,59}$")  # a spec's "batch" label (kr fan, kr flow)
+BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,59}$")
 JOBS_CACHE_SECONDS = 5.0
 FAILURE_CACHE_SECONDS = 3.0  # a failed listing is not retried by every request of every tab
 FINISHED_CACHE_SECONDS = 60.0
@@ -41,6 +52,10 @@ SUMMARY_CHARS = 120
 PROMPT_CHARS = 4000  # full text for the details panel; the list view uses the first line
 LAST_LINE_CHARS = 160
 BLOCKED_MARK = "kr-guard BLOCKED"
+DETAIL_CHARS = 200  # a blocked or error line kept for the panel
+SUBAGENT_NAMES = 5
+ERROR_LINE = re.compile(r"^(?:kr[\w-]*: )?(?:error|fatal)\b", re.IGNORECASE)
+TEST_COUNT = re.compile(r"\b(\d{1,7}) (passed|failed|errors?)\b")
 SOCKET_TIMEOUT_SECONDS = 15
 REQUEST_QUEUE_SIZE = 16
 MAX_REQUEST_THREADS = 32  # concurrent request threads; further connections wait, then are dropped
@@ -92,6 +107,88 @@ def _exit_code_object(s3, bucket: str, key: str) -> tuple[str, float | None]:
     return reply["Body"].read().decode("utf-8", errors="replace").strip(), modified.timestamp() if modified else None
 
 
+def read_live_tail(s3, bucket: str, key: str, cache: dict) -> tuple[bytes, int] | None:
+    """(last bytes of the log, the log's full size) from the log-tail-live object, or None when there is none.
+
+    kr-remote puts it every 60 s while a job runs, because the mounted output.log reaches S3 only after it has
+    stopped changing. cache (one dict per job) keeps the last ETag and body, so an unchanged object costs a
+    conditional request that answers 304. The tail is optional: any failure reading it gives None."""
+    request = {"Bucket": bucket, "Key": key}
+    if cache.get("etag"):
+        request["IfNoneMatch"] = cache["etag"]
+    try:
+        reply = s3.get_object(**request)
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code in ("304", "NotModified") and "data" in cache:
+            return cache["data"], cache["size"]
+        if code in ("NoSuchKey", "404", "NotFound"):
+            cache.clear()
+        return None
+    except BotoCoreError:
+        return None
+    data = reply["Body"].read()
+    try:
+        size = int((reply.get("Metadata") or {}).get("log-size", ""))
+    except ValueError:
+        size = len(data)
+    size = max(size, len(data))
+    cache.update(etag=reply.get("ETag"), data=data, size=size)
+    return data, size
+
+
+def _branch_name(value) -> str | None:
+    return value if isinstance(value, str) and BRANCH_PATTERN.fullmatch(value) else None
+
+
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 10**9 else 0
+
+
+def _epoch(value) -> int | None:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+
+def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | None:
+    """What became of a finished job's work, from the result.json kr-remote writes at the end of the job.
+
+    {"status": clean, preserved, failed or skipped, "branch": the safety branch it pushed, "head_branch": the
+    branch the workspace was on, "reason", "began_at", "ended_at", "diff": files, lines and commits it changed}, or None while there is no usable file.
+    A file that was found is kept in meta; a missing one is looked for again only while the job is recent."""
+    if meta.get("result") is not None or meta.get("result_gone"):
+        return meta.get("result")
+    meta["result_tries"] = tries = meta.get("result_tries", 0) + 1
+    try:
+        data = json.loads(_s3_text(s3, bucket, prefix + RESULT_NAME) or "null")
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        status = data.get("status")
+        reason = str(data.get("reason") or "")[:RESULT_TEXT_CHARS] or None
+        diff = data.get("diff")
+        if isinstance(diff, dict):
+            diff = {key: _count(diff.get(key)) for key in ("files", "added", "deleted", "commits")}
+            diff["subject"] = str(data["diff"].get("subject") or "")[:120]
+        else:
+            diff = None
+        meta["result"] = {"status": status if status in ("clean", "preserved", "failed", "skipped") else None,
+                          "branch": _branch_name(data.get("branch")), "head_branch": _branch_name(data.get("head_branch")),
+                          "reason": reason, "began_at": _epoch(data.get("began_at")), "ended_at": _epoch(data.get("ended_at")),
+                          "diff": diff}
+        return meta["result"]
+    exit_at = meta.get("exit_at")
+    if tries >= RESULT_MAX_TRIES or (exit_at and now - exit_at > RESULT_RETRY_SECONDS):
+        meta["result_gone"] = True  # an older runtime wrote none, or the file never arrived
+    return None
+
+
+def _started_epoch(text: str) -> int | None:
+    try:
+        return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, OverflowError):
+        return None
+
+
 def _tail_lines(data: bytes, start: int) -> list[str]:
     """Non-empty lines of a log tail. The first line is dropped when the read began in the middle of the file.
 
@@ -107,14 +204,33 @@ def _tail_lines(data: bytes, start: int) -> list[str]:
     return [line.rstrip() for line in lines if line.strip()]
 
 
+def _test_summary(lines: list[str]) -> dict | None:
+    """{"passed", "failed"} from the last pytest, jest or similar summary line ("2 failed, 41 passed in 3.2s"),
+    or None. Errors count as failed."""
+    for line in reversed(lines):
+        found = TEST_COUNT.findall(line)
+        if not found or not (" in " in line or "Tests:" in line or "=" in line):
+            continue
+        counts = {"passed": 0, "failed": 0}
+        for number, word in found:
+            counts["passed" if word == "passed" else "failed"] += int(number)
+        return counts
+    return None
+
+
 def classify(lines: list[str]) -> dict:
-    """activity-related fields from log lines: last_line, tools, subagents, blocked and the log-based activity."""
+    """activity-related fields from log lines: last_line, tools, subagents, blocked and the log-based activity,
+    plus the details the panel shows: the last guard block, sub-agent names, the last error line, test counts."""
     tools = subagents = blocked = 0
     last_tool: str | None = None  # the last [tool] line that is not [tool] status
     any_tool = False
+    blocked_last: str | None = None
+    names: list[str] = []
+    error_line: str | None = None
     for line in lines:
         if BLOCKED_MARK in line:
             blocked += 1
+            blocked_last = line.split(BLOCKED_MARK, 1)[1].lstrip(": ").strip()[:DETAIL_CHARS] or BLOCKED_MARK
         elif line.startswith("[tool]"):
             any_tool = True
             if line.startswith("[tool] status"):
@@ -122,8 +238,13 @@ def classify(lines: list[str]) -> dict:
             last_tool = line
             if line.startswith("[tool] Sub-agent"):
                 subagents += 1
+                name = line.partition(":")[2].strip()[:80]
+                if name and name not in names:
+                    names.append(name)
             else:
                 tools += 1
+        elif ERROR_LINE.match(line):
+            error_line = line[:DETAIL_CHARS]
     if any(BLOCKED_MARK in line for line in lines[-5:]):
         activity = "blocked"
     elif last_tool is not None and last_tool.startswith("[tool] Sub-agent"):
@@ -133,8 +254,8 @@ def classify(lines: list[str]) -> dict:
     else:
         activity = "thinking"
     return {"activity": activity, "last_line": lines[-1][:LAST_LINE_CHARS] if lines else "",
-            "tools": tools, "subagents": subagents, "blocked": blocked}
-
+            "tools": tools, "subagents": subagents, "blocked": blocked, "blocked_last": blocked_last,
+            "subagent_names": names[-SUBAGENT_NAMES:], "error_line": error_line, "tests": _test_summary(lines)}
 
 # Role inference for jobs without a valid role in spec.json. First matching row wins; exec jobs are ops first.
 ROLE_KEYWORDS: tuple[tuple[str, re.Pattern], ...] = tuple(
@@ -245,7 +366,7 @@ def read_meta(s3, bucket: str, prefix: str) -> dict:
 def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None) -> dict:
     """One JOB object. meta, when given, is the result of read_meta from an earlier read.
 
-    It also remembers a finished job's exit code in meta, so later reads skip that request."""
+    It also remembers a finished job's exit code and result in meta, so later reads skip those requests."""
     job_id = prefix.rstrip("/").rsplit("/", 1)[-1]
     meta = meta or read_meta(s3, bucket, prefix)
     spec = meta["spec"]
@@ -255,6 +376,7 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     if code_text:
         meta["exit_code"] = code_text  # a job's exit code never changes
     exit_code: int | None = None
+    beat = None
     if code_text:
         state = "finished"
         try:
@@ -264,35 +386,84 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     else:
         beat = read_beat(lambda key: _s3_text(s3, bucket, key), prefix) or 0
         state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
-    data, start, _ = _ranged(s3, bucket, prefix + "output.log", f"bytes=-{TAIL_BYTES + 1}")
+        if beat:
+            meta["beat"] = beat  # the last heartbeat seen, kept to date the end of the job later
+    data, start, total = _ranged(s3, bucket, prefix + "output.log", f"bytes=-{TAIL_BYTES + 1}")
+    live_log = False
+    exit_at = meta.get("exit_at")
+    if state != "finished" or exit_at is None or now - exit_at < LIVE_GRACE_SECONDS:
+        # the mounted log reaches S3 late: a longer live tail from kr-remote is the better source while it lasts
+        live = read_live_tail(s3, bucket, prefix + LIVE_TAIL_NAME, meta.setdefault("live", {}))
+        if live and live[1] > total:
+            data = live[0][-(TAIL_BYTES + 1):]
+            start, total, live_log = live[1] - len(data), live[1], True
     tail = _tail_lines(data, start)
     info = classify(tail)
     text = "\n".join(tail)
     head = _head_text(s3, bucket, prefix, start, meta)
     if state == "finished":
         info["activity"] = "done" if exit_code == 0 else "failed"
+    result = read_result(s3, bucket, prefix, meta, now) if state == "finished" else None
     repo = spec.get("repo")
     slugs = job_slugs(spec)
     mode = spec.get("mode")
     role, role_source = _role(spec)
     full = str(spec.get("command") or spec.get("prompt") or "")
+    branch = parse_branch(text, slugs) or (parse_branch(head, slugs) if head else None)
+    branch_source = "log" if branch else None
+    links = _merge_links(parse_links(text, slugs), parse_links(head, slugs) if head else None)
+    if not branch and result:
+        # the log never named a branch: take it from what kr-remote recorded. A preserved result pushed its safety
+        # branch; a clean result has nothing unpushed, so the branch the workspace was on is on the fork.
+        if result["status"] == "preserved" and result["branch"]:
+            branch = result["branch"]
+        elif result["status"] == "clean" and (result["head_branch"] or "").startswith("agent/"):
+            branch = result["head_branch"]
+        if branch:
+            branch_source = "result"
+            fork = FORK_SLUG.match(repo["fork"]) if isinstance(repo, dict) and isinstance(repo.get("fork"), str) else None
+            if fork and not links["compare"] and not links["pr"]:
+                links["compare"] = f"https://github.com/{fork.group(1)}/compare/{branch}"
+    started = _started_epoch(meta["started_at"])
+    elapsed = beat_age = None
+    elapsed_approx = False
+    if state == "finished":
+        ended = (result or {}).get("ended_at")
+        if ended is None:  # no result.json: the last heartbeat seen is within a minute, the export time is later
+            ended, elapsed_approx = meta.get("beat") or exit_at, True
+        if started and ended and ended >= started:
+            elapsed = int(ended - started)
+    else:
+        elapsed = max(0, int(now - started)) if started else None
+        beat_age = max(0, int(now - beat)) if beat else None
+    batch, model, base, resumed = spec.get("batch"), spec.get("model"), spec.get("base"), spec.get("resume_job")
     return {"id": job_id, "short": job_id[-4:], "role": role, "role_source": role_source, "mode": mode if mode in ("run", "resume", "exec")
             else "run", "repo": repo.get("slug") if isinstance(repo, dict) else None,
             "summary": _first_line(full)[:SUMMARY_CHARS], "prompt": full[:PROMPT_CHARS],
             "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info,
-            "branch": parse_branch(text, slugs) or (parse_branch(head, slugs) if head else None),
-            "links": _merge_links(parse_links(text, slugs), parse_links(head, slugs) if head else None)}
+            "branch": branch, "branch_source": branch_source, "links": links, "result": result,
+            "elapsed": elapsed, "elapsed_approx": elapsed_approx, "beat_age": beat_age, "live_log": live_log,
+            "batch": batch if isinstance(batch, str) and BATCH_PATTERN.fullmatch(batch) else None,
+            "model": model if isinstance(model, str) and MODEL_PATTERN.fullmatch(model) else None, "base": _branch_name(base),
+            "resume_of": resumed if isinstance(resumed, str) and JOB_ID.fullmatch(resumed) else None}
 
 
 def _head_text(s3, bucket: str, prefix: str, tail_start: int, meta: dict) -> str:
-    """The first HEAD_BYTES of a log whose tail read began later, else "". Read once and kept in meta."""
+    """The first HEAD_BYTES of a log whose tail read began later, else "". Read once and kept in meta.
+
+    An empty answer (the mounted log is not in S3 yet while a live tail is used) is not kept, and is asked
+    again at most once a minute."""
     if tail_start <= 0:
         return ""  # the tail already covers the whole log
     if "head" not in meta:
+        if time.time() - meta.get("head_try", 0) < 60:
+            return ""
+        meta["head_try"] = time.time()
         data, _, _ = _ranged(s3, bucket, prefix + "output.log", f"bytes=0-{HEAD_BYTES - 1}")
+        if not data:
+            return ""
         meta["head"] = data.decode("utf-8", errors="replace")
     return meta["head"]
-
 
 def _merge_links(tail: dict, head: dict | None) -> dict:
     """Links from the tail win (they are the latest); the head fills in what the tail does not show."""
@@ -306,13 +477,16 @@ def _first_line(text: str) -> str:
 class OfficeData:
     """Reads jobs and logs from S3. /api/jobs is cached for 5 s so several tabs share one read."""
 
-    def __init__(self, s3, bucket: str, developer: str, clock=time.monotonic):
-        self.s3, self.bucket, self.developer, self.clock = s3, bucket, developer, clock
+    def __init__(self, s3, bucket: str, developer: str, clock=time.monotonic, max_jobs: int = MAX_JOBS,
+                 profile: str | None = None):
+        self.s3, self.bucket, self.developer, self.clock, self.max_jobs = s3, bucket, developer, clock, max_jobs
+        self.profile = profile  # only to name it in the hint for an expired login
         self._lock = threading.Lock()
         self._cache: tuple[float, dict] | None = None
         self._meta: dict[str, dict] = {}  # job id -> spec and started_at, which never change
         self._finished: dict[str, tuple[float, dict]] = {}
         self._last: dict[str, dict] = {}  # job id -> the last job read without an error
+        self._live: dict[str, dict] = {}  # job id -> the log-tail-live cache of the log view (see read_live_tail)
         self._failure: tuple[float, Exception] | None = None
 
     def jobs(self) -> dict:
@@ -337,7 +511,7 @@ class OfficeData:
             prefixes += [entry["Prefix"] for entry in page.get("CommonPrefixes", [])]
         # job IDs start with a UTC timestamp; other folders (such as latest/) must not take a place
         ids = [p for p in prefixes if JOB_ID.fullmatch(p.rstrip("/").rsplit("/", 1)[-1])]
-        newest = sorted(ids, reverse=True)[:MAX_JOBS]
+        newest = sorted(ids, reverse=True)[:self.max_jobs]
         now, tick = time.time(), self.clock()
 
         def one(prefix: str) -> dict:
@@ -355,7 +529,7 @@ class OfficeData:
                         meta.update(spec=fresh["spec"], started_at=fresh["started_at"])  # keeps the head cache
                 job = read_job(self.s3, self.bucket, prefix, now, meta)
             except Exception as error:  # noqa: BLE001 (one bad job must not hide the others)
-                return {**(self._last.get(job_id) or _stub_job(job_id)), "error": _s3_message(error)}
+                return {**(self._last.get(job_id) or _stub_job(job_id)), "error": _s3_message(error, self.profile)}
             self._last[job_id] = job
             exit_at = (self._meta.get(job_id) or meta).get("exit_at")
             settled = exit_at is None or time.time() - exit_at >= LOG_SETTLE_SECONDS  # the log may still be syncing
@@ -366,7 +540,7 @@ class OfficeData:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             jobs = list(pool.map(one, newest))
         keep = {prefix.rstrip("/").rsplit("/", 1)[-1] for prefix in newest}
-        for table in (self._meta, self._finished, self._last):
+        for table in (self._meta, self._finished, self._last, self._live):
             for stale in set(table) - keep:
                 del table[stale]
         return {"generated_at": time.time(), "developer": self.developer, "jobs": jobs}
@@ -388,6 +562,30 @@ class OfficeData:
         else:
             data, start, total = _ranged(self.s3, self.bucket, key, f"bytes={offset}-{offset + MAX_LOG_BYTES - 1}",
                                          empty_total=offset)
+        live = None
+        if not code_text or exit_at is None or time.time() - exit_at < LIVE_GRACE_SECONDS:
+            live = read_live_tail(self.s3, self.bucket, prefix + LIVE_TAIL_NAME, self._live.setdefault(job_id, {}))
+        # The mounted log reaches S3 late. While the live tail (a longer, newer copy of the end) is ahead of it,
+        # serve from the tail, so the offset never goes back to the old object's size (that would repeat text).
+        if live and (live[1] > total if offset == -1 else (not data and live[1] >= offset)):
+            tail, size = live
+            tail_start = size - len(tail)
+            if offset == -1:
+                tail, begin = tail[-TAIL_BYTES:], size - min(len(tail), TAIL_BYTES)
+                skip = 0
+                while skip < min(len(tail), 3) and tail[skip] & 0xC0 == 0x80:
+                    skip += 1
+                data, start = tail[skip:], begin + skip
+            elif offset >= tail_start:
+                data, start = tail[offset - tail_start:offset - tail_start + MAX_LOG_BYTES], offset
+            else:  # more than the tail's size was written since the last read: say so instead of hiding the gap
+                data, start = tail[:MAX_LOG_BYTES], tail_start
+            if start + len(data) < size:
+                data = _complete_utf8(data)  # keep a split character for the next read
+            text = data.decode("utf-8", errors="replace")
+            if offset != -1 and offset < tail_start:
+                text = "\n[... output skipped: the live copy of the log holds only its last part ...]\n" + text
+            return {"text": text, "offset": start + len(data), "done": False, "live": True}
         end = start + len(data)
         at_end = end >= total
         if not (at_end and finished):
@@ -396,8 +594,11 @@ class OfficeData:
         return {"text": data.decode("utf-8", errors="replace"), "offset": end,
                 "done": finished and at_end and end >= total}
 
-
-def _s3_message(error: Exception) -> str:
+def _s3_message(error: Exception, profile: str | None = None) -> str:
+    """One line for the page. An expired or missing AWS login gets the command that fixes it."""
+    hint = login_hint(error, profile)
+    if hint:
+        return hint
     code = error.response.get("Error", {}).get("Code") if isinstance(error, ClientError) else None
     return f"Couldn't read from S3{f' ({code})' if code else ''}."
 
@@ -406,8 +607,10 @@ def _stub_job(job_id: str) -> dict:
     """A placeholder for a job that could not be read and has no earlier good read."""
     return {"id": job_id, "short": job_id[-4:], "role": "dev", "role_source": "inferred", "mode": "run", "repo": None,
             "summary": "", "state": "stale", "exit_code": None, "started_at": "", "activity": "thinking",
-            "last_line": "", "tools": 0, "subagents": 0, "blocked": 0, "branch": None,
-            "links": {"compare": None, "pr": None}}
+            "last_line": "", "tools": 0, "subagents": 0, "blocked": 0, "blocked_last": None, "subagent_names": [],
+            "error_line": None, "tests": None, "branch": None, "branch_source": None,
+            "links": {"compare": None, "pr": None}, "result": None, "elapsed": None, "elapsed_approx": False,
+            "beat_age": None, "live_log": False, "batch": None, "model": None, "base": None, "resume_of": None}
 
 
 def _complete_utf8(data: bytes) -> bytes:
@@ -486,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._route()
         except (BotoCoreError, ClientError) as error:
-            self._error(HTTPStatus.BAD_GATEWAY, _s3_message(error))
+            self._error(HTTPStatus.BAD_GATEWAY, _s3_message(error, self.server.data.profile))
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:  # noqa: BLE001 (a request must never print a traceback or kill the server)
@@ -520,12 +723,14 @@ class Handler(BaseHTTPRequestHandler):
             name = path[len("/static/"):]
             if not STATIC_NAME.fullmatch(name) or not name.strip("."):
                 return self._error(HTTPStatus.NOT_FOUND, "Not found.")
-            return self._static(name)
+            return self._static(name, no_store=True)  # the page and its scripts are small and must match the server
         if path.startswith("/api/"):
             if not self._token_ok(self.headers.get("X-Kr-Token")):
                 return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
             if path == "/api/jobs":
                 return self._json(HTTPStatus.OK, self.server.data.jobs())
+            if path == "/api/session":
+                return self._json(HTTPStatus.OK, self.server.session_info())
             match = re.fullmatch(r"/api/jobs/([^/]+)/log", path)
             if match:
                 return self._log(match.group(1), query)
@@ -570,13 +775,24 @@ class OfficeServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"  # on Windows SO_REUSEADDR lets another process share the port
     request_queue_size = REQUEST_QUEUE_SIZE
 
-    def __init__(self, port: int, data: OfficeData, token: str):
+    def __init__(self, port: int, data: OfficeData, token: str, sessions=None):
         super().__init__(("127.0.0.1", port), Handler)
         self.data, self.token = data, token
+        self._sessions = sessions  # a function giving the sessions kr recorded locally (no AWS call), or None
         self._slots = threading.BoundedSemaphore(MAX_REQUEST_THREADS)
         self._tickets: dict[str, float] = {}
         self.ticket_clock = time.monotonic
         self._ticket_lock = threading.Lock()
+
+    def session_info(self) -> dict:
+        """The sessions kr recorded in state.json, for the idle-session hint. Never an error: no data is {}."""
+        if self._sessions is None:
+            return {"sessions": []}
+        try:
+            info = self._sessions()
+        except Exception:  # noqa: BLE001 - a hint is not worth a failed request
+            return {"sessions": []}
+        return info if isinstance(info, dict) else {"sessions": []}
 
     def new_ticket(self) -> str:
         ticket = secrets.token_urlsafe(24)
@@ -616,17 +832,22 @@ class OfficeServer(ThreadingHTTPServer):
             self._slots.release()
 
 
-def make_server(s3, bucket: str, developer: str, port: int = 0, token: str | None = None) -> OfficeServer:
+def make_server(s3, bucket: str, developer: str, port: int = 0, token: str | None = None,
+                limit: int = MAX_JOBS, profile: str | None = None, sessions=None) -> OfficeServer:
     if not 0 <= port <= 65535:
         raise KrError("--port must be between 0 and 65535.")
+    if not 1 <= limit <= MAX_JOBS_LIMIT:
+        raise KrError(f"--limit must be between 1 and {MAX_JOBS_LIMIT}.")
     try:
-        return OfficeServer(port, OfficeData(s3, bucket, developer), token or secrets.token_urlsafe(24))
+        return OfficeServer(port, OfficeData(s3, bucket, developer, max_jobs=limit, profile=profile),
+                            token or secrets.token_urlsafe(24), sessions)
     except OSError as error:
         raise KrError(f"Can't listen on 127.0.0.1:{port}: {error}") from error
 
 
-def run_office(s3, bucket: str, developer: str, port: int = 0, open_browser: bool = True) -> int:
-    server = make_server(s3, bucket, developer, port)
+def run_office(s3, bucket: str, developer: str, port: int = 0, open_browser: bool = True, limit: int = MAX_JOBS,
+               profile: str | None = None, sessions=None) -> int:
+    server = make_server(s3, bucket, developer, port, limit=limit, profile=profile, sessions=sessions)
     base = f"http://127.0.0.1:{server.server_address[1]}"
     # Default: the token URL, as before (the page removes the token from the address bar). With
     # KR_OFFICE_HIDE_TOKEN=1 the URL holds a single-use ticket that is swapped for a cookie by a redirect.

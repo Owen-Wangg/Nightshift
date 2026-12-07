@@ -878,6 +878,20 @@ def test_runtime_starter_uses_start_many_for_agents_and_exec_helpers_for_command
     assert calls["exec"][0][0] == "exec" and calls["exec"][0][1]["command"] == "git fetch && npm test"
 
 
+def test_runtime_starter_puts_the_batch_label_in_every_spec_it_starts(ctx, monkeypatch):
+    calls = {"many": [], "exec": []}
+    monkeypatch.setattr(c, "_start_many", lambda remote, jobs: calls["many"].append(jobs) or
+                        [{"job": j, "ok": True} for j, _ in jobs])
+    monkeypatch.setattr(c, "_import_changes", lambda *a: None)
+    monkeypatch.setattr(c, "_start_recorded", lambda ctx_, remote, job_id, mode, slug, summary, spec:
+                        calls["exec"].append(spec))
+    starter = f.RuntimeStarter(ctx, FakeRemote(), REPO, Path("."), EXEC_REPO, batch="flow demo")
+    starter.start([f.JobRequest("w", "work", prompt="do it"), f.JobRequest("t", "test", command="npm test")])
+    assert calls["many"][0][0][1]["batch"] == "flow demo" and calls["exec"][0]["batch"] == "flow demo"
+    plain = f.RuntimeStarter(ctx, FakeRemote(), REPO, Path("."), EXEC_REPO)
+    plain.start([f.JobRequest("w", "work", prompt="do it")])
+    assert "batch" not in calls["many"][1][0][1]  # no label, no key: the spec stays what it was
+
 def test_runtime_starter_reports_failures_per_job(ctx, monkeypatch):
     monkeypatch.setattr(c, "_start_many", lambda remote, jobs: [{"job": jobs[0][0], "ok": True},
                                                                 {"job": jobs[1][0], "ok": False, "error": "no disk\nmore"}])
@@ -960,7 +974,7 @@ def prepare_command(ctx, monkeypatch, script=None, reused=False, slug="o/r"):
     monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda *a, **k: Path("."))
     monkeypatch.setattr(ctx, "work_session", lambda new=False: remote)
     monkeypatch.setattr(ctx.state, "session_is_fresh", lambda timeout: reused)
-    monkeypatch.setattr(f, "RuntimeStarter", lambda *a: starter)
+    monkeypatch.setattr(f, "RuntimeStarter", lambda *a, **k: starter)
     monkeypatch.setattr(f, "S3Reader", lambda *a: store)
     monkeypatch.setattr(f.time, "sleep", lambda s: None)
     monkeypatch.setattr(f, "existing_branches", lambda manifest, url: [])

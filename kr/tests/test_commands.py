@@ -1472,3 +1472,20 @@ def test_fake_s3_honours_ranged_reads():
     fake = FakeS3({"k": "abcdef"})
     assert fake.get_object("b", "k", Range="bytes=2-")["Body"].read() == b"cdef"
     assert fake.get_object("b", "k", Range="bytes=1-2")["Body"].read() == b"bc"
+
+
+def test_fan_labels_all_its_jobs_with_one_batch_for_kr_office(ctx, monkeypatch, tmp_path):
+    sent = []
+
+    def capture(command, on_text=None, stdin=None, **_):
+        jobs = json.loads(stdin)
+        sent.extend(jobs)
+        return 0, json.dumps({"ok": True, "results": [{"job": j["job"], "ok": True} for j in jobs]})
+
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    remote.run = capture
+    c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\nc\n"), "o/r", None, None, False)
+    batches = {j["spec"]["batch"] for j in sent}
+    assert len(sent) == 3 and len(batches) == 1
+    (batch,) = batches
+    assert re.fullmatch(r"fan [0-9a-f]{6}", batch) and sent[0]["job"].endswith(batch[4:])

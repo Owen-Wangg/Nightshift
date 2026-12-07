@@ -43,19 +43,28 @@ class StubS3:
         self.gets: list[tuple[str, str | None]] = []
         self.error: Exception | None = None
         self.modified: dict[str, datetime.datetime] = {}  # key -> LastModified, when a test sets one
+        self.metadata: dict[str, dict] = {}  # key -> user metadata of the object
+        self.key_errors: dict[str, Exception] = {}  # key -> error raised for that key only
+        self.not_modified = 0  # conditional GETs answered with 304
 
     def put(self, job, name, data):
         self.objects[key(job, name)] = data.encode() if isinstance(data, str) else data
 
-    def get_object(self, Bucket, Key, Range=None):
+    def get_object(self, Bucket, Key, Range=None, IfNoneMatch=None):
         self.gets.append((Key, Range))
         if self.error:
             raise self.error
+        if Key in self.key_errors:
+            raise self.key_errors[Key]
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         data = self.objects[Key]
+        etag = f'"{hash(data) & 0xffffffff:x}"'
+        if IfNoneMatch and IfNoneMatch == etag:
+            self.not_modified += 1
+            raise ClientError({"Error": {"Code": "304"}}, "GetObject")
         if Range is None:
-            reply = {"Body": Body(data)}
+            reply = {"Body": Body(data), "ETag": etag, "Metadata": self.metadata.get(Key, {})}
             if Key in self.modified:
                 reply["LastModified"] = self.modified[Key]
             return reply
@@ -170,12 +179,15 @@ def test_jobs_fields_order_and_limit(server, s3):
     assert data["developer"] == DEV and isinstance(data["generated_at"], float)
     assert [j["id"] for j in data["jobs"]] == [J2, J1]
     running, done = data["jobs"]
+    assert running.pop("elapsed") > 0 and 0 <= running.pop("beat_age") <= 5  # both depend on the clock
     assert running == {"id": J2, "short": "0a1b", "role": "ops", "role_source": "inferred",
                        "mode": "exec", "repo": None,
                        "summary": "npm test " + "x" * 111, "prompt": "npm test " + "x" * 200, "state": "running", "exit_code": None,
                        "started_at": "2026-12-03T23:00:00Z", "activity": "tool", "last_line": "[tool] Read a",
                        "tools": 1, "subagents": 0, "blocked": 0,
-                       "branch": None, "links": {"compare": None, "pr": None}}
+                       "branch": None, "branch_source": None, "links": {"compare": None, "pr": None}, "result": None,
+                       "elapsed_approx": False, "live_log": False, "batch": None, "blocked_last": None, "subagent_names": [],
+                       "error_line": None, "tests": None, "model": None, "base": None, "resume_of": None}
     assert done["state"] == "finished" and done["exit_code"] == 0 and done["activity"] == "done"
     assert done["role"] == "dev" and done["repo"] == "o/r" and (done["tools"], done["subagents"]) == (1, 1)
 
@@ -414,10 +426,11 @@ def test_cli_office_passes_port_and_browser_flag(monkeypatch):
             pass
 
     monkeypatch.setattr(c, "Context", FakeCtx)
-    monkeypatch.setattr(c, "cmd_office", lambda ctx, port, browser: seen.update(port=port, browser=browser) or 0)
+    monkeypatch.setattr(c, "cmd_office", lambda ctx, port, browser, limit: seen.update(port=port, browser=browser, limit=limit) or 0)
     assert cli.main(["office", "--port", "8123", "--no-browser"]) == 0
-    assert seen == {"port": 8123, "browser": False}
-    assert cli.main(["office"]) == 0 and seen == {"port": 0, "browser": True}
+    assert seen == {"port": 8123, "browser": False, "limit": 30}
+    assert cli.main(["office"]) == 0 and seen == {"port": 0, "browser": True, "limit": 30}
+    assert cli.main(["office", "--limit", "60"]) == 0 and seen["limit"] == 60
 
 
 def test_cli_roles_match_the_commands_module():
@@ -675,7 +688,7 @@ def test_index_gets_the_token_and_a_matching_fresh_nonce(server):
         _, got, body = call(server, path, headers)
         text = body.decode()
         nonce = re.search(r"script-src 'nonce-([\w-]+)'", got["Content-Security-Policy"]).group(1)
-        assert f'<script nonce="{nonce}">' in text and 'name="kr-token" content="tok"' in text
+        assert f'<script nonce="{nonce}" src="/static/office.js">' in text and 'name="kr-token" content="tok"' in text
         assert "__KR_TOKEN__" not in text and "__KR_NONCE__" not in text
         seen.add(nonce)
     assert len(seen) == 2
@@ -817,3 +830,359 @@ def test_a_failed_listing_is_not_retried_by_every_request(s3):
         assert srv.data.jobs()["jobs"] == [] and len(calls) == 2
     finally:
         srv.server_close()
+
+
+# ------------------------------------------------------------------ live log tail, result.json, timing, batch, limit
+
+
+def put_live(s3, job, tail, size=None):
+    """What kr-remote puts every 60 s: the last bytes of the log and the log's full size as metadata."""
+    body = tail.encode() if isinstance(tail, str) else tail
+    s3.objects[key(job, "log-tail-live")] = body
+    s3.metadata[key(job, "log-tail-live")] = {"log-size": str(len(body) if size is None else size)}
+
+
+def running_job(s3, job, log="old line\n", spec=None):
+    import time as _time
+    s3.put(job, "spec.json", json.dumps(spec or {"mode": "run", "prompt": "Fix it", "repo": {"slug": "o/r"}}))
+    s3.put(job, "started_at", "2026-12-03T22:57:37Z")
+    s3.put(job, "heartbeat-live", str(int(_time.time())))
+    s3.put(job, "output.log", log)
+
+
+def test_live_tail_gives_a_running_job_its_activity_while_the_mounted_log_is_stale(server, s3):
+    running_job(s3, J1)
+    put_live(s3, J1, "old line\n[tool] Read a\n[tool] Sub-agent: check\n", size=5000)
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["live_log"] is True and job["activity"] == "subagent" and job["subagents"] == 1
+    assert job["last_line"] == "[tool] Sub-agent: check"
+
+
+def test_live_tail_is_ignored_when_the_mounted_log_is_as_long(server, s3):
+    running_job(s3, J1, log="[tool] Read a\n")
+    put_live(s3, J1, "[tool] Read a\n")  # the same log: nothing to gain
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["live_log"] is False and job["activity"] == "tool"
+
+
+def test_unchanged_live_tail_costs_a_304_not_a_download(s3):
+    import time as _time
+    running_job(s3, J1)
+    put_live(s3, J1, "x\n[tool] Read a\n", size=900)
+    prefix = f"agents/users/{DEV}/jobs/{J1}/"
+    meta = office.read_meta(s3, BUCKET, prefix)
+    first = office.read_job(s3, BUCKET, prefix, _time.time(), meta)
+    second = office.read_job(s3, BUCKET, prefix, _time.time(), meta)
+    assert s3.not_modified == 1 and first["activity"] == second["activity"] == "tool" and second["live_log"] is True
+
+
+def test_a_live_tail_that_cannot_be_read_never_breaks_the_job(server, s3):
+    running_job(s3, J1, log="[tool] Read a\n")
+    s3.key_errors[key(J1, "log-tail-live")] = ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert "error" not in job and job["live_log"] is False and job["activity"] == "tool"
+
+
+def test_log_view_serves_the_live_tail_without_rewinding_the_offset(server, s3):
+    running_job(s3, J1, log="0123456789")  # the mounted copy: 10 bytes, long out of date
+    tail = "".join(f"line {i:02d}\n" for i in range(10))  # 80 bytes
+    put_live(s3, J1, tail, size=80)
+    first = api(server, f"/api/jobs/{J1}/log?offset=-1")[2]
+    assert first["live"] is True and first["text"] == tail and first["offset"] == 80 and first["done"] is False
+    middle = api(server, f"/api/jobs/{J1}/log?offset=40")[2]
+    assert middle["text"] == tail[40:] and middle["offset"] == 80
+    caught_up = api(server, f"/api/jobs/{J1}/log?offset=80")[2]
+    assert caught_up["text"] == "" and caught_up["offset"] == 80  # the offset stays ahead of the old object's size
+
+
+def test_log_view_says_so_when_more_than_the_tail_was_written_between_reads(server, s3):
+    running_job(s3, J1, log="short")
+    put_live(s3, J1, "tail\n", size=1000)
+    got = api(server, f"/api/jobs/{J1}/log?offset=100")[2]
+    assert "output skipped" in got["text"] and got["text"].endswith("tail\n") and got["offset"] == 1000
+
+
+def test_log_view_reads_the_mounted_log_when_it_is_ahead_or_the_job_ended_long_ago(server, s3):
+    import time as _time
+    running_job(s3, J1, log="a" * 200)
+    put_live(s3, J1, "b" * 50, size=100)  # shorter than the mounted log: not used
+    assert api(server, f"/api/jobs/{J1}/log?offset=-1")[2]["text"] == "a" * 200
+    finished_job(s3, J2, log="c" * 20)
+    s3.modified[key(J2, "exit_code")] = datetime.datetime.fromtimestamp(_time.time() - 3600, datetime.timezone.utc)
+    put_live(s3, J2, "d" * 50, size=500)  # an hour after the end the mounted log is the truth
+    got = api(server, f"/api/jobs/{J2}/log?offset=-1")[2]
+    assert got["text"] == "c" * 20 and "live" not in got
+
+
+def test_log_view_stays_in_step_with_a_live_tail_that_just_ended(server, s3):
+    import time as _time
+    finished_job(s3, J1, log="stale\n")
+    s3.modified[key(J1, "exit_code")] = datetime.datetime.fromtimestamp(_time.time() - 60, datetime.timezone.utc)
+    put_live(s3, J1, "the whole log, longer than the stale one\n")
+    got = api(server, f"/api/jobs/{J1}/log?offset=-1")[2]
+    assert got["live"] is True and got["done"] is False  # done only once the mounted copy has caught up
+
+
+RESULT_SPEC = {"mode": "run", "prompt": "Fix it", "repo": {"slug": "o/r", "fork": "https://github.com/me/r.git"}}
+
+
+def put_result(s3, job, **fields):
+    s3.put(job, "result.json", json.dumps(fields))
+
+
+def test_result_json_names_the_branch_when_the_log_does_not(server, s3):
+    finished_job(s3, J1, "5", spec=RESULT_SPEC, log="nothing about a branch\n")
+    put_result(s3, J1, status="preserved", branch="agent/fix-wip", head_branch="agent/fix", began_at=1000, ended_at=1300)
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["branch"] == "agent/fix-wip" and job["branch_source"] == "result"
+    assert job["links"]["compare"] == "https://github.com/me/r/compare/agent/fix-wip"
+    assert job["result"]["status"] == "preserved" and job["result"]["ended_at"] == 1300
+
+
+def test_a_clean_result_gives_the_agent_branch_but_only_an_agent_branch(server, s3):
+    finished_job(s3, J1, "0", spec=RESULT_SPEC, log="x\n")
+    put_result(s3, J1, status="clean", head_branch="agent/done")
+    finished_job(s3, J2, "0", spec=RESULT_SPEC, log="x\n")
+    put_result(s3, J2, status="clean", head_branch="main")
+    jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
+    assert jobs[J1]["branch"] == "agent/done" and jobs[J2]["branch"] is None
+    assert jobs[J1]["links"]["pr"] is None  # a compare link is offered, never a made-up pull request
+
+
+def test_the_branch_in_the_log_wins_over_result_json(server, s3):
+    finished_job(s3, J1, "0", spec=RESULT_SPEC, log="refs/heads/agent/from-log\n")
+    put_result(s3, J1, status="preserved", branch="agent/other")
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["branch"] == "agent/from-log" and job["branch_source"] == "log"
+
+
+def test_result_json_with_odd_content_is_cleaned_or_ignored(server, s3):
+    finished_job(s3, J1, "0", spec=RESULT_SPEC, log="x\n")
+    put_result(s3, J1, status="weird", branch="not a branch!", head_branch=["x"], reason="r" * 1000, ended_at=True)
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["result"] == {"status": None, "branch": None, "head_branch": None, "reason": "r" * office.RESULT_TEXT_CHARS,
+                             "began_at": None, "ended_at": None, "diff": None}
+    s3.put(J1, "result.json", "[1, 2")
+    office_data = office.OfficeData(s3, BUCKET, DEV)
+    assert office_data.jobs()["jobs"][0]["result"] is None
+
+
+def test_a_missing_result_json_is_looked_for_only_a_few_times(s3):
+    import time as _time
+    finished_job(s3, J1, "0")
+    prefix = f"agents/users/{DEV}/jobs/{J1}/"
+    meta = office.read_meta(s3, BUCKET, prefix)
+    for _ in range(office.RESULT_MAX_TRIES + 5):
+        office.read_job(s3, BUCKET, prefix, _time.time(), meta)
+    assert meta["result_gone"] is True
+    assert sum(1 for k, _ in s3.gets if k.endswith("result.json")) == office.RESULT_MAX_TRIES
+
+
+def test_elapsed_time_comes_from_result_json_then_from_the_last_heartbeat(server, s3):
+    finished_job(s3, J1, "0")
+    start = office._started_epoch("2026-12-03T22:57:37Z")
+    put_result(s3, J1, status="clean", ended_at=start + 125)
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["elapsed"] == 125 and job["elapsed_approx"] is False and job["beat_age"] is None
+
+
+def test_elapsed_of_a_running_job_and_its_heartbeat_age(server, s3):
+    running_job(s3, J1)
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["state"] == "running" and job["elapsed"] > 0 and 0 <= job["beat_age"] <= 5
+
+
+def test_elapsed_without_a_result_is_marked_approximate(s3):
+    import time as _time
+    running_job(s3, J1)
+    prefix = f"agents/users/{DEV}/jobs/{J1}/"
+    meta = office.read_meta(s3, BUCKET, prefix)
+    office.read_job(s3, BUCKET, prefix, _time.time(), meta)  # seen running: the heartbeat is remembered
+    s3.put(J1, "exit_code", "0")
+    done = office.read_job(s3, BUCKET, prefix, _time.time(), meta)
+    assert done["state"] == "finished" and done["elapsed_approx"] is True and done["elapsed"] is not None
+
+
+def test_started_epoch_parses_only_the_runtime_format():
+    assert office._started_epoch("2026-12-03T22:57:37Z") == 1796338657
+    assert office._started_epoch("") is None and office._started_epoch("yesterday") is None
+
+
+def test_batch_label_is_passed_on_only_when_it_is_plain_text(server, s3):
+    finished_job(s3, J1, spec={"mode": "run", "prompt": "p", "batch": "fan 4a1b2c"})
+    finished_job(s3, J2, spec={"mode": "run", "prompt": "p", "batch": "<img src=x>"})
+    finished_job(s3, J3, spec={"mode": "run", "prompt": "p", "batch": 7})
+    batches = {j["id"]: j["batch"] for j in api(server, "/api/jobs")[2]["jobs"]}
+    assert batches == {J1: "fan 4a1b2c", J2: None, J3: None}
+
+
+def test_limit_sets_how_many_jobs_are_listed_and_is_checked(s3):
+    for n in range(5):
+        finished_job(s3, f"j20261203-22000{n}-00{n}{n}ab")
+    srv = office.make_server(s3, BUCKET, DEV, port=0, token="tok", limit=2)
+    try:
+        assert len(srv.data.jobs()["jobs"]) == 2
+    finally:
+        srv.server_close()
+    for bad in (0, -1, office.MAX_JOBS_LIMIT + 1):
+        with pytest.raises(office.KrError, match="--limit"):
+            office.make_server(s3, BUCKET, DEV, port=0, limit=bad)
+
+
+def test_the_page_scripts_are_served_fresh_with_the_right_type(server):
+    for name in ("office.js", "demo.js"):
+        status, headers, body = call(server, f"/static/{name}")
+        assert status == 200 and headers["Content-Type"].startswith("application/javascript")
+        assert headers["Cache-Control"] == "no-store" and headers["X-Content-Type-Options"] == "nosniff" and body
+    assert call(server, "/static/office.js", host="evil.example:80")[0] == 403
+
+
+# ------------------------------------------------------------------ details, diffstat, sessions, login hint
+
+
+def test_classify_keeps_the_last_block_the_sub_agent_names_and_the_last_error():
+    info = office.classify(lines("[tool] Sub-agent: explore the code", "kr-guard BLOCKED: git push to main is not allowed",
+                                 "[tool] Sub-agent: write tests", "[tool] Sub-agent: explore the code",
+                                 "error: could not push", "kr-guard BLOCKED: workflow edits are not allowed", "ok"))
+    assert info["blocked_last"] == "workflow edits are not allowed" and info["blocked"] == 2
+    assert info["subagent_names"] == ["explore the code", "write tests"]  # each name once, in order of first use
+    assert info["error_line"] == "error: could not push"
+    quiet = office.classify(lines("hello"))
+    assert quiet["blocked_last"] is None and quiet["subagent_names"] == [] and quiet["error_line"] is None
+
+
+def test_classify_names_at_most_five_sub_agents():
+    info = office.classify(lines(*[f"[tool] Sub-agent: job {n}" for n in range(9)]))
+    assert info["subagent_names"] == [f"job {n}" for n in range(4, 9)] and info["subagents"] == 9
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("=== 2 failed, 41 passed in 3.2s ===", {"passed": 41, "failed": 2}),
+    ("3037 passed, 2 skipped in 198.42s (0:03:18)", {"passed": 3037, "failed": 0}),
+    ("Tests:       1 failed, 5 passed, 6 total", {"passed": 5, "failed": 1}),
+    ("1 failed, 2 errors, 7 passed in 1s", {"passed": 7, "failed": 3}),
+    ("I made 3 passed jokes", None),
+    ("no numbers here", None),
+])
+def test_test_summary_reads_pytest_and_jest_lines(line, expected):
+    assert office.classify(lines("start", line, "done"))["tests"] == expected
+
+
+def test_the_last_test_summary_wins_and_a_missing_one_is_none():
+    got = office.classify(lines("=== 5 failed in 1s ===", "work", "=== 9 passed in 2s ==="))["tests"]
+    assert got == {"passed": 9, "failed": 0}
+    assert office.classify(lines("nothing"))["tests"] is None
+
+
+def test_diffstat_and_the_tests_reach_the_job(server, s3):
+    finished_job(s3, J1, "0", spec=RESULT_SPEC, log="work\n=== 1 failed, 4 passed in 2s ===\nerror: lint failed\n")
+    put_result(s3, J1, status="clean", head_branch="agent/x",
+               diff={"files": 5, "added": 120, "deleted": 30, "commits": 3, "subject": "feat: " + "s" * 300})
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["result"]["diff"] == {"files": 5, "added": 120, "deleted": 30, "commits": 3,
+                                     "subject": ("feat: " + "s" * 300)[:120]}
+    assert job["tests"] == {"passed": 4, "failed": 1} and job["error_line"] == "error: lint failed"
+
+
+def test_odd_diffstat_values_are_cleaned(server, s3):
+    finished_job(s3, J1, "0")
+    put_result(s3, J1, status="clean", diff={"files": "many", "added": -4, "deleted": True, "commits": 10 ** 12, "subject": None})
+    finished_job(s3, J2, "0")
+    put_result(s3, J2, status="clean", diff="not a dict")
+    jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
+    assert jobs[J1]["result"]["diff"] == {"files": 0, "added": 0, "deleted": 0, "commits": 0, "subject": ""}
+    assert jobs[J2]["result"]["diff"] is None
+
+def test_model_base_and_resumed_job_are_passed_on_only_when_they_look_right(server, s3):
+    finished_job(s3, J1, spec={"mode": "resume", "prompt": "p", "model": "claude-sonnet-4-5", "base": "agent/base",
+                               "resume_job": J2})
+    finished_job(s3, J2, spec={"mode": "run", "prompt": "p", "model": "<b>x</b>", "base": "bad branch!", "resume_job": "../x"})
+    jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
+    assert (jobs[J1]["model"], jobs[J1]["base"], jobs[J1]["resume_of"]) == ("claude-sonnet-4-5", "agent/base", J2)
+    assert (jobs[J2]["model"], jobs[J2]["base"], jobs[J2]["resume_of"]) == (None, None, None)
+
+
+def sessions_server(s3, sessions):
+    srv = office.make_server(s3, BUCKET, DEV, port=0, token="tok", sessions=sessions)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    return srv, thread
+
+
+def test_session_endpoint_needs_the_token_and_hands_back_what_the_function_says(s3):
+    rows = {"sessions": [{"id": "s" * 40, "probably_alive": True, "idle_seconds": 700}], "idle_timeout": 3600}
+    srv, thread = sessions_server(s3, lambda: rows)
+    try:
+        assert call(srv, "/api/session")[0] == 403
+        status, headers, data = api(srv, "/api/session")
+        assert status == 200 and data == rows and headers["Cache-Control"] == "no-store"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(5)
+
+
+def test_session_endpoint_is_empty_without_a_source_or_when_the_source_fails(s3, server):
+    assert api(server, "/api/session")[2] == {"sessions": []}
+
+    def broken():
+        raise RuntimeError("state.json is locked")
+
+    for source in (broken, lambda: "not a dict"):
+        srv, thread = sessions_server(s3, source)
+        try:
+            assert api(srv, "/api/session")[2] == {"sessions": []}
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(5)
+
+
+def test_cmd_office_gives_the_server_a_reader_of_the_local_session_record(monkeypatch):
+    import time as _time
+
+    from kiro_remote import commands as c
+    from kiro_remote.config import SessionRecord, State
+
+    now = _time.time()
+    state = State(session="sess-" + "a" * 40, sessions=[SessionRecord("sess-" + "a" * 40, now - 900, now - 700)])
+    monkeypatch.setattr(c.State, "load", classmethod(lambda cls: state))
+    seen = {}
+    monkeypatch.setattr(office, "run_office", lambda *a, **k: seen.update(args=a, kwargs=k) or 0)
+
+    class Cfg:
+        bucket, developer, profile, idle_timeout = BUCKET, DEV, "dev", 3600
+
+    class Ctx:
+        cfg = Cfg()
+
+        def s3(self):
+            return "s3"
+
+    assert c.cmd_office(Ctx(), 0, False, 12) == 0
+    assert seen["args"][-1] == 12 and seen["kwargs"]["profile"] == "dev"
+    info = seen["kwargs"]["sessions"]()
+    assert info["idle_timeout"] == 3600 and info["unreadable"] is False
+    (row,) = info["sessions"]
+    assert row["probably_alive"] is True and 600 < row["idle_seconds"] < 800 and row["current"] is True
+    state._unreadable = True
+    assert seen["kwargs"]["sessions"]() == {"sessions": [], "idle_timeout": 3600, "unreadable": True}
+
+
+def test_an_expired_login_gets_the_command_that_fixes_it_not_a_bare_status(s3):
+    from botocore.exceptions import SSOTokenLoadError
+    s3.error = SSOTokenLoadError(error_msg="The SSO session has expired")
+    srv = office.make_server(s3, BUCKET, DEV, port=0, token="tok", profile="dev")
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        status, _, data = api(srv, "/api/jobs")
+        assert status == 502 and "aws sso login --profile dev" in data["error"]
+        s3.error = ClientError({"Error": {"Code": "AccessDenied"}}, "ListObjectsV2")
+        srv.data._failure = None
+        status, _, data = api(srv, "/api/jobs")
+        assert status == 502 and data["error"] == "Couldn't read from S3 (AccessDenied)."
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(5)

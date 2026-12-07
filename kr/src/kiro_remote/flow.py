@@ -1279,8 +1279,9 @@ def format_summary(state: FlowState) -> str:
 class RuntimeStarter:
     """Starts jobs through the same helpers as kr fan (agent jobs) and kr exec (command jobs)."""
 
-    def __init__(self, ctx, remote, repo, root, exec_repo):
+    def __init__(self, ctx, remote, repo, root, exec_repo, batch: str | None = None):
         self.ctx, self.remote, self.repo, self.root, self.exec_repo = ctx, remote, repo, root, exec_repo
+        self.batch = batch  # label put in every job spec so kr office can group the jobs of one flow
 
     def start(self, requests: Sequence[JobRequest]) -> Mapping[str, Started]:
         from . import commands as c
@@ -1293,6 +1294,8 @@ class RuntimeStarter:
                     "model": None, "protect_tests": False}
             if request.role:
                 spec["role"] = request.role
+            if self.batch:
+                spec["batch"] = self.batch
             jobs.append((c.new_job_id(), spec))
         if jobs:
             self._start_agents(c, agents, jobs, out)
@@ -1303,6 +1306,8 @@ class RuntimeStarter:
             try:
                 c._import_changes(self.ctx, self.remote, self.root, job_id, self.exec_repo, False)
                 spec = {"mode": "exec", "command": request.command, "repo": self.exec_repo, "subdir": None}
+                if self.batch:
+                    spec["batch"] = self.batch
                 c._start_recorded(self.ctx, self.remote, job_id, "exec", self.exec_repo["slug"],
                                   request.command, spec)
                 out[request.key] = Started(job_id)
@@ -1403,7 +1408,7 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
     reader = S3Reader(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer)  # before the session: a failure here leaks none
     reused = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
     remote = ctx.work_session()
-    starter = RuntimeStarter(ctx, remote, repo, root, exec_repo)
+    starter = RuntimeStarter(ctx, remote, repo, root, exec_repo, batch=f"flow {manifest.name}"[:60])
     reader.session_states = lambda: c.session_job_states(remote)
     seen: list[FlowState] = []
     in_flight: list[str] = []   # job IDs of the batch that was started and has no result yet

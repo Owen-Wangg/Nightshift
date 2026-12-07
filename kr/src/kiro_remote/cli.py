@@ -193,6 +193,7 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("office", parents=[common], help="Open a local pixel-art office that shows your jobs")
     p.add_argument("--port", type=_port, default=0, metavar="N", help="Port on 127.0.0.1 (default: a random free port)")
     p.add_argument("--no-browser", action="store_true", help="Print the URL and don't open the browser")
+    p.add_argument("--limit", type=int, default=30, metavar="N", help="Show the newest N jobs (1-100, default 30)")
 
     p = sub.add_parser("fetch", parents=[common], help="Download files from a job's workspace")
     p.add_argument("paths", nargs="+", metavar="PATH",
@@ -386,7 +387,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         return cmd_status(ctx, args.running, args.failed, **({"as_json": True} if args.json else {}))
     if args.command == "office":
-        return c.cmd_office(ctx, args.port, not args.no_browser)
+        return c.cmd_office(ctx, args.port, not args.no_browser, args.limit)
     if args.command == "fetch":
         return c.cmd_fetch(ctx, args.paths, args.job, args.to)
     if args.command == "attach":

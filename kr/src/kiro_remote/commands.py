@@ -416,7 +416,7 @@ def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, m
 
 def _run_job(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
              background: bool, new_session: bool, protect_tests: bool = False,
-             role: str | None = None) -> tuple[int, str]:
+             role: str | None = None, batch: str | None = None) -> tuple[int, str]:
     """cmd_run, also returning the id of the job it created (state.jobs[-1] can be another process's)."""
     require_prompt(prompt)
     role = normalize_role(role)
@@ -427,6 +427,8 @@ def _run_job(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, 
             "protect_tests": protect_tests}
     if role:
         spec["role"] = role
+    if batch:
+        spec["batch"] = batch
     say(f"Starting job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
     # Recorded first (the first call on a new session boots a microVM and can time out after the job was
     # accepted); a start the runtime rejects is taken out of the record again.
@@ -534,9 +536,12 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     prompts = [prompt for _, prompt in entries]
     repo = resolve_repo(ctx, repo_arg)  # validate everything before anything starts
     remote = ctx.work_session(new_session, "fan")
-    jobs = [(new_job_id(), {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base,
-                            "model": model, "protect_tests": protect_tests, **({"role": job_role} if job_role else {})})
-            for job_role, prompt in entries]
+    ids = [new_job_id() for _ in entries]
+    batch = f"fan {ids[0][-6:]}"  # kr office groups the jobs of one fan by this label
+    jobs = [(job_id, {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base,
+                      "model": model, "protect_tests": protect_tests, **({"role": job_role} if job_role else {}),
+                      "batch": batch})
+            for job_id, (job_role, prompt) in zip(ids, entries)]
     started: list[str] = []
     failures: list[str] = []
     unconfirmed: list[str] = []
@@ -585,7 +590,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             for job_role, prompt in entries:
                 # The session was opened above; the fallback jobs must not open another one.
                 try:
-                    _, job_id = _run_job(ctx, prompt, repo_arg, base, model, True, False, protect_tests, job_role)
+                    _, job_id = _run_job(ctx, prompt, repo_arg, base, model, True, False, protect_tests, job_role, batch)
                 except KrError as error:
                     failures.append(f"{prompt[:40]!r}: {error}")
                     continue
@@ -1186,11 +1191,20 @@ def _jobs_from_s3(ctx: Context, limit: int = 20) -> list[dict] | None:
     return sorted(jobs, key=lambda job: job["started_at"], reverse=True)
 
 
-def cmd_office(ctx: Context, port: int = 0, open_browser: bool = True) -> int:
+def cmd_office(ctx: Context, port: int = 0, open_browser: bool = True, limit: int = 30) -> int:
     """Serve the read-only local office view of the developer's jobs (from S3; no session is started)."""
     from .office import run_office
+    from .sessions import session_rows
 
-    return run_office(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer, port, open_browser)
+    def sessions() -> dict:
+        """The sessions kr recorded on this machine, read from state.json on every request (AWS is not asked)."""
+        state = State.load()
+        rows = [] if state._unreadable else session_rows(state.sessions, state.session, ctx.cfg.idle_timeout,
+                                                          time.time())
+        return {"sessions": rows, "idle_timeout": ctx.cfg.idle_timeout, "unreadable": bool(state._unreadable)}
+
+    return run_office(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer, port, open_browser, limit,
+                      profile=ctx.cfg.profile, sessions=sessions)
 
 
 def _clean_rows(rows) -> list[dict]:

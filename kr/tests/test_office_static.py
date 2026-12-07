@@ -1,10 +1,20 @@
-"""Static checks for the kr office page (office_static/index.html)."""
+"""Static checks for the kr office page (office_static/index.html, office.js and demo.js)."""
 
 import itertools
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
-PAGE = Path(__file__).resolve().parents[1] / "src" / "kiro_remote" / "office_static" / "index.html"
+import pytest
+
+STATIC = Path(__file__).resolve().parents[1] / "src" / "kiro_remote" / "office_static"
+PAGE = STATIC / "index.html"
+
+
+def page_text() -> str:
+    """The page markup, its app script and its demo script as one text: the checks look for code, not a file."""
+    return "\n".join((STATIC / name).read_text(encoding="utf-8") for name in ("index.html", "office.js", "demo.js"))
 
 
 def test_page_exists():
@@ -12,53 +22,54 @@ def test_page_exists():
 
 
 def test_page_has_no_external_urls():
-    assert not re.search(r"https?://", PAGE.read_text(encoding="utf-8"))
+    assert not re.search(r"https?://", page_text())
 
 
 def test_page_never_assigns_to_inner_html():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert not re.search(r"innerHTML\s*(\+?=|\))", text)
     assert "innerHTML" not in text and "insertAdjacentHTML" not in text
 
 
 def test_page_sends_token_header():
-    assert "X-Kr-Token" in PAGE.read_text(encoding="utf-8")
+    assert "X-Kr-Token" in page_text()
 
 
 def test_page_has_boards_and_vacant_signs():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     for needle in ("vacant", "kr run --role ceo", "kr run --role board", "In progress", "Blocked", "Done", "Failed",
                    "role_source", "inferred", "links", "branch"):
         assert needle in text
 
 
 def test_page_validates_github_links_by_parsing():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "new URL(" in text and "protocol !== 'https:'" in text and "'github.com'" in text
     assert "noopener noreferrer" in text
 
 
 def test_page_removes_the_token_from_the_address_bar_but_keeps_it():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "history.replaceState" in text and "params.delete('token')" in text
     assert "sessionStorage" not in text and 'name="kr-token" content="__KR_TOKEN__"' in text
-    assert '<script nonce="__KR_NONCE__">' in text
+    assert '<script nonce="__KR_NONCE__" src="/static/office.js"></script>' in text
 
 
 def test_page_polls_every_five_seconds_and_pauses_when_hidden():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "JOBS_POLL_MS = 5000" in text and "setInterval(pollJobs, JOBS_POLL_MS)" in text
-    assert "if (document.hidden) return;" in text and "visibilitychange" in text
+    assert "if (document.hidden && !(notifyOn && Date.now() - lastPollAt >= HIDDEN_POLL_MS)) return;" in text
+    assert "visibilitychange" in text
 
 
 def test_log_view_keeps_one_text_node_and_a_running_length():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "appendData" in text and "logLen += text.length" in text
     assert "term.textContent.length" not in text and "term.appendChild(document.createTextNode(String(d.text)))" not in text
 
 
 def test_page_accessibility_hooks():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert 'id="termInfo" role="status" aria-live="polite"' in text
     assert "setAttribute('role', 'list')" in text and "setAttribute('role', 'listitem')" in text
     assert "j.error" in text
@@ -76,7 +87,7 @@ def _contrast(a, b):
 
 
 def test_small_text_colours_have_4_5_to_1_contrast():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     note_bg = dict(re.findall(r"(\w+): '(#[0-9a-f]{6})'", re.search(r"const NOTE_BG = \{(.*?)\}", text).group(1)))
     note_fg = dict(re.findall(r"(\w+): '(#[0-9a-f]{6}|#fff)'", re.search(r"const NOTE_TEXT = \{(.*?)\}", text).group(1)))
     assert len(note_bg) == 6
@@ -91,7 +102,7 @@ def test_small_text_colours_have_4_5_to_1_contrast():
 
 
 def test_desk_overlay_fits_inside_the_row_pitch():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     rows = [int(n) for n in re.search(r"const DESK_ROWS = \[([\d, ]+)\]", text).group(1).split(",")]
     band = re.search(r"DESK_OVERLAY = \{ top: (\d+), bottom: (\d+) \}", text)
     top, bottom = int(band.group(1)), int(band.group(2))
@@ -110,19 +121,19 @@ def test_desk_overlay_fits_inside_the_row_pitch():
 
 
 def test_banner_is_only_rewritten_when_the_text_changes():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "if (b.textContent !== msg) b.textContent = msg;" in text
     assert "b.textContent = 'API error: '" not in text
 
 
 def test_log_poll_has_an_in_flight_guard():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "if (logBusy === gen) return;" in text and "logBusy = gen;" in text
     assert text.count("if (logBusy === gen) logBusy = null;") == 2
 
 
 def test_boards_restore_keyboard_focus_after_a_rebuild():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "dataset.focusKey = 'note:' + j.id" in text and "dataset.focusKey = 'pin:' + j.id" in text
     assert "again.focus({ preventScroll: true })" in text
 
@@ -131,12 +142,12 @@ def test_csp_stays_strict_and_text_is_never_html():
     from kiro_remote import office
     assert "default-src 'none'" in office.CSP and "connect-src 'self'" in office.CSP
     assert "unsafe-eval" not in office.CSP and "script-src {script}" in office.CSP and "script-src 'unsafe-inline'" not in office.CSP
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert not re.search(r"\b(?:outerHTML|document\.write|eval\(|new Function)", text)
 
 
 def test_page_handles_vanished_jobs_overlapping_polls_and_failed_copy():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "if (selected && !jobsById.has(selected)) closePanel();" in text
     assert "if (jobsBusy) return;" in text and "AbortSignal.timeout(" in text
     assert "if (c.leaving && job.state !== 'finished')" in text
@@ -144,14 +155,14 @@ def test_page_handles_vanished_jobs_overlapping_polls_and_failed_copy():
 
 
 def test_page_counts_all_jobs_reports_hidden_ones_and_never_clips():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "jobsById.forEach(j => { counts[normRole(j.role)]++; });" in text and "not shown (no free desk)" in text
     assert "Math.max(DPR, Math.min(availW" in text and "overflow: auto" in text and "margin: auto" in text
     assert "position: absolute; inset: 0; z-index: 5;" in text and "inset: 40px" not in text
 
 
 def test_page_manages_focus_and_labels_and_keeps_copy_status_separate():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert 'id="pTitle" tabindex="-1"' in text and "$('pTitle').focus(" in text and "back.focus(" in text
     assert 'role="log" aria-label="Job log"' in text and "Press 1 to 9" in text
     assert 'id="copyInfo" role="status"' in text and "$('copyInfo').textContent = 'copied: '" in text
@@ -159,6 +170,129 @@ def test_page_manages_focus_and_labels_and_keeps_copy_status_separate():
 
 
 def test_page_skips_unchanged_board_rebuilds_and_marks_demo():
-    text = PAGE.read_text(encoding="utf-8")
+    text = page_text()
     assert "if (key === boardsKey) return;" in text and "chipText[r]" in text
     assert "kr office (DEMO data)" in text
+
+
+def test_page_has_no_inline_script_and_loads_the_demo_only_on_request():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL) == [""]  # one tag, and it has no code in it
+    assert 'src="/static/office.js"' in html and "demo.js" not in html
+    app = (STATIC / "office.js").read_text(encoding="utf-8")
+    assert "if (DEMO) {" in app and "/static/demo.js" in app and "demo.nonce = SCRIPT_NONCE" in app
+    assert "window.krDemo = { jobs: DEMO_JOBS, api: demoApi };" in (STATIC / "demo.js").read_text(encoding="utf-8")
+    assert "DEMO_JOBS" not in app and "FAKE_MSGS" not in app
+
+
+def test_scripts_are_valid_javascript():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    for name in ("office.js", "demo.js"):
+        done = subprocess.run([node, "--check", str(STATIC / name)], check=False, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+
+
+def test_page_has_filters_that_dim_characters_and_never_break_the_digit_shortcut():
+    text = page_text()
+    for needle in ('id="fRole"', 'id="fState"', 'id="fRepo"', 'id="fBatch"', 'id="fText"', 'role="search"',
+                   "function jobMatches(j)", "const filters = {", "filterActive() && !jobMatches(c.job) ? 0.25 : 1",
+                   "const jobs = Array.from(jobsById.values()).filter(jobMatches);", "JSON.stringify(filters)",
+                   "n + ' of ' + jobsById.size + ' jobs match'"):
+        assert needle in text, needle
+    assert "!/^(INPUT|TEXTAREA|SELECT)$/.test(" in text  # typing a digit in a dropdown must not open a job
+
+
+def test_notifications_are_opt_in_carry_no_task_text_and_keep_one_value_in_local_storage():
+    text = page_text()
+    block = text.split("function notifyChanges(")[1].split("let boardsKey")[0]
+    assert "new Notification(" in block and "Notification.permission === 'granted'" in block
+    assert "prompt" not in block and "summary" not in block and "last_line" not in block  # role, short id and state only
+    assert "(document.hidden || !document.hasFocus())" in block and "if (!prevKeys" not in block and "prevKeys &&" in block
+    assert "Notification.requestPermission()" in text and "notify: " in text
+    uses = re.findall(r"localStorage\.(\w+)\(([^)]*)\)", text)
+    assert uses and all(args.startswith("NOTIFY_KEY") for _, args in uses)  # nothing else, above all not the token
+    assert "HIDDEN_POLL_MS = 30000" in text and "notifyOn && Date.now() - lastPollAt >= HIDDEN_POLL_MS" in text
+
+
+def test_tab_title_counts_and_exit_code_meanings():
+    text = page_text()
+    assert "function updateTitle()" in text and "' running'" in text and "' failed'" in text and "' blocked'" in text
+    short = dict(re.findall(r"(\d+): '([^']+)'", re.search(r"const EXIT_SHORT = \{(.*?)\};", text).group(1)))
+    assert short["5"] == "not pushed" and short["124"] == "timeout" and short["143"] == "cancelled"
+    long_ = re.search(r"const EXIT_LONG = \{(.*?)\};", text, re.DOTALL).group(1)
+    for code in ("0", "1", "2", "3", "4", "5", "6", "124", "130", "143"):
+        assert re.search(rf"\b{code}: '", long_), code
+    assert "exitShort(j.exit_code)" in text and "exitLong(j.exit_code)" in text
+
+
+def test_panel_shows_clocks_result_and_copy_buttons_for_cancel_and_resume():
+    text = page_text()
+    for needle in ("elapsedDd = row(dl,", "beatDd = j.state === 'finished' ? null : row(dl, 'heartbeat', '')", "function tickPanel()",
+                   "row(dl, 'saved work', saved)", "' (from result.json)'", "row(dl, 'batch', String(j.batch))",
+                   "copy('kr cancel ' + shortOf(j))", "copy('kr resume ' + shortOf(j)",
+                   "$('bCancel').hidden = j.state === 'finished'", "$('bResume').hidden = j.mode === 'exec'"):
+        assert needle in text, needle
+    assert 'id="bCancel"' in text and 'id="bResume"' in text
+    assert "fetch(" in text and "method:" not in text  # still read-only: only GET requests
+
+
+def test_log_view_can_pause_filter_wrap_and_copy():
+    text = page_text()
+    for needle in ('id="lPause"', 'id="lTools"', 'id="lWrap"', 'id="lCopy"', "#term.nowrap", "function setPaused(on)",
+                   "function showLog()", "if (logPaused) return;", "const TOOL_LINE = /^\\[tool\\]|kr-guard BLOCKED|^kr: /;",
+                   "logRaw.slice(-300000)", "copy(logRaw, 'the log (' + logRaw.length + ' characters)')",
+                   "d.live ? 'live copy of the log, updated about once a minute'"):
+        assert needle in text, needle
+    assert "logNode.appendData(text); logLen += text.length;" in text  # the unfiltered, unpaused path stays incremental
+
+
+def test_animation_is_capped_and_slows_down_when_nothing_moves():
+    text = page_text()
+    assert "FRAME_MS = 33" in text and "IDLE_FRAME_MS = 100" in text and "function busy()" in text
+    assert "if (!REDUCED && now - lastDraw < (busy() ? FRAME_MS : IDLE_FRAME_MS) - 2) { requestAnimationFrame(frame); return; }" in text
+
+
+def test_new_text_colours_have_4_5_to_1_contrast():
+    for fg, bg in (("#b9acc7", "#231c29"), ("#d8cfe2", "#231c29"), ("#b8f0b0", "#231c29"), ("#f2ead8", "#14101a"),
+                   ("#f2ead8", "#55426a")):
+        assert _contrast(fg, bg) >= 4.5, (fg, bg)
+
+def test_page_polls_the_session_record_and_hints_about_an_idle_session():
+    text = page_text()
+    for needle in ("api('/api/session')", "IDLE_HINT_SECONDS = 300", "function updateHint()", "s.probably_alive",
+                   "probably still up with no job running", "Run: kr stop --all", 'id="hint" role="status" aria-live="polite" hidden'):
+        assert needle in text, needle
+    assert "if (alive.length && !active)" in text  # a running or blocked job means the session is in use
+
+
+def test_page_shows_the_server_message_for_a_failed_request():
+    text = page_text()
+    api_fn = text.split("function api(path)")[1].split("/* ----")[0]
+    assert "body.error.slice(0, 300)" in api_fn and "'HTTP ' + r.status" in api_fn
+
+
+def test_page_has_batch_chips_that_filter_and_a_timeline_that_does_not_rebuild_every_second():
+    text = page_text()
+    for needle in ("function renderBatchStrip()", "b.style.setProperty('--p',", "filters.batch === name ? '' : name",
+                   "function renderTimeline()", "if (!timelineOn) return;", "const key = jobs.map(j => j.id).join(',');",
+                   "if (timelineOn) { setTimeout(() => requestAnimationFrame(frame), 250); return; }",
+                   'id="bView"', 'id="timeline"', "r.row.classList.toggle('sel', selected === j.id)"):
+        assert needle in text, needle
+    assert "tl-row" in text and "k-' + stateKey(j)" in text
+
+
+def test_panel_and_pins_show_the_diffstat_tests_blocks_and_errors():
+    text = page_text()
+    for needle in ("function diffText(d)", "row(dl, 'changes', changes)", "row(dl, 'last commit',", "row(dl, 'tests', tests",
+                   "row(dl, 'last error', String(j.error_line))", "String(j.blocked) + (j.blocked_last ? ': ' + j.blocked_last : '')",
+                   "j.subagent_names.join('; ')", "row(dl, 'continues job', String(j.resume_of))", "row(dl, 'model', String(j.model))",
+                   "d.className = 'diff'", "'tests: ' + tests"):
+        assert needle in text, needle
+
+
+def test_more_text_colours_have_4_5_to_1_contrast():
+    for fg, bg in (("#f2ead8", "#256b35"), ("#f2ead8", "#3d3247"), ("#ffe9b0", "#4a3a14"), ("#e8e0d0", "#2a2230"),
+                   ("#b9acc7", "#14101a"), ("#4a3a2a", "#fff8e6")):
+        assert _contrast(fg, bg) >= 4.5, (fg, bg)
