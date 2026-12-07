@@ -110,6 +110,16 @@
   .tl-track { position: relative; flex: 1; height: 14px; background: #1f1826; }
   .tl-bar { position: absolute; top: 2px; bottom: 2px; min-width: 3px; background: #3d8bd9; }
   .tl-bar.k-blocked { background: #e8a43a; } .tl-bar.k-done { background: #1fbf4a; } .tl-bar.k-failed { background: #d94141; } .tl-bar.k-stale { background: #8a909a; }
+  #emptyMsg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 3; pointer-events: none; text-align: center;
+    background: #14101acc; color: #f2ead8; padding: 10px 16px; border: 1px solid #5a4a6b; max-width: 80%; }
+  main.stale #world, main.stale #timeline { opacity: 0.55; filter: grayscale(0.6); }
+  .tl-note { color: #b9acc7; font-size: 12px; margin: 4px 0; }
+  #logSearch { display: flex; gap: 6px; align-items: center; }
+  #logSearch input { flex: 1; min-width: 0; font: inherit; font-size: 11px; background: #14101a; color: #f2ead8; border: 1px solid #5a4a6b; border-radius: 3px; padding: 1px 4px; }
+  #logSearch button { font-size: 11px; padding: 1px 6px; }
+  #lSearchInfo { color: #b9acc7; font-size: 11px; min-width: 6em; }
+  #term mark { background: #ffd58a; color: #14101a; }
+  #term mark.cur { background: #ff9f43; outline: 2px solid #fff; }
   .tl-empty { color: #b9acc7; padding: 12px 0; }
   .pin .diff { font-size: calc(var(--u) * 4.2); color: #4a3a2a; }
   #copyInfo { color: #b8f0b0; font-size: 11px; min-height: 1.3em; }
@@ -131,6 +141,9 @@
   <label>batch <select id="fBatch"></select></label>
   <input id="fText" type="search" placeholder="search id, task or branch" aria-label="Search jobs by id, task or branch" autocomplete="off">
   <span id="fInfo" role="status" aria-live="polite"></span>
+  <button id="bClear" type="button" hidden>clear filters</button>
+  <span id="jobCount"></span>
+  <button id="bMore" type="button" hidden title="Ask the server for 30 more, older jobs (at most 100)">load older jobs</button>
   <button id="bView" type="button" aria-pressed="false" title="Switch between the office and a timeline of when each job ran">timeline</button>
   <button id="bNotify" type="button" aria-pressed="false" title="Show a notification when a job finishes, fails or is blocked while this tab is in the background">notify: off</button>
   <div id="batches" aria-label="Batches of jobs"></div>
@@ -139,7 +152,8 @@
 <div id="banner" role="alert"></div>
 <main>
   <div id="stage"><div id="world">
-    <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job. Press 1 to 9 to open a job."></canvas>
+    <div id="emptyMsg" role="status" hidden></div>
+    <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job. Press 1 to 9 to open a job, j and k for the next or previous job, / to search, t for the timeline."></canvas>
     <div id="boards">
       <section class="board" id="wb" aria-label="Task whiteboard"><h2>TASKS</h2><div id="cols"></div></section>
       <section class="board" id="pr" aria-label="Pull request board"><h2>PULL REQUESTS</h2><div class="cards" id="prCards"></div></section>
@@ -150,7 +164,7 @@
     <div id="panelHead"><span id="pTitle" tabindex="-1"></span><button id="pClose" title="Close (Esc)">close</button></div>
     <p id="pSummary"></p>
     <dl id="pInfo"></dl>
-    <div id="pBtns"><button id="bAttach"></button><button id="bLogs"></button><button id="bCancel"></button><button id="bResume"></button></div>
+    <div id="pBtns"><button id="bAttach"></button><button id="bLogs"></button><button id="bCancel"></button><button id="bResume"></button><button id="bSummary" title="Copy a short Markdown summary: the 120 character summary, state, run time, branch, link, changes and tests. Not the full prompt.">copy summary</button></div>
     <div id="copyInfo" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="termInfo" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="logBar" role="group" aria-label="Log view">
@@ -158,6 +172,11 @@
       <button id="lTools" type="button" aria-pressed="false" title="Show only tool calls, guard blocks and kr lines">tools only</button>
       <button id="lWrap" type="button" aria-pressed="true" title="Wrap long lines">wrap</button>
       <button id="lCopy" type="button">copy log</button>
+    </div>
+    <div id="logSearch" role="search" aria-label="Search the log">
+      <input id="lSearch" type="search" placeholder="search the log" aria-label="Search the loaded part of the log" autocomplete="off" maxlength="200">
+      <button id="lPrev" type="button" aria-label="Previous match">prev</button><button id="lNext" type="button" aria-label="Next match">next</button>
+      <span id="lSearchInfo" role="status" aria-live="polite" title="Searches the part of the log this page holds (the newest part of a long log)"></span>
     </div>
     <pre id="term" tabindex="0" role="log" aria-label="Job log"></pre>
   </aside>

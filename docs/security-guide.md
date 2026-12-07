@@ -50,6 +50,21 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 - ECR scans on push. Node.js, AWS CDK, TypeScript, ts-node, uv, Kiro CLI, boto3 and awscurl are pinned in
   `kiro/Dockerfile`; the Kiro CLI installer verifies the package checksum.
 
+## kr office (local web page)
+
+`kr office` starts an HTTP server on `127.0.0.1` for as long as the command runs. It is read-only: it reads the S3 copy of one developer's job folders with that developer's own AWS credentials and the local `state.json`, and starts or changes nothing.
+
+- **What the token grants.** Anyone who holds the token can read the newest jobs (30 by default, at most 100) of that developer: prompts (up to 4000 characters), log tails and session ids. Logs are shown as written, not redacted.
+- **Checks on each request.** The `Host` header must be `127.0.0.1:PORT` or `localhost:PORT`. Requests with `Sec-Fetch-Site` of `cross-site` or `same-site` get 403. `/api/*` needs the token in the `X-Kr-Token` header. `/` takes the token in the query, a one-time `/open/<ticket>` (when `KR_OFFICE_HIDE_TOKEN=1`) or the cookie. No CORS headers are sent. `/static/` needs no token and serves only the page's own known file types.
+- **Page content.** Scripts run only with a per-response nonce; the page writes job text with `textContent`. Bidirectional, zero-width and control characters in job text are shown as escapes. Style still allows inline styles.
+- **Limits.** At most 32 requests run at once and 16 connections queue. The request line and headers must arrive within 10 seconds. A job's links are used only when they point at its repository or fork and have no `.`/`..` path segment.
+
+Known limits, not fixed:
+
+- The default URL (printed and passed to the browser) holds the token, so it can show in the process list, the browser history and terminal scrollback. `KR_OFFICE_HIDE_TOKEN=1` avoids this, but the long-lived token still works in `?token=`.
+- The cookie holds the API token, has no expiry, and browsers send cookies to every port on `127.0.0.1`. A local program with the cookie can read the page and the API.
+- The repository allow-list, state and branch come from `spec.json`, `result.json` and the log in the job folder, which the job itself (or an injected agent) can write. The Open button can be moved to another repository on github.com, and "blocked" or error badges can be faked by log lines.
+
 ## Guard layer for jobs
 
 `kr run` and `kr resume` start the agent as `kiro-cli chat --agent kr-guard`. The `kr-guard` agent has one `preToolUse` hook (`/opt/kr/guard/hooks/run-guard.sh`) that checks every tool call and blocks: `git push` to `main`, `master` or `develop` (also inside subshells, groups, `if`/`while`, `$( )`, backticks, `bash -lc`, wrappers such as `timeout`, `env -i` and `nohup`, and scripts it runs), force pushes, git config that hides or redirects a push (`alias.*`, `include.*`, `remote.*.push`, `push.*`, `core.hooksPath`, `branch.*.merge`, the `GIT_CONFIG_*` variables), edits to `.github/workflows`, writes to kr's own files (`~/.kiro` except runtime state, `/app`, `/opt/kr`, `~/.gitconfig`, `/etc/gitconfig`) and to a repository's `.kiro/settings`, `.kiro/hooks`, `.kiro/steering` and `.kiro/agents`, and calls to the git credential helper (`git credential`, `git-credential-tokenvault`), `aws secretsmanager` and `aws bedrock-agentcore`. The full table is in `kiro/guard/README.md`. One more rule, no edits to existing test files, is off by default and on only for jobs started with `kr run --protect-tests`, because many tasks legitimately extend existing tests.

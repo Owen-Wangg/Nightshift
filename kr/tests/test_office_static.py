@@ -201,7 +201,7 @@ def test_page_has_filters_that_dim_characters_and_never_break_the_digit_shortcut
                    "const jobs = Array.from(jobsById.values()).filter(jobMatches);", "JSON.stringify(filters)",
                    "n + ' of ' + jobsById.size + ' jobs match'"):
         assert needle in text, needle
-    assert "!/^(INPUT|TEXTAREA|SELECT)$/.test(" in text  # typing a digit in a dropdown must not open a job
+    assert "/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)" in text and "isTyping(document.activeElement)" in text  # typing a digit in a dropdown must not open a job
 
 
 def test_notifications_are_opt_in_carry_no_task_text_and_keep_one_value_in_local_storage():
@@ -276,7 +276,7 @@ def test_page_shows_the_server_message_for_a_failed_request():
 def test_page_has_batch_chips_that_filter_and_a_timeline_that_does_not_rebuild_every_second():
     text = page_text()
     for needle in ("function renderBatchStrip()", "b.style.setProperty('--p',", "filters.batch === name ? '' : name",
-                   "function renderTimeline()", "if (!timelineOn) return;", "const key = jobs.map(j => j.id).join(',');",
+                   "function renderTimeline()", "if (!timelineOn) return;", "const key = jobs.map(j => j.id).join(',') + '|' + hiddenNote",
                    "if (timelineOn) { setTimeout(() => requestAnimationFrame(frame), 250); return; }",
                    'id="bView"', 'id="timeline"', "r.row.classList.toggle('sel', selected === j.id)"):
         assert needle in text, needle
@@ -296,3 +296,77 @@ def test_more_text_colours_have_4_5_to_1_contrast():
     for fg, bg in (("#f2ead8", "#256b35"), ("#f2ead8", "#3d3247"), ("#ffe9b0", "#4a3a14"), ("#e8e0d0", "#2a2230"),
                    ("#b9acc7", "#14101a"), ("#4a3a2a", "#fff8e6")):
         assert _contrast(fg, bg) >= 4.5, (fg, bg)
+
+def test_a_stale_job_has_no_running_clock_and_does_not_keep_the_canvas_busy():
+    text = page_text()
+    busy = text.split("function busy()")[1].split("function frame")[0]
+    assert "j.state === 'running'" in busy and "!== 'finished'" not in busy
+    assert "'ran until last heartbeat'" in text and "has probably stopped" in text
+    assert "if (j.state === 'stale') return '~' + fmtDur(j.elapsed);" in text  # no `late` added: the clock stops
+    assert "if (j.state === 'stale' && j.elapsed !== null" in text  # the timeline bar ends at the last heartbeat
+
+
+def test_the_log_of_a_stale_job_is_polled_less_often_when_it_is_quiet():
+    poll = page_text().split("function pollLog(gen)")[1].split("function copy(")[0]
+    assert "sj.state !== 'stale' ? 0 : Math.min(logIdle + 1, 3)" in poll
+    assert "Math.min(15000, 2000 * 2 ** logIdle)" in poll
+    assert "d.text ||" in poll  # new text puts the poll back to 2 s
+
+def test_filters_view_and_job_are_kept_in_the_address_hash_and_checked_on_read():
+    text = page_text()
+    read = text.split("function readHash()")[1].split("function writeHash()")[0]
+    for needle in ("pick('role', ROLES)", "pick('state', FILTER_STATES)", "HASH_JOB.test(", "v.length <= 200", "h.get('view') === 'timeline'"):
+        assert needle in read, needle
+    write = text.split("function writeHash()")[1].split("\n}")[0]
+    assert "history.replaceState(" in write and "token" not in write and "pushState" not in text
+    for call in ("renderTimeline(); writeHash();", "applyFilters() { renderBoards(); updateFilterInfo(); renderBatchStrip(); renderTimeline(); writeHash(); }",
+                 "if (jobsById.has(want)) select(want); else writeHash();"):
+        assert call in text, call
+
+
+def test_older_jobs_can_be_loaded_up_to_a_cap():
+    text = page_text()
+    for needle in ('id="bMore"', "'/api/jobs' + (jobLimit ? '?limit=' + jobLimit : '')", "const JOBS_LIMIT_MAX = 100;",
+                   "Math.min(JOBS_LIMIT_MAX, Math.max(jobLimit, jobsById.size) + 30)", "'showing ' + cnt"):
+        assert needle in text, needle
+
+
+def test_keys_follow_the_filters_and_escape_in_a_field_keeps_the_panel():
+    text = page_text()
+    assert "function navOrder() { return order.filter(id => jobMatches(" in text
+    assert "const nav = navOrder();\n  list.forEach(c => drawOverlay(c, t, nav.indexOf(c.id)));" in text  # the numbers drawn are the numbers pressed
+    keys = text.split("document.addEventListener('keydown'")[1].split("/* ----")[0]
+    assert keys.index("isTyping(el)") < keys.index("closePanel()")  # a field handles Escape first
+    assert "ev.key === '/'" in keys and "ev.key === 't'" in keys and "'j' || ev.key === 'k'" in keys
+    assert keys.index("isTyping(document.activeElement)") < keys.index("ev.key === '/'")  # no shortcut while typing
+
+
+def test_old_data_after_a_failed_poll_is_marked():
+    text = page_text()
+    for needle in ("jobsStale = !!(apiError && lastOk && Date.now() - lastOk > 3 * JOBS_POLL_MS)", "(jobsStale ? '(stale) ' : '')",
+                   "classList.toggle('stale', jobsStale)", "main.stale #world"):
+        assert needle in text, needle
+
+
+def test_empty_states_say_what_to_do():
+    text = page_text()
+    for needle in ("'No jobs for developer ' + developer + ' yet. Start one with kr run.'", 'id="emptyMsg"', 'id="bClear"',
+                   "$('bClear').hidden = !filterActive();", "'no match: clear the filters'", "'No jobs yet. Start one with kr run.'"):
+        assert needle in text, needle
+
+
+def test_timeline_says_how_many_jobs_are_hidden():
+    text = page_text()
+    for needle in ("byFilter + ' hidden by the filters'", "noStart + ' without a start time'", "'Not shown: ' + hiddenNote + '.'"):
+        assert needle in text, needle
+
+
+def test_log_search_marks_matches_with_text_nodes_and_copy_summary_omits_the_prompt():
+    text = page_text()
+    search = text.split("function renderMarked(")[1].split("function setLogQuery")[0]
+    assert "createElement('mark')" in search and "m.textContent =" in search and "MAX_MARKS" in search
+    assert "innerHTML" not in search and "RegExp" not in search  # a plain substring: no user regex
+    for needle in ('id="lSearch"', 'id="lNext"', 'id="lPrev"', "setTimeout(() => setLogQuery(", "ev.shiftKey ? -1 : 1"):
+        assert needle in text, needle
+    summary = text.split("function summaryText(j)")[1].split("$('bSummary')")[0]
+    assert ".slice(0, 120)" in summary and "j.prompt" not in summary and 'id="bSummary"' in text

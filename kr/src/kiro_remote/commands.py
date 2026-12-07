@@ -24,7 +24,7 @@ from pathlib import Path
 from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError, ReadTimeoutError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
-from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, make_session, read_beat
+from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, make_session, read_beat, read_exit_code
 from .config import SESSION_MAX_SECONDS, Config, JobRecord, KrError, State
 from .gitlocal import (
     RepoSpec,
@@ -672,8 +672,8 @@ FAN_MAX_READ_ERRORS = 5  # consecutive polls that fail to read S3 before kr stop
 
 def _exit_code(ctx: Context, job_id: str) -> str | None:
     """The job's exit_code from S3 (the same read `kr status` uses), or None while there is none. S3 errors are raised."""
-    code = _s3_text(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id) + "exit_code")
-    return code.strip() if code and code.strip() else None
+    s3, bucket = ctx.s3(), ctx.cfg.bucket
+    return read_exit_code(lambda key: (_s3_text(s3, bucket, key), None), job_prefix(ctx.cfg.developer, job_id))[0] or None
 
 
 def _heartbeat_stale(ctx: Context, job_id: str, started: float) -> bool:
@@ -734,8 +734,9 @@ def _grace_seconds(ctx: Context, job_ids: list[str]) -> float:
     LOG_SETTLE_WINDOW after the newest exit_code (FAN_GRACE_SECONDS when S3 gives no time)."""
     newest = 0.0
     try:
+        s3, bucket = ctx.s3(), ctx.cfg.bucket
         for job_id in job_ids:
-            newest = max(newest, _s3_get(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id) + "exit_code")[1] or 0.0)
+            newest = max(newest, read_exit_code(lambda key: _s3_get(s3, bucket, key), job_prefix(ctx.cfg.developer, job_id))[1] or 0.0)
     except (BotoCoreError, ClientError):
         newest = 0.0
     if not newest:
@@ -1049,8 +1050,8 @@ def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
     settled = True
     try:
         s3 = ctx.s3()
-        code, finished = _s3_get(s3, bucket, prefix + "exit_code")
-        if code is None or not code.strip():
+        code, finished = read_exit_code(lambda key: _s3_get(s3, bucket, key), prefix)
+        if not code:
             return None  # no exit code yet: the job is running (or its copy isn't synced); follow it live
         log = _s3_text(s3, bucket, prefix + "output.log")
         if log is not None and finished is not None and time.time() - finished < LOG_SETTLE_WINDOW:
@@ -1139,7 +1140,7 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
     repo = spec.get("repo")
     summary = next((v for v in (spec.get("command"), spec.get("prompt")) if isinstance(v, str) and v), "")
     mode = spec.get("mode")
-    code = (get("exit_code") or "").strip()
+    code = read_exit_code(lambda name: (get(name), None), "")[0]
     if code:
         state = f"finished:{code}"
     else:

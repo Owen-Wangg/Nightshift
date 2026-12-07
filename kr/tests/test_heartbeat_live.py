@@ -271,3 +271,53 @@ def test_a_failed_tail_put_is_logged_once_on_its_own_and_the_heartbeat_goes_on(m
 def test_the_mount_never_writes_the_live_tail_name():
     text = SCRIPT.read_text()
     assert text.count('"/log-tail-live"') == 1 and "log-tail-live" not in text.split("def heartbeat(")[1].split("def heartbeat_live_key")[0]
+
+# ------------------------------------------------------------------ exit_code-live
+
+
+@linux_only
+def test_exit_code_live_is_put_beside_heartbeat_live(monkeypatch):
+    mod = load()
+    monkeypatch.setenv("KR_DEVELOPER", "dev1")
+    monkeypatch.setenv("KR_BUCKET", "bkt")
+    fake = FakeS3()
+    monkeypatch.setattr(mod, "s3_client", lambda: fake)
+    job = _unique("jobE")
+    assert mod.put_exit_code_live(job, 143) is True
+    assert fake.puts == [{"Bucket": "bkt", "Key": f"agents/users/dev1/jobs/{job}/exit_code-live", "Body": b"143"}]
+    assert mod.exit_code_live_key(job).rsplit("/", 1)[0] == mod.heartbeat_live_key(job).rsplit("/", 1)[0]
+
+
+@linux_only
+def test_failed_exit_code_put_is_logged_and_never_raises(monkeypatch):
+    mod = load()
+    monkeypatch.setenv("KR_DEVELOPER", "dev1")
+    monkeypatch.setenv("KR_BUCKET", "bkt")
+    monkeypatch.setattr(mod, "s3_client", lambda: FakeS3(fail_first=1))
+    messages = []
+    assert mod.put_exit_code_live(_unique("jobF"), 0, messages.append) is False
+    assert len(messages) == 1 and messages[0].startswith("live exit code put failed")
+
+
+@linux_only
+def test_exit_code_live_is_put_after_the_mount_write_and_never_by_the_heartbeat():
+    text = SCRIPT.read_text()
+    assert text.count('"/exit_code-live"') == 1
+    assert "exit_code-live" not in text.split("def heartbeat(")[1].split("def heartbeat_live_key")[0]
+    assert text.index("write_exit_code(d, job_id, code, log)\n") < text.index("put_exit_code_live(job_id, code, log)")
+
+
+def test_read_exit_code_prefers_live_and_falls_back():
+    from kiro_remote.aws import read_exit_code
+
+    store = {"p/exit_code-live": ("143\n", 5.0), "p/exit_code": ("0", 9.0)}
+
+    def get(key):
+        return store.get(key, (None, None))
+
+    assert read_exit_code(get, "p/") == ("143", 5.0)
+    del store["p/exit_code-live"]
+    assert read_exit_code(get, "p/") == ("0", 9.0)  # older runtime
+    store["p/exit_code-live"] = ("  ", 7.0)
+    assert read_exit_code(get, "p/") == ("0", 9.0)
+    assert read_exit_code(lambda key: (None, None), "p/") == ("", None)

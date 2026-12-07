@@ -1231,10 +1231,10 @@ class S3Reader:
         return None
 
     def read(self, job_id: str) -> JobResult | None:
-        from .aws import job_prefix
+        from .aws import job_prefix, read_exit_code
 
         prefix = job_prefix(self.developer, job_id)
-        code = (self._get(prefix + "exit_code") or "").strip()
+        code = read_exit_code(lambda key: (self._get(key), None), prefix)[0]
         if not code:
             return self._crashed(job_id, prefix)
         try:

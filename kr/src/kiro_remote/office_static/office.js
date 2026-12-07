@@ -19,6 +19,7 @@ const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
 let REDUCED = motionQuery.matches;
 if (motionQuery.addEventListener) motionQuery.addEventListener('change', e => { REDUCED = e.matches; });
 
+const JOBS_LIMIT_MAX = 100;   // the server clamps to the same number
 const JOBS_POLL_MS = 5000;   // the server caches /api/jobs for 5 s
 const ROLES = ['ceo', 'board', 'dev', 'qa', 'research', 'ops'];
 const ROLE_COL = { ceo: '#c0392b', board: '#8e6bbf', dev: '#3d8bd9', qa: '#3cb371', research: '#d9a441', ops: '#e67e22' };
@@ -121,6 +122,7 @@ function claimSlot(role) {
 const chars = new Map();     // id -> character
 const left = new Set();      // ids that already walked out
 let developer = '-', lastOk = 0, apiError = null, firstSync = true;
+let jobTotal = 0, jobLimit = 0, jobsStale = false;   // jobs on the server, the limit asked for (0 = the server's), and a failed poll with old data
 let selected = null;
 const jobsById = new Map();   // every job from the last poll, with or without a character
 
@@ -423,7 +425,7 @@ function drawOverlay(c, t, idx) {
   // stack them in one column instead (a 10 px pitch, one line each).
   const lobby = !!(c.slot && c.slot.pool === 'lobby' && !c.walking);
   const base = lobby ? LOBBY_LABEL_TOP + LOBBY_SLOTS.indexOf(c.slot) * LOBBY_LABEL_PITCH : charBase;
-  const num = idx < 9 ? (idx + 1) + ' ' : '';
+  const num = idx >= 0 && idx < 9 ? (idx + 1) + ' ' : '';
   const label = num + c.job.short + (c.job.role_source === 'inferred' ? '?' : '');
   ctx.font = 'bold 5.5px ui-monospace, Menlo, Consolas, monospace';
   const w = Math.ceil(ctx.measureText(label).width) + 6;
@@ -484,7 +486,8 @@ function render(t) {
   ctx.beginPath(); ctx.moveTo(190, 268); ctx.lineTo(210, 268); ctx.lineTo(260, 130); ctx.lineTo(240, 130); ctx.fill();
   ctx.beginPath(); ctx.moveTo(280, 268); ctx.lineTo(290, 268); ctx.lineTo(330, 130); ctx.lineTo(320, 130); ctx.fill();
   ctx.restore();
-  list.forEach(c => drawOverlay(c, t, Math.max(0, order.indexOf(c.id))));
+  const nav = navOrder();
+  list.forEach(c => drawOverlay(c, t, nav.indexOf(c.id)));
 }
 
 /* ------------------------------------------------------------ header / panel */
@@ -512,7 +515,10 @@ function updateHeader() {
   const a = $('age');
   a.textContent = lastOk ? 'updated ' + Math.max(0, Math.floor((Date.now() - lastOk) / 1000)) + 's ago' : 'waiting for data';
   const b = $('banner');
-  const msg = apiError ? 'API error: ' + apiError : '';   // rewriting a role=alert node makes screen readers repeat it
+  jobsStale = !!(apiError && lastOk && Date.now() - lastOk > 3 * JOBS_POLL_MS);   // the jobs on screen are old, not current
+  const mins = Math.floor((Date.now() - lastOk) / 60000);
+  const msg = apiError ? 'API error: ' + apiError + (jobsStale ? ' (the jobs shown are from ' + (mins ? mins + ' min' : 'under 1 min') + ' ago)' : '') : '';   // rewriting a role=alert node makes screen readers repeat it
+  document.querySelector('main').classList.toggle('stale', jobsStale);
   if (b.textContent !== msg) b.textContent = msg;
   const shown = msg ? 'block' : 'none';
   if (b.style.display !== shown) b.style.display = shown;
@@ -524,7 +530,7 @@ function updateTitle() {
   jobsById.forEach(j => { const k = stateKey(j); if (k === 'running') running++; else if (k === 'blocked') blocked++; else if (k === 'failed') failed++; });
   const parts = [];
   if (running) parts.push(running + ' running'); if (blocked) parts.push(blocked + ' blocked'); if (failed) parts.push(failed + ' failed');
-  const title = (parts.length ? '(' + parts.join(', ') + ') ' : '') + (DEMO ? 'kr office (DEMO data)' : 'kr office');
+  const title = (jobsStale ? '(stale) ' : '') + (parts.length ? '(' + parts.join(', ') + ') ' : '') + (DEMO ? 'kr office (DEMO data)' : 'kr office');
   if (document.title !== title) document.title = title;
 }
 // The sessions kr recorded on this machine (the server reads state.json; AWS is not asked). With no job running
@@ -559,9 +565,10 @@ function pollJobs() {
   if (jobsBusy) return;   // a slow reply must not be overtaken by a newer one
   jobsBusy = true; lastPollAt = Date.now();
   let p;
-  try { p = api('/api/jobs'); } catch (e) { p = Promise.reject(e); }
+  try { p = api('/api/jobs' + (jobLimit ? '?limit=' + jobLimit : '')); } catch (e) { p = Promise.reject(e); }
   p.then(d => {
     developer = String(d.developer || '-'); lastOk = Date.now(); apiError = null;
+    jobTotal = Number(d.total) || 0; jobsStale = false;
     polledAt = Number(d.generated_at) || Date.now() / 1000;
     const list = Array.isArray(d.jobs) ? d.jobs : [];
     notifyChanges(list);
@@ -569,12 +576,13 @@ function pollJobs() {
     refreshFilterOptions();
     renderBoards();
     renderBatchStrip(); renderTimeline(); pollSession();
+    if (pendingJob) { const want = pendingJob; pendingJob = null; if (jobsById.has(want)) select(want); else writeHash(); }   // a job named in the address
     if (selected && !jobsById.has(selected)) closePanel();   // the job left the list; stop polling its log
     else if (selected) fillPanel();
   }).catch(e => { apiError = String(e && e.message || e); }).then(() => { jobsBusy = false; updateHeader(); });
 }
 
-const term = $('term'); let logNode = null, logLen = 0, logOff = -1, logTimer = 0, logBusy = null, logFor = null, stick = true, logGen = 0;
+const term = $('term'); let logNode = null, logLen = 0, logOff = -1, logTimer = 0, logBusy = null, logFor = null, stick = true, logGen = 0, logIdle = 0, logIdleGen = -1;
 term.addEventListener('scroll', () => { stick = term.scrollTop + term.clientHeight >= term.scrollHeight - 8; });
 function shortOf(job) { return /^[0-9a-f]{4}$/.test(job.short) ? job.short : job.id; }
 function row(dl, k, v) { const dt = document.createElement('dt'); dt.textContent = k; const dd = document.createElement('dd'); dd.textContent = v; dl.appendChild(dt); dl.appendChild(dd); return dd; }
@@ -582,6 +590,7 @@ let elapsedDd = null, beatDd = null;
 function elapsedText(j, late) {
   if (j.elapsed === null || j.elapsed === undefined) return '-';
   if (j.state === 'finished') return (j.elapsed_approx ? '~' : '') + fmtDur(j.elapsed);
+  if (j.state === 'stale') return '~' + fmtDur(j.elapsed);   // stopped at the last heartbeat: the clock does not run on
   return fmtDur(j.elapsed + late);
 }
 function beatText(j, late) { return j.beat_age === null || j.beat_age === undefined ? 'none yet' : fmtDur(j.beat_age + late) + ' ago'; }
@@ -610,10 +619,10 @@ function fillPanel() {
   const dl = $('pInfo'); dl.textContent = '';
   row(dl, 'role', role + (j.role_source === 'inferred' ? ' (inferred from the ' + (j.mode === 'exec' ? 'command' : 'prompt') + ')' : ''));
   row(dl, 'mode', String(j.mode)); row(dl, 'repo', j.repo || '-');
-  row(dl, 'state', String(j.state) + ' (' + String(j.activity) + ')');
+  row(dl, 'state', String(j.state) + ' (' + String(j.activity) + ')' + (j.state === 'stale' ? ': no heartbeat lately, the job has probably stopped (its session may have ended)' : ''));
   row(dl, 'exit code', j.exit_code === null || j.exit_code === undefined ? '-' : String(j.exit_code) + (exitLong(j.exit_code) ? ' (' + exitLong(j.exit_code) + ')' : ''));
   row(dl, 'started', String(j.started_at || '-'));
-  elapsedDd = row(dl, j.state === 'finished' ? 'ran for' : 'running for', '');
+  elapsedDd = row(dl, j.state === 'finished' ? 'ran for' : (j.state === 'stale' ? 'ran until last heartbeat' : 'running for'), '');
   beatDd = j.state === 'finished' ? null : row(dl, 'heartbeat', '');
   if (j.batch) row(dl, 'batch', String(j.batch));
   if (j.error) row(dl, 'error', String(j.error));
@@ -643,7 +652,7 @@ function select(id) {
   const ae = document.activeElement;
   if (!wasOpen && ae && !$('panel').contains(ae)) opener = ae.dataset && ae.dataset.focusKey ? ae.dataset.focusKey : ae;
   selected = id; $('panel').classList.add('open');
-  fillPanel(); renderBoards(); layout(); renderTimeline();
+  fillPanel(); renderBoards(); layout(); renderTimeline(); writeHash();
   if (!wasOpen || logFor !== id) $('pTitle').focus({ preventScroll: true });
   if (logFor !== id) {
     logFor = id; logOff = -1; resetLog(); stick = true; logGen++; setPaused(false);
@@ -651,9 +660,10 @@ function select(id) {
   }
 }
 function closePanel() {
+  if (pendingJob && !selected) { pendingJob = null; writeHash(); }
   if (!selected && !logFor) return;
   const panel = $('panel'), inside = panel.contains(document.activeElement);
-  selected = null; logFor = null; logGen++; clearTimeout(logTimer); panel.classList.remove('open'); renderBoards(); layout(); renderTimeline();
+  selected = null; pendingJob = null; logFor = null; logGen++; clearTimeout(logTimer); panel.classList.remove('open'); renderBoards(); layout(); renderTimeline(); writeHash();
   if (inside) {   // focus must not fall back to <body>
     let back = typeof opener === 'string' ? Array.from(document.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === opener) : opener;
     if (!back || !back.isConnected) back = cv;
@@ -664,11 +674,15 @@ function closePanel() {
 // The raw log text is kept (up to 400000 characters) so the view can be filtered, paused and copied.
 let logRaw = '', logPaused = false, logToolsOnly = false;
 const TOOL_LINE = /^\[tool\]|kr-guard BLOCKED|^kr: /;
-function resetLog() { term.textContent = ''; logNode = document.createTextNode(''); term.appendChild(logNode); logLen = 0; logRaw = ''; }
+let logQuery = '', logMarks = [], logCur = -1;   // the log search: the text to find, its <mark> nodes and the current one
+function resetLog() { logMarks = []; logCur = -1; $('lSearchInfo').textContent = ''; term.textContent = ''; logNode = document.createTextNode(''); term.appendChild(logNode); logLen = 0; logRaw = ''; }
 function logView() { return logToolsOnly ? logRaw.split('\n').filter(l => TOOL_LINE.test(l)).join('\n') : logRaw; }
+let logJump = false;   // the next showLog scrolls to the current search hit
 function showLog() {   // draw the whole kept log again (after unpausing or changing the filter)
   if (!logNode) resetLog();
   const view = logView();
+  if (logQuery) { renderMarked(view, logJump); logJump = false; return; }
+  if (logNode.parentNode !== term) { term.textContent = ''; term.appendChild(logNode); logMarks = []; logCur = -1; }
   logNode.data = view; logLen = view.length;
   if (stick) term.scrollTop = term.scrollHeight;
 }
@@ -677,10 +691,54 @@ function appendLog(text) {   // one text node and a running length: no textConte
   logRaw += text;
   if (logRaw.length > 400000) logRaw = logRaw.slice(-300000);
   if (logPaused) return;   // the text is kept; unpausing shows it
-  if (logToolsOnly) { showLog(); return; }
+  if (logToolsOnly || logQuery) { showLog(); return; }
   logNode.appendData(text); logLen += text.length;
   if (logLen > 400000) { logNode.deleteData(0, logLen - 300000); logLen = 300000; }
 }
+/* Log search: a plain, case-insensitive substring over the log text the page holds (the newest part of a long log),
+   drawn as text nodes and <mark> elements, at most MAX_MARKS of them. No HTML is built from the log. */
+const MAX_MARKS = 1000;
+function renderMarked(view, jump) {
+  const hay = view.toLowerCase().length === view.length ? view.toLowerCase() : view, q = hay === view ? logQuery : logQuery.toLowerCase();
+  const frag = document.createDocumentFragment(), keep = logCur;
+  logMarks = [];
+  let at = 0, i;
+  while (logMarks.length < MAX_MARKS && (i = hay.indexOf(q, at)) >= 0) {
+    if (i > at) frag.appendChild(document.createTextNode(view.slice(at, i)));
+    const m = document.createElement('mark'); m.textContent = view.slice(i, i + q.length); frag.appendChild(m); logMarks.push(m);
+    at = i + q.length;
+  }
+  frag.appendChild(document.createTextNode(view.slice(at)));
+  term.textContent = ''; term.appendChild(frag); logLen = view.length;
+  logCur = logMarks.length ? Math.min(Math.max(keep, 0), logMarks.length - 1) : -1;
+  markCurrent(!!jump);
+  if (stick && !jump) term.scrollTop = term.scrollHeight;
+}
+function markCurrent(scroll) {
+  logMarks.forEach((m, k) => m.classList.toggle('cur', k === logCur));
+  const info = !logQuery ? '' : (logMarks.length ? (logCur + 1) + ' of ' + logMarks.length + (logMarks.length >= MAX_MARKS ? '+' : '') : 'no match');
+  if ($('lSearchInfo').textContent !== info) $('lSearchInfo').textContent = info;
+  if (scroll && logCur >= 0) {
+    const m = logMarks[logCur].getBoundingClientRect(), t = term.getBoundingClientRect();
+    term.scrollTop += m.top - t.top - term.clientHeight / 2; stick = false;
+  }
+}
+function setLogQuery(q) {
+  logQuery = q; logCur = -1;
+  if (!logNode) resetLog();
+  if (!logPaused || !q) { logJump = true; showLog(); } else markCurrent(false);
+  if (!q) markCurrent(false);
+  if (q && logMarks.length) { logCur = logMarks.length - 1; markCurrent(true); }   // start at the newest hit
+}
+function stepLogSearch(d) {
+  if (!logMarks.length) return;
+  logCur = (logCur + d + logMarks.length) % logMarks.length; markCurrent(true);
+}
+let searchTimer = 0;
+$('lSearch').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => setLogQuery($('lSearch').value), 150); });
+$('lSearch').addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); clearTimeout(searchTimer); if ($('lSearch').value !== logQuery) setLogQuery($('lSearch').value); else stepLogSearch(ev.shiftKey ? -1 : 1); } });
+$('lNext').addEventListener('click', () => stepLogSearch(1));
+$('lPrev').addEventListener('click', () => stepLogSearch(-1));
 function setPaused(on) {
   logPaused = on;
   const b = $('lPause'); b.textContent = on ? 'resume' : 'pause'; b.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -712,7 +770,10 @@ function pollLog(gen) {
     if (typeof d.offset === 'number') logOff = d.offset;
     $('termInfo').textContent = d.done ? 'log complete' : (d.live ? 'live copy of the log, updated about once a minute' : 'live, refreshing every 2 s')
       + (logPaused ? ' (paused)' : '');
-    if (!d.done) logTimer = setTimeout(() => pollLog(gen), 2000);
+    if (logIdleGen !== gen) { logIdleGen = gen; logIdle = 0; }
+    const sj = jobsById.get(logFor);
+    logIdle = d.text || !sj || sj.state !== 'stale' ? 0 : Math.min(logIdle + 1, 3);   // a stale job's quiet log: 2 s, 4 s, 8 s, then 15 s
+    if (!d.done) logTimer = setTimeout(() => pollLog(gen), logIdle ? Math.min(15000, 2000 * 2 ** logIdle) : 2000);
   }).catch(e => {
     if (logBusy === gen) logBusy = null;
     if (gen !== logGen) return;
@@ -733,6 +794,23 @@ function fallbackCopy(text, done) {
   if (ok) done(); else $('copyInfo').textContent = 'copy failed';
   document.body.removeChild(ta);
 }
+function summaryText(j) {   // Markdown for a PR or a chat: the 120 character summary only, never the full prompt
+  const role = normRole(j.role), k = stateKey(j), lines = [];
+  lines.push('**' + role + ' ' + shortOf(j) + '**: ' + String(j.summary || '').slice(0, 120));
+  lines.push('- state: ' + k + (j.exit_code === null || j.exit_code === undefined ? '' : ', exit code ' + j.exit_code + (exitLong(j.exit_code) ? ' (' + exitLong(j.exit_code) + ')' : '')));
+  lines.push('- ' + (j.state === 'finished' ? 'ran for: ' : 'running for: ') + elapsedText(j, 0));
+  if (j.repo) lines.push('- repo: ' + j.repo);
+  if (j.branch) lines.push('- branch: ' + j.branch);
+  const links = j.links && typeof j.links === 'object' ? j.links : {};
+  const link = safeGithubUrl(links.pr) || safeGithubUrl(links.compare);
+  if (link) lines.push('- ' + (safeGithubUrl(links.pr) ? 'pull request: ' : 'compare: ') + link);
+  const size = diffText(j.result && j.result.diff); if (size) lines.push('- changes: ' + size);
+  const tests = testsText(j.tests); if (tests) lines.push('- tests: ' + tests);
+  if (j.blocked) lines.push('- guard blocks: ' + j.blocked);
+  if (j.error_line) lines.push('- last error: ' + String(j.error_line).slice(0, 200));
+  return lines.join('\n');
+}
+$('bSummary').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy(summaryText(j), 'the summary of ' + shortOf(j)); });
 $('bAttach').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr attach --job ' + shortOf(j)); });
 $('bLogs').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr logs ' + shortOf(j)); });
 $('bCancel').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr cancel ' + shortOf(j)); });
@@ -813,8 +891,54 @@ function updateFilterInfo() {
   let n = 0; jobsById.forEach(j => { if (jobMatches(j)) n++; });
   const msg = filterActive() ? n + ' of ' + jobsById.size + ' jobs match' : '';
   const el = $('fInfo'); if (el.textContent !== msg && !notifyMsg) el.textContent = msg;
+  $('bClear').hidden = !filterActive();
+  const nothing = !!lastOk && !jobsById.size, em = $('emptyMsg');
+  if (em.hidden === nothing) em.hidden = !nothing;
+  if (nothing) { const t = 'No jobs for developer ' + developer + ' yet. Start one with kr run.'; if (em.textContent !== t) em.textContent = t; }
+  const cnt = jobsById.size + ' of ' + jobTotal + ' jobs';   // the server lists the newest ones only
+  const more = jobTotal > jobsById.size && (jobLimit || jobsById.size) < JOBS_LIMIT_MAX;
+  const jc = $('jobCount'); const ct = lastOk && jobTotal > jobsById.size ? 'showing ' + cnt : '';
+  if (jc.textContent !== ct) jc.textContent = ct;
+  if ($('bMore').hidden === more) $('bMore').hidden = !more;
 }
-function applyFilters() { renderBoards(); updateFilterInfo(); renderBatchStrip(); renderTimeline(); }
+$('bMore').addEventListener('click', () => {   // asks the server for more, 30 at a time, at most JOBS_LIMIT_MAX (every job costs several S3 reads a poll)
+  jobLimit = Math.min(JOBS_LIMIT_MAX, Math.max(jobLimit, jobsById.size) + 30);
+  $('bMore').hidden = true; pollJobs();
+});
+function applyFilters() { renderBoards(); updateFilterInfo(); renderBatchStrip(); renderTimeline(); writeHash(); }
+function clearFilters() {
+  filters.role = filters.state = filters.repo = filters.batch = filters.text = '';
+  $('fText').value = ''; refreshFilterOptions();
+  ['fRole', 'fState', 'fRepo', 'fBatch'].forEach(id => { $(id).value = ''; });
+  applyFilters();
+}
+$('bClear').addEventListener('click', clearFilters);
+/* The address hash keeps the filters, the view and the open job: #role=dev&state=failed&q=text&view=timeline&job=ID.
+   Values are checked when read (a list, a pattern or a length), only ever shown with textContent, and the token is never written. */
+const HASH_JOB = /^j\d{8}-\d{6}-[0-9a-f]{4,6}$/;
+let pendingJob = null;   // a job from the address, opened after the first poll when it is listed
+function readHash() {
+  const h = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const pick = (k, list) => { const v = h.get(k) || ''; return list.indexOf(v) >= 0 ? v : ''; };
+  const text = (k) => { const v = h.get(k) || ''; return v.length <= 200 && !/[\u0000-\u001f]/.test(v) ? v : ''; };
+  filters.role = pick('role', ROLES); filters.state = pick('state', FILTER_STATES);
+  filters.repo = text('repo'); filters.batch = text('batch'); filters.text = text('q').trim();
+  $('fText').value = filters.text;
+  if (HASH_JOB.test(h.get('job') || '')) pendingJob = h.get('job');
+  return h.get('view') === 'timeline';
+}
+function writeHash() {
+  const h = new URLSearchParams();
+  if (filters.role) h.set('role', filters.role);
+  if (filters.state) h.set('state', filters.state);
+  if (filters.repo) h.set('repo', filters.repo);
+  if (filters.batch) h.set('batch', filters.batch);
+  if (filters.text) h.set('q', filters.text);
+  if (timelineOn) h.set('view', 'timeline');
+  if (selected || pendingJob) h.set('job', selected || pendingJob);
+  const s = h.toString();
+  if (location.hash.replace(/^#/, '') !== s) history.replaceState(null, '', location.pathname + location.search + (s ? '#' + s : ''));   // replace: Back still leaves the page
+}
 [['fRole', 'role'], ['fState', 'state'], ['fRepo', 'repo'], ['fBatch', 'batch']].forEach(([id, key]) => {
   $(id).addEventListener('change', () => { filters[key] = $(id).value; applyFilters(); });
 });
@@ -860,21 +984,26 @@ function renderTimeline() {
   if (!timelineOn) return;
   const box = $('timeline');
   const now = Date.now();
-  const jobs = Array.from(jobsById.values()).filter(jobMatches).filter(j => jobStartMs(j) !== null).sort((a, b) => (a.id < b.id ? -1 : 1));
+  const matching = Array.from(jobsById.values()).filter(jobMatches);
+  const jobs = matching.filter(j => jobStartMs(j) !== null).sort((a, b) => (a.id < b.id ? -1 : 1));
+  const noStart = matching.length - jobs.length, byFilter = jobsById.size - matching.length;
+  const hiddenNote = [byFilter ? byFilter + ' hidden by the filters' : '', noStart ? noStart + ' without a start time' : ''].filter(Boolean).join(', ');
   const late = Math.min(Math.max(0, now / 1000 - polledAt), 120);
   const span = j => {   // [start, end] in ms: a running job ends now, a finished one after the time it ran
     const s = jobStartMs(j);
     if (j.state === 'finished') return [s, s + (j.elapsed === null || j.elapsed === undefined ? 0 : j.elapsed * 1000)];
+    if (j.state === 'stale' && j.elapsed !== null && j.elapsed !== undefined) return [s, s + j.elapsed * 1000];   // ends at its last heartbeat
     return [s, Math.max(s, j.elapsed === null || j.elapsed === undefined ? now : s + (j.elapsed + late) * 1000)];
   };
-  const key = jobs.map(j => j.id).join(',');
+  const key = jobs.map(j => j.id).join(',') + '|' + hiddenNote + '|' + jobsById.size;
   if (key !== tlKey) {   // the rows are rebuilt only when the set of jobs changes, so focus and hover survive the clock
     const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
     tlKey = key; tlRows.clear(); tlAxis.length = 0; box.textContent = '';
-    if (!jobs.length) { const e = document.createElement('div'); e.className = 'tl-empty'; e.textContent = filterActive() ? 'no job matches the filters' : 'no job has a start time yet'; box.appendChild(e); return; }
+    if (!jobs.length) { const e = document.createElement('div'); e.className = 'tl-empty'; e.textContent = !jobsById.size ? (lastOk ? 'No jobs yet. Start one with kr run.' : 'waiting for data') : (filterActive() && !matching.length ? 'no job matches the filters' : 'no job has a start time yet') + (hiddenNote ? ' (' + hiddenNote + ')' : ''); box.appendChild(e); return; }
     const axis = document.createElement('div'); axis.className = 'tl-axis';
     for (let i = 0; i < 5; i++) { const t = document.createElement('span'); axis.appendChild(t); tlAxis.push(t); }
     box.appendChild(axis);
+    if (hiddenNote) { const n = document.createElement('div'); n.className = 'tl-note'; n.textContent = 'Not shown: ' + hiddenNote + '.'; box.appendChild(n); }
     jobs.forEach(j => {
       const row = document.createElement('button'); row.type = 'button'; row.className = 'tl-row';
       row.dataset.focusKey = 'tl:' + j.id;
@@ -908,12 +1037,14 @@ function renderTimeline() {
     r.row.title = normRole(j.role) + ' ' + shortOf(j) + ': ' + String(j.summary || '') + ' (' + stateKey(j) + ', ' + fmtDur((s[1] - s[0]) / 1000) + ')';
   });
 }
-$('bView').addEventListener('click', () => {
-  timelineOn = !timelineOn; tlKey = '';
+function setTimeline(on) {
+  timelineOn = on; tlKey = '';
   $('bView').setAttribute('aria-pressed', timelineOn ? 'true' : 'false'); $('bView').textContent = timelineOn ? 'office' : 'timeline';
   $('timeline').hidden = !timelineOn; $('stage').style.display = timelineOn ? 'none' : '';
   if (timelineOn) renderTimeline(); else layout();
-});
+  writeHash();
+}
+$('bView').addEventListener('click', () => setTimeline(!timelineOn));
 
 /* ------------------------------------------------------------ notifications (opt in) */
 // A browser notification when a job finishes, fails or gets blocked while this tab is in the background. It carries
@@ -964,7 +1095,7 @@ function renderBoards() {
     n.textContent = String(list.length);
     const keep = cards.scrollTop;
     cards.textContent = '';
-    if (!list.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = filterActive() ? 'no match' : 'nothing here'; cards.appendChild(e); }
+    if (!list.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = filterActive() ? 'no match: clear the filters' : 'nothing here'; cards.appendChild(e); }
     list.forEach(j => {
       const role = normRole(j.role);
       const b = document.createElement('button'); b.type = 'button'; b.className = 'note' + (selected === j.id ? ' sel' : '');
@@ -984,7 +1115,7 @@ function renderBoards() {
   });
   const pr = $('prCards'); const keep = pr.scrollTop; pr.textContent = '';
   const withBranch = jobs.filter(j => typeof j.branch === 'string' && j.branch);
-  if (!withBranch.length) { const e = document.createElement('div'); e.className = 'empty'; e.style.color = '#2a1a0c'; e.textContent = filterActive() ? 'no match' : 'no pushed branches yet'; pr.appendChild(e); }
+  if (!withBranch.length) { const e = document.createElement('div'); e.className = 'empty'; e.style.color = '#2a1a0c'; e.textContent = filterActive() ? 'no match: clear the filters' : 'no pushed branches yet'; pr.appendChild(e); }
   withBranch.forEach(j => {
     const [label, cls] = pinState(j);
     const card = document.createElement('div'); card.className = 'pin ' + cls;
@@ -1057,19 +1188,38 @@ cv.addEventListener('mousemove', ev => {
   const j = c && jobsById.get(c.id);
   cv.title = j ? String(j.prompt || j.summary || '').slice(0, 600) : '';   // native tooltip, text only
 });
+function isTyping(el) { return !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable === true); }
+function navOrder() { return order.filter(id => jobMatches(jobsById.get(id) || {})); }   // the jobs the keys number: those the filters show
 document.addEventListener('keydown', ev => {
-  if (ev.key === 'Escape') { closePanel(); return; }
-  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  if (/^[1-9]$/.test(ev.key) && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName)) { const id = order[Number(ev.key) - 1]; if (id) select(id); }
+  if (ev.key === 'Escape') {
+    const el = document.activeElement;
+    if (isTyping(el)) {   // Escape in a field clears or leaves the field; it must not close the panel
+      if (el.id === 'fText' && el.value) { el.value = ''; filters.text = ''; applyFilters(); } else if (el.id === 'lSearch' && el.value) { el.value = ''; setLogQuery(''); } else el.blur();
+      return;
+    }
+    closePanel(); return;
+  }
+  if (ev.ctrlKey || ev.metaKey || ev.altKey || isTyping(document.activeElement)) return;
+  const nav = navOrder();
+  if (/^[1-9]$/.test(ev.key)) { const id = nav[Number(ev.key) - 1]; if (id) select(id); }
+  else if (ev.key === '/') { ev.preventDefault(); $('fText').focus(); }
+  else if (ev.key === 't') setTimeline(!timelineOn);
+  else if (ev.key === 'j' || ev.key === 'k') {   // next or previous job among those the filters show
+    if (!nav.length) return;
+    const at = nav.indexOf(selected), step = ev.key === 'j' ? 1 : -1;
+    select(nav[at < 0 ? (step > 0 ? 0 : nav.length - 1) : (at + step + nav.length) % nav.length]);
+  }
 });
 
+if (readHash()) setTimeline(true);
+refreshFilterOptions();
 /* ------------------------------------------------------------ main loop */
 let lastT = performance.now(), lastDraw = 0;
 const FRAME_MS = 33;        // 30 frames a second is plenty for this pixel art, and halves the work of a 60 Hz screen
 const IDLE_FRAME_MS = 100;  // nothing runs and nobody walks: only the breathing is left
 function busy() {
   for (const c of chars.values()) if (c.walking || c.leaving) return true;
-  for (const j of jobsById.values()) if (j.state !== 'finished') return true;
+  for (const j of jobsById.values()) if (j.state === 'running') return true;   // a stale job is drawn grey and still
   return false;
 }
 function frame(now) {

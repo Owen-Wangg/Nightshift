@@ -8,22 +8,25 @@ from __future__ import annotations
 
 import calendar
 import concurrent.futures
+import email.utils
 import hmac
 import json
+import math
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, read_beat
+from .aws import EXIT_CODE_LIVE_NAME, HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, read_beat
 from .commands import ROLES, _s3_text, say
 from .config import KrError
 
@@ -44,10 +47,12 @@ MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,59}$")
 JOBS_CACHE_SECONDS = 5.0
 FAILURE_CACHE_SECONDS = 3.0  # a failed listing is not retried by every request of every tab
 FINISHED_CACHE_SECONDS = 60.0
+STALE_CACHE_AFTER_SECONDS = 600  # a job with no heartbeat for this long is not read again on every poll
 LOG_SETTLE_SECONDS = 10.0  # the synced log can lag the exit_code object by a few seconds
 JOB_ID = re.compile(r"^j\d{8}-\d{6}-[0-9a-f]{4,6}$")  # 6 hex digits since the client change; older ids have 4
 STATIC_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+UNSAFE_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
 SUMMARY_CHARS = 120
 PROMPT_CHARS = 4000  # full text for the details panel; the list view uses the first line
 LAST_LINE_CHARS = 160
@@ -57,6 +62,7 @@ SUBAGENT_NAMES = 5
 ERROR_LINE = re.compile(r"^(?:kr[\w-]*: )?(?:error|fatal)\b", re.IGNORECASE)
 TEST_COUNT = re.compile(r"\b(\d{1,7}) (passed|failed|errors?)\b")
 SOCKET_TIMEOUT_SECONDS = 15
+HEADER_DEADLINE_SECONDS = 10  # all of the request line and headers must arrive within this time
 REQUEST_QUEUE_SIZE = 16
 MAX_REQUEST_THREADS = 32  # concurrent request threads; further connections wait, then are dropped
 THREAD_WAIT_SECONDS = 5.0
@@ -96,7 +102,15 @@ def _ranged(s3, bucket: str, key: str, byte_range: str, empty_total: int = 0) ->
 
 
 def _exit_code_object(s3, bucket: str, key: str) -> tuple[str, float | None]:
-    """(text, LastModified as epoch seconds or None) of the exit_code object; ("", None) when it is missing."""
+    """(text, LastModified as epoch seconds or None) of the job's exit code; ("", None) when it is missing.
+
+    key is the mount's exit_code object. The exit_code-live object kr-remote puts beside it is read first and
+    wins; without it (older runtimes) the mount's file is used."""
+    text, modified = _exit_code_one(s3, bucket, key.rsplit("/", 1)[0] + "/" + EXIT_CODE_LIVE_NAME)
+    return (text, modified) if text else _exit_code_one(s3, bucket, key)
+
+
+def _exit_code_one(s3, bucket: str, key: str) -> tuple[str, float | None]:
     try:
         reply = s3.get_object(Bucket=bucket, Key=key)
     except ClientError as error:
@@ -137,8 +151,20 @@ def read_live_tail(s3, bucket: str, key: str, cache: dict) -> tuple[bytes, int] 
     return data, size
 
 
+def _dot_segments(path: str) -> bool:
+    """True when a path holds a "." or ".." segment, also percent-encoded: a browser would resolve it."""
+    return any(unquote(part).strip() in (".", "..") or "%2e" in part.lower() for part in path.split("/"))
+
+
 def _branch_name(value) -> str | None:
-    return value if isinstance(value, str) and BRANCH_PATTERN.fullmatch(value) else None
+    if not isinstance(value, str) or not BRANCH_PATTERN.fullmatch(value):
+        return None
+    return None if _dot_segments(value) or ".." in value or "//" in value else value
+
+
+def clean_text(text: str) -> str:
+    """text with bidi, zero-width and control characters (not newline or tab) shown as escapes such as u202e."""
+    return UNSAFE_CHARS.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
 def _count(value) -> int:
@@ -146,7 +172,9 @@ def _count(value) -> int:
 
 
 def _epoch(value) -> int | None:
-    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        return None  # json.loads accepts Infinity, -Infinity, NaN and 1e400
+    return int(value) if value > 0 else None
 
 
 def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | None:
@@ -164,7 +192,7 @@ def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | 
         data = None
     if isinstance(data, dict):
         status = data.get("status")
-        reason = str(data.get("reason") or "")[:RESULT_TEXT_CHARS] or None
+        reason = clean_text(str(data.get("reason") or "")[:RESULT_TEXT_CHARS]) or None
         diff = data.get("diff")
         if isinstance(diff, dict):
             diff = {key: _count(diff.get(key)) for key in ("files", "added", "deleted", "commits")}
@@ -211,6 +239,8 @@ def _test_summary(lines: list[str]) -> dict | None:
         found = TEST_COUNT.findall(line)
         if not found or not (" in " in line or "Tests:" in line or "=" in line):
             continue
+        if not any(word in ("passed", "failed") for _, word in found) and not line.startswith("="):
+            continue  # "Found 3 errors in 2 files" (mypy, tsc, ruff) is not a test run; only a pytest banner may say errors alone
         counts = {"passed": 0, "failed": 0}
         for number, word in found:
             counts["passed" if word == "passed" else "failed"] += int(number)
@@ -253,7 +283,10 @@ def classify(lines: list[str]) -> dict:
         activity = "tool"
     else:
         activity = "thinking"
-    return {"activity": activity, "last_line": lines[-1][:LAST_LINE_CHARS] if lines else "",
+    names = [clean_text(n) for n in names]
+    blocked_last = clean_text(blocked_last) if blocked_last else blocked_last
+    error_line = clean_text(error_line) if error_line else error_line
+    return {"activity": activity, "last_line": clean_text(lines[-1][:LAST_LINE_CHARS]) if lines else "",
             "tools": tools, "subagents": subagents, "blocked": blocked, "blocked_last": blocked_last,
             "subagent_names": names[-SUBAGENT_NAMES:], "error_line": error_line, "tests": _test_summary(lines)}
 
@@ -323,6 +356,8 @@ def _github_urls(text: str, slugs=None) -> list[str]:
         url = found.rstrip(LINK_TRAILING)
         if len(url) > LINK_MAX_CHARS:
             continue
+        if _dot_segments(url.partition("?")[0].partition("#")[0].split("github.com", 1)[1]):
+            continue  # "/../" would move the link to another repository when the browser opens it
         if slugs is not None:
             match = URL_SLUG.match(url)
             if not match or match.group(1).lower() not in slugs:
@@ -345,11 +380,11 @@ def parse_branch(text: str, slugs=None) -> str | None:
     """The agent/* branch pushed: the last refs/heads/ match, else the last compare or pull/new link's branch.
 
     slugs limits the links to those repositories (see _github_urls)."""
-    pushed = [m.rstrip("./") for m in PUSHED_REF.findall(text)]
+    pushed = [m.rstrip("./") for m in PUSHED_REF.findall(text) if _branch_name(m.rstrip("./"))]
     if pushed:
         return pushed[-1]
     found = [m.group(1).rstrip("./") for url in _github_urls(text, slugs) if (m := LINK_BRANCH.search(url))
-             and COMPARE_URL.fullmatch(url)]
+             and COMPARE_URL.fullmatch(url) and _branch_name(m.group(1).rstrip("./"))]
     return found[-1] if found else None
 
 
@@ -361,6 +396,26 @@ def read_meta(s3, bucket: str, prefix: str) -> dict:
         spec = {}
     return {"spec": spec if isinstance(spec, dict) else {},
             "started_at": (_s3_text(s3, bucket, prefix + "started_at") or "").strip()}
+
+
+def _timed_text(s3, bucket: str, key: str, seen: dict) -> str | None:
+    """Like _s3_text. For heartbeat-live it also notes S3's own clock in seen: the object's LastModified and the
+    reply's Date header, so a beat's age does not depend on the viewer's clock."""
+    try:
+        reply = s3.get_object(Bucket=bucket, Key=key)
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
+            return None
+        raise
+    if key.endswith("/heartbeat-live"):
+        modified = reply.get("LastModified")
+        date = ((reply.get("ResponseMetadata") or {}).get("HTTPHeaders") or {}).get("date")
+        try:
+            if hasattr(modified, "timestamp") and date:
+                seen["modified"], seen["now"] = modified.timestamp(), email.utils.parsedate_to_datetime(date).timestamp()
+        except (TypeError, ValueError):
+            seen.clear()
+    return reply["Body"].read().decode("utf-8", errors="replace")
 
 
 def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None) -> dict:
@@ -376,7 +431,7 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     if code_text:
         meta["exit_code"] = code_text  # a job's exit code never changes
     exit_code: int | None = None
-    beat = None
+    beat = beat_age_s3 = None
     if code_text:
         state = "finished"
         try:
@@ -384,8 +439,13 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
         except ValueError:
             exit_code = None
     else:
-        beat = read_beat(lambda key: _s3_text(s3, bucket, key), prefix) or 0
-        state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
+        seen: dict = {}
+        beat = read_beat(lambda key: _timed_text(s3, bucket, key, seen), prefix) or 0
+        if beat and "now" in seen:  # S3's clock for both ends: a wrong clock on this machine changes nothing
+            beat_age_s3, now = max(0, int(seen["now"] - seen["modified"])), seen["now"]
+        else:
+            beat_age_s3 = None
+        state = "running" if (beat_age_s3 if beat_age_s3 is not None else now - beat) < HEARTBEAT_STALE_SECONDS else "stale"
         if beat:
             meta["beat"] = beat  # the last heartbeat seen, kept to date the end of the job later
     data, start, total = _ranged(s3, bucket, prefix + "output.log", f"bytes=-{TAIL_BYTES + 1}")
@@ -410,16 +470,20 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     role, role_source = _role(spec)
     full = str(spec.get("command") or spec.get("prompt") or "")
     branch = parse_branch(text, slugs) or (parse_branch(head, slugs) if head else None)
+    if exit_code == 5:
+        branch = None  # exit 5 is "not pushed": a branch in the log is a failed push or someone else's
     branch_source = "log" if branch else None
     links = _merge_links(parse_links(text, slugs), parse_links(head, slugs) if head else None)
-    if not branch and result:
-        # the log never named a branch: take it from what kr-remote recorded. A preserved result pushed its safety
-        # branch; a clean result has nothing unpushed, so the branch the workspace was on is on the fork.
+    if result:
+        # what kr-remote recorded wins over the log (which may quote a rejected push or another job's branch). A
+        # preserved result pushed its safety branch; otherwise the branch the workspace was on, unless the save failed.
+        recorded = None
         if result["status"] == "preserved" and result["branch"]:
-            branch = result["branch"]
-        elif result["status"] == "clean" and (result["head_branch"] or "").startswith("agent/"):
-            branch = result["head_branch"]
-        if branch:
+            recorded = result["branch"]
+        elif result["status"] != "failed" and (result["head_branch"] or "").startswith("agent/"):
+            recorded = result["head_branch"]
+        if recorded:
+            branch = recorded
             branch_source = "result"
             fork = FORK_SLUG.match(repo["fork"]) if isinstance(repo, dict) and isinstance(repo.get("fork"), str) else None
             if fork and not links["compare"] and not links["pr"]:
@@ -435,11 +499,13 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
             elapsed = int(ended - started)
     else:
         elapsed = max(0, int(now - started)) if started else None
-        beat_age = max(0, int(now - beat)) if beat else None
+        if state == "stale" and beat and started:  # the clock stops when the job was last seen alive
+            elapsed, elapsed_approx = (max(0, int(beat - started)), True)
+        beat_age = beat_age_s3 if beat_age_s3 is not None else (max(0, int(now - beat)) if beat else None)
     batch, model, base, resumed = spec.get("batch"), spec.get("model"), spec.get("base"), spec.get("resume_job")
     return {"id": job_id, "short": job_id[-4:], "role": role, "role_source": role_source, "mode": mode if mode in ("run", "resume", "exec")
             else "run", "repo": repo.get("slug") if isinstance(repo, dict) else None,
-            "summary": _first_line(full)[:SUMMARY_CHARS], "prompt": full[:PROMPT_CHARS],
+            "summary": clean_text(_first_line(full)[:SUMMARY_CHARS]), "prompt": clean_text(full[:PROMPT_CHARS]),
             "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info,
             "branch": branch, "branch_source": branch_source, "links": links, "result": result,
             "elapsed": elapsed, "elapsed_approx": elapsed_approx, "beat_age": beat_age, "live_log": live_log,
@@ -488,14 +554,19 @@ class OfficeData:
         self._last: dict[str, dict] = {}  # job id -> the last job read without an error
         self._live: dict[str, dict] = {}  # job id -> the log-tail-live cache of the log view (see read_live_tail)
         self._failure: tuple[float, Exception] | None = None
+        self._want = max_jobs  # how many jobs the next _load_jobs reads (set by jobs() under the lock)
 
-    def jobs(self) -> dict:
+    def jobs(self, limit: int | None = None) -> dict:
+        """limit raises the number of jobs for this call (the page's "load older jobs"); it never goes below
+        max_jobs or above MAX_JOBS_LIMIT. The cache holds one result, so a different limit reads again."""
+        limit = max(self.max_jobs, min(limit, MAX_JOBS_LIMIT)) if limit else self.max_jobs
         with self._lock:
-            if self._cache and self.clock() - self._cache[0] < JOBS_CACHE_SECONDS:
+            if self._cache and self._cache[1].get("limit", limit) == limit and self.clock() - self._cache[0] < JOBS_CACHE_SECONDS:
                 return self._cache[1]
             if self._failure and self.clock() - self._failure[0] < FAILURE_CACHE_SECONDS:
                 raise self._failure[1]
             try:
+                self._want = limit
                 result = self._load_jobs()
             except Exception as error:
                 self._failure = (self.clock(), error)
@@ -504,20 +575,35 @@ class OfficeData:
             self._cache = (self.clock(), result)
             return result
 
+    @staticmethod
+    def _long_stale(job: dict) -> bool:
+        return job["state"] == "stale" and (job.get("beat_age") or 0) >= STALE_CACHE_AFTER_SECONDS
+
+    def _keep_seconds(self, job: dict, job_id: str) -> float:
+        """How long a cached job is reused: a stale one for a minute, a finished one for a minute and, once its
+        log can no longer arrive late, until it leaves the list (a few more reads would only repeat the answer)."""
+        exit_at = (self._meta.get(job_id) or {}).get("exit_at")
+        if job["state"] == "finished" and exit_at and time.time() - exit_at > LIVE_GRACE_SECONDS:
+            return float("inf")
+        return FINISHED_CACHE_SECONDS
+
     def _load_jobs(self) -> dict:
+        limit = self._want
         base = job_prefix(self.developer)
         prefixes: list[str] = []
         for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=base, Delimiter="/"):
             prefixes += [entry["Prefix"] for entry in page.get("CommonPrefixes", [])]
         # job IDs start with a UTC timestamp; other folders (such as latest/) must not take a place
         ids = [p for p in prefixes if JOB_ID.fullmatch(p.rstrip("/").rsplit("/", 1)[-1])]
-        newest = sorted(ids, reverse=True)[:self.max_jobs]
+        newest = sorted(ids, reverse=True)[:limit]
         now, tick = time.time(), self.clock()
 
         def one(prefix: str) -> dict:
             job_id = prefix.rstrip("/").rsplit("/", 1)[-1]
             cached = self._finished.get(job_id)
-            if cached and tick - cached[0] < FINISHED_CACHE_SECONDS:
+            if cached and tick - cached[0] < self._keep_seconds(cached[1], job_id):
+                if cached[1]["state"] == "stale":  # the page adds its own lateness to a beat age only since the poll
+                    return {**cached[1], "beat_age": (cached[1]["beat_age"] or 0) + int(tick - cached[0])}
                 return cached[1]
             try:
                 meta = self._meta.get(job_id)
@@ -533,7 +619,9 @@ class OfficeData:
             self._last[job_id] = job
             exit_at = (self._meta.get(job_id) or meta).get("exit_at")
             settled = exit_at is None or time.time() - exit_at >= LOG_SETTLE_SECONDS  # the log may still be syncing
-            if job["state"] == "finished" and settled:
+            done = self._meta.get(job_id) or meta
+            late_result = job["state"] == "finished" and job["result"] is None and not done.get("result_gone")
+            if settled and not late_result and (job["state"] == "finished" or self._long_stale(job)):
                 self._finished[job_id] = (tick, job)
             return job
 
@@ -543,7 +631,7 @@ class OfficeData:
         for table in (self._meta, self._finished, self._last, self._live):
             for stale in set(table) - keep:
                 del table[stale]
-        return {"generated_at": time.time(), "developer": self.developer, "jobs": jobs}
+        return {"generated_at": time.time(), "developer": self.developer, "jobs": jobs, "total": len(ids), "limit": limit}
 
     def log(self, job_id: str, offset: int) -> dict:
         prefix = job_prefix(self.developer, job_id)
@@ -635,6 +723,29 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = SOCKET_TIMEOUT_SECONDS  # a client that stalls mid-request frees its thread
 
+    def setup(self) -> None:
+        super().setup()
+        # one deadline for the request line and headers: the per-read timeout alone lets a slow drip hold a thread
+        self._deadline = threading.Timer(HEADER_DEADLINE_SECONDS, self._expire)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def _expire(self) -> None:
+        try:
+            self.request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def parse_request(self) -> bool:
+        try:
+            return super().parse_request()
+        finally:
+            self._deadline.cancel()  # the headers are in; a slow S3 read is not a slow client
+
+    def finish(self) -> None:
+        self._deadline.cancel()
+        super().finish()
+
     def log_message(self, *args) -> None:  # request lines hold the token; keep the terminal quiet
         pass
 
@@ -650,6 +761,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", CSP.format(script=script_src))
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), clipboard-read=()")
         if self.close_connection:
             self.send_header("Connection", "close")
         if no_store:
@@ -707,6 +820,8 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self) -> None:
         if not self._host_ok():
             return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
+        if self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
+            return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")  # a page of another origin, e.g. a local dev server
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query)
         if path == "/":
@@ -721,14 +836,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", no_store=True, cookie=True, location="/")
         if path.startswith("/static/"):
             name = path[len("/static/"):]
-            if not STATIC_NAME.fullmatch(name) or not name.strip("."):
+            if not STATIC_NAME.fullmatch(name) or not name.strip(".") \
+                    or os.path.splitext(name)[1].lower() not in STATIC_TYPES:
                 return self._error(HTTPStatus.NOT_FOUND, "Not found.")
             return self._static(name, no_store=True)  # the page and its scripts are small and must match the server
         if path.startswith("/api/"):
             if not self._token_ok(self.headers.get("X-Kr-Token")):
                 return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
             if path == "/api/jobs":
-                return self._json(HTTPStatus.OK, self.server.data.jobs())
+                raw = (query.get("limit") or [""])[0]
+                return self._json(HTTPStatus.OK, self.server.data.jobs(int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 4 else None))
             if path == "/api/session":
                 return self._json(HTTPStatus.OK, self.server.session_info())
             match = re.fullmatch(r"/api/jobs/([^/]+)/log", path)
@@ -746,7 +863,10 @@ class Handler(BaseHTTPRequestHandler):
         offset = int(raw)
         if offset < -1:
             return self._error(HTTPStatus.BAD_REQUEST, "offset must be -1 or more.")
-        self._json(HTTPStatus.OK, self.server.data.log(job_id, offset))
+        payload = self.server.data.log(job_id, offset)
+        if isinstance(payload.get("text"), str):
+            payload["text"] = clean_text(payload["text"])
+        self._json(HTTPStatus.OK, payload)
 
     def _index(self) -> None:
         """The page, with the token and a per-response script nonce filled in (so a cookie-only reload works)."""
@@ -816,7 +936,7 @@ class OfficeServer(ThreadingHTTPServer):
         return found is not None
 
     def process_request(self, request, client_address) -> None:
-        if not self._slots.acquire(timeout=THREAD_WAIT_SECONDS):
+        if not self._slots.acquire(blocking=False):  # never wait in the accept thread
             self.shutdown_request(request)  # too many requests in flight
             return
         try:
