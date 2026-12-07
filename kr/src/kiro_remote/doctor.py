@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import time
 from datetime import datetime, timezone
 
 from .aws import job_prefix, login_hint, make_session
-from .config import Config, KrError, State, config_dir, progress_stream
+from .config import Config, KrError, State, config_dir
+from .output import say
 from .provisioning import build_number, describe_image, image_parameter, runtime_log_group
 from .sessions import _refuse_unreadable
 
@@ -156,14 +158,14 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     _check_results_read(session, cfg, report)
 
     _check_log_retention(session, cfg.runtime_arn)
+    _check_malformed_sessions(report)
 
     if quick:
         return _summary(result, quick=True)
 
     from .commands import KR_REMOTE, Context
 
-    print("Checking the runtime itself (starts a short-lived session, about 10 seconds)...",
-          file=progress_stream(), flush=True)
+    say("Checking the runtime itself (starts a short-lived session, about 10 seconds)...")
     try:
         ctx = Context(profile, region)
         with ctx.tool_session() as remote:
@@ -220,6 +222,17 @@ def _check_results_read(session, cfg: Config, report) -> None:
         level = "FAIL" if code in ("AccessDenied", "AllAccessDisabled", "403") else "warn"
         report(level, "Read access to job results",
                f"{error}. Your AWS role needs s3:ListBucket and s3:GetObject on that prefix.")
+
+
+def _check_malformed_sessions(report) -> None:
+    """Warn (never fail) about tracked session ids AWS would reject. An unreadable file is reported later."""
+    state = State.load()
+    if state._unreadable:
+        return
+    bad = state.malformed_sessions()
+    if bad:
+        report("warn", "Tracked sessions AWS would reject: " + ", ".join(bad),
+               "; ".join(f"kr stop --session {shlex.quote(session_id)}" for session_id in bad))
 
 
 def _check_log_retention(session, runtime_arn: str) -> None:

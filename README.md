@@ -28,8 +28,9 @@ For a developer whose lead has already set up the account:
 uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"   # from a fork: use the fork's owner
 aws sso login --profile <PROFILE>
 kr onboard --profile <PROFILE> --region <REGION>   # asks for a Kiro API key and a GitHub token
+cd path/to/your-git-repo                           # kr exec and kr run work from inside a git repository
 kr exec "echo hi"                                  # runs on your local files, no Kiro credits
-kr run "Explain what this repository does"         # code changes end as an agent/* branch
+kr run "Explain what this repository does"         # sees only what is pushed to GitHub; code changes end as an agent/* branch
 kr stop                                            # end the session so it stops billing
 ```
 

@@ -52,6 +52,8 @@ MARKER_DIR = Path("/tmp/agent-jobs")  # nosec B108 - fixed marker dir inside the
 SELF = "/app/kr-remote"
 HEARTBEAT_SECONDS = 30
 HEARTBEAT_STALE_SECONDS = 90
+HEARTBEAT_LIVE_SECONDS = 60  # how often the heartbeat-live object is put straight to S3 (see heartbeat_live)
+SWEEP_GRACE_SECONDS = 2  # escaped job processes get this long after SIGTERM, then SIGKILL
 STATUS_LIMIT = 50  # `status` reads at most this many of the newest job folders
 FETCH_BACKOFF_SECONDS = (1, 3, 9)  # waits before retries 1, 2 and 3 of a failed fetch
 BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
@@ -70,10 +72,10 @@ GIT_TIMEOUT_SECONDS = 60  # every other git call of the runner (git_safe, git_re
 SHUTDOWN_BUDGET_SECONDS = 600  # the whole end-of-job path (push check, safety push, result.json, state copy)
 # A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
 JOB_TIMEOUT_SECONDS = 8 * 3600  # apply_job_timeout() overrides it from KR_JOB_TIMEOUT
-JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
-GITHUB_HTTPS_URL = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-BUNDLE_REF_PATTERN = re.compile(r"^refs/kr/[A-Za-z0-9._/-]+$")
-SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+GITHUB_HTTPS_URL = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+BUNDLE_REF_PATTERN = re.compile(r"^refs/kr/[A-Za-z0-9._/-]+\Z")
+SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 EXIT_MARKER = "__KR_EXIT__"
 # `logs --framed` sends numbered, checksummed blocks so the client can tell when a
 # dropped WebSocket lost or damaged output, and re-request it instead of printing a gap.
@@ -327,7 +329,7 @@ def cmd_import_bundle(job_id: str) -> int:
         raise JobError(f"bundle ref must be a refs/kr/ name of letters, digits and ._/- only, got {bundle.get('ref')!r}")
     if not bundle["key"].startswith(exchange_prefix()):
         raise JobError("bundle key is outside this developer's exchange prefix")
-    remotes = spec["repo"].get("remotes", [])
+    remotes = spec["repo"].get("remotes") or []  # null counts as none, as in validate_spec
     if not all(isinstance(url, str) and GITHUB_HTTPS_URL.match(url) for url in remotes):
         raise JobError("remote URLs must be https://github.com/<owner>/<repo> URLs")  # also blocks option and ext:: injection
     cache = ensure_cache(spec["repo"]["slug"], {}, log)
@@ -391,7 +393,8 @@ def remove_job_workspace(folder: Path, job_id: str) -> None:
     cache = cache_path(slug)
     if not cache.is_dir():
         return
-    if workdir.name == job_id and workdir.is_dir() and workdir.parent == WORK_ROOT \
+    own = workdir.name == job_id or not workdir.name.startswith("exec-")  # a resume job's folder names its parent's worktree
+    if own and workdir.is_dir() and workdir.parent == WORK_ROOT \
             and not workdir_in_use_by_other_job(workdir, job_id):
         git("worktree", "remove", "--force", str(workdir), cwd=cache, check=False)
         shutil.rmtree(str(workdir), ignore_errors=True)
@@ -484,6 +487,8 @@ def validate_spec(spec: dict) -> None:
             url = repo.get(field)
             if url is not None and not (isinstance(url, str) and GITHUB_HTTPS_URL.match(url)):
                 raise JobError(f"repo.{field} must be an https://github.com/<owner>/<repo> URL, got {url!r}")
+        if mode == "run" and not repo.get("upstream"):  # the workspace setup reads repo["upstream"]
+            raise JobError("a run job needs repo.upstream, an https://github.com/<owner>/<repo> URL")
     if mode in ("run", "resume") and not (isinstance(spec.get("prompt"), str) and spec["prompt"]):
         raise JobError(f"a {mode} job needs a prompt")
     if mode == "exec" and not (isinstance(spec.get("command"), str) and spec["command"]):
@@ -589,10 +594,11 @@ def prepare(job_id: str, spec: dict, log):
         if not inside:
             raise JobError(f"job {previous}'s workspace is gone: its session ended. Start a new "
                            "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
-        # Two resumes of the same job would share one worktree: one lock per resumed job, held until the
-        # resuming job ends (the caller closes it). The lock file is on local disk, next to the workspaces.
+        # Two resumes would share one worktree: one lock per worktree (not per resumed job: resuming job A and
+        # resuming job B, which itself resumed A, use the same one), held until the resuming job ends (the
+        # caller closes it). The lock file is on local disk, next to the workspaces.
         WORK_ROOT.mkdir(parents=True, exist_ok=True)
-        lock = open(str(WORK_ROOT / f".resume-{previous}.lock"), "w")
+        lock = open(str(WORK_ROOT / f".resume-{workdir.name}.lock"), "w")
         try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1162,6 +1168,120 @@ def heartbeat(path: Path, stop: threading.Event, log=None) -> None:
                     pass
 
 
+def heartbeat_live_key(job_id: str) -> str:
+    """Where the live heartbeat goes: next to the job folder the mount syncs, under a name the mount never writes."""
+    developer = os.environ.get("KR_DEVELOPER", "")
+    if not developer:
+        raise JobError("KR_DEVELOPER is not set on this runtime")
+    return f"agents/users/{developer}/jobs/{job_id}/heartbeat-live"
+
+
+def heartbeat_live(job_id: str, stop: threading.Event, log=None, interval: float = HEARTBEAT_LIVE_SECONDS) -> None:
+    """Put the current unix time to S3 as heartbeat-live every `interval` seconds, until stop is set.
+
+    The S3 Files mount exports a file only after it has stopped changing for about a minute, so the
+    `heartbeat` file never reaches S3 while the job runs. This object is written through the S3 API only
+    (never through the mount), so the two never write the same key. A failed put never affects the job: it is
+    logged once and tried again at the next interval. Runs in its own thread so a slow S3 call cannot delay
+    the mount heartbeat."""
+    warned = False
+    client = None
+    while True:
+        try:
+            if client is None:
+                client = s3_client()
+            client.put_object(Bucket=os.environ["KR_BUCKET"], Key=heartbeat_live_key(job_id),
+                              Body=str(int(time.time())).encode())
+        except BaseException as error:  # noqa: BLE001 - nothing here may reach the job
+            if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+                raise
+            if log is not None and not warned:
+                warned = True
+                try:
+                    log(f"live heartbeat put failed ({error!r}); the job keeps running")
+                except Exception:  # noqa: BLE001
+                    pass
+        if stop.wait(interval):
+            return
+
+
+def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE_SECONDS) -> int:
+    """Stop processes the job left behind that left its process group (setsid, double fork).
+
+    A process is the job's when its environment holds exactly KR_JOB_ID=<job_id> or its session id is the
+    job leader's pid. SIGTERM first, SIGKILL after `grace` seconds for what is still there. Never touches
+    kr-remote itself, other jobs (a different marker) or processes without the marker. Best effort: a process
+    that cannot be read is skipped. `env -i` removes the marker, so such a process is only found through its
+    session. Returns how many processes were signalled."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    marker = f"KR_JOB_ID={job_id}".encode()
+    me = os.getpid()
+
+    def find() -> List[int]:
+        found = []
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return found
+        for name in names:
+            if not name.isdigit() or int(name) == me:
+                continue
+            pid = int(name)
+            try:
+                with open(f"/proc/{pid}/stat", "rb") as f:
+                    stat = f.read()
+                fields = stat[stat.rindex(b")") + 2:].split()
+                if fields[0] == b"Z":
+                    continue  # already dead; only waiting to be reaped
+                mine = int(fields[3]) == leader_pid
+            except (OSError, ValueError, IndexError):
+                continue
+            if not mine:
+                try:
+                    with open(f"/proc/{pid}/environ", "rb") as f:
+                        mine = marker in f.read().split(b"\0")
+                except OSError:
+                    continue
+            if mine:
+                found.append(pid)
+        return found
+
+    saved = {}
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        try:
+            saved[signum] = signal.signal(signum, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
+    signalled = 0
+    try:
+        victims = find()
+        for pid in victims:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                signalled += 1
+            except OSError:
+                pass
+        deadline = time.monotonic() + grace
+        while victims and time.monotonic() < deadline:
+            time.sleep(0.05)
+            victims = [pid for pid in find() if pid in victims]
+        for pid in find():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+    finally:
+        for signum, handler in saved.items():
+            try:
+                signal.signal(signum, handler)
+            except (ValueError, OSError, TypeError):
+                pass
+    return signalled
+
+
 class Terminated(BaseException):
     """Raised by the signal handler so cleanup (exit code, marker) still runs.
 
@@ -1228,9 +1348,10 @@ def kill_process_group(proc: subprocess.Popen) -> None:
 
 
 def _kill_new_sessions_of_ours() -> None:
-    """Kill the process groups of direct children that lead their own session (jobs started with
-    start_new_session). Covers a termination that lands inside Popen, after the fork but before the
-    Popen object exists, so the new group is not left running. Best effort: /proc may be unreadable."""
+    """Kill the direct children of this process: the process group of those that lead their own session
+    (jobs started with start_new_session), the child itself for one that has not reached setsid yet.
+    Covers a termination that lands inside Popen, after the fork but before the Popen object exists, so
+    the new job is not left running. Best effort: /proc may be unreadable."""
     me = os.getpid()
     try:
         entries = os.listdir("/proc")
@@ -1245,14 +1366,23 @@ def _kill_new_sessions_of_ours() -> None:
             ppid, sid = int(fields[1]), int(fields[3])
         except (OSError, IndexError, ValueError):
             continue
-        if ppid == me and sid == int(entry):
+        if ppid != me:
+            continue
+        if sid == int(entry):
             try:
                 os.killpg(int(entry), signal.SIGKILL)
             except OSError:
                 pass
+        else:
+            # Forked but not yet in its own session (setsid runs in the child just before exec): killing
+            # only the group would leave it running on its own.
+            try:
+                os.kill(int(entry), signal.SIGKILL)
+            except OSError:
+                pass
 
 
-def run_job_process(cmd: List[str], timeout: float, **kwargs) -> int:
+def run_job_process(cmd: List[str], timeout: float, job_id: Optional[str] = None, **kwargs) -> int:
     """Run cmd in its own session and return its exit status. On timeout or when kr-remote itself is
     terminated, the whole process group (kiro-cli, test runners, sleep ...) is stopped, not just the child.
 
@@ -1266,6 +1396,8 @@ def run_job_process(cmd: List[str], timeout: float, **kwargs) -> int:
     except BaseException:  # TimeoutExpired, Terminated, KeyboardInterrupt
         if proc is not None:
             kill_process_group(proc)
+            if job_id:
+                sweep_job_processes(job_id, proc.pid)
         else:
             _kill_new_sessions_of_ours()
         raise
@@ -1273,8 +1405,11 @@ def run_job_process(cmd: List[str], timeout: float, **kwargs) -> int:
     try:
         os.killpg(proc.pid, 0)
     except OSError:
-        return code
-    kill_process_group(proc)
+        pass
+    else:
+        kill_process_group(proc)
+    if job_id:  # then what escaped the group (setsid, double fork), found by the KR_JOB_ID marker or the session
+        sweep_job_processes(job_id, proc.pid)
     return code
 
 def unpushed_work(workdir: Path, start: str, log) -> List[str]:
@@ -1441,6 +1576,7 @@ def cmd_run(job_id: str) -> int:
             out.write(f"[kr] {message}\n".encode())
 
         threading.Thread(target=heartbeat, args=(d / "heartbeat", stop, log), daemon=True).start()
+        threading.Thread(target=heartbeat_live, args=(job_id, stop, log), daemon=True).start()
 
         try:
             # The first statement of the try that ends in the exit_code write: a SIGTERM or SIGHUP from here on
@@ -1474,7 +1610,7 @@ def cmd_run(job_id: str) -> int:
                     start_dir = candidate
                 else:
                     log(f"folder {subdir!r} isn't in the workspace; running at its root")
-            env = dict(os.environ, KIRO_WORKDIR=str(start_dir))
+            env = dict(os.environ, KIRO_WORKDIR=str(start_dir), KR_JOB_ID=job_id)  # the marker sweep_job_processes looks for
             # Only an explicit boolean true from the spec turns the guard's test-file rule on.
             env.pop("KR_GUARD_PROTECT_TESTS", None)
             if spec.get("protect_tests") is True:
@@ -1505,7 +1641,7 @@ def cmd_run(job_id: str) -> int:
                 start_commit = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
             try:
                 code = exit_code_of(run_job_process(
-                    cmd, JOB_TIMEOUT_SECONDS, cwd=str(start_dir), env=env, stdout=out, stderr=subprocess.STDOUT,
+                    cmd, JOB_TIMEOUT_SECONDS, job_id=job_id, cwd=str(start_dir), env=env, stdout=out, stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL))
             except subprocess.TimeoutExpired:
                 log(f"error: the job ran longer than {timeout_text(JOB_TIMEOUT_SECONDS)} and was stopped")
@@ -1518,8 +1654,8 @@ def cmd_run(job_id: str) -> int:
                 except Exception as error:  # the check must never hide the agent's own result
                     log(f"couldn't check for a push: {error!r}")
         except Terminated as error:
+            code = 128 + error.signum  # first: a second signal during the log write must not lose it
             log(f"error: {error}")
-            code = 128 + error.signum
         except JobError as error:
             log(f"error: {error}")
             code = error.code

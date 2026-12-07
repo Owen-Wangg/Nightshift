@@ -9,7 +9,7 @@ import time
 from .config import KrError
 from .output import say
 
-JOB_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")  # same rule as kiro/kr-remote
+JOB_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}\Z")  # same rule as kiro/kr-remote
 JOBS_DIR = "/mnt/s3files/jobs"
 
 
@@ -156,7 +156,9 @@ def completion_script(shell: str, commands: dict[str, list[str]], values: dict[s
         "complete -F _kr_complete kr\n"
     )
     if shell == "zsh":
-        script = "autoload -U +X bashcompinit && bashcompinit\n" + script
+        # bashcompinit's `complete` needs compdef, which exists only after compinit has run.
+        script = ("(( $+functions[compdef] )) || { autoload -U +X compinit && compinit; }\n"
+                  "autoload -U +X bashcompinit && bashcompinit\n") + script
     return script
 
 

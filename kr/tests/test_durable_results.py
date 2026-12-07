@@ -452,7 +452,8 @@ def test_resume_of_a_resume_job_finds_the_repository_through_the_chain(kr_remote
     (middle / "spec.json").write_text(json.dumps({"mode": "resume", "resume_job": "job-old", "repo": {"slug": "a/b"}}))
     (middle / "workdir").write_text(str(fresh_session.workdir))
     (middle / "result.json").write_text(json.dumps({"sha": fresh_session.wip}))
-    workdir, *_ = _prepare_resume(kr_remote, "job-mid")
+    workdir, lock, *_ = _prepare_resume(kr_remote, "job-mid")
+    lock.close()
     assert (workdir / "wip.txt").exists()
 
 
@@ -467,7 +468,8 @@ def test_resume_with_an_unknown_repository_is_a_workspace_gone_error(kr_remote, 
 @posix_only
 def test_resume_in_the_same_session_still_uses_the_existing_workspace(kr_remote, fresh_session):
     fresh_session.workdir.mkdir(parents=True)
-    workdir, _, spec, _ = _prepare_resume(kr_remote)
+    workdir, lock, spec, _ = _prepare_resume(kr_remote)
+    lock.close()
     assert workdir == fresh_session.workdir and "_restored" not in spec
     assert not (kr_remote.REPO_CACHE).exists()  # nothing was fetched
 

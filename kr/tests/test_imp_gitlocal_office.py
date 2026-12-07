@@ -49,12 +49,13 @@ def test_content_scan_skips_secrets(tmp_path, text):
     assert gitlocal._should_skip(tmp_path, "notes.md", 1024 * 1024)
 
 
-def test_content_scan_ignores_binary_big_and_plain(tmp_path):
+def test_content_scan_reads_binary_and_big_but_not_plain(tmp_path):
     (tmp_path / "b.bin").write_bytes(b"\0" + FAKE_KEY_ID.encode())
-    (tmp_path / "big.txt").write_text(FAKE_KEY_ID + "x" * (gitlocal.MAX_SCAN_BYTES + 1))
+    (tmp_path / "big.txt").write_text(FAKE_KEY_ID + "\n" + "x" * (1024 * 1024 + 1))
     (tmp_path / "ok.txt").write_text("AKIA is a prefix; BEGIN PUBLIC KEY\n")
-    for name in ("b.bin", "big.txt", "ok.txt"):
-        assert not gitlocal._should_skip(tmp_path, name, 100 * 1024 * 1024)
+    for name in ("b.bin", "big.txt"):
+        assert gitlocal._should_skip(tmp_path, name, 100 * 1024 * 1024)
+    assert not gitlocal._should_skip(tmp_path, "ok.txt", 100 * 1024 * 1024)
 
 
 def test_snapshot_leaves_out_key_content_and_warns(repo, capsys):

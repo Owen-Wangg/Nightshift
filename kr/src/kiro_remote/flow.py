@@ -43,10 +43,10 @@ MAX_TEXT = 8000
 MAX_PLAN_CHARS = 3000
 MAX_START_RETRIES = 2  # test batches restarted per flow because a test job never started
 
-_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
-_TASK_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,29}$")
-_AGENT_BRANCH = re.compile(r"^agent/[a-z0-9][a-z0-9._-]{0,59}$")
-_BASE_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\Z")
+_TASK_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,29}\Z")
+_AGENT_BRANCH = re.compile(r"^agent/[a-z0-9][a-z0-9._-]{0,59}\Z")
+_BASE_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _GLOB_CHARS = "*?["
 
@@ -1194,8 +1194,11 @@ class S3Reader:
     """Reads exit_code and output.log of a job from the synced job folder in S3 (no session needed)."""
 
     def __init__(self, s3, bucket: str, developer: str, log_waits: int = 4,
-                 now: Callable[[], float] = time.time):
+                 now: Callable[[], float] = time.time,
+                 session_states: Callable[[], Mapping[str, str]] | None = None):
         self.s3, self.bucket, self.developer, self.now = s3, bucket, developer, now
+        # The live session's view (job id -> state, {} when unreachable); set once the session exists.
+        self.session_states = session_states
         self.log_waits = log_waits
         self._waited: dict[str, int] = {}
 
@@ -1212,12 +1215,17 @@ class S3Reader:
     def _crashed(self, job_id: str, prefix: str) -> JobResult | None:
         """None while the job may run. A job with a heartbeat that stopped DEAD_SECONDS ago has crashed: report it
         now instead of waiting for the batch timeout. A job with no heartbeat at all is never judged dead."""
-        try:
-            beat = int((self._get(prefix + "heartbeat") or "").strip() or 0)
-        except ValueError:
-            return None
+        from .aws import read_beat
+
+        beat = read_beat(self._get, prefix) or 0
         age = self.now() - beat
         if beat > 0 and age > DEAD_SECONDS:
+            # The S3 copy of the heartbeat can lag far behind the job. If the session is reachable, it decides:
+            # a job it reports running (or finished) is not dead, and no fix round may start for it.
+            if self.session_states is not None:
+                state = self.session_states().get(job_id)
+                if state is not None and state != "stopped":
+                    return None
             return JobResult(job_id, None, "", f"no exit code and no heartbeat for {int(age // 60)} minutes; "
                                                "the job probably crashed", dead=True)
         return None
@@ -1396,6 +1404,7 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
     reused = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
     remote = ctx.work_session()
     starter = RuntimeStarter(ctx, remote, repo, root, exec_repo)
+    reader.session_states = lambda: c.session_job_states(remote)
     seen: list[FlowState] = []
     in_flight: list[str] = []   # job IDs of the batch that was started and has no result yet
 

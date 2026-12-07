@@ -7,6 +7,7 @@ import codecs
 import os
 import shutil
 import sys
+import threading
 import time
 import types
 
@@ -422,13 +423,25 @@ def _failing_remote(error):
     return remote
 
 
-def test_run_turns_transient_failures_into_krerror_so_follow_can_reconnect():
+def test_run_turns_transient_failures_into_krerror_so_follow_can_reconnect(monkeypatch):
     from botocore.exceptions import ClientError, EndpointConnectionError
+
+    pauses = []
+    main = threading.current_thread()
+
+    def fake_sleep(seconds):
+        # r.time is the global time module: background threads left by other tests also call
+        # time.sleep while this test runs, so record only this thread's back-off pauses.
+        if threading.current_thread() is main:
+            pauses.append(seconds)
+
+    monkeypatch.setattr(r.time, "sleep", fake_sleep)  # the retry back-off is 1-2 s each; don't wait for it
 
     for error in (ConnectionResetError("reset"), EndpointConnectionError(endpoint_url="https://x"),
                   ClientError({"Error": {"Code": "ThrottlingException"}}, "InvokeAgentRuntime")):
         with pytest.raises(KrError, match="connection to the runtime failed"):
             _failing_remote(error).run("echo hi")
+    assert pauses and all(1.0 <= pause < 2.0 for pause in pauses)
 
 
 def test_run_leaves_login_and_other_errors_alone():

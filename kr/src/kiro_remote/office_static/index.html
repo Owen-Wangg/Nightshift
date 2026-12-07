@@ -281,6 +281,7 @@ addSlot('research', 650, 338, 46); addSlot('research', 744, 338, 46);
 addSlot('ops', 650, 452, 48); addSlot('ops', 744, 452, 48);
 for (let i = 0; i < 9; i++) addSlot('lobby', 548 + (i % 3) * 14, 372 + Math.floor(i / 3) * 24, 0, false);
 const DOOR = { x: 560, y: 478 };
+const LOBBY_SLOTS = SLOTS.filter(s => s.pool === 'lobby'), LOBBY_LABEL_X = 560, LOBBY_LABEL_TOP = 376, LOBBY_LABEL_PITCH = 10;
 function claimSlot(role) {
   for (const pool of [role, 'hot', 'lobby']) {
     const s = SLOTS.find(s => s.pool === pool && !s.occ);
@@ -590,21 +591,26 @@ function drawChar(c, t) {
 
 function drawOverlay(c, t, idx) {
   const x = Math.round(c.x), y = Math.round(c.y);
-  const base = c.slot && c.slot.desk ? c.slot.y + 13 : y + 8;
+  const charBase = c.slot && c.slot.desk ? c.slot.y + 13 : y + 8;
+  // Lobby characters stand 14 px apart but a label is ~28 px wide, so their labels would cover each other:
+  // stack them in one column instead (a 10 px pitch, one line each).
+  const lobby = !!(c.slot && c.slot.pool === 'lobby' && !c.walking);
+  const base = lobby ? LOBBY_LABEL_TOP + LOBBY_SLOTS.indexOf(c.slot) * LOBBY_LABEL_PITCH : charBase;
   const num = idx < 9 ? (idx + 1) + ' ' : '';
   const label = num + c.job.short + (c.job.role_source === 'inferred' ? '?' : '');
   ctx.font = 'bold 5.5px ui-monospace, Menlo, Consolas, monospace';
   const w = Math.ceil(ctx.measureText(label).width) + 6;
-  R(x - w / 2, base, w, 8, selected === c.id ? '#ffd58a' : '#1b1620cc');
-  R(x - w / 2, base, 2, 8, ROLE_COL[normRole(c.job.role)]);
-  T(label, x + 1, base + 4.3, selected === c.id ? '#1b1620' : '#f2ead8', 5.5);
+  const lx = lobby ? LOBBY_LABEL_X : x;
+  R(lx - w / 2, base, w, 8, selected === c.id ? '#ffd58a' : '#1b1620cc');
+  R(lx - w / 2, base, 2, 8, ROLE_COL[normRole(c.job.role)]);
+  T(label, lx + 1, base + 4.3, selected === c.id ? '#1b1620' : '#f2ead8', 5.5);
   const sideBySide = !!(c.slot && c.slot.desk && (c.slot.pool === 'dev' || c.slot.pool === 'hot'));
   if (sideBySide) drawIndicators(c, t, Math.ceil(w / 2) + 9, base + 4);   // right of the label
   else drawIndicators(c, t);
   // interns
   const n = c.job.subagents | 0;
   if (n > 0 && !c.leaving) {
-    const shown = Math.min(n, 3), iy = base + (sideBySide ? 14 : 20);
+    const shown = Math.min(n, 3), iy = charBase + (sideBySide ? 14 : 20);
     const ox = sideBySide ? x - Math.ceil(w / 2) - 36 : x - 9;   // left of the label at a desk
     for (let i = 0; i < shown; i++) drawIntern(ox + i * 9, iy, hsl((c.L.hue2 + i * 70) % 360, 55, 50), t, i * 1.7 + c.ph);
     if (n > 3) T('+' + (n - 3), ox + 3 * 9 + 2, iy - 5, '#fff', 6);

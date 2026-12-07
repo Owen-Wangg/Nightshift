@@ -9,6 +9,7 @@ import contextlib
 import json
 import random
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -86,6 +87,9 @@ RECONNECT_WINDOW = 300
 WAKE_RETRY_SECONDS = 150
 # A WebSocket that fails before any of the command was sent is opened again this many times in total.
 RUN_CONNECT_ATTEMPTS = 3
+# A boto3 Session is not thread safe: creating clients from one session in several threads at once
+# (kr stop --all) can fail at random. Client creation goes through this lock; the clients themselves are safe.
+_CLIENT_LOCK = threading.Lock()
 
 
 async def _within(awaitable, what: str, timeout: float | None = None, phase: str = "open"):
@@ -348,8 +352,9 @@ class Remote:
 
     def _http_client(self):
         # A cold start can take a minute or two; the session-wide default read timeout is shorter.
-        return self.boto.client("bedrock-agentcore",
-                                config=BotoConfig(read_timeout=180, retries={"total_max_attempts": 2, "mode": "standard"}))
+        with _CLIENT_LOCK:
+            return self.boto.client("bedrock-agentcore", config=BotoConfig(
+                read_timeout=180, retries={"total_max_attempts": 2, "mode": "standard"}))
 
     def stop(self) -> bool:
         """End the microVM. Returns False if the session had already ended."""

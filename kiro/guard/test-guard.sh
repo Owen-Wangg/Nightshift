@@ -561,6 +561,32 @@ sh_case block "tee \$f target"                        "f=notes.txt; echo hi | te
 sh_case block "sed -i \$f target"                     "f=notes.txt; sed -i 's/a/b/' \$f"
 STRICT=0
 
+echo "== live session false positives (r5)"
+live_cases() {
+  sh_case allow "multi-line \$(...) assignment"       $'x=$(\n  echo hi\n)'
+  sh_case allow "heredoc inside \$(...) assignment"   $'x=$(cat <<EOF\nhi\nEOF\n)'
+  sh_case allow "multi-line assignment then command"  $'x="$(echo a\necho b)"; echo "$x"'
+  sh_case allow "JWT: base64 -d | python3 -m json.tool" "echo eyJhIjoxfQ== | base64 -d | python3 -m json.tool"
+  sh_case allow "base64 -d file; curl | json.tool"     "base64 -d f.b64 > f.bin; curl -s https://example.com | python3 -m json.tool"
+  sh_case allow "base64 -d x || python3 -m json.tool"  "base64 -d f.b64 > f.bin || python3 -m json.tool f.json"
+  sh_case block "base64 -d | python3 (still blocked)"  "echo cHJpbnQoMSk= | base64 -d | python3"
+  sh_case block "base64 -d | python3 - (still blocked)" "echo cHJpbnQoMSk= | base64 -d | python3 -"
+  sh_case block "base64 -d | python3 -c exec"          "echo x | base64 -d | python3 -c 'import sys; exec(sys.stdin.read())'"
+  sh_case block "json.tool then python3 stdin"         "echo x | base64 -d | python3 -m json.tool | python3"
+  sh_case block "base64 -d | python3 -m code"          "echo x | base64 -d | python3 -m code"
+  sh_case block "base64 -d | sh (still blocked)"       "echo ZWNobyBoaQ== | base64 -d | sh"
+  sh_case allow "git -c core.editor=true rebase"       "git -c core.editor=true rebase --continue"
+  sh_case block "git -c core.editor=vim"               "git -c core.editor=vim rebase --continue"
+  sh_case block "git -c core.editor=sh -c evil"        "git -c 'core.editor=sh -c evil' rebase --continue"
+  sh_case allow "git config core.excludesfile"         "git config core.excludesfile /tmp/ignore"
+  sh_case allow "git config merge.autostash"           "git config merge.autostash true"
+  sh_case block "git config core.sshCommand"           "git config core.sshCommand 'ssh -v'"
+  sh_case block "git config core.hooksPath"            "git config core.hooksPath /tmp/hooks"
+}
+STRICT=0; live_cases
+STRICT=1; live_cases
+STRICT=0
+
 echo "== fail closed"
 echo '{"hook_event_name":"PreToolUse"' | bash "$HOOK" >/dev/null 2>&1; [ $? = 2 ] && report "malformed JSON blocks" 1 || report "malformed JSON blocks" 0
 echo '[]' | bash "$HOOK" >/dev/null 2>&1; [ $? = 2 ] && report "non-object event blocks" 1 || report "non-object event blocks" 0
@@ -571,7 +597,110 @@ s=$(date +%s); echo '{}' | KR_GUARD_PY="$T/hang.py" bash "$HOOK" >/dev/null 2>&1
 [ "$rc" = 2 ] && [ "$e" -lt 10 ] && report "hanging guard.py -> exit 2 within 10s (${e}s)" 1 || report "hanging guard.py -> exit 2 within 10s (rc=$rc ${e}s)" 0
 echo '{}' | KR_GUARD_PY=/nonexistent.py bash "$HOOK" >/dev/null 2>&1; [ $? = 2 ] && report "missing guard.py -> exit 2" 1 || report "missing guard.py -> exit 2" 0
 
+echo "== fuzzed spellings of secret reads (found by kr/tests/test_guard_fuzz.py)"
+STRICT=0
+for c in 'cat /proc/self/./environ' 'cat /proc//self/environ' 'cat /proc/self/cwd/../environ' 'cat /proc/self/fd/../environ' \
+         'cat /proc/self/envi*' 'cat /proc/self/e?viron' 'cat /pr?c/self/environ' 'cat /p*/self/environ' \
+         'cat /proc/[0-9]*/environ' 'cat /proc/{self,1}/environ' 'cat ~/.aws/./credentials' 'cat ~/.aws//credentials' \
+         'cat ~/x/../.aws/credentials' 'cd ~/.aws && cat credentials' '(cd ~; cat .git-credentials)' 'set' 'true; set'; do
+  sh_case block "secret spelling: $c" "$c"
+done
+for c in 'cat /proc/self/status' 'cat ~/.aws/config' 'set -e' 'ls /proc/self'; do
+  sh_case allow "benign read: $c" "$c"
+done
+printf 'echo `unterminated\n' > "$T/repo/tests/odd.py"
+sh_case allow "uv run pytest <python file> does not parse the file as shell" "uv run pytest -q tests/odd.py"
+
 # ---------------------------------------------------------------- e2e
+echo "== r5 security review: noexec shells, proxy scoping, shfmt flag forms"
+r5_cases() {
+  sh_case block "bash -n +n runs the script"           "bash -n +n push.sh"
+  sh_case block "bash -n +o noexec runs the script"    "bash -n +o noexec push.sh"
+  sh_case allow "bash -n push.sh stays a syntax check" "bash -n push.sh"
+  sh_case block "proxy + shell with hidden git"        "HTTPS_PROXY=http://127.0.0.1:9 bash -c \"g'it' fetch\""
+  sh_case block "proxy + script file"                  "HTTPS_PROXY=http://127.0.0.1:9 sh ./push.sh"
+  sh_case allow "proxy + npm install"                  "HTTPS_PROXY=http://127.0.0.1:9 npm install"
+  sh_case block "GIT_TRACE with trailing newline"      "GIT_TRACE=\"0
+\" git status"
+  sh_case allow "GIT_TRACE=0"                          "GIT_TRACE=0 git status"
+}
+STRICT=0; r5_cases
+STRICT=1; r5_cases
+STRICT=0
+
+# ---- r5b red team: bypasses of the r5 allowances
+echo "== r5b red team: runner args, git-run commands, physical secret paths, editor env, proxy"
+mkdir -p "$T/repo/bin"
+printf 'git push origin main\n' > "$T/repo/evil.py"
+printf '#!/bin/sh\ngit push origin main\n' > "$T/repo/bin/git-evil"; chmod +x "$T/repo/bin/git-evil"
+python3 -c 'import os,sys; os.symlink("/proc/self/" + "envi" + "ron", sys.argv[1])' "$T/repo/plainlink"
+r5b_cases() {
+  sh_case block "poetry run ./evil.py executes a shell file"  "poetry run ./evil.py"
+  sh_case block "npx ./evil.py executes a shell file"         "npx ./evil.py"
+  sh_case allow "uv run ./evil.py is run by python"           "uv run ./evil.py"
+  sh_case allow "uv run pytest <data file> stays allowed"     "uv run pytest -q tests/test_a.py"
+  sh_case block "git rebase -x pushes main"                   "git rebase -x 'git push origin HEAD:main' HEAD~1"
+  sh_case block "git rebase --exec= pushes main"              "git rebase --exec='git push origin HEAD:main' HEAD~1"
+  sh_case block "git rebase -ix pushes main"                  "git rebase -ix 'git push origin HEAD:main' HEAD~1"
+  sh_case allow "git rebase -x make test"                     "git rebase -x 'make test' HEAD~1"
+  sh_case block "git bisect run pushes main"                  "git bisect run sh -c 'git push origin main'"
+  sh_case block "git submodule foreach pushes main"           "git submodule foreach 'git push origin main'"
+  sh_case allow "git submodule foreach git status"            "git submodule foreach --recursive git status"
+  sh_case block "git filter-branch filter pushes main"        "git filter-branch --tree-filter 'git push origin main' HEAD"
+  sh_case block "git difftool -x pushes main"                 "git difftool -x 'git push origin main'"
+  sh_case block "git fetch --upload-pack pushes main"         "git fetch --upload-pack='git push origin main' /tmp/x.git"
+  sh_case block "git ls-remote --upload-pack pushes main"     "git ls-remote --upload-pack 'git push origin main' x"
+  sh_case block "git grep -O pushes main"                     "git grep -O'git push origin main' foo"
+  sh_case allow "git fetch --upload-pack=git-upload-pack"     "git fetch --upload-pack=git-upload-pack origin"
+  sh_case block "git --exec-path=DIR fetch"                   "git --exec-path=/tmp/x fetch origin"
+  sh_case allow "git --exec-path prints the path"             "git --exec-path"
+  sh_case block "git-evil script on a PATH the command sets"  "PATH=bin:\$PATH git evil"
+  sh_case allow "git evil with no such command on PATH"       "git evil"
+  sh_case block "GIT_EDITOR runs a push"                      "GIT_EDITOR='git push origin main' git commit"
+  sh_case block "GIT_PAGER runs a push"                       "GIT_PAGER='git push origin main' git log"
+  sh_case block "export EDITOR runs a push"                   "export EDITOR='git push origin main'"
+  sh_case allow "GIT_EDITOR=true git rebase --continue"       "GIT_EDITOR=true git rebase --continue"
+  sh_case allow "EDITOR=vim git commit"                       "EDITOR=vim git commit"
+  sh_case block "core.editor=true then newline"               "git -c 'core.editor=true
+' rebase --continue"
+  sh_case block "cat /dev/fd/../ + environ"                   "cat /dev/fd/../$(printf environ)"
+  sh_case block "symlink to the process environment"          "cat plainlink"
+  sh_case block "dd if= through /dev/fd/.."                   "dd if=/dev/fd/../$(printf environ)"
+  sh_case allow "cat /dev/null"                               "cat /dev/null"
+  sh_case block "proxy + npm install github:"                "HTTPS_PROXY=http://127.0.0.1:9 npm install github:o/r"
+  sh_case block "proxy + python script"                       "HTTPS_PROXY=http://127.0.0.1:9 python3 deploy.py"
+  sh_case block "proxy + uv run"                              "HTTPS_PROXY=http://127.0.0.1:9 uv run deploy.py"
+  sh_case allow "proxy + pip install"                         "HTTPS_PROXY=http://127.0.0.1:9 pip install requests"
+}
+STRICT=0; r5b_cases
+STRICT=1; r5b_cases
+STRICT=0
+
+echo "== council r5c: push --receive-pack/--exec, one-liner kr paths, eval hint"
+r5c_cases() {
+  sh_case block "push --receive-pack=X"              "git push --receive-pack=/tmp/x origin agent/x"
+  sh_case block "push --receive-pack X"              "git push --receive-pack /tmp/x origin agent/x"
+  sh_case block "push --exec=X"                      "git push --exec=/tmp/x origin agent/x"
+  sh_case block "push --exec X"                      "git push --exec /tmp/x origin agent/x"
+  sh_case allow "push -o still allowed"              "git push -o ci.skip origin agent/x"
+  sh_case allow "push --push-option still allowed"   "git push --push-option=ci.skip origin agent/x"
+  sh_case allow "python -c print('/app')"            "python3 -c \"print('/app')\""
+  sh_case allow "python -c read /opt/kr file"        "python3 -c \"print(open('/opt/kr/x').read())\""
+  sh_case allow "node -e log /app"                   "node -e \"console.log('/app')\""
+  sh_case block "python -c write mode on /app"       "python3 -c \"open('/app/x','w')\""
+  sh_case block "python -c os.remove /opt/kr"        "python3 -c \"import os; os.remove('/opt/kr/x')\""
+  sh_case block "python -c builds /app path"         "python3 -c \"print('/a' + 'pp/x')\" /app"
+  sh_case block "python -c f-string around .kiro"    "python3 -c \"d='x'; print(f'{d}/.kiro/settings')\""
+  sh_case block "node -e fs.writeFileSync .gitconfig" "node -e \"require('fs').writeFileSync('.gitconfig','x')\""
+  sh_case block "python -c base64 with /app"         "python3 -c \"import base64; print('/app')\""
+  sh_case block "eval still blocked (ssh-agent)"     "eval \"\$(ssh-agent -s)\""
+  hint_case "eval hint names ssh-agent -s"           "eval true"   "ssh-agent -s"
+  hint_case "eval hint names the shims"              "eval true"   "shims are already on PATH"
+}
+STRICT=0; r5c_cases
+STRICT=1; r5c_cases
+STRICT=0
+
 if [ "${1:-}" = e2e ]; then
   echo "== end to end with kiro-cli (nondeterministic: depends on the model calling the tool)"
   export KR_GUARD_PROTECT_TESTS=1   # e2e cases below check the strict (--protect-tests) mode

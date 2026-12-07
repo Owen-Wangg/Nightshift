@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .aws import HEARTBEAT_STALE_SECONDS, job_prefix
+from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, read_beat
 from .commands import ROLES, _s3_text, say
 from .config import KrError
 
@@ -262,10 +262,7 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
         except ValueError:
             exit_code = None
     else:
-        try:
-            beat = int((_s3_text(s3, bucket, prefix + "heartbeat") or "0").strip())
-        except ValueError:
-            beat = 0
+        beat = read_beat(lambda key: _s3_text(s3, bucket, key), prefix) or 0
         state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
     data, start, _ = _ranged(s3, bucket, prefix + "output.log", f"bytes=-{TAIL_BYTES + 1}")
     tail = _tail_lines(data, start)
@@ -565,6 +562,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(HTTPStatus.OK, target.read_bytes(), kind, no_store=no_store, cookie=cookie)
 
 
+TICKET_TTL_SECONDS = 600  # a /open/ ticket that nobody used in this time stops working
+
+
 class OfficeServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = os.name != "nt"  # on Windows SO_REUSEADDR lets another process share the port
@@ -574,21 +574,30 @@ class OfficeServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
         self.data, self.token = data, token
         self._slots = threading.BoundedSemaphore(MAX_REQUEST_THREADS)
-        self._tickets: set[str] = set()
+        self._tickets: dict[str, float] = {}
+        self.ticket_clock = time.monotonic
         self._ticket_lock = threading.Lock()
 
     def new_ticket(self) -> str:
         ticket = secrets.token_urlsafe(24)
         with self._ticket_lock:
-            self._tickets.add(ticket)
+            self._tickets[ticket] = self.ticket_clock() + TICKET_TTL_SECONDS
         return ticket
 
     def use_ticket(self, ticket: str) -> bool:
+        """True once per ticket, and only before it expires. The comparison does not stop at the first
+        differing character."""
+        now = self.ticket_clock()
+        found = None
         with self._ticket_lock:
-            if ticket in self._tickets:
-                self._tickets.discard(ticket)
-                return True
-        return False
+            for known, expires in list(self._tickets.items()):
+                if expires <= now:
+                    del self._tickets[known]  # an unused ticket in a copied URL or the shell history must die
+                elif hmac.compare_digest(known.encode(), ticket.encode("utf-8", "replace")):
+                    found = known
+            if found is not None:
+                del self._tickets[found]
+        return found is not None
 
     def process_request(self, request, client_address) -> None:
         if not self._slots.acquire(timeout=THREAD_WAIT_SECONDS):

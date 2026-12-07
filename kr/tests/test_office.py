@@ -99,7 +99,7 @@ def s3():
 @pytest.fixture
 def server(s3):
     srv = office.make_server(s3, BUCKET, DEV, port=0, token="tok")
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)  # default 0.5 s makes every shutdown wait
     thread.start()
     yield srv
     srv.shutdown()
@@ -377,11 +377,13 @@ def test_the_page_ships_inside_the_package():
 
 def test_the_server_binds_loopback_only_and_makes_a_long_token(s3):
     srv = office.make_server(s3, BUCKET, DEV)
+    other = office.make_server(s3, BUCKET, DEV)
     try:
         assert srv.server_address[0] == "127.0.0.1" and srv.server_address[1] > 0
-        assert len(srv.token) >= 32 and srv.token != office.make_server(s3, BUCKET, DEV).token
+        assert len(srv.token) >= 32 and srv.token != other.token
     finally:
         srv.server_close()
+        other.server_close()
 
 
 def test_bad_port_is_an_error(s3):

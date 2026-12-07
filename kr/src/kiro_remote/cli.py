@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import math
 import os
+import re
 import sys
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -93,12 +95,25 @@ setup:
 """
 
 
+class _KrParser(argparse.ArgumentParser):
+    """argparse that adds "Did you mean ...?" to a mistyped command (Python before 3.14 does not)."""
+
+    def error(self, message: str):
+        found = re.search(r"invalid choice: '([^']*)' \(choose from (.*)\)$", message)
+        if found:
+            options = [part.strip().strip("'") for part in found.group(2).split(",")]
+            close = difflib.get_close_matches(found.group(1), options, n=1)
+            if close:
+                message += f". Did you mean '{close[0]}'?"
+        super().error(message)
+
+
 def _parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--profile", help="AWS profile (default: the one saved by kr onboard; $AWS_PROFILE overrides both)")
     common.add_argument("--region", help="AWS Region (default: the one saved by kr onboard)")
 
-    parser = argparse.ArgumentParser(prog="kr", description="Run Kiro tasks and ordinary commands on Amazon "
+    parser = _KrParser(prog="kr", description="Run Kiro tasks and ordinary commands on Amazon "
                                      "Bedrock AgentCore instead of your laptop.", epilog=EXAMPLES,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"kr {__version__}")
@@ -214,7 +229,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--monthly-budget", type=_budget, metavar="USD",
                    help="Turn on cost guardrails: a monthly budget in USD with email alerts (needs --budget-email)")
     p.add_argument("--budget-email", metavar="EMAIL", help="Where the budget and activity alerts are sent")
-    p.add_argument("--no-smoke-test", action="store_true")
+    p.add_argument("--no-smoke-test", action="store_true", help="Skip the `kr doctor` health check after the deploy")
     p.add_argument("--takeover", action="store_true",
                    help="Use a name even though another login created it (for example after your login name changed)")
 
@@ -232,7 +247,7 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("offboard", parents=[common], help="Delete your runtime and keys")
     p.add_argument("--delete-files", action="store_true", help="Also delete your files on the shared storage")
-    p.add_argument("--yes", action="store_true")
+    p.add_argument("--yes", action="store_true", help="Don't ask for confirmation")
 
     admin = sub.add_parser("admin", help="Account setup, done once by a lead")
     admin_sub = admin.add_subparsers(dest="admin_command", required=True, metavar="<command>")
@@ -326,6 +341,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         from .extras import completion_script
 
         words, values = _completion_tables(_parser())
+        # The script goes into a shell startup file: on Windows text mode would turn each LF into CRLF,
+        # and bash then fails on every line ("$'\\r': command not found").
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(newline="\n")
         print(completion_script(args.shell, words, values), end="")
         return 0
     if args.command == "fan" and args.timeout is not None:
@@ -434,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         if profile is None:
             try:
                 profile = Config.load().profile
-            except KrError:
+            except Exception:  # noqa: BLE001, S110 - only a hint; an unreadable config must not hide the real error
                 pass
         hint = login_hint(error, profile)
         if hint is None and isinstance(error, (ClientError, BotoCoreError)):

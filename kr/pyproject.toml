@@ -26,6 +26,12 @@ packages = ["src/kiro_remote"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Our own deprecations and leaked files/sockets fail the run; third-party warnings (pydantic) do not.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+    "error::DeprecationWarning:kiro_remote",
+]
 
 [tool.ruff]
 line-length = 120

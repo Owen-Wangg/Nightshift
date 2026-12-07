@@ -285,6 +285,7 @@ def test_healthcheck_process_keeps_serving_ping():
     finally:
         proc.kill()
         proc.wait(timeout=10)
+        proc.stderr.close()
 
 
 # ------------------------------------------------------------------ job lifecycle, time limit, framing, locking
@@ -356,7 +357,7 @@ def _start_many(kr_remote, monkeypatch, items, returncode=0):
 
 
 def test_start_many_starts_each_job_like_start_and_reports_each_result(kr_remote, tmp_path, monkeypatch, capsys):
-    spec = {"mode": "run", "prompt": "x", "repo": {"slug": "a/b"}}
+    spec = {"mode": "run", "prompt": "x", "repo": {"slug": "a/b", "upstream": "https://github.com/a/b"}}
     items = [{"job": "job-1", "spec": spec},
              {"job": "job-2", "spec": dict(spec, mode="nope")},
              {"job": "job-3", "spec": dict(spec, protect_tests="yes")},

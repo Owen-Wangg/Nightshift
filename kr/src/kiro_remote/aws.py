@@ -27,6 +27,28 @@ def make_session(profile: str | None, region: str | None) -> boto3.Session:
 HEARTBEAT_STALE_SECONDS = 90  # same threshold as job_state() in kiro/kr-remote
 
 
+HEARTBEAT_LIVE_NAME = "heartbeat-live"  # put to S3 by kr-remote every 60 s; the mount's "heartbeat" file arrives late
+
+
+def parse_beat(text: str | None) -> int | None:
+    """A heartbeat object's unix time, or None when it is missing or not a number."""
+    try:
+        return int((text or "").strip())
+    except ValueError:
+        return None
+
+
+def read_beat(get, prefix: str) -> int | None:
+    """Last heartbeat of the job at prefix, from heartbeat-live and, when that is missing or unreadable, the
+    mount's heartbeat file (older runtimes, and the file that arrives after the job). get(key) returns the
+    object's text or None. None when neither holds a time."""
+    for name in (HEARTBEAT_LIVE_NAME, "heartbeat"):
+        beat = parse_beat(get(prefix + name))
+        if beat is not None:
+            return beat
+    return None
+
+
 def job_prefix(developer: str, job_id: str | None = None) -> str:
     """Where the runtime syncs job folders in the bucket: agents/users/<developer>/jobs/[<job_id>/]."""
     base = f"agents/users/{developer}/jobs/"

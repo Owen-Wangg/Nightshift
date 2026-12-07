@@ -231,16 +231,24 @@ class SessionRecord:
     mode: str = "run"
 
 
+def _finite(value: object) -> bool:
+    """True for a real number float() can hold. math.isfinite(10**400) raises OverflowError."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _number(value: object, default: float = 0.0) -> float:
-    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-    return float(value) if ok else default
+    return float(value) if _finite(value) else default
 
 
 def _job_types_ok(job: dict) -> bool:
     return (all(isinstance(job[key], str) for key in ("id", "session", "mode", "summary"))
             and (job["repo"] is None or isinstance(job["repo"], str))
-            and isinstance(job["started"], (int, float)) and not isinstance(job["started"], bool)
-            and math.isfinite(job["started"]))
+            and _finite(job["started"]))
 
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{32,255}")  # what InvokeAgentRuntime accepts

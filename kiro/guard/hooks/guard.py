@@ -13,6 +13,7 @@ test files. Any other value of the variable leaves the test rule off.
 """
 import fnmatch
 import glob
+import itertools
 import json
 import os
 import re
@@ -63,6 +64,14 @@ MAX_DEPTH = 6
 RUNNERS = {"uv", "uvx", "npx", "bunx", "pnpm", "pnpx", "yarn", "npm", "poetry", "pipenv", "pdm", "hatch",
            "rye", "bundle", "conda", "mamba", "micromamba", "pipx", "tox", "nox"}
 
+# Words after which a runner starts the command itself (`uv run ./x.py`, `npm exec ./x.js`). A data-file word
+# at that position is the thing being executed, so it is still checked; later ones are arguments of a tool.
+RUNNER_SUBCOMMANDS = {"run", "exec", "x", "dlx", "tool", "start", "shell", "script"}
+PYTHON_RUNNERS = {"uv", "uvx", "pipx"}  # these start a .py file with python, never with a shell
+
+DATA_ARG_EXTS = (".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".md", ".json", ".toml", ".txt",
+                 ".yml", ".yaml", ".cfg", ".ini", ".rs", ".go")
+
 # kr's own files. A job must not change them: they hold the launcher, the guard and the agent files.
 KIRO_RUNTIME_DIRS = {"sessions", "logs", "session-index", "session-leases",
                      "session-relationships", "cloud-cache"}
@@ -71,6 +80,14 @@ SELF_FILES = ("/etc/gitconfig",)
 SELF_HOME_FILES = (".gitconfig", ".config/git")
 SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|/opt/kr\b|(?<![\w.~-])/app\b"
                        r"|\.gitconfig|\.git/(?:config|hooks)\b|\.config/git\b")
+# An interpreter one-liner that names a kr path is blocked only when it can write, delete, run
+# something or build the path at run time.
+SELF_CAPABILITY = re.compile(
+    r"open\s*\([^)]*(?:,|mode\s*=)\s*[\"'][rbtU]*[wax+]|write|unlink|remove|rename|replace|shutil|os\.system|subprocess"
+    r"|\bexec|\beval|__import__|chmod|chown|symlink|\blink\b|mkdir|rmdir|rmtree|rm\b|truncate|append|copy"
+    r"|\bmove|spawn|popen|system\s*\(|child_process|importlib|Function\s*\(|\+|\bformat|%|\bf[\"']"
+    r"|\$\{|[$`]|base64|b64|codecs|chr\(|join|fs\.(?!read|exists|stat|lstat|access)",
+    re.I)
 DOT_DIR = re.compile(r"(?<![\w.])\.[A-Za-z_]")
 
 # git configuration is an allowlist: only these harmless keys may be written (git config) or
@@ -88,16 +105,16 @@ SAFE_CONFIG_KEYS = re.compile(
     r"|diff\.(algorithm|renames|colormoved|context)|apply\.whitespace|gc\.auto|safe\.directory"
     r"|branch\.sort|branch\..+\.description|branch\.autosetup(merge|rebase)|i18n\..+"
     r"|push\.autosetupremote|rebase\.updaterefs|submodule\.recurse|protocol\.version|http\.postbuffer"
-    r"|core\.compression|diff\.noprefix|gpg\.format)$")
+    r"|core\.compression|diff\.noprefix|gpg\.format|core\.excludesfile|merge\.autostash)$")
 # These keys can run a program, so they are allowed only with a value that cannot (see check_config_key).
 VALUE_CHECKED_KEYS = re.compile(r"^(core\.(editor|pager)|pager\..+)$")
-SAFE_PAGER_VALUES = {"false", "cat"}
+SAFE_PAGER_VALUES = {"false", "cat", "true"}
 BAD_GIT_ENV = re.compile(
     r"^(export\s+|declare\s+(-x\s+)?)?(GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
     r"|GIT_EXEC_PATH|GIT_CONFIG|GIT_TEMPLATE_DIR"
     # Variables that make git print or redirect the GitHub token (Authorization header in a trace,
     # a proxy or CA the job controls, an askpass or ssh program).
-    r"|GIT_TRACE(?!=0$)[A-Z_0-9]*|GIT_CURL_VERBOSE|GIT_REDACT[A-Z_]*|GIT_SSL_[A-Z_]+|GIT_ASKPASS|SSH_ASKPASS"
+    r"|GIT_TRACE(?!=0\Z)[A-Z_0-9]*|GIT_CURL_VERBOSE|GIT_REDACT[A-Z_]*|GIT_SSL_[A-Z_]+|GIT_ASKPASS|SSH_ASKPASS"
     r"|GIT_PROXY_COMMAND|GIT_SSH[A-Z_]*|GIT_EXTERNAL_DIFF|GIT_HTTP_[A-Z_]+|GIT_CURL_[A-Z_]+"
     r")(=|$)")
 # Proxy and CA variables redirect or intercept the GitHub token traffic of git and curl. They are blocked
@@ -106,7 +123,10 @@ BAD_GIT_ENV = re.compile(
 PROXY_ENV = re.compile(
     r"^(export\s+|declare\s+(-x\s+)?)?(CURL_CA_BUNDLE|SSL_CERT_[A-Z]+|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS"
     r"|(?i:(https?|all)_proxy))(=|$)")
-GIT_OR_CURL = re.compile(r"(?<![\w.-])(git|curl)(?![\w-])")
+GIT_OR_CURL = re.compile(r"(?<![\w.-])(git|curl|github)(?![\w-])")  # npm install github:o/r runs git
+# Variables whose value is a program git (or any tool) starts: judge it like a command, so
+# GIT_EDITOR='git push origin main' git commit is seen and EDITOR=vim or GIT_EDITOR=true still works.
+RUNS_ENV = re.compile(r"^(?:export\s+|declare\s+(?:-x\s+)?)?(?:GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PAGER|EDITOR|VISUAL|PAGER)=([\s\S]*)$")
 GIT_CONTEXT_ENV = {"HOME", "XDG_CONFIG_HOME", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"}
 GIT_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
                          "--show-origin", "--show-scope", "--name-only", "--get-color",
@@ -123,6 +143,9 @@ def protect_tests():
 
 def hint(msg):
     """What the agent can do instead, so a block costs one turn, not several."""
+    if msg.startswith("eval is not allowed"):
+        return ("for ssh-agent run `ssh-agent -s` without eval and export the SSH_AUTH_SOCK and SSH_AGENT_PID it prints; "
+                "pyenv and uv shims are already on PATH, so `eval \"$(pyenv init -)\"` is not needed. Otherwise use the file edit tool or a script file.")
     if msg.startswith("git config"):
         return "Leave git aliases, includes, push targets and hooks as they are; push with: git push -u origin agent/<name>."
     if "kr-managed path" in msg:
@@ -313,7 +336,7 @@ def git_out(args, cwd):
 def check_config_key(key, via, value=None):
     """value is the value being set, or None when it is unknown (read from the environment, an unset)."""
     k = key.strip().lower()
-    if VALUE_CHECKED_KEYS.match(k) and value is not None and value.strip() in SAFE_PAGER_VALUES:
+    if VALUE_CHECKED_KEYS.match(k) and value is not None and value.strip(" \t") in SAFE_PAGER_VALUES:
         return
     if not SAFE_CONFIG_KEYS.match(k):
         block("git config key %r is not on the allowlist of harmless keys (it could change aliases, "
@@ -328,6 +351,9 @@ def git_subcommand(tokens, cwd):
         name = t.split("=", 1)[0]
         if t == "-C" and i + 1 < len(tokens):
             gcwd = resolve(tokens[i + 1], gcwd)
+        if name == "--exec-path" and "=" in t:
+            # git starts its helpers (git-remote-https, git-foo) from this directory: a fake one runs unchecked
+            block("git --exec-path=DIR changes where git starts its helper programs and is not allowed")
         if t == "-c" and i + 1 < len(tokens):
             kv = tokens[i + 1].split("=", 1)
             check_config_key(kv[0], "on the command line (git -c)", kv[1] if len(kv) > 1 else None)
@@ -398,7 +424,10 @@ def check_push(args, gcwd, indirect=False):
             repo, i = args[i], i + 1
         elif a.startswith("--repo="):
             repo = a.split("=", 1)[1]
-        elif a in ("-o", "--push-option", "--receive-pack", "--exec") and i < len(args):
+        elif a in ("--receive-pack", "--exec") or a.startswith(("--receive-pack=", "--exec=")):
+            block("git push %s is not allowed (it runs a program of your choosing on the remote side; "
+                  "-o/--push-option is allowed)" % a.split("=", 1)[0])
+        elif a in ("-o", "--push-option") and i < len(args):
             i += 1
         elif _long_opt_in(a, ("--force", "--force-if-includes", "--mirror", "--prune", "--force-with-lease")):
             force = True
@@ -488,6 +517,69 @@ GIT_INDEX_SUBS = {"add", "commit", "rm", "mv", "restore", "checkout", "apply", "
                   "switch", "cherry-pick", "revert", "merge", "rebase", "pull"}
 
 
+# git options whose value is a command line git runs itself. Without a look at the value,
+# `git rebase -x 'git push origin HEAD:main'` pushes from inside git, past the push checks.
+GIT_RUNS_LONG = {"rebase": ("--exec",), "pull": ("--exec", "--upload-pack"), "fetch": ("--upload-pack",),
+                 "ls-remote": ("--upload-pack", "--exec"), "clone": ("--upload-pack",),
+                 "archive": ("--exec",), "difftool": ("--extcmd",), "grep": ("--open-files-in-pager",)}
+GIT_RUNS_SHORT = {"rebase": "x", "clone": "u", "difftool": "x", "grep": "O"}
+FILTER_BRANCH_OPTS = ("--setup", "--env-filter", "--tree-filter", "--index-filter", "--parent-filter",
+                      "--msg-filter", "--commit-filter", "--tag-name-filter")
+
+
+def check_git_runs_command(sub, args, cwd, indirect):
+    """Judge the command lines a git subcommand runs for the caller: rebase -x, bisect run,
+    submodule foreach, filter-branch filters, difftool -x, --upload-pack and friends."""
+    vals, longs, short, i = [], GIT_RUNS_LONG.get(sub, ()), GIT_RUNS_SHORT.get(sub), 0
+    if sub == "filter-branch":
+        longs = FILTER_BRANCH_OPTS
+    if sub == "bisect" and "run" in args:
+        check_segment(args[args.index("run") + 1:], cwd, 1, indirect)
+    if sub == "submodule" and "foreach" in args:
+        rest = [a for a in args[args.index("foreach") + 1:] if a not in ("--recursive", "-q", "--quiet")]
+        vals.append(" ".join(rest))
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            break
+        if a.startswith("--"):
+            if longs and _long_opt_in(a, longs):
+                if "=" in a:
+                    vals.append(a.split("=", 1)[1])
+                elif i < len(args):
+                    vals.append(args[i])
+                    i += 1
+        elif short and len(a) > 1 and a[0] == "-" and short in a[1:]:
+            rest = a[a.index(short, 1) + 1:]
+            if rest:
+                vals.append(rest)
+            elif i < len(args):
+                vals.append(args[i])
+                i += 1
+    for v in vals:
+        if v.strip():
+            check_command(v, cwd, 1, indirect)
+
+
+def check_external_git_command(sub, cwd):
+    """`git foo` runs a program named git-foo found on PATH, which the job may have written. Read it like
+    any script. The directories are PATH and any PATH=... the command sets (a builtin never reaches them)."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sub):
+        return
+    dirs = os.environ.get("PATH", "").split(":")
+    for m in re.finditer(r"\bPATH=([^\s;&|]+)", COMMAND["text"]):
+        dirs += [d for d in m.group(1).strip("'\"").split(":") if d and "$" not in d]
+    seen = set()
+    for d in dirs:
+        full = resolve(expand_home(d or "."), cwd) + "/git-" + sub
+        if full in seen:
+            continue
+        seen.add(full)
+        if os.path.isfile(full) and is_shell_script_file(full, cwd):
+            check_script_file(full, cwd, 1)
+
+
 def check_git(tokens, cwd, indirect=False):
     sub, args, gcwd = git_subcommand(tokens, cwd)
     if not sub:
@@ -515,6 +607,8 @@ def check_git(tokens, cwd, indirect=False):
     if sub == "config":
         check_git_config(args, gcwd)
         return
+    check_git_runs_command(sub, args, gcwd, indirect)
+    check_external_git_command(sub, gcwd)
     alias = git_out(["config", "--get", "alias." + sub], gcwd)
     if alias and re.search(r"\bpush\b|^!", alias):
         block("git alias %r expands to %r, which may push" % (sub, alias))
@@ -856,7 +950,7 @@ def strip_wrapper(name, args, cwd, depth, indirect=False):
         if a == "--":
             i += 1
             break
-        if name == "env" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", a):
+        if name == "env" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[\s\S]*", a):
             assigns.append(a)
             i += 1
             continue
@@ -877,7 +971,7 @@ def strip_wrapper(name, args, cwd, depth, indirect=False):
                 skip = 0  # a CPU list replaces the mask argument
             i += 2 if a in opts else 1
             continue
-        if name == "sudo" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", a):
+        if name == "sudo" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[\s\S]*", a):
             assigns.append(a)
             i += 1
             continue
@@ -979,13 +1073,24 @@ def is_shell_script_file(path, cwd):
 
 
 # ---------------------------------------------------------------- one command
+SPAWNERS = SHELLS | {"env", "xargs", "sudo", "nohup", "timeout", "nice", "setsid", "stdbuf", "make", "gmake",
+                     "exec", "eval", "source", "watch", "script", "flock", "gh"}
+
+
 def proxy_env_applies(seg):
     """True when a proxy or CA variable in this segment can reach git or curl: a word of the segment names
     one of them, or the segment sets only variables (export, env, a bare assignment) for later commands."""
-    words = [t for t in seg if not is_op(t) and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", t)
+    words = [t for t in seg if not is_op(t) and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[\s\S]*", t)
              and t not in ("export", "env", "declare", "typeset", "readonly", "local", "command")
              and not t.startswith("-")]
-    return not words or any(GIT_OR_CURL.search(w) for w in words)
+    if not words or any(GIT_OR_CURL.search(w) for w in words):
+        return True
+    # A shell, a wrapper, make or a script file runs git or curl with a name this check cannot see
+    # (bash -c "g'it' fetch", sh ./deploy.sh): the proxy variable is inherited by the child.
+    first = os.path.basename(words[0])
+    # An interpreter or a runner starts a script or package that may run git (python x.py, uv run, npm exec).
+    return (first in SPAWNERS or "/" in words[0] or first.endswith((".sh", ".bash")) or bool(INTERPRETER_RE.fullmatch(first))
+            or (first in RUNNERS and any(w in RUNNER_SUBCOMMANDS for w in words[1:])))
 
 
 def check_segment(seg, cwd, depth, indirect=False):
@@ -993,19 +1098,22 @@ def check_segment(seg, cwd, depth, indirect=False):
     for idx, t in enumerate(seg):
         # In a script file the word may be an argument (a test suite's quoted command), so only
         # assignments in command position count there.
-        if COMMAND["lenient"] and not all(not is_op(p) and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", p)
+        if COMMAND["lenient"] and not all(not is_op(p) and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[\s\S]*", p)
                                                            or p in ("export", "env", "declare", "command"))
                                           for p in seg[:idx]):
             continue
         if not is_op(t) and BAD_GIT_ENV.match(t):
             block("git config environment variable %r is not allowed (it can inject git config, or trace or redirect "
                   "the GitHub token traffic via proxy, CA or trace settings)" % t.split("=")[0])
+        m = None if is_op(t) else RUNS_ENV.match(t)
+        if m and m.group(1).strip():
+            check_command(m.group(1), cwd, depth + 1, indirect)
         if not is_op(t) and PROXY_ENV.match(t) and proxy_env_applies(seg):
             block("proxy or CA environment variable %r is not allowed on a git or curl command (it can redirect "
                   "or intercept the GitHub token traffic)" % t.split("=")[0])
     check_redirects(seg, cwd)
     orig = seg
-    check_secret_words(orig)
+    check_secret_words(orig, cwd)
     seg = [t for i, t in enumerate(seg)
            if not (is_op(t) or (i > 0 and is_op(seg[i - 1]) and seg[i - 1] not in ("(", ")")))]
     assigns = []
@@ -1016,7 +1124,7 @@ def check_segment(seg, cwd, depth, indirect=False):
             seg = seg[seg.index("{") + 1:]
         if not seg:
             break
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[0]):
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[\s\S]*", seg[0]):
             assigns.append(seg[0])
             seg = seg[1:]
             continue
@@ -1037,7 +1145,7 @@ def check_segment(seg, cwd, depth, indirect=False):
         # `HOME=/tmp/h; git push` and `export HOME=/tmp/h` change where later git commands read
         # their configuration, without any assignment in front of git itself.
         set_here = list(assigns) if not seg else (
-            [a for a in seg[1:] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", a)]
+            [a for a in seg[1:] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[\s\S]*", a)]
             if os.path.basename(seg[0]) in ("export", "declare", "typeset", "readonly", "local") else [])
         for a in set_here:
             if a.split("=", 1)[0] in GIT_CONTEXT_ENV:
@@ -1076,6 +1184,15 @@ def check_segment(seg, cwd, depth, indirect=False):
         # uv run, npx, poetry run ...: the command to run follows. Check every later word as a command start.
         for j in range(len(args)):
             if not args[j].startswith("-") and not is_op(args[j]):
+                if args[j].lower().endswith(DATA_ARG_EXTS):
+                    # `uv run pytest tests/test_x.py`: a source or data file argument is read by the tool,
+                    # not run by a shell. Parsing it as a shell script blocks ordinary test runs.
+                    # But `poetry run ./x.py` or `npx ./x.js` execute the file itself (a file without a
+                    # shebang is run by sh), so a file in command position is still checked.
+                    prior = [a for a in args[:j] if not a.startswith("-") and not is_op(a)]
+                    if not all(a in RUNNER_SUBCOMMANDS for a in prior) or (
+                            cmd in PYTHON_RUNNERS and args[j].lower().endswith(".py")):
+                        continue
                 check_segment(args[j:], cwd, depth + 1, indirect)
     if cmd == "git":
         for a in assigns:
@@ -1120,10 +1237,15 @@ def check_segment(seg, cwd, depth, indirect=False):
                 and "git" in code
                 and re.search(r"[\"']\s*\+|\+\s*[\"']|\bjoin\b|\bchr\(|b64|decode|%s|\bformat\b|\[::-1\]", code)):
             block("interpreter one-liner (%s -c/-e) runs git with a command built at run time" % cmd)
+        if SELF_TEXT.search(code) and not SELF_CAPABILITY.search(code):
+            # Q8: a plain read or print of a kr path is harmless; keep judging test and workflow names.
+            code = SELF_TEXT.sub(" ", code)
+            dynamic = re.search(r"[$`]", code) and dynamic
         if mentions_protected_name(code) or (dynamic and (protect_tests() or looks_protected(code))):
             block("interpreter one-liner (%s -c/-e) touches test files, workflows or kr-managed paths, or runs dynamic code" % cmd)
     elif cmd in LINTERS:
-        if cmd == "shfmt" and any(a in ("-w", "--write") or re.fullmatch(r"-[A-Za-z]*w[A-Za-z]*", a) for a in args):
+        if cmd == "shfmt" and any(a in ("-w", "--write") or re.fullmatch(r"-[A-Za-z]*w[A-Za-z]*", a)
+                                  or re.fullmatch(r"--?(w|write)=.*", a) for a in args):
             for a in plain:
                 check_path(a, cwd, "shell shfmt -w")
     elif cmd in ("awk", "gawk", "mawk", "nawk") and not is_inplace(cmd, args):
@@ -1190,17 +1312,61 @@ ENVIRON_FILE = re.compile(r"/proc/(self|thread-self|\d+|\*|\$[^/]*)/(task/[^/]+/
 CREDENTIAL_FILE = re.compile(r"(?:^|/)(\.git-credentials|\.aws/credentials|\.config/git/credentials)$")
 
 
-def check_secret_words(seg):
+SECRET_NAMES = ("environ", "credentials", ".git-credentials")
+
+
+def secret_candidates(w, cwd):
+    """Paths a word can name once the shell has expanded it: ~ and $HOME, braces, //, /./, /../,
+    a relative name against the cwd, and wildcard matches that exist (/proc/self/./environ,
+    /proc/s*/environ, ~/.aws/cred*). Only words whose last component can be a secret file are
+    expanded, so ordinary wildcards cost nothing."""
+    out = []
+    for alt in (expand_braces(w) if re.search(r"\{[^{}]*(,|\.\.)[^{}]*\}", w) else [w]):
+        alt = expand_home(alt)
+        if re.search(r"[$`]", alt):
+            continue
+        last = alt.rstrip("/").rsplit("/", 1)[-1]
+        glob_chars = any(c in last for c in "*?[")
+        if not (last in SECRET_NAMES or (glob_chars and any(fnmatch.fnmatch(n, last) for n in SECRET_NAMES))):
+            continue
+        full = resolve(alt, cwd)
+        out.append(full)
+        if any(c in alt for c in "*?["):
+            out.extend(itertools.islice(glob.iglob(full), 500))
+    return out
+
+
+def physical_candidates(w, cwd):
+    """Where the kernel really opens a word: symlinks followed, .. applied after them. Text normalisation
+    cannot see that /dev/fd/../environ is /proc/self/environ, or that a link named x points at it."""
+    out = []
+    for part in {w, w.split("=", 1)[-1]}:  # dd if=PATH, --file=PATH
+        part = expand_home(part)
+        if not part or re.search(r"[$`*?\[{]", part):
+            continue
+        try:
+            full = os.path.expanduser(part)
+            out.append(os.path.realpath(full if os.path.isabs(full) else os.path.join(cwd, full)))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def check_secret_words(seg, cwd="/"):
     """Words (redirect targets included) that read the process environment or the key variable."""
     lenient = COMMAND["lenient"]  # a script's quoted test strings must not count as a read
     for w in seg:
         if is_op(w):
             continue
-        if (ENVIRON_FILE.fullmatch(w) if lenient else ENVIRON_FILE.search(w)) or (
-                not lenient and re.search(r"\$\{?KIRO_API_KEY", w)):
-            block("reading the process environment (/proc/*/environ, $KIRO_API_KEY) is not allowed (it holds the API key)")
-        if CREDENTIAL_FILE.search(w) and not lenient:
-            block("credential files (~/.git-credentials, ~/.aws/credentials) cannot be read from the agent shell")
+        cands = [w] if lenient else [w] + secret_candidates(w, cwd) + physical_candidates(w, cwd)
+        # a symlink to a secret file is one too
+        cands += [os.path.realpath(c) for c in cands[1:] if os.path.islink(c)]
+        for c in cands:
+            if (ENVIRON_FILE.fullmatch(c) if lenient else ENVIRON_FILE.search(c)) or (
+                    not lenient and re.search(r"\$\{?KIRO_API_KEY", c)):
+                block("reading the process environment (/proc/*/environ, $KIRO_API_KEY) is not allowed (it holds the API key)")
+            if CREDENTIAL_FILE.search(c) and not lenient:
+                block("credential files (~/.git-credentials, ~/.aws/credentials) cannot be read from the agent shell")
 
 
 def check_secret_env(cmd, args):
@@ -1211,6 +1377,8 @@ def check_secret_env(cmd, args):
         block("printing the environment is not allowed (it holds the API key); name the variable you need")
     if not lenient and cmd in ("export", "declare", "typeset") and any(a in ("-p", "-x", "-px", "-xp") for a in args) and not [
             a for a in args if not a.startswith("-")]:
+        block("printing the environment is not allowed (it holds the API key)")
+    if not lenient and cmd == "set" and not args:  # bare `set` lists every variable, exported ones included
         block("printing the environment is not allowed (it holds the API key)")
     if not lenient and cmd == "compgen" and "-e" in args:
         block("listing the environment is not allowed")
@@ -1264,15 +1432,32 @@ LINTERS = {"shellcheck", "shfmt"}
 
 
 def is_noexec_shell(args):
-    """bash -n / sh -n / -o noexec parse a script without running it."""
-    for i, a in enumerate(args):
-        if a == "--" or not a.startswith(("-", "+")):
-            return False
-        if re.fullmatch(r"-[A-Za-z]*n[A-Za-z]*", a) and "c" not in a:
-            return True
-        if a == "-o" and i + 1 < len(args) and args[i + 1] == "noexec":
-            return True
-    return False
+    """bash -n / sh -n / -o noexec parse a script without running it. Options apply in order: a later
+    +n or +o noexec turns execution back on, so the last word on noexec wins."""
+    noexec = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--" or not a.startswith(("-", "+")) or a == "-":
+            break
+        if a.startswith("--"):
+            if a == "--noexec":
+                noexec = True
+            continue
+        on = a[0] == "-"
+        for ch in a[1:]:
+            if ch == "n":
+                noexec = on
+            elif ch == "o" and i < len(args):
+                if args[i] == "noexec":
+                    noexec = on
+                i += 1
+                break
+            elif ch in "cO" and i < len(args):
+                i += 1
+                break
+    return noexec
 
 
 AWK_OUT = re.compile(r"(>>?|\|&?)\s*((?:\"(?:[^\"\\]|\\.)*\"\s*)+)")
@@ -1374,8 +1559,12 @@ def is_script_command(cmd, word, cwd):
 def check_command(cmd, cwd, depth=0, indirect=False):
     if depth > MAX_DEPTH:
         block("shell nesting is too deep to analyse")
+    if "\0" in cmd:  # bash cannot run a word with a NUL byte, and the path checks would crash on it
+        block("shell command contains a NUL byte")
     if not COMMAND["lenient"]:  # these text patterns would flag ordinary scripts (including this guard's tests)
-        if re.search(r"base64\s+(-d|--decode)|\bxxd\s+-r", cmd) and re.search(r"\|\s*(ba|z|da|k)?sh\b|\|\s*python", cmd):
+        # `| python3 -m json.tool` only formats the decoded text (a JWT, an API reply); it never runs it.
+        if re.search(r"base64\s+(-d|--decode)|\bxxd\s+-r", cmd) and re.search(
+                r"(?<!\|)\|\s*(ba|z|da|k)?sh\b|(?<!\|)\|\s*python(?![\w.]*\s+-m\s+json(\.tool)?(\s|$|[|;&)]))", cmd):
             block("decoded payload piped into an interpreter is not allowed")
     subs, heredocs = [], []
     try:

@@ -13,7 +13,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import KrError, progress_stream
+from .config import KrError
+from .output import say
 
 _GITHUB_URL = re.compile(
     r"^(?:https?://(?:[^@/\s]+@)?(?:www\.)?github\.com(?::\d+)?/|git@github\.com:"
@@ -58,14 +59,20 @@ def repo_spec(owner: str, name: str, github_user: str, fork_name: str | None = N
     return RepoSpec(slug=f"{owner}/{name}", upstream=https_url(owner, name), fork=fork)
 
 
+def _printable(text: str) -> str:
+    """File names that are not valid UTF-8 come back as lone surrogates; make them safe to print."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def _git(*args: str, cwd: Path | str | None = None, env: dict | None = None, check: bool = True,
          strip: bool = True) -> str:
     if shutil.which("git") is None:
         raise KrError("git isn't installed or isn't on PATH.")
     result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True,
-                            encoding="utf-8", errors="replace", check=False)
+                            encoding="utf-8", errors="surrogateescape", check=False)
     if check and result.returncode != 0:
-        raise KrError(f"git {' '.join(args[:2])} failed: {result.stderr.strip() or result.stdout.strip()}")
+        message = result.stderr.strip() or result.stdout.strip()
+        raise KrError(f"git {' '.join(args[:2])} failed: {_printable(message)}")
     return result.stdout.strip() if strip else result.stdout
 
 
@@ -82,10 +89,11 @@ def repo_root(cwd: Path | str | None = None, hint: str = "") -> Path:
 
 def remotes(root: Path) -> dict[str, str]:
     # Not `git remote -v`: splitting it on whitespace breaks on URLs and names containing spaces.
-    out = _git("config", "--get-regexp", r"^remote\..*\.url$", cwd=root, check=False)
+    # -z separates entries with NUL and key from value with a newline, so a name with spaces survives.
+    out = _git("config", "-z", "--get-regexp", r"^remote\..*\.url$", cwd=root, check=False, strip=False)
     found: dict[str, str] = {}
-    for line in out.splitlines():
-        key, _, url = line.partition(" ")
+    for entry in out.split("\0"):
+        key, _, url = entry.partition("\n")
         name = key[len("remote."):-len(".url")]
         if name and url.strip() and name not in found:
             found[name] = url.strip()
@@ -107,8 +115,8 @@ def detect_repo(github_user: str, cwd: Path | str | None = None) -> RepoSpec:
             if owner.lower() != github_user.lower():
                 fork_name = _fork_name(found, github_user)
                 if fork_name is None:
-                    print(f"kr: no 'fork' or 'origin' remote points to {github_user}; assuming your fork is "
-                          f"{github_user}/{repo}.", file=progress_stream(), flush=True)
+                    say(f"kr: no 'fork' or 'origin' remote points to {github_user}; assuming your fork is "
+                    f"{github_user}/{repo}.")
             return repo_spec(owner, repo, github_user, fork_name)
     raise KrError("Couldn't find a GitHub remote (origin or upstream) in this repository. "
                   "Pass --repo owner/name.")
@@ -152,16 +160,25 @@ class Snapshot:
 # or on a directory in the path (.aws/, .ssh/, ...).
 _SECRET_NAME = re.compile(
     r"^(\.env(\..*)?|.*\.env|\.envrc|\.(pgpass|boto|s3cfg)|.*\.(pem|key|p8|p12|pfx|jks|keystore|gpg|asc|tfvars|auto\.tfvars|tfvars\.json)"
-    r"|id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$).*"
+    r"|id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub\Z).*"
     r"|credentials(\.(json|csv|ini|txt|yaml|yml))?|secrets?\.(json|ya?ml|toml|ini|txt|env)"
     r"|service[-_]account.*\.json|kubeconfig(\..*)?"
     r"|\.(npmrc|pypirc|netrc|git-credentials|htpasswd|dockercfg)|terraform\.tfstate.*"
-    r"|tokens?\.(txt|json|ya?ml)|.+-key\.json|firebase-adminsdk-.*\.json)$", re.IGNORECASE)
-_SECRET_OK = re.compile(r"^\.env\.(example|sample|template|dist)$", re.IGNORECASE)
-_SECRET_DIRS = frozenset({".aws", ".ssh", ".gnupg", ".kube"})
-_SECRET_CONTENT = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])")
-MAX_SCAN_BYTES = 1024 * 1024  # larger files are not content-scanned
+    r"|tokens?\.(txt|json|ya?ml)|.+-key\.json|firebase-adminsdk-.*\.json"
+    r"|\.vault-token|application_default_credentials\.json|credentials\.tfrc\.json|.*\.ppk)\Z",
+    re.IGNORECASE | re.DOTALL)  # DOTALL: a newline inside the name must not stop `.*` before `.pem`
+_SECRET_OK = re.compile(r"^\.env\.(example|sample|template|dist)\Z", re.IGNORECASE)
+_SECRET_DIRS = frozenset({".aws", ".ssh", ".gnupg", ".kube", ".azure"})
+_SECRET_CONTENT = re.compile(
+    # PEM and OpenSSH private keys, a PGP private key block, AWS access key ids, GitHub tokens
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"
+    rb"|(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})(?![A-Za-z0-9_])")
 MAX_UNTRACKED_BYTES = 10 * 1024 * 1024
+# Every match of _SECRET_CONTENT contains one of these. bytearray.find is far faster than the regex, so the
+# regex only runs on a chunk that holds a literal.
+_SECRET_LITERALS = (b"-----BEGIN ", b"AKIA", b"ASIA", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_")
+SCAN_CHUNK_BYTES = 1024 * 1024  # content scan reads this much at a time
+SCAN_OVERLAP_BYTES = 512  # kept from the previous chunk; longer than any pattern (UTF-16 key header is 62)
 MAX_UNTRACKED_TOTAL_BYTES = 100 * 1024 * 1024  # all new files together
 STALE_REF_SECONDS = 24 * 3600
 
@@ -193,18 +210,45 @@ def _should_skip(root: Path, rel: str, max_bytes: int) -> bool:
     return _has_secret_content(root / rel)
 
 
+def _looks_utf16(head: bytes) -> bool:
+    """A byte order mark, or one byte of every pair being NUL (ASCII text in UTF-16)."""
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    return any(len(half) >= 4 and half.count(0) * 10 >= len(half) * 9 for half in (head[0::2], head[1::2]))
+
+
 def _has_secret_content(path: Path) -> bool:
-    """True when a small text file holds a private-key header or an AWS access key id."""
+    """True when the file holds a private-key header, an AWS access key id or a GitHub token.
+
+    Reads the whole file, text or binary, in 1 MiB chunks that overlap by 512 bytes, so a match across a
+    chunk boundary is found, and stops at the first match. Files above MAX_UNTRACKED_BYTES are not read
+    (they are skipped by size). UTF-16 text (PowerShell redirection writes it) is also scanned with its
+    NUL bytes removed.
+    """
+    search = _SECRET_CONTENT.search
     try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_SCAN_BYTES:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_UNTRACKED_BYTES:
             return False
         with path.open("rb") as handle:
-            data = handle.read(MAX_SCAN_BYTES + 1)
+            buf = bytearray(SCAN_OVERLAP_BYTES + SCAN_CHUNK_BYTES)
+            view = memoryview(buf)
+            keep = 0
+            utf16 = None
+            while True:
+                got = handle.readinto(view[keep:])
+                if not got:
+                    return False
+                end = keep + got
+                if utf16 is None:
+                    utf16 = _looks_utf16(bytes(view[:min(end, 8192)]))
+                if any(buf.find(lit, 0, end) >= 0 for lit in _SECRET_LITERALS) and search(view[:end]):
+                    return True
+                if utf16 and search(bytes(view[:end]).replace(b"\0", b"")):
+                    return True
+                keep = min(SCAN_OVERLAP_BYTES, end)
+                view[:keep] = bytes(view[end - keep:end])
     except OSError:
         return False
-    if b"\0" in data[:8192]:
-        return False  # binary
-    return bool(_SECRET_CONTENT.search(data))
 
 
 def _warn_modified_secrets(root: Path, env: dict) -> None:
@@ -216,8 +260,7 @@ def _warn_modified_secrets(root: Path, env: dict) -> None:
         name = parts[-1]
         named = _SECRET_NAME.match(name) and not _SECRET_OK.match(name)
         if named or _SECRET_DIRS.intersection(p.lower() for p in parts[:-1]):
-            print(f"kr: warning: tracked file {rel} looks like a secret and its changes are being sent",
-                  file=progress_stream(), flush=True)
+            say(f"kr: warning: tracked file {rel} looks like a secret and its changes are being sent")
 
 
 def _file_size(root: Path, rel: str) -> int:
@@ -353,9 +396,9 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
     finally:
         _git("update-ref", "-d", ref, cwd=root, check=False)
     for note in notes:
-        print(f"kr: {note}", file=progress_stream(), flush=True)
+        say(f"kr: {note}")
     if skipped:
-        shown = ", ".join(skipped[:5]) + (f" and {len(skipped) - 5} more" if len(skipped) > 5 else "")
-        print(f"kr: not sending {len(skipped)} untracked file(s) (secret names, nested repositories, files over "
-              f"{max_untracked_bytes // 1024 // 1024} MB or over {max_untracked_total // 1024 // 1024} MB in total): {shown}", file=progress_stream(), flush=True)
+        shown = _printable(", ".join(skipped[:5])) + (f" and {len(skipped) - 5} more" if len(skipped) > 5 else "")
+        say(f"kr: not sending {len(skipped)} untracked file(s) (secret names, nested repositories, files over "
+            f"{max_untracked_bytes // 1024 // 1024} MB or over {max_untracked_total // 1024 // 1024} MB in total): {shown}")
     return Snapshot(path=bundle, ref=ref, commit=commit, kind=kind, size=bundle.stat().st_size, skipped=skipped, notes=notes)
