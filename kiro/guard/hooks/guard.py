@@ -68,6 +68,24 @@ RUNNERS = {"uv", "uvx", "npx", "bunx", "pnpm", "pnpx", "yarn", "npm", "poetry", 
 # at that position is the thing being executed, so it is still checked; later ones are arguments of a tool.
 RUNNER_SUBCOMMANDS = {"run", "exec", "x", "dlx", "tool", "start", "shell", "script"}
 PYTHON_RUNNERS = {"uv", "uvx", "pipx"}  # these start a .py file with python, never with a shell
+# Package managers whose dependency fetch can run git for a git URL in a manifest or lock file (package.json
+# "github:o/r", Cargo.toml git = ..., requirements.txt git+https://...), so the command line names no git.
+# name -> the subcommands that fetch; "" means the bare command fetches too (`yarn`, `bundle`).
+FETCHERS = {
+    "npm": {"install", "i", "ci", "add", "update", "up", "upgrade"},
+    "pnpm": {"install", "i", "add", "update", "up", "upgrade"},
+    "yarn": {"", "install", "add", "upgrade", "up"},
+    "bun": {"install", "i", "add", "update"},
+    "cargo": {"build", "b", "check", "c", "fetch", "install", "update", "run", "r", "test", "t", "bench",
+              "doc", "vendor", "generate-lockfile", "tree", "metadata", "clippy"},
+    "go": {"get", "build", "install", "mod", "run", "test", "list", "vet", "work"},
+    "pip": {"install", "download", "wheel"}, "pip3": {"install", "download", "wheel"},
+    "uv": {"pip", "sync", "add", "lock"},
+    "poetry": {"install", "add", "lock", "update"}, "pipenv": {"install", "sync", "lock", "update"},
+    "pdm": {"install", "add", "sync", "lock", "update"},
+    "bundle": {"", "install", "update"}, "gem": {"install"}, "composer": {"install", "update", "require"},
+    "conda": {"install", "create", "update", "env"}, "mamba": {"install", "create", "update", "env"},
+}
 
 DATA_ARG_EXTS = (".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".md", ".json", ".toml", ".txt",
                  ".yml", ".yaml", ".cfg", ".ini", ".rs", ".go")
@@ -118,8 +136,9 @@ BAD_GIT_ENV = re.compile(
     r"|GIT_PROXY_COMMAND|GIT_SSH[A-Z_]*|GIT_EXTERNAL_DIFF|GIT_HTTP_[A-Z_]+|GIT_CURL_[A-Z_]+"
     r")(=|$)")
 # Proxy and CA variables redirect or intercept the GitHub token traffic of git and curl. They are blocked
-# only on a command that uses git or curl (or on no command at all: `export HTTPS_PROXY=x` outlives the
-# segment), so `HTTPS_PROXY=x npm install` works. NO_PROXY only bypasses a proxy and is allowed.
+# only on a command that can run git or curl (or on no command at all: `export HTTPS_PROXY=x` outlives the
+# segment), including a package manager's dependency fetch (see FETCHERS), so `HTTPS_PROXY=x npm test` works
+# and `HTTPS_PROXY=x npm install` does not. NO_PROXY only bypasses a proxy and is allowed.
 PROXY_ENV = re.compile(
     r"^(export\s+|declare\s+(-x\s+)?)?(CURL_CA_BUNDLE|SSL_CERT_[A-Z]+|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS"
     r"|(?i:(https?|all)_proxy))(=|$)")
@@ -1088,6 +1107,9 @@ def proxy_env_applies(seg):
     # A shell, a wrapper, make or a script file runs git or curl with a name this check cannot see
     # (bash -c "g'it' fetch", sh ./deploy.sh): the proxy variable is inherited by the child.
     first = os.path.basename(words[0])
+    fetches = FETCHERS.get(first if first in FETCHERS else re.sub(r"[0-9.]+\Z", "", first))
+    if fetches is not None and (any(w in fetches for w in words[1:]) or ("" in fetches and len(words) == 1)):
+        return True  # a dependency fetch runs git for git URLs in the manifest, with the variable inherited
     # An interpreter or a runner starts a script or package that may run git (python x.py, uv run, npm exec).
     return (first in SPAWNERS or "/" in words[0] or first.endswith((".sh", ".bash")) or bool(INTERPRETER_RE.fullmatch(first))
             or (first in RUNNERS and any(w in RUNNER_SUBCOMMANDS for w in words[1:])))

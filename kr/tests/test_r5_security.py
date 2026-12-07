@@ -69,7 +69,7 @@ def test_guard_blocks_bypass(repo, command):
     "bash -n push.sh",
     "bash -vn push.sh",
     "shellcheck push.sh",
-    "HTTPS_PROXY=http://127.0.0.1:9 npm install",
+    "HTTPS_PROXY=http://127.0.0.1:9 npm test",
     "GIT_TRACE=0 git status",
     "NO_PROXY=* git fetch",
 ])

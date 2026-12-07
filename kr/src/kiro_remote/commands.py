@@ -25,7 +25,7 @@ from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError, Rea
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, make_session, read_beat
-from .config import Config, JobRecord, KrError, State
+from .config import SESSION_MAX_SECONDS, Config, JobRecord, KrError, State
 from .gitlocal import (
     RepoSpec,
     detect_repo,
@@ -1103,10 +1103,17 @@ def cmd_logs(ctx: Context, job_ref: str | None, keep_following: bool) -> int:
     return exit_status(state) if state not in ("running",) else 0
 
 
-def _age(timestamp: str) -> str:
+def _utc_seconds(timestamp: str) -> int:
+    """Epoch seconds of a kr-remote UTC timestamp (2026-01-02T03:04:05Z), or 0 when it doesn't parse."""
     try:
-        started = calendar.timegm(time.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ"))  # the timestamp is UTC
+        return calendar.timegm(time.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ"))
     except ValueError:
+        return 0
+
+
+def _age(timestamp: str) -> str:
+    started = _utc_seconds(timestamp)  # the timestamp is UTC
+    if not started:
         return "?"
     minutes = max(0, int((time.time() - started) // 60))
     return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h" if minutes < 2880 else f"{minutes // 1440}d"
@@ -1138,6 +1145,12 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
         # With no exit code and an old heartbeat the job either stopped or the S3 copy is behind.
         # S3 alone cannot tell which, so say so instead of guessing "stopped".
         state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
+        if state == "stale":
+            # Unless the last sign of life is older than any session can live: then nothing can still run it.
+            # (Jobs from images before heartbeat-live, or from sessions kr never recorded, stayed "stale".)
+            last = beat or _utc_seconds((get("started_at") or "").strip())
+            if last and now - last > SESSION_MAX_SECONDS + HEARTBEAT_STALE_SECONDS:
+                state = "stopped"
     slug = repo.get("slug") if isinstance(repo, dict) else None
     return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], "mode": mode if isinstance(mode, str) else None,
             "repo": slug if isinstance(slug, str) else None,

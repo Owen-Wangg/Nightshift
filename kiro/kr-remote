@@ -62,6 +62,8 @@ KILL_GRACE_SECONDS = 5  # a timed-out or terminated job gets this long to exit a
 WORKSPACE_OWNER_FILE = ".kr-job"  # in an exec workspace: the job that last used it
 STALE_START_DIR_DAYS = 1  # half-built `.start-*` folders left by a crashed `start` are removed after this
 JOB_KEEP_DAYS = 30  # finished jobs older than this are deleted from the shared storage
+# A finished job's worktree leaves the session's local disk this long after the job ended; `kr resume` rebuilds it.
+WORKTREE_KEEP_SECONDS = 2 * 3600
 RESULT_FILE = "result.json"  # in the job folder: what became of the job's work (see preserve_work)
 STATE_DIR = "kiro-state"  # in the job folder: the part of Kiro's data folder that `kr resume` needs
 # Kiro's conversation store: sessions and their index files. Credentials, logs, agents and caches are left out.
@@ -438,11 +440,87 @@ def prune_old_jobs(days: int = JOB_KEEP_DAYS) -> None:
             continue
 
 
+def _finished_before(folder: Path, cutoff: float) -> bool:
+    """True when the job has an exit code written before cutoff and a result.json (what restore_workspace needs)."""
+    try:
+        code = folder / "exit_code"
+        return bool(read_text(code).strip()) and code.stat().st_mtime < cutoff and (folder / RESULT_FILE).is_file()
+    except OSError:
+        return False
+
+
+def prune_finished_worktrees(keep_seconds: float = WORKTREE_KEEP_SECONDS) -> None:
+    """Remove from the session's local disk the worktrees of jobs that ended more than keep_seconds ago.
+
+    Without this every `kr run` on a long session keeps a full checkout (and its build output) until the session
+    ends. A worktree goes only when every job that names it ended before the cutoff and wrote result.json, and no
+    unfinished job resumes one of them: `kr resume` then rebuilds it from the saved work (restore_workspace).
+    Shared `exec-*` workspaces are kept, they cache dependencies. Never raises.
+    """
+    cutoff = time.time() - keep_seconds
+    try:
+        candidates = {p.name for p in WORK_ROOT.iterdir()
+                      if p.is_dir() and JOB_ID_PATTERN.match(p.name) and not p.name.startswith("exec-")}
+        folders = list(JOBS_DIR.iterdir()) if candidates else []
+    except OSError:
+        return
+    if not candidates:
+        return
+    oldest = min(candidates)  # job IDs start with a timestamp: older folders can't name these worktrees
+    owners: dict = {}
+    busy = set()
+    for folder in folders:
+        try:
+            if not JOB_ID_PATTERN.match(folder.name) or folder.name < oldest or not folder.is_dir():
+                continue
+            named = Path(read_text(folder / "workdir").strip() or "/nonexistent")
+            if named.parent == WORK_ROOT and named.name in candidates:
+                owners.setdefault(named.name, []).append(folder)
+            if not read_text(folder / "exit_code").strip():
+                # A resume job that is starting has no workdir file yet: keep the worktree it will reuse.
+                try:
+                    spec = json.loads((folder / "spec.json").read_text())
+                except (OSError, ValueError):
+                    spec = {}
+                previous = spec.get("resume_job") if isinstance(spec, dict) else None
+                if isinstance(previous, str) and JOB_ID_PATTERN.match(previous):
+                    busy.add(Path(read_text(JOBS_DIR / previous / "workdir").strip() or "/nonexistent").name)
+        except OSError:
+            continue
+    for name, jobs in owners.items():
+        if name in busy or not all(_finished_before(folder, cutoff) for folder in jobs):
+            continue
+        try:
+            _remove_worktree(WORK_ROOT / name, jobs[0])
+        except Exception:  # cleanup must never fail the start that triggered it
+            pass
+
+
+def _remove_worktree(workdir: Path, folder: Path) -> None:
+    """git worktree remove, holding the worktree's resume lock so a resume that starts now waits or fails cleanly."""
+    try:
+        slug = (json.loads((folder / "spec.json").read_text()).get("repo") or {}).get("slug", "")
+    except (OSError, ValueError, AttributeError):
+        return
+    if not SLUG_PATTERN.match(slug or "") or not cache_path(slug).is_dir():
+        return
+    with open(str(WORK_ROOT / f".resume-{workdir.name}.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # a resume holds it
+        cache = cache_path(slug)
+        git("worktree", "remove", "--force", str(workdir), cwd=cache, check=False)
+        shutil.rmtree(str(workdir), ignore_errors=True)
+        git("worktree", "prune", cwd=cache, check=False)
+
+
 def cmd_start(job_id: str) -> int:
     load_runtime_env()
     spec = json.load(sys.stdin)
     start_job(job_id, spec)
     prune_old_jobs()  # after the job is placed: a slow shared disk must not delay the start
+    prune_finished_worktrees()
     print(json.dumps({"ok": True, "job": job_id}))
     return 0
 
@@ -468,6 +546,7 @@ def cmd_start_many() -> int:
             results.append({"job": item["job"], "ok": False, "reason": "internal",
                             "error": f"{type(error).__name__}: {error}"})
     prune_old_jobs()
+    prune_finished_worktrees()
     print(json.dumps({"ok": True, "results": results}))
     return 0
 

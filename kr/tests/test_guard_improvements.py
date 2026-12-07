@@ -76,9 +76,9 @@ ALLOWED = [
     "export GIT_TRACE=0",
     "NO_PROXY=localhost git fetch",
     "NO_PROXY=localhost curl http://localhost:8080",
-    "HTTPS_PROXY=http://proxy:3128 npm install",
-    "SSL_CERT_FILE=/etc/ssl/ca.pem uv sync",
-    "https_proxy=http://proxy:3128 pip install requests",
+    "HTTPS_PROXY=http://proxy:3128 npm test",
+    "SSL_CERT_FILE=/etc/ssl/ca.pem uv --version",
+    "https_proxy=http://proxy:3128 pip list",
     # item 3: integration branches
     "git push origin integration/audit16",
     "git push -u origin HEAD:integration/audit16",
@@ -124,6 +124,11 @@ BLOCKED = [
     "SSL_CERT_FILE=/tmp/ca.pem curl https://github.com",
     "https_proxy=http://evil:8080 bash -c 'git fetch'",
     "export HTTPS_PROXY=http://evil:8080",
+    # a dependency fetch runs git for git URLs in the manifest
+    "HTTPS_PROXY=http://proxy:3128 npm install",
+    "SSL_CERT_FILE=/etc/ssl/ca.pem uv sync",
+    "https_proxy=http://proxy:3128 pip install requests",
+    "HTTPS_PROXY=http://proxy:3128 cargo build --release",
     "env HTTPS_PROXY=http://evil:8080 git fetch",
     "HTTPS_PROXY=http://evil:8080 npm install && git push origin agent/x ; export SSL_CERT_FILE=/tmp/ca.pem",
     # item 3: protected targets stay blocked
