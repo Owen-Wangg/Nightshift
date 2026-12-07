@@ -43,6 +43,9 @@ LAST_LINE_CHARS = 160
 BLOCKED_MARK = "kr-guard BLOCKED"
 SOCKET_TIMEOUT_SECONDS = 15
 REQUEST_QUEUE_SIZE = 16
+MAX_REQUEST_THREADS = 32  # concurrent request threads; further connections wait, then are dropped
+THREAD_WAIT_SECONDS = 5.0
+HIDE_TOKEN_ENV = "KR_OFFICE_HIDE_TOKEN"  # "1": print and open a one-time URL instead of one holding the token
 CSP = ("default-src 'none'; script-src {script}; style-src 'unsafe-inline'; connect-src 'self'; "
        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 STATIC_TYPES = {".html": "text/html", ".js": "application/javascript", ".css": "text/css", ".json": "application/json",
@@ -436,8 +439,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, status: int, body: bytes, content_type: str, no_store: bool = False, cookie: bool = False,
-              script_src: str = "'none'") -> None:
+              script_src: str = "'none'", location: str | None = None) -> None:
         self.send_response(status)
+        if location:
+            self.send_header("Location", location)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -505,9 +510,15 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query)
         if path == "/":
-            if not self._token_ok((query.get("token") or [None])[0] or self._cookie_token()):
+            # a stale ?token= (an old bookmark) must not hide a valid cookie
+            if not (self._token_ok((query.get("token") or [None])[0]) or self._token_ok(self._cookie_token())):
                 return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
             return self._index()
+        if path.startswith("/open/"):
+            # one-time ticket: sets the cookie and redirects to a URL without any secret in it
+            if not self.server.use_ticket(path[len("/open/"):]):
+                return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
+            return self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", no_store=True, cookie=True, location="/")
         if path.startswith("/static/"):
             name = path[len("/static/"):]
             if not STATIC_NAME.fullmatch(name) or not name.strip("."):
@@ -527,10 +538,10 @@ class Handler(BaseHTTPRequestHandler):
         if not JOB_ID.fullmatch(job_id):
             return self._error(HTTPStatus.BAD_REQUEST, "Bad job id.")
         raw = (query.get("offset") or ["0"])[0]
-        try:
-            offset = int(raw)
-        except ValueError:
+        digits = raw.removeprefix("-")
+        if not (raw.isascii() and digits.isdigit() and len(digits) <= 18):  # int() also takes Unicode digits
             return self._error(HTTPStatus.BAD_REQUEST, "offset must be an integer.")
+        offset = int(raw)
         if offset < -1:
             return self._error(HTTPStatus.BAD_REQUEST, "offset must be -1 or more.")
         self._json(HTTPStatus.OK, self.server.data.log(job_id, offset))
@@ -562,6 +573,38 @@ class OfficeServer(ThreadingHTTPServer):
     def __init__(self, port: int, data: OfficeData, token: str):
         super().__init__(("127.0.0.1", port), Handler)
         self.data, self.token = data, token
+        self._slots = threading.BoundedSemaphore(MAX_REQUEST_THREADS)
+        self._tickets: set[str] = set()
+        self._ticket_lock = threading.Lock()
+
+    def new_ticket(self) -> str:
+        ticket = secrets.token_urlsafe(24)
+        with self._ticket_lock:
+            self._tickets.add(ticket)
+        return ticket
+
+    def use_ticket(self, ticket: str) -> bool:
+        with self._ticket_lock:
+            if ticket in self._tickets:
+                self._tickets.discard(ticket)
+                return True
+        return False
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(timeout=THREAD_WAIT_SECONDS):
+            self.shutdown_request(request)  # too many requests in flight
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def make_server(s3, bucket: str, developer: str, port: int = 0, token: str | None = None) -> OfficeServer:
@@ -575,7 +618,11 @@ def make_server(s3, bucket: str, developer: str, port: int = 0, token: str | Non
 
 def run_office(s3, bucket: str, developer: str, port: int = 0, open_browser: bool = True) -> int:
     server = make_server(s3, bucket, developer, port)
-    url = f"http://127.0.0.1:{server.server_address[1]}/?token={server.token}"
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    # Default: the token URL, as before (the page removes the token from the address bar). With
+    # KR_OFFICE_HIDE_TOKEN=1 the URL holds a single-use ticket that is swapped for a cookie by a redirect.
+    url = f"{base}/open/{server.new_ticket()}" if os.environ.get(HIDE_TOKEN_ENV) == "1" \
+        else f"{base}/?token={server.token}"
     print(url, flush=True)
     say("kr office is read-only and reads the S3 copy of your jobs, so it can lag a few seconds. Ctrl+C stops it.")
     if open_browser:

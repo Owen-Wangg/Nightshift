@@ -145,7 +145,7 @@ def test_keyboard_interrupt_exits_130(monkeypatch, capsys):
 
 def test_eof_exits_2_with_a_hint(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_dispatch", raiser(EOFError()))
-    assert cli.main(["status"]) == 2
+    assert cli.main(["offboard"]) == 2
     assert "--yes" in capsys.readouterr().err
 
 

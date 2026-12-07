@@ -86,15 +86,27 @@ SAFE_CONFIG_KEYS = re.compile(
     r"|init\.defaultbranch|pull\.(rebase|ff)|fetch\.(prune|prunetags|parallel)|merge\.(ff|conflictstyle)"
     r"|rebase\.(autostash|autosquash)|rerere\.enabled|commit\.(gpgsign|verbose)|tag\.(sort|gpgsign)"
     r"|diff\.(algorithm|renames|colormoved|context)|apply\.whitespace|gc\.auto|safe\.directory"
-    r"|branch\.sort|branch\..+\.description|branch\.autosetup(merge|rebase)|i18n\..+)$")
+    r"|branch\.sort|branch\..+\.description|branch\.autosetup(merge|rebase)|i18n\..+"
+    r"|push\.autosetupremote|rebase\.updaterefs|submodule\.recurse|protocol\.version|http\.postbuffer"
+    r"|core\.compression|diff\.noprefix|gpg\.format)$")
+# These keys can run a program, so they are allowed only with a value that cannot (see check_config_key).
+VALUE_CHECKED_KEYS = re.compile(r"^(core\.(editor|pager)|pager\..+)$")
+SAFE_PAGER_VALUES = {"false", "cat"}
 BAD_GIT_ENV = re.compile(
     r"^(export\s+|declare\s+(-x\s+)?)?(GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
-    r"|GIT_EXEC_PATH|GIT_CONFIG"
+    r"|GIT_EXEC_PATH|GIT_CONFIG|GIT_TEMPLATE_DIR"
     # Variables that make git print or redirect the GitHub token (Authorization header in a trace,
     # a proxy or CA the job controls, an askpass or ssh program).
-    r"|GIT_TRACE[A-Z_0-9]*|GIT_CURL_VERBOSE|GIT_REDACT[A-Z_]*|GIT_SSL_[A-Z_]+|GIT_ASKPASS|SSH_ASKPASS"
+    r"|GIT_TRACE(?!=0$)[A-Z_0-9]*|GIT_CURL_VERBOSE|GIT_REDACT[A-Z_]*|GIT_SSL_[A-Z_]+|GIT_ASKPASS|SSH_ASKPASS"
     r"|GIT_PROXY_COMMAND|GIT_SSH[A-Z_]*|GIT_EXTERNAL_DIFF|GIT_HTTP_[A-Z_]+|GIT_CURL_[A-Z_]+"
-    r"|CURL_CA_BUNDLE|SSL_CERT_[A-Z]+|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS|(?i:(https?|all|no)_proxy))(=|$)")
+    r")(=|$)")
+# Proxy and CA variables redirect or intercept the GitHub token traffic of git and curl. They are blocked
+# only on a command that uses git or curl (or on no command at all: `export HTTPS_PROXY=x` outlives the
+# segment), so `HTTPS_PROXY=x npm install` works. NO_PROXY only bypasses a proxy and is allowed.
+PROXY_ENV = re.compile(
+    r"^(export\s+|declare\s+(-x\s+)?)?(CURL_CA_BUNDLE|SSL_CERT_[A-Z]+|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS"
+    r"|(?i:(https?|all)_proxy))(=|$)")
+GIT_OR_CURL = re.compile(r"(?<![\w.-])(git|curl)(?![\w-])")
 GIT_CONTEXT_ENV = {"HOME", "XDG_CONFIG_HOME", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"}
 GIT_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
                          "--show-origin", "--show-scope", "--name-only", "--get-color",
@@ -272,7 +284,8 @@ def check_path(raw, cwd, why, self_only=False):
         for cand in {m, os.path.realpath(m)}:
             if is_self_path(cand):
                 block("%s: %s is a kr-managed path (launcher, guard, agent files, git config)" % (why, raw))
-    for cand in {full, os.path.realpath(full)}:
+    # A glob such as .gith* or .[g]ithub reaches the directory through its matches.
+    for cand in {c for m in [full] + matches for c in (m, os.path.realpath(m))}:
         if is_workflow_path(cand):
             block("%s: %s is under .github/workflows (CI config is read-only for agents)" % (why, raw))
         if is_github_dir(cand) and re.match(r"shell (%s)$" % "|".join(DESTRUCTIVE), why):
@@ -297,8 +310,12 @@ def git_out(args, cwd):
         return ""
 
 
-def check_config_key(key, via):
-    if not SAFE_CONFIG_KEYS.match(key.strip().lower()):
+def check_config_key(key, via, value=None):
+    """value is the value being set, or None when it is unknown (read from the environment, an unset)."""
+    k = key.strip().lower()
+    if VALUE_CHECKED_KEYS.match(k) and value is not None and value.strip() in SAFE_PAGER_VALUES:
+        return
+    if not SAFE_CONFIG_KEYS.match(k):
         block("git config key %r is not on the allowlist of harmless keys (it could change aliases, "
               "push targets, remotes, hooks, credentials or run a program) %s" % (key, via))
 
@@ -312,7 +329,8 @@ def git_subcommand(tokens, cwd):
         if t == "-C" and i + 1 < len(tokens):
             gcwd = resolve(tokens[i + 1], gcwd)
         if t == "-c" and i + 1 < len(tokens):
-            check_config_key(tokens[i + 1].split("=", 1)[0], "on the command line (git -c)")
+            kv = tokens[i + 1].split("=", 1)
+            check_config_key(kv[0], "on the command line (git -c)", kv[1] if len(kv) > 1 else None)
         if name == "--config-env":
             val = t.split("=", 1)[1] if "=" in t else (tokens[i + 1] if i + 1 < len(tokens) else "")
             check_config_key(val.split("=", 1)[0], "on the command line (git --config-env)")
@@ -463,7 +481,11 @@ def check_git_config(args, cwd=None):
             check_config_key(p + ".x", "(git config write)")
         return
     if pos and (write or len(pos) >= 2):
-        check_config_key(pos[0], "(git config write)")
+        check_config_key(pos[0], "(git config write)", pos[1] if len(pos) > 1 else None)
+
+
+GIT_INDEX_SUBS = {"add", "commit", "rm", "mv", "restore", "checkout", "apply", "am", "reset", "stash", "clean",
+                  "switch", "cherry-pick", "revert", "merge", "rebase", "pull"}
 
 
 def check_git(tokens, cwd, indirect=False):
@@ -476,6 +498,11 @@ def check_git(tokens, cwd, indirect=False):
         block("git credential (GitHub token helper) cannot be run from the agent shell")
     if sub == "remote" and not COMMAND["lenient"] and args and args[0] in ("add", "set-url", "rename", "set-branches", "remove", "rm"):
         block("git remote %s could redirect pushes to another repository and is not allowed" % args[0])
+    if sub in GIT_INDEX_SUBS and "-C" in tokens[:len(tokens) - len(args) - 1] and (
+            is_github_dir(gcwd) or is_workflow_path(gcwd)):
+        block("git -C into .github: git %s could stage or change the workflows (CI config is read-only for agents)" % sub)
+    if sub in ("init", "clone") and any(_long_opt_in(a, ("--template",)) for a in args):
+        block("git %s --template copies hooks into the new repository and is not allowed" % sub)
     if sub in ("push", "config"):
         for t in tokens[:len(tokens) - len(args) - 1]:
             if t.split("=", 1)[0] in ("--git-dir", "--work-tree"):
@@ -952,6 +979,15 @@ def is_shell_script_file(path, cwd):
 
 
 # ---------------------------------------------------------------- one command
+def proxy_env_applies(seg):
+    """True when a proxy or CA variable in this segment can reach git or curl: a word of the segment names
+    one of them, or the segment sets only variables (export, env, a bare assignment) for later commands."""
+    words = [t for t in seg if not is_op(t) and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", t)
+             and t not in ("export", "env", "declare", "typeset", "readonly", "local", "command")
+             and not t.startswith("-")]
+    return not words or any(GIT_OR_CURL.search(w) for w in words)
+
+
 def check_segment(seg, cwd, depth, indirect=False):
     """Checks one simple command. Returns the cwd for later segments."""
     for idx, t in enumerate(seg):
@@ -962,7 +998,11 @@ def check_segment(seg, cwd, depth, indirect=False):
                                           for p in seg[:idx]):
             continue
         if not is_op(t) and BAD_GIT_ENV.match(t):
-            block("git config environment variable %r is not allowed (it can inject aliases or hooks)" % t.split("=")[0])
+            block("git config environment variable %r is not allowed (it can inject git config, or trace or redirect "
+                  "the GitHub token traffic via proxy, CA or trace settings)" % t.split("=")[0])
+        if not is_op(t) and PROXY_ENV.match(t) and proxy_env_applies(seg):
+            block("proxy or CA environment variable %r is not allowed on a git or curl command (it can redirect "
+                  "or intercept the GitHub token traffic)" % t.split("=")[0])
     check_redirects(seg, cwd)
     orig = seg
     check_secret_words(orig)
@@ -1052,7 +1092,8 @@ def check_segment(seg, cwd, depth, indirect=False):
                 block("shell nesting is too deep to analyse")
             check_command(val, cwd, depth + 1, indirect)
         elif kind == "file":
-            check_script_file(val, cwd, depth)
+            if not is_noexec_shell(args):
+                check_script_file(val, cwd, depth)
         elif kind == "stdin":
             redirs = [t for t in orig if is_op(t) and t.lstrip("0123456789") in ("<", "<<", "<<-")]
             if any(t.lstrip("0123456789") in ("<<", "<<-") for t in redirs):
@@ -1081,6 +1122,12 @@ def check_segment(seg, cwd, depth, indirect=False):
             block("interpreter one-liner (%s -c/-e) runs git with a command built at run time" % cmd)
         if mentions_protected_name(code) or (dynamic and (protect_tests() or looks_protected(code))):
             block("interpreter one-liner (%s -c/-e) touches test files, workflows or kr-managed paths, or runs dynamic code" % cmd)
+    elif cmd in LINTERS:
+        if cmd == "shfmt" and any(a in ("-w", "--write") or re.fullmatch(r"-[A-Za-z]*w[A-Za-z]*", a) for a in args):
+            for a in plain:
+                check_path(a, cwd, "shell shfmt -w")
+    elif cmd in ("awk", "gawk", "mawk", "nawk") and not is_inplace(cmd, args):
+        check_awk(args, cwd)
     elif cmd == "tee":
         for a in plain:
             check_path(a, cwd, "shell tee")
@@ -1093,8 +1140,15 @@ def check_segment(seg, cwd, depth, indirect=False):
         symbolic = any(x == "--symbolic" or re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", x) for x in args)
         if cmd == "ln" and symbolic and paths and not any(x.startswith("-t") or x.startswith("--target-directory") for x in args):
             paths = paths[-1:]  # a symlink's target is only read; the link name is what gets written
+        if cmd == "cp" and len(paths) > 1 and not any(
+                x.startswith("--target-directory") or re.fullmatch(r"-[A-Za-z]*t.*", x) for x in args):
+            paths = paths[-1:]  # cp reads its sources; only the destination is written
         for a in paths:
             check_path(a, cwd, "shell " + cmd)
+        if indirect and cmd in DESTRUCTIVE and not COMMAND["lenient"] and re.search(
+                r"\.github|workflows", COMMAND["text"]):
+            block("%s run through xargs or find -exec in a command that names .github or workflows: the files it "
+                  "removes cannot be checked (CI config is read-only for agents)" % cmd)
         if cmd in ("cp", "mv", "install") and plain:
             COMMAND["written"].add(resolve(expand_home(plain[-1]), cwd))
     elif cmd in SELF_ONLY_MUTATORS:
@@ -1108,6 +1162,12 @@ def check_segment(seg, cwd, depth, indirect=False):
                     block("find with -delete/-exec on a test or workflow path")
                 if not re.search(r"[$`]", a) and is_self_path(resolve(expand_home(a), cwd)) and "-delete" in args:
                     block("find -delete on a kr-managed path")
+                # find .github -delete removes the workflows with the directory.
+                if "-delete" in args and not re.search(r"[$`]", a):
+                    target = resolve(expand_home(a), cwd)
+                    if is_github_dir(target) or is_github_dir(os.path.realpath(target)):
+                        block("find -delete on the .github directory, which holds the workflows (CI config is read-only for agents)")
+        check_find_patterns(args, cwd)
         i = 0
         while i < len(args):
             if args[i] in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -1127,6 +1187,9 @@ def check_segment(seg, cwd, depth, indirect=False):
 ENVIRON_FILE = re.compile(r"/proc/(self|thread-self|\d+|\*|\$[^/]*)/(task/[^/]+/)?environ\b")
 
 
+CREDENTIAL_FILE = re.compile(r"(?:^|/)(\.git-credentials|\.aws/credentials|\.config/git/credentials)$")
+
+
 def check_secret_words(seg):
     """Words (redirect targets included) that read the process environment or the key variable."""
     lenient = COMMAND["lenient"]  # a script's quoted test strings must not count as a read
@@ -1136,6 +1199,8 @@ def check_secret_words(seg):
         if (ENVIRON_FILE.fullmatch(w) if lenient else ENVIRON_FILE.search(w)) or (
                 not lenient and re.search(r"\$\{?KIRO_API_KEY", w)):
             block("reading the process environment (/proc/*/environ, $KIRO_API_KEY) is not allowed (it holds the API key)")
+        if CREDENTIAL_FILE.search(w) and not lenient:
+            block("credential files (~/.git-credentials, ~/.aws/credentials) cannot be read from the agent shell")
 
 
 def check_secret_env(cmd, args):
@@ -1193,7 +1258,110 @@ def option_paths(cmd, args):
     return out
 
 
+# Linters only read the script they are given. Analysing that script as if it were run (a /proc/*/environ
+# test in kiro/run.sh) would block linting for no reason.
+LINTERS = {"shellcheck", "shfmt"}
+
+
+def is_noexec_shell(args):
+    """bash -n / sh -n / -o noexec parse a script without running it."""
+    for i, a in enumerate(args):
+        if a == "--" or not a.startswith(("-", "+")):
+            return False
+        if re.fullmatch(r"-[A-Za-z]*n[A-Za-z]*", a) and "c" not in a:
+            return True
+        if a == "-o" and i + 1 < len(args) and args[i + 1] == "noexec":
+            return True
+    return False
+
+
+AWK_OUT = re.compile(r"(>>?|\|&?)\s*((?:\"(?:[^\"\\]|\\.)*\"\s*)+)")
+
+
+FIND_PATH_TESTS = ("-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex")
+FIND_NAME_TESTS = ("-name", "-iname")
+
+
+def check_find_patterns(args, cwd):
+    """find ... -path '*/workflows/*' -delete, find . -name ci.yml -delete, find ... -exec rm {} +:
+    the .github path never appears as a start point, so match the patterns against the workflows."""
+    inner = []
+    for i, a in enumerate(args):
+        if a in ("-exec", "-execdir", "-ok", "-okdir") and i + 1 < len(args):
+            inner.append(os.path.basename(args[i + 1]))
+    if not ("-delete" in args or any(c in FILE_MUTATORS or c in ("sed", "perl", "tee") for c in inner)):
+        return
+    starts = []
+    for a in args:
+        if a.startswith("-") or a in ("(", "!"):
+            break
+        starts.append(a)
+    names = [args[i + 1] for i, a in enumerate(args[:-1]) if a in FIND_NAME_TESTS]
+    paths = [args[i + 1] for i, a in enumerate(args[:-1]) if a in FIND_PATH_TESTS]
+    for pat in paths + names:
+        if re.search(r"workflows|\.github", pat):
+            block("find -delete/-exec with a pattern that names the workflows (CI config is read-only for agents)")
+    for st in starts or ["."]:
+        if re.search(r"[$`]", st):
+            continue
+        wf = os.path.join(resolve(expand_home(st), cwd), ".github", "workflows")
+        try:
+            files = os.listdir(wf) if os.path.isdir(wf) else []
+        except OSError:
+            files = []
+        for pat in names:
+            if any(fnmatch.fnmatch(f, pat) for f in files):
+                block("find -delete/-exec with -name %r would match a file in %s (CI config is read-only for agents)"
+                      % (pat, wf))
+
+
+def check_awk(args, cwd):
+    """awk can write with print > "file" or print | "cmd", and run commands with system()."""
+    progs, i, have_prog = [], 0, False
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a in ("-f", "--file") and i < len(args):
+            have_prog = True
+            try:
+                with open(resolve(expand_home(args[i]), cwd), "r", errors="replace") as f:
+                    progs.append(f.read(1000000))
+            except OSError:
+                pass
+            i += 1
+        elif a.startswith("--file="):
+            have_prog = True
+        elif a in ("-e", "--source") and i < len(args):
+            have_prog = True
+            progs.append(args[i])
+            i += 1
+        elif a in ("-v", "--assign") and i < len(args):
+            i += 1
+        elif a == "--":
+            if not have_prog and i < len(args):
+                progs.append(args[i])
+            break
+        elif a.startswith("-") and len(a) > 1:
+            continue
+        else:
+            if not have_prog:
+                progs.append(a)
+            break
+    for prog in progs:
+        for m in AWK_OUT.finditer(prog):
+            target = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(2)))
+            if m.group(1).startswith(">"):
+                check_path(target, cwd, "awk output redirect")
+            elif mentions_protected_name(target):
+                block("awk pipes into a command that touches test files, workflows or kr-managed paths")
+        if re.search(r"system\s*\(|\|\s*&?\s*[^\s\"]|>\s*[^\s\">]", prog) and (
+                mentions_protected_name(prog) or re.search(r"\.github", prog)):
+            block("awk program writes or runs a command and mentions test files, workflows or kr-managed paths")
+
+
 def is_script_command(cmd, word, cwd):
+    if cmd in LINTERS:
+        return False
     if "/" not in word and not cmd.endswith((".sh", ".bash")):
         return False
     if re.search(r"[$`]", word):

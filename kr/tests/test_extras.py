@@ -54,7 +54,7 @@ def test_cancel_script_rejects_bad_job_id():
         extras.cancel_script("x; rm -rf /")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="needs sh and /proc")
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc (the cancel script runs on the Linux runtime)")
 def test_cancel_script_terminates_only_the_matching_runner(tmp_path):
     job = "j20260101-000000-abcd"
     other = "j20260101-000000-zzzzzz"
@@ -144,40 +144,41 @@ def test_cli_routes_cancel(monkeypatch):
 
 # ------------------------------------------------------------------ status filters
 
-TABLE = [
-    "JOB    STATE        MODE     AGE  REPO                     SUMMARY",
-    "aaaa   running      run       3m  o/r                      one",
-    "bbbb   exit 0       exec      1h  o/r                      two",
-    "cccc   exit 1       run       2h  o/r                      three",
-    "dddd   stopped      run       5h  o/r                      four",
-    "eeee   stale        run       5h  o/r                      five",
-]
+ALL_STATES = [{"id": i, "state": st} for i, st in
+              (("a", "running"), ("b", "finished:0"), ("c", "finished:1"), ("d", "stopped"), ("e", "stale"))]
 
 
-def test_filter_running_and_failed():
-    kept, n = extras.filter_status_lines(TABLE, True, False)
-    assert n == 1 and "aaaa" in kept[1] and len(kept) == 2
-    kept, n = extras.filter_status_lines(TABLE, False, True)
-    assert n == 2 and [line[:4] for line in kept[1:]] == ["cccc", "dddd"]
-    kept, n = extras.filter_status_lines(TABLE, True, True)
-    assert n == 3
+def test_job_matches_running_and_failed():
+    ids = lambda r, f: [j["id"] for j in ALL_STATES if extras.job_matches(j, r, f)]
+    assert ids(True, False) == ["a"]
+    assert ids(False, True) == ["c", "d"]
+    assert ids(True, True) == ["a", "c", "d"]
 
 
-def test_filter_keeps_non_table_lines():
-    kept, _ = extras.filter_status_lines([*TABLE, "", "Current session ...abc is probably still running."],
-                                         True, False)
-    assert kept[-1].startswith("Current session")
+JOBS = [{"id": "aaaa", "state": "running"}, {"id": "bbbb", "state": "finished:0"},
+        {"id": "cccc", "state": "finished:2"}, {"id": "dddd", "state": "stopped"}]
+
+
+def _fake_status(jobs):
+    def fake(ctx, select=None, as_json=False, none_note=None):
+        shown = [j for j in jobs if select is None or select(j)]
+        if shown:
+            print("JOB\n" + "\n".join(j["id"] for j in shown))
+        elif none_note:
+            print(none_note, file=sys.stderr)
+        return 0
+    return fake
 
 
 def test_status_filter_prints_only_matches(monkeypatch, capsys):
-    monkeypatch.setattr(c, "cmd_status", lambda ctx: print("\n".join(TABLE)) or 0)
+    monkeypatch.setattr(c, "cmd_status", _fake_status(JOBS))
     assert extras.cmd_status(None, failed=True) == 0
     out = capsys.readouterr().out
     assert "cccc" in out and "aaaa" not in out and "JOB" in out
 
 
 def test_status_filter_no_match_says_so(monkeypatch, capsys):
-    monkeypatch.setattr(c, "cmd_status", lambda ctx: print("\n".join(TABLE[:3])) or 0)
+    monkeypatch.setattr(c, "cmd_status", _fake_status(JOBS[:2]))
     extras.cmd_status(None, failed=True)
     captured = capsys.readouterr()
     assert "JOB" not in captured.out and "No failed jobs" in captured.err
@@ -214,7 +215,7 @@ def test_cli_completion_covers_real_commands(capsys):
     out = capsys.readouterr().out
     for name in ("run", "status", "cancel", "whoami", "completion"):
         assert name in out
-    assert 'status) opts="--failed --help --profile --region --running"' in out
+    assert 'status) opts="--failed --help --json --profile --region --running"' in out
 
 
 # ------------------------------------------------------------------ preflight

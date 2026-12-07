@@ -15,7 +15,7 @@ KIRO = Path(__file__).resolve().parents[2] / "kiro"
 HOOK = KIRO / "guard" / "hooks" / "run-guard.sh"
 
 posix_only = pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("bash") is None or shutil.which("git") is None,
+    not sys.platform.startswith("linux") or shutil.which("bash") is None or shutil.which("git") is None,
     reason="needs bash and git on a POSIX system",
 )
 

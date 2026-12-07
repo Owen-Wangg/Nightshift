@@ -11,7 +11,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from . import __version__
 from .aws import login_hint
-from .config import Config, KrError
+from .config import IDLE_TIMEOUT_RANGE, Config, KrError
 
 ROLE_CHOICES = ("ceo", "board", "dev", "qa", "research", "ops", "judge")  # same as commands.ROLE_CHOICES
 
@@ -32,6 +32,37 @@ def _minutes(text: str) -> float:
         raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
     if not math.isfinite(value):
         raise argparse.ArgumentTypeError(f"must be a finite number, got {text!r}")
+    return value
+
+
+def _idle_timeout(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number of seconds: {text!r}") from None
+    low, high = IDLE_TIMEOUT_RANGE
+    if not low <= value <= high:
+        raise argparse.ArgumentTypeError(f"must be between {low} and {high} seconds, got {value}")
+    return value
+
+
+def _budget(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid amount: {text!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite amount of 0 or more, got {text!r}")
+    return value
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
     return value
 
 
@@ -82,7 +113,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
-    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research or ops "
+    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research, ops or judge "
                    "(judge is stored as board). Shown by kr office")
 
     p = sub.add_parser("fan", parents=[common], help="Start one background kr run per line of a prompt file")
@@ -90,7 +121,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
     p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
     p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
-    p.add_argument("--max-jobs", type=int, default=8, metavar="N",
+    p.add_argument("--max-jobs", type=_positive_int, default=8, metavar="N",
                    help="Refuse more than N prompts (default: 8; raise it on purpose)")
     p.add_argument("--stop-when-done", action="store_true",
                    help="Wait until every job has finished (reads S3, Ctrl+C stops waiting), then stop the session")
@@ -100,7 +131,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
-    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research or ops "
+    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research, ops or judge "
                    "(judge is stored as board). Shown by kr office")
 
     p = sub.add_parser("flow", parents=[common], help="Run plan, work, test, review, fix and integrate from a manifest")
@@ -116,7 +147,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
-    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research or ops "
+    p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research, ops or judge "
                    "(judge is stored as board). Shown by kr office")
 
     p = sub.add_parser("exec", parents=[common], help="Run a shell command on your current local changes")
@@ -134,6 +165,7 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", parents=[common], help="List your recent jobs")
     p.add_argument("--running", action="store_true", help="Only jobs that are running")
     p.add_argument("--failed", action="store_true", help="Only jobs that failed or were stopped")
+    p.add_argument("--json", action="store_true", help="Print a JSON array on stdout")
 
     p = sub.add_parser("cancel", parents=[common], help="Stop one job (default: the latest); other jobs keep running")
     p.add_argument("job", nargs="?", help="Job ID or its last 4 characters")
@@ -161,7 +193,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--session", help="A specific session ID")
     p.add_argument("--all", action="store_true", help="End every session kr has recorded (see kr sessions)")
 
-    sub.add_parser("sessions", parents=[common], help="List the sessions kr started and which are probably alive")
+    p = sub.add_parser("sessions", parents=[common], help="List the sessions kr started and which are probably alive")
+    p.add_argument("--json", action="store_true", help="Print a JSON array on stdout")
 
     p = sub.add_parser("sh", parents=[common], help="Run a raw shell command on the microVM (debugging)")
     p.add_argument("shell_command", metavar="COMMAND")
@@ -174,10 +207,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--name", help="Your short name (default: from your AWS identity)")
     p.add_argument("--memory", type=int, default=8192, choices=[1024, 2048, 4096, 8192],
                    help="Baseline MiB; sessions burst to 4x (default 8192: up to 8 vCPU / 32 GB)")
-    p.add_argument("--idle-timeout", type=int, default=3600, help="Seconds before an idle session ends")
+    p.add_argument("--idle-timeout", type=_idle_timeout, default=3600, metavar="SECONDS",
+                   help=f"Seconds before an idle session ends ({IDLE_TIMEOUT_RANGE[0]}-{IDLE_TIMEOUT_RANGE[1]}, default 3600)")
     p.add_argument("--aws-access", choices=["none", "view"], default="none",
                    help="AWS permissions inside the session: none (default) or view (read-only list and describe)")
-    p.add_argument("--monthly-budget", type=float, metavar="USD",
+    p.add_argument("--monthly-budget", type=_budget, metavar="USD",
                    help="Turn on cost guardrails: a monthly budget in USD with email alerts (needs --budget-email)")
     p.add_argument("--budget-email", metavar="EMAIL", help="Where the budget and activity alerts are sent")
     p.add_argument("--no-smoke-test", action="store_true")
@@ -188,7 +222,7 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("upgrade", parents=[common], help="Move your runtime to the latest agent image")
     p.add_argument("--aws-access", choices=["none", "view"], default=None,
                    help="Change the AWS permissions inside the session (default: keep the current setting)")
-    p.add_argument("--monthly-budget", type=float, metavar="USD",
+    p.add_argument("--monthly-budget", type=_budget, metavar="USD",
                    help="Set the monthly budget in USD; 0 switches the cost guardrails off (default: keep)")
     p.add_argument("--budget-email", metavar="EMAIL", help="Change where the budget and activity alerts are sent")
     p.add_argument("--image", metavar="TAG", default=None,
@@ -213,6 +247,33 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _completion_tables(parser: argparse.ArgumentParser) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Walk the argparse tree. Returns (words, values): words maps a command path ("run", "admin",
+    "admin deploy-base"; "" is the top level) to the options and fixed words that complete there, and
+    values maps "path --flag" to that flag's choices."""
+    words: dict[str, list[str]] = {}
+    values: dict[str, list[str]] = {}
+
+    def walk(path: str, p: argparse.ArgumentParser) -> None:
+        found = [o for o in p._option_string_actions if o.startswith("--")]
+        for action in p._actions:
+            choices = [str(c) for c in action.choices] if action.choices is not None else []
+            if isinstance(action, argparse._SubParsersAction):
+                for name, subparser in action.choices.items():
+                    found.append(name)
+                    walk(f"{path} {name}".strip(), subparser)
+            elif action.option_strings:
+                if choices:
+                    for option in action.option_strings:
+                        values[f"{path} {option}".strip()] = choices
+            else:
+                found += choices
+        words[path] = sorted(set(found))
+
+    walk("", parser)
+    return words, values
+
+
 def _role(args: argparse.Namespace) -> dict:
     """--role as a keyword argument, left out when not given."""
     return {"role": args.role} if args.role else {}
@@ -229,6 +290,10 @@ def _wait_options(args: argparse.Namespace) -> dict:
 
 
 def _dispatch(args: argparse.Namespace) -> int:
+    if getattr(args, "json", False):
+        # stdout carries only the JSON. Progress normally goes to stdout on Windows (see
+        # progress_stream), which would mix notes into the JSON there.
+        os.environ["KR_PROGRESS"] = "stderr"
     from . import commands as c
     from . import provisioning as p
 
@@ -260,9 +325,8 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "completion":
         from .extras import completion_script
 
-        top = _parser().commands
-        print(completion_script(args.shell, {name: [o for o in sp._option_string_actions if o.startswith("--")]
-                                             for name, sp in top.items()}), end="")
+        words, values = _completion_tables(_parser())
+        print(completion_script(args.shell, words, values), end="")
         return 0
     if args.command == "fan" and args.timeout is not None:
         if not args.stop_when_done:
@@ -301,7 +365,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "status":
         from .extras import cmd_status
 
-        return cmd_status(ctx, args.running, args.failed)
+        return cmd_status(ctx, args.running, args.failed, **({"as_json": True} if args.json else {}))
     if args.command == "office":
         return c.cmd_office(ctx, args.port, not args.no_browser)
     if args.command == "fetch":
@@ -313,7 +377,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "sessions":
         from .sessions import cmd_sessions
 
-        return cmd_sessions(ctx)
+        return cmd_sessions(ctx, **({"as_json": True} if args.json else {}))
     return c.cmd_sh(ctx, args.shell_command)
 
 
@@ -355,11 +419,15 @@ def main(argv: list[str] | None = None) -> int:
         print("\nInterrupted.", file=sys.stderr)
         return 130
     except EOFError:
-        print("kr: input closed; pass --yes to skip the prompt, or run from a terminal.", file=sys.stderr)
+        print("kr: this command needs to ask you something, but input is closed. Run it from a terminal"
+              + (" or pass --yes." if getattr(args, "command", "") == "offboard" else "."), file=sys.stderr)
         return 2
     except BrokenPipeError:
         # The reader (`| head`) went away. Point stdout at devnull so exit doesn't flush into the dead pipe.
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError, AttributeError):  # stdout closed, or has no file descriptor
+            pass
         return 0
     except Exception as error:
         profile = getattr(args, "profile", None)
@@ -379,6 +447,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise
             print(f"kr: unexpected error: {type(error).__name__}: {error} (set KR_DEBUG=1 for the traceback)",
                   file=sys.stderr)
+            print("kr: if this looks like a bug, report it at https://github.com/UBC-CIC/Kiro-AgentCore/issues "
+                  "with the KR_DEBUG=1 output.", file=sys.stderr)
             return 2
         print(f"kr: {hint}", file=sys.stderr)
         return 2

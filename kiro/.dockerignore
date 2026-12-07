@@ -3,6 +3,7 @@
 *
 !Dockerfile
 !healthcheck.py
+!pip-constraints.txt
 !run.sh
 !kr-remote
 !git-credential-tokenvault

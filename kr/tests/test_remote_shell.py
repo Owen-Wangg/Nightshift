@@ -15,7 +15,7 @@ import pytest
 from kiro_remote import remote as r
 from kiro_remote.config import KrError
 
-posix_bash = pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None,
+posix_bash = pytest.mark.skipif(not sys.platform.startswith("linux") or shutil.which("bash") is None,
                                 reason="needs a POSIX pty and bash")
 
 

@@ -16,6 +16,7 @@ import fnmatch
 import json
 import posixpath
 import re
+import secrets
 import shutil
 import subprocess
 import time
@@ -40,6 +41,7 @@ MAX_TASKS = 8
 MAX_FILES = 50
 MAX_TEXT = 8000
 MAX_PLAN_CHARS = 3000
+MAX_START_RETRIES = 2  # test batches restarted per flow because a test job never started
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _TASK_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,29}$")
@@ -592,6 +594,7 @@ class JobResult:
     exit_code: int | None        # None: never started, or timed out
     log: str = ""
     error: str | None = None
+    dead: bool = False           # no exit code, but the job has ended (crashed or unreadable exit code)
 
 
 @dataclass(frozen=True)
@@ -604,6 +607,7 @@ class TaskState:
     findings: tuple[str, ...] = ()
     unknown: bool = False                        # the worker job has no exit code but may still be running
     violations: tuple[str, ...] = ()             # files changed outside the task's owned list
+    unchecked: bool = False                      # the test job could not list the changed files
 
 
 @dataclass(frozen=True)
@@ -630,6 +634,8 @@ class FlowState:
     unresolved: tuple[str, ...] = field(default_factory=tuple)
     fetch_from: str = "origin"                   # where test jobs fetch the pushed branches from
     warnings: tuple[str, ...] = ()
+    nonce: str = ""                              # suffix of the KR_ markers; "" for a state made before nonces
+    start_retries: int = 0                       # test batches restarted because a test job never started
 
 
 OUTCOMES = {
@@ -653,40 +659,79 @@ def tail(text: str, size: int = 1500) -> str:
 
 
 def _bare(line: str) -> str:
-    """A log line without spacing and Markdown decoration (`code`, **bold**, > quote, - bullet), for markers."""
+    """A log line without spacing and Markdown decoration (`code`, **bold**, > quote, - bullet). Only for
+    reading a marker: never use it on text that must be kept, such as a finding."""
     return re.sub(r"^[^A-Za-z0-9]+", "", line.strip().strip("`*_> -")).strip()
 
 
-def parse_plan(log: str) -> str | None:
+_PRE = r"[^A-Za-z0-9\n]*"      # decoration (bullet, quote, backticks, emoji) allowed in front of a marker
+_POST = r"[ \t`*_]*"           # decoration allowed after a marker
+
+
+def mark(name: str, nonce: str = "") -> str:
+    """A marker word as the prompts print it: KR_X, or KR_X_<nonce> when the flow has a nonce. The nonce stops
+    a log line written by the repository, a test or a tool from passing as a marker the agent printed."""
+    return f"{name}_{nonce}" if nonce else name
+
+
+def _exact(line: str, name: str) -> bool:
+    """True when the line is the marker alone, with only decoration around it."""
+    return re.fullmatch(_PRE + re.escape(name) + _POST, line.strip()) is not None
+
+
+def _lead(line: str, name: str):
+    """The match of a line that starts (after decoration) with the marker word `name`, else None."""
+    return re.match("(" + _PRE + ")" + re.escape(name) + r"(?![A-Za-z0-9_])", line.strip())
+
+
+def parse_plan(log: str, nonce: str = "") -> str | None:
     """The text between lines `KR_PLAN_BEGIN` and `KR_PLAN_END` (the last complete block)."""
+    begin, end = mark("KR_PLAN_BEGIN", nonce), mark("KR_PLAN_END", nonce)
     block: list[str] | None = None
     found: str | None = None
     for line in clean_log(log).splitlines():
-        stripped = _bare(line)
-        if stripped == "KR_PLAN_BEGIN":
+        if _exact(line, begin):
             block = []
-        elif stripped == "KR_PLAN_END" and block is not None:
+        elif _exact(line, end) and block is not None:
             found, block = "\n".join(block).strip(), None
         elif block is not None:
             block.append(line.rstrip())
     return found[:MAX_PLAN_CHARS] if found else None
 
 
-_FINDING = re.compile(r"^KR_FINDING ([a-z0-9][a-z0-9-]*): (\S(?:.*\S)?)$")
+def _finding(line: str, nonce: str = "") -> tuple[str, str] | None:
+    """(task id, text) of a KR_FINDING line. The text comes from the original line; only closing decoration
+    that matches the opening decoration in front of the marker (a closing backtick or **) is removed."""
+    m = re.match("(" + _PRE + ")" + re.escape(mark("KR_FINDING", nonce)) + r" ([a-z0-9][a-z0-9-]*): (\S.*)$",
+                 line.strip())
+    if not m:
+        return None
+    text = m.group(3).rstrip()
+    left = {c: m.group(1).count(c) for c in "`*_"}
+    while True:
+        for c in "`*_":
+            if left[c] and text.endswith(c):
+                text, left[c] = text[:-1].rstrip(), left[c] - 1
+                break
+        else:
+            break
+    return (m.group(2), text) if text else None
 
 
-def parse_review(log: str) -> tuple[bool, list[tuple[str, str]]]:
+def parse_review(log: str, nonce: str = "") -> tuple[bool, list[tuple[str, str]]]:
     """(finished, [(task id, finding text)]). Only lines that start with the markers count."""
-    lines = [_bare(line) for line in clean_log(log).splitlines()]
-    findings = [(m.group(1), m.group(2)) for m in map(_FINDING.match, lines) if m]
-    return "KR_REVIEW_DONE" in lines, findings
+    lines = clean_log(log).splitlines()
+    done = mark("KR_REVIEW_DONE", nonce)
+    findings = [f for f in (_finding(line, nonce) for line in lines) if f]
+    return any(_exact(line, done) for line in lines), findings
 
 
-def malformed_findings(log: str) -> list[str]:
-    """Lines that start with KR_FINDING but do not parse (wrong-case id, missing colon, a literal <task-id>).
-    They are real findings the reviewer meant to report, so they must never be read as 'no findings'."""
-    return [line for line in (_bare(raw) for raw in clean_log(log).splitlines())
-            if line.startswith("KR_FINDING") and not _FINDING.match(line)]
+def malformed_findings(log: str, nonce: str = "") -> list[str]:
+    """Lines that start with KR_FINDING but do not parse (wrong-case id, missing colon, a literal <task-id>,
+    or a missing nonce). They may be real findings the reviewer meant to report, so they must never be read
+    as 'no findings'."""
+    return [_bare(raw) for raw in clean_log(log).splitlines()
+            if re.match("(" + _PRE + ")KR_FINDING", raw.strip()) and not _finding(raw, nonce)]
 
 
 def condense_log(log: str) -> str:
@@ -699,10 +744,10 @@ def condense_log(log: str) -> str:
     kept, budget, in_plan = [], LOG_MARKER_CHARS, False
     for line in middle.splitlines(keepends=True):
         bare = _bare(clean_log(line))
-        if bare == "KR_PLAN_BEGIN":
+        if re.fullmatch(r"KR_PLAN_BEGIN(_[0-9a-f]+)?", bare):
             in_plan = True
         keep = in_plan or bare.startswith("KR_")
-        if bare == "KR_PLAN_END":
+        if re.fullmatch(r"KR_PLAN_END(_[0-9a-f]+)?", bare):
             in_plan = False
         if keep and budget > 0:
             kept.append(line if line.endswith("\n") else line + "\n")
@@ -711,13 +756,13 @@ def condense_log(log: str) -> str:
     return head + omitted + "".join(kept) + omitted + end
 
 
-def _marker(log: str, name: str) -> bool:
-    return any(_bare(line) == name for line in clean_log(log).splitlines())
+def _marker(log: str, name: str, nonce: str = "") -> bool:
+    return any(_exact(line, mark(name, nonce)) for line in clean_log(log).splitlines())
 
 
-def _conflict(log: str) -> str:
+def _conflict(log: str, nonce: str = "") -> str:
     for line in clean_log(log).splitlines():
-        if _bare(line).startswith("KR_INTEGRATE_CONFLICT"):
+        if _lead(line, mark("KR_INTEGRATE_CONFLICT", nonce)):
             return _bare(line)[:200]
     return ""
 
@@ -727,12 +772,13 @@ def _shell_quote(text: str) -> str:
 
 
 def exec_test_command(branch: str, command: str, fetch_from: str = "origin", check_base: str | None = None,
-                      check_files: bool = False) -> str:
+                      check_files: bool = False, nonce: str = "") -> str:
     """kr exec command that checks out a pushed branch and runs the manifest's test command on it.
 
     fetch_from is a git remote name or the https URL of the fork the agents push to. With check_files, it
     first prints one `KR_CHANGED <path>` line per file the branch changed against check_base (the manifest
     base, else the remote's default branch) and `KR_CHANGED_DONE`, or nothing when that can't be worked out.
+    With a nonce the markers are `KR_CHANGED_<nonce>` and `KR_CHANGED_DONE_<nonce>`.
     """
     quoted = _shell_quote(branch)
     remote = _shell_quote(fetch_from)
@@ -742,7 +788,9 @@ def exec_test_command(branch: str, command: str, fetch_from: str = "origin", che
             f"\"$(git ls-remote --symref {remote} HEAD | sed -n 's|^ref: refs/heads/\\(.*\\)[[:space:]]HEAD$|\\1|p')\"")
         check = (f"{{ kr_base={base}; if [ -n \"$kr_base\" ] && git fetch --quiet {remote} \"$kr_base\" && "
                  "kr_files=$(git -c core.quotepath=off diff --name-only --no-renames FETCH_HEAD...HEAD); then "
-                 "printf '%s\\n' \"$kr_files\" | sed '/^$/d;s/^/KR_CHANGED /'; echo KR_CHANGED_DONE; fi; true; } && ")
+                 f"printf '%s\\n' \"$kr_files\" | sed '/^$/d;s/^/{mark('KR_CHANGED', nonce)} /'; "
+                 f"echo {mark('KR_CHANGED_DONE', nonce)}; fi; true; }} "
+                 "&& ")
     return (f"git fetch --quiet {remote} {quoted} && git checkout --quiet --force --detach FETCH_HEAD && "
             f"{check}( {command}\n)")
 
@@ -775,12 +823,13 @@ def unquote_git_path(text: str) -> str:
     return out.decode("utf-8", "replace")
 
 
-def changed_files(log: str) -> list[str] | None:
+def changed_files(log: str, nonce: str = "") -> list[str] | None:
     """The files a test job listed with KR_CHANGED lines, or None when the check did not finish."""
     lines = [line.rstrip() for line in clean_log(log).splitlines()]
-    if "KR_CHANGED_DONE" not in lines:
+    if mark("KR_CHANGED_DONE", nonce) not in lines:
         return None
-    return [unquote_git_path(line[len("KR_CHANGED "):]) for line in lines if line.startswith("KR_CHANGED ")]
+    prefix = mark("KR_CHANGED", nonce) + " "
+    return [unquote_git_path(line[len(prefix):]) for line in lines if line.startswith(prefix)]
 
 
 def _task(state: FlowState, task_id: str) -> TaskState:
@@ -826,7 +875,7 @@ def worker_prompt(manifest: Manifest, task: Task, plan: str, state_task: TaskSta
     return "\n".join(lines)
 
 
-def review_prompt(manifest: Manifest, plan: str) -> str:
+def review_prompt(manifest: Manifest, plan: str, nonce: str = "") -> str:
     lines = [f"Review the work for this goal: {manifest.goal}", "", "Branches to review (read-only):"]
     for task in manifest.tasks:
         lines.append(f"- task {task.id}: branch {task.branch}, owned files {', '.join(task.files)}. "
@@ -834,35 +883,35 @@ def review_prompt(manifest: Manifest, plan: str) -> str:
     lines += ["", f"The test command is: {manifest.test_command}. Each branch's tests already passed.",
               ("Do not edit files, create branches or push. Read the diff of each branch against the base and "
               "report only problems you can reproduce. Each finding must name a file and a command that "
-              "reproduces it."), ("Print each finding on its own line that starts with the word KR_FINDING, a "
-              "space, the task id, a colon and the text, for example: KR_FINDING <task-id>: <file>: <command>: "
-              "<what is wrong>."),
-              ("When you are done, print a line that contains only KR_REVIEW_DONE. Print it even when you "
+              "reproduces it."), (f"Print each finding on its own line that starts with the word {mark('KR_FINDING', nonce)}, a "
+              f"space, the task id, a colon and the text, for example: {mark('KR_FINDING', nonce)} <task-id>: "
+              "<file>: <command>: <what is wrong>."),
+              (f"When you are done, print a line that contains only {mark('KR_REVIEW_DONE', nonce)}. Print it even when you "
               "found nothing."), "", f"Extra instructions: {manifest.reviewer_prompt}"]
     return "\n".join(lines)
 
 
-def integrate_prompt(manifest: Manifest) -> str:
+def integrate_prompt(manifest: Manifest, nonce: str = "") -> str:
     branches = " ".join(task.branch for task in manifest.tasks)
     base = manifest.base or "the default branch"
     return "\n".join([
         (f"Create the branch {manifest.integration_branch} from {base} and merge these branches into it, in "
         f"this order: {branches}."),
         ("Fetch each from origin, then use `git merge --no-ff` for each. Do not edit any code. If a merge "
-        "conflicts, run `git merge --abort`, print a line that starts with KR_INTEGRATE_CONFLICT followed by "
-        "the branch name, and stop without pushing."),
+        f"conflicts, run `git merge --abort`, print a line that starts with {mark('KR_INTEGRATE_CONFLICT', nonce)} "
+        "followed by the branch name, and stop without pushing."),
         (f"Otherwise push exactly {manifest.integration_branch} to origin with "
         f"`git push -u origin {manifest.integration_branch}`, check it with `git ls-remote --heads origin "
-        f"{manifest.integration_branch}`, and print a line that contains only KR_INTEGRATE_DONE.")])
+        f"{manifest.integration_branch}`, and print a line that contains only {mark('KR_INTEGRATE_DONE', nonce)}.")])
 
 
-def planner_prompt(manifest: Manifest) -> str:
+def planner_prompt(manifest: Manifest, nonce: str = "") -> str:
     return (f"Goal: {manifest.goal}\n\n{manifest.planner_prompt}\n\nThis is read-only: do not edit files, "
             "create branches or push. The workers will own these tasks: "
             + "; ".join(f"{t.id} ({', '.join(t.files)})" for t in manifest.tasks)
             + f". Write a short plan of the decisions every worker must share (interfaces, names), at most "
-            f"{MAX_PLAN_CHARS} characters. Print a line that contains only KR_PLAN_BEGIN, then the plan, then a "
-            "line that contains only KR_PLAN_END.")
+            f"{MAX_PLAN_CHARS} characters. Print a line that contains only {mark('KR_PLAN_BEGIN', nonce)}, then the plan, "
+            f"then a line that contains only {mark('KR_PLAN_END', nonce)}.")
 
 
 def _finish(state: FlowState, outcome: str, unresolved: Sequence[str] = ()) -> FlowState:
@@ -873,7 +922,7 @@ def _finish(state: FlowState, outcome: str, unresolved: Sequence[str] = ()) -> F
 def _reserve(state: FlowState, batch: Sequence[JobRequest], phase: str) -> FlowState:
     """Move to the next batch, or stop when it would pass the job cap."""
     if state.started + len(batch) > state.max_jobs:
-        return _finish(state, "job-cap", [(f"{len(batch)} more job(s) for step {phase!r} would pass the limit of "
+        return _finish(state, "job-cap", _unfixed(state) + [(f"{len(batch)} more job(s) for step {phase!r} would pass the limit of "
                                           f"{state.max_jobs} (already started: {state.started}). "
                                           "Raise it with --max-jobs N.")])
     return dataclasses.replace(state, phase=phase, pending=tuple(batch), started=state.started + len(batch))
@@ -895,22 +944,23 @@ def _work_batch(state: FlowState, kind: str, task_ids: Sequence[str]) -> FlowSta
     return _reserve(state, batch, kind)
 
 
-def _test_batch(state: FlowState, task_ids: Sequence[str]) -> FlowState:
+def _test_batch(state: FlowState, task_ids: Sequence[str], retry: int = 0) -> FlowState:
     manifest = state.manifest
-    batch = [JobRequest(key=f"test:{tid}:{state.fix_rounds}", kind="test", task=tid, role="ops",
+    batch = [JobRequest(key=f"test:{tid}:{state.fix_rounds}" + (f"r{retry}" if retry else ""), kind="test", task=tid, role="ops",
                         command=exec_test_command(next(t for t in manifest.tasks if t.id == tid).branch,
                                                  manifest.test_command, state.fetch_from, manifest.base,
-                                                 check_files=True)) for tid in task_ids]
+                                                 check_files=True, nonce=state.nonce)) for tid in task_ids]
     return _reserve(state, batch, "test")
 
 
-def new_state(manifest: Manifest, max_jobs: int = DEFAULT_MAX_JOBS, fetch_from: str = "origin") -> FlowState:
+def new_state(manifest: Manifest, max_jobs: int = DEFAULT_MAX_JOBS, fetch_from: str = "origin",
+              nonce: str = "") -> FlowState:
     """The state before anything has started, with the first batch ready in `pending`."""
     check_job_cap(manifest, max_jobs)
-    base = FlowState(manifest=manifest, max_jobs=max_jobs, phase="start", fetch_from=fetch_from,
+    base = FlowState(manifest=manifest, max_jobs=max_jobs, phase="start", fetch_from=fetch_from, nonce=nonce,
                      tasks=tuple(TaskState(t.id) for t in manifest.tasks))
     if manifest.planner_prompt:
-        request = JobRequest(key="plan:-:0", kind="plan", role="ceo", prompt=planner_prompt(manifest),
+        request = JobRequest(key="plan:-:0", kind="plan", role="ceo", prompt=planner_prompt(manifest, nonce),
                              base=manifest.base)
         return _reserve(base, [request], "plan")
     return _work_batch(base, "work", [t.id for t in manifest.tasks])
@@ -960,7 +1010,7 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
 
     if phase == "plan":
         result = got[requests[0].key]
-        plan = parse_plan(result.log) if result.exit_code == 0 else None
+        plan = parse_plan(result.log, state.nonce) if result.exit_code == 0 else None
         if not plan:
             return _finish(state, "plan-failed", [(f"planner exit {result.exit_code}: "
                                                   f"{result.error or 'no KR_PLAN_BEGIN/KR_PLAN_END block'}")])
@@ -970,10 +1020,12 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
         for request in requests:
             result = got[request.key]
             # No exit code but a job ID: the job may still be running and pushing. Never fix over it.
-            unknown = result.exit_code is None and result.job_id is not None
+            # A job known to be dead (crashed, unreadable exit code) is not unknown: it can take a fix round.
+            unknown = result.exit_code is None and result.job_id is not None and not result.dead
             current = dataclasses.replace(_task(state, request.task), worker_exit=result.exit_code,
                                           worker_tail=result.error or tail(result.log, 400), test_exit=None,
-                                          test_tail="", findings=(), unknown=unknown, violations=())
+                                          test_tail="", findings=(), unknown=unknown, violations=(),
+                                          unchecked=False)
             state = _with_task(state, current)
         lost = [t for t in state.tasks if t.unknown]
         if lost:
@@ -987,38 +1039,47 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
         return _test_batch(state, testable)
 
     if phase == "test":
-        unchecked: list[str] = []
+        # A test job that never started says nothing about the code: start it again, without a fix round.
+        retry_ids: list[str] = []
+        if state.start_retries < MAX_START_RETRIES:
+            retry_ids = [r.task for r in requests if got[r.key].job_id is None]
+            requests = tuple(r for r in requests if r.task not in retry_ids)
         for request in requests:
             result = got[request.key]
             task = _task(state, request.task)
-            changed = changed_files(result.log) if result.job_id is not None else None
+            changed = changed_files(result.log, state.nonce) if result.job_id is not None else None
             violations = tuple(ownership_violations(
                 next(t for t in state.manifest.tasks if t.id == task.id).files, changed or ()))
-            if changed is None and result.job_id is not None:
-                unchecked.append(task.id)
             state = _with_task(state, dataclasses.replace(task, test_exit=result.exit_code, violations=violations,
+                                                          unchecked=changed is None and result.job_id is not None,
                                                           test_tail=result.error or tail(result.log, 1500)))
+        if retry_ids:
+            retry = state.start_retries + 1
+            return _test_batch(dataclasses.replace(state, start_retries=retry), retry_ids, retry)
         failing = [t.id for t in state.tasks if _issues(t)]
         if failing:
             return _fix_or_stop(state, failing)
-        if unchecked:  # an unchecked ownership rule must never end as "integrated"
+        # An unchecked ownership rule must never end as "integrated", also when it was left over from an
+        # earlier test batch while a fix round retested other tasks.
+        unchecked = [t.id for t in state.tasks if t.unchecked]
+        if unchecked:
             return _finish(state, "unresolved", [
                 f"[{tid}] could not list the changed files (git fetch, ls-remote or diff failed in the test job), "
                 "so file ownership was not checked; check the job log and run the flow again" for tid in unchecked])
         return _reserve(state, [JobRequest(key=f"review:-:{state.fix_rounds}", kind="review", role="board",
-                                           prompt=review_prompt(state.manifest, state.plan),
+                                           prompt=review_prompt(state.manifest, state.plan, state.nonce),
                                            base=state.manifest.base)], "review")
 
     if phase == "review":
         result = got[requests[0].key]
-        done, findings = parse_review(result.log) if result.exit_code == 0 else (False, [])
+        done, findings = parse_review(result.log, state.nonce) if result.exit_code == 0 else (False, [])
         if not done:
             return _finish(state, "review-incomplete", [(f"reviewer exit {result.exit_code}: "
                                                         f"{result.error or 'no KR_REVIEW_DONE line'}")])
-        malformed = malformed_findings(result.log)
+        malformed = malformed_findings(result.log, state.nonce)
         if not findings and not malformed:
             return _reserve(state, [JobRequest(key="integrate:-:0", kind="integrate", role="ceo",
-                                               prompt=integrate_prompt(state.manifest),
+                                               prompt=integrate_prompt(state.manifest, state.nonce),
                                                base=state.manifest.base)], "integrate")
         known = {t.id for t in state.tasks}
         stray = [f"[{tid}] {text}" for tid, text in findings if tid not in known]
@@ -1035,9 +1096,10 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
 
     if phase == "integrate":
         result = got[requests[0].key]
-        if result.exit_code != 0 or not _marker(result.log, "KR_INTEGRATE_DONE"):
+        conflict = _conflict(result.log, state.nonce)
+        if result.exit_code != 0 or conflict or not _marker(result.log, "KR_INTEGRATE_DONE", state.nonce):
             return _finish(state, "integrate-failed", [
-                f"integration job exit {result.exit_code}: {_conflict(result.log) or result.error or 'no KR_INTEGRATE_DONE line'}"])
+                f"integration job exit {result.exit_code}: {conflict or result.error or 'no KR_INTEGRATE_DONE line'}"])
         command = exec_test_command(state.manifest.integration_branch, state.manifest.test_command,
                                     state.fetch_from)
         return _reserve(state, [JobRequest(key="final-test:-:0", kind="final-test", role="ops", command=command)],
@@ -1116,7 +1178,7 @@ def run_flow(manifest: Manifest, max_jobs: int, starter: Starter, reader: Reader
              on_state: Callable[[FlowState], None] | None = None, poll: float = POLL_SECONDS,
              timeout: float = BATCH_TIMEOUT_SECONDS, sleep: Callable[[float], None] = time.sleep,
              monotonic: Callable[[], float] = time.monotonic, fetch_from: str = "origin") -> FlowState:
-    state = new_state(manifest, max_jobs, fetch_from)
+    state = new_state(manifest, max_jobs, fetch_from, nonce=secrets.token_hex(8))
     while state.outcome is None:
         if on_state:
             on_state(state)
@@ -1157,7 +1219,7 @@ class S3Reader:
         age = self.now() - beat
         if beat > 0 and age > DEAD_SECONDS:
             return JobResult(job_id, None, "", f"no exit code and no heartbeat for {int(age // 60)} minutes; "
-                                               "the job probably crashed")
+                                               "the job probably crashed", dead=True)
         return None
 
     def read(self, job_id: str) -> JobResult | None:
@@ -1170,7 +1232,7 @@ class S3Reader:
         try:
             exit_code = int(code)
         except ValueError:
-            return JobResult(job_id, None, "", f"unreadable exit code {code!r}")
+            return JobResult(job_id, None, "", f"unreadable exit code {code!r}", dead=True)
         log = self._get(prefix + "output.log") or ""
         # exit_code is written before the last log line, and the S3 copy can lag. Wait a few polls for the
         # runner's final line so the markers the agent printed last are not cut off.
@@ -1335,19 +1397,28 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
     remote = ctx.work_session()
     starter = RuntimeStarter(ctx, remote, repo, root, exec_repo)
     seen: list[FlowState] = []
+    in_flight: list[str] = []   # job IDs of the batch that was started and has no result yet
+
+    class _Tracking:
+        def start(self, requests: Sequence[JobRequest]) -> Mapping[str, Started]:
+            started = starter.start(requests)
+            in_flight.extend(i.job_id for i in started.values() if i.job_id)
+            return started
 
     def show(state: FlowState) -> None:
         seen.append(state)
+        in_flight.clear()  # the previous batch has results by now
         if state.pending:
             c.say(f"[{state.phase}] starting {len(state.pending)} job(s); {state.started} of {limit} used")
 
     try:
-        final = run_flow(manifest, limit, starter, reader, on_state=show,
+        final = run_flow(manifest, limit, _Tracking(), reader, on_state=show,
                          fetch_from=fetch_from)
     finally:
-        live = [r for r in (seen[-1].rows if seen else ()) if r.exit_code == "-" and r.job_id != "-"]
+        live = [r.job_id for r in (seen[-1].rows if seen else ()) if r.exit_code == "-" and r.job_id != "-"]
+        live += [j[-4:] for j in in_flight if j[-4:] not in live]  # Ctrl-C while a batch was running
         if live:
-            c.say("Job(s) " + ", ".join(r.job_id for r in live) + " have no exit code and may still be running, "
+            c.say("Job(s) " + ", ".join(live) + " have no exit code and may still be running, "
                   "so the session is left running. Check them with kr status; stop it with: kr stop")
         elif reused:
             c.say("The session was already running before the flow, so it is left running. Stop it with: kr stop")

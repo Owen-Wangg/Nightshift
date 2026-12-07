@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -476,7 +477,7 @@ def test_integration_failures_are_reported():
 def test_the_job_cap_stops_the_flow_instead_of_starting_more_jobs():
     state = f.new_state(manifest(), 7)  # the minimum: any fix round makes a later step pass it
     state = run_to(state, [good()])
-    state = f.advance(state, {"test:a:0": f.JobResult("t", 1, "red"), "test:b:0": f.JobResult("t", 0, "")})
+    state = f.advance(state, {"test:a:0": f.JobResult("t", 1, "red"), "test:b:0": f.JobResult("t", 0, "KR_CHANGED_DONE")})
     state = run_to(state, [good(), good(), good(REVIEW_OK)])  # fix a, test a, review
     assert state.outcome == "job-cap" and state.started == 7 and not state.pending
     assert "for step 'integrate' would pass the limit of 7" in state.unresolved[0]
@@ -551,6 +552,12 @@ class FakeStarter:
             code, log = self.script.get(r.key) or self.script.get(r.kind) or (0, {
                 "plan": PLAN_LOG, "review": REVIEW_OK, "integrate": INTEGRATE_OK,
                 "test": "KR_CHANGED_DONE"}.get(r.kind, ""))
+            # The flow puts a random nonce on its markers; a real agent copies it from the prompt.
+            nonce = re.search(r"KR_[A-Z_]+?_([0-9a-f]{16})\b", (r.prompt or "") + (r.command or ""))
+            if nonce:
+                word = nonce.group(1)
+                log = re.sub(r"\bKR_(PLAN_BEGIN|PLAN_END|FINDING|REVIEW_DONE|INTEGRATE_DONE|INTEGRATE_CONFLICT"
+                             r"|CHANGED_DONE|CHANGED)\b", lambda m, w=word: f"KR_{m.group(1)}_{w}", log)
             self.store.finished[job_id] = (code, log)
             out[r.key] = f.Started(job_id)
         return out

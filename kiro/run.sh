@@ -126,7 +126,7 @@ check_github_token() {
     return 0
   fi
   # Behind a proxy the first status line is "200 Connection established"; the last one is the answer.
-  status="$(printf '%s\n' "$response" | grep -i '^HTTP/' | tail -1 | sed -n 's/^HTTP[^ ]* \([0-9]*\).*/\1/p')"
+  status="$(printf '%s\n' "$response" | { grep -i '^HTTP/' || true; } | tail -1 | sed -n 's/^HTTP[^ ]* \([0-9]*\).*/\1/p')"
   if [ "$status" = "401" ]; then
     echo "[github] ERROR: GitHub rejected the token (HTTP 401): it is expired or revoked. Rotate it with: kr keys." >&2
     exit 4

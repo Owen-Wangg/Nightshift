@@ -71,6 +71,8 @@ SHUTDOWN_BUDGET_SECONDS = 600  # the whole end-of-job path (push check, safety p
 # A job that runs longer than this is killed (exit 124), so a stuck task can't bill forever.
 JOB_TIMEOUT_SECONDS = 8 * 3600  # apply_job_timeout() overrides it from KR_JOB_TIMEOUT
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+GITHUB_HTTPS_URL = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+BUNDLE_REF_PATTERN = re.compile(r"^refs/kr/[A-Za-z0-9._/-]+$")
 SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 EXIT_MARKER = "__KR_EXIT__"
 # `logs --framed` sends numbered, checksummed blocks so the client can tell when a
@@ -121,8 +123,10 @@ def timeout_text(seconds: int) -> str:
     hours, minutes = divmod(seconds // 60, 60)
     if seconds < 60:
         return f"{seconds} seconds"
+    secs = seconds % 60
     parts = ([f"{hours} hour{'s' * (hours != 1)}"] if hours else []) + (
-        [f"{minutes} minute{'s' * (minutes != 1)}"] if minutes else [])
+        [f"{minutes} minute{'s' * (minutes != 1)}"] if minutes else []) + (
+        [f"{secs} second{'s' * (secs != 1)}"] if secs else [])
     return " ".join(parts)
 
 
@@ -318,16 +322,24 @@ def cmd_import_bundle(job_id: str) -> int:
     messages: List[str] = []
     log = messages.append
     bundle = spec["bundle"]
+    if not isinstance(bundle.get("ref"), str) or not BUNDLE_REF_PATTERN.match(bundle["ref"]) \
+            or ".." in bundle["ref"] or bundle["ref"].endswith((".lock", "/", ".")):
+        raise JobError(f"bundle ref must be a refs/kr/ name of letters, digits and ._/- only, got {bundle.get('ref')!r}")
     if not bundle["key"].startswith(exchange_prefix()):
         raise JobError("bundle key is outside this developer's exchange prefix")
+    remotes = spec["repo"].get("remotes", [])
+    if not all(isinstance(url, str) and GITHUB_HTTPS_URL.match(url) for url in remotes):
+        raise JobError("remote URLs must be https://github.com/<owner>/<repo> URLs")  # also blocks option and ext:: injection
     cache = ensure_cache(spec["repo"]["slug"], {}, log)
     # Fetch by URL into hidden refs rather than adding remotes: the cache is shared with
     # `kr run` worktrees, where the agent should only see "origin" and "upstream".
-    for i, url in enumerate(spec["repo"].get("remotes", [])):
+    for i, url in enumerate(remotes):
         log(f"fetching {url}")
         git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False, log=log)
 
-    local = Path(f"/tmp/kr-{check_job_id(job_id)}.bundle")  # nosec B108 - job id is validated by check_job_id; single-user VM
+    check_job_id(job_id)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="kr-bundle-"))  # mode 0700, unpredictable name
+    local = tmp_dir / "job.bundle"
     try:
         s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
         verify = git("bundle", "verify", str(local), cwd=cache, check=False)
@@ -345,12 +357,26 @@ def cmd_import_bundle(job_id: str) -> int:
             return 0
         commit = git("rev-parse", f"refs/kr/jobs/{job_id}", cwd=cache).stdout.strip()
     finally:
-        local.unlink(missing_ok=True)
+        shutil.rmtree(str(tmp_dir), ignore_errors=True)
     print(json.dumps({"ok": True, "commit": commit, "log": messages}))
     return 0
 
 
 # ------------------------------------------------------------------ start / run
+
+
+def workdir_in_use_by_other_job(workdir: Path, job_id: str) -> bool:
+    """True when another job's workdir file names this path (a resume job reuses the worktree)."""
+    try:
+        others = list(JOBS_DIR.iterdir())
+    except OSError:
+        return False
+    for other in others:
+        if other.name == job_id or other.name.startswith(".start-"):
+            continue
+        if read_text(other / "workdir").strip() == str(workdir):
+            return True
+    return False
 
 
 def remove_job_workspace(folder: Path, job_id: str) -> None:
@@ -365,7 +391,8 @@ def remove_job_workspace(folder: Path, job_id: str) -> None:
     cache = cache_path(slug)
     if not cache.is_dir():
         return
-    if workdir.name == job_id and workdir.is_dir() and workdir.parent == WORK_ROOT:
+    if workdir.name == job_id and workdir.is_dir() and workdir.parent == WORK_ROOT \
+            and not workdir_in_use_by_other_job(workdir, job_id):
         git("worktree", "remove", "--force", str(workdir), cwd=cache, check=False)
         shutil.rmtree(str(workdir), ignore_errors=True)
         git("worktree", "prune", cwd=cache, check=False)
@@ -450,6 +477,13 @@ def validate_spec(spec: dict) -> None:
         slug = repo.get("slug") if isinstance(repo, dict) else None
         if not isinstance(slug, str) or not SLUG_PATTERN.match(slug):
             raise JobError(f"a {mode} job needs repo.slug as owner/name, got {slug!r}")
+        remotes = repo.get("remotes")
+        if remotes is not None and not (isinstance(remotes, list) and all(isinstance(r, str) for r in remotes)):
+            raise JobError("repo.remotes must be a list of URL strings")
+        for field in ("upstream", "fork"):  # these reach `git remote add` / `git fetch`: no options, no ext:: or file:
+            url = repo.get(field)
+            if url is not None and not (isinstance(url, str) and GITHUB_HTTPS_URL.match(url)):
+                raise JobError(f"repo.{field} must be an https://github.com/<owner>/<repo> URL, got {url!r}")
     if mode in ("run", "resume") and not (isinstance(spec.get("prompt"), str) and spec["prompt"]):
         raise JobError(f"a {mode} job needs a prompt")
     if mode == "exec" and not (isinstance(spec.get("command"), str) and spec["command"]):
@@ -468,10 +502,6 @@ def start_job(job_id: str, spec: dict) -> None:
     validate_spec(spec)
     d = job_dir(job_id)
     d.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        exit_fallback_file(job_id).unlink()  # a stale code from an earlier job with this id on this microVM
-    except OSError:
-        pass
     marker = MARKER_DIR / job_id
     # Build the whole job folder under a temporary name (hidden from `status` and pruning), then rename it
     # into place. A reader sees either no job or a complete one with a fresh heartbeat. Renaming onto an
@@ -495,6 +525,12 @@ def start_job(job_id: str, spec: dict) -> None:
                 raise JobError(f"job {job_id} already exists") from None
             raise
         placed = True
+        try:
+            # A stale code from an earlier job with this id on this microVM. Only after this start won the
+            # rename: a duplicate start must not delete the code of the job that owns the id.
+            exit_fallback_file(job_id).unlink()
+        except OSError:
+            pass
         MARKER_DIR.mkdir(parents=True, exist_ok=True)
         marker.touch()
         started = subprocess.run(["tmux", "new-session", "-d", "-s", job_id, "-x", "200", "-y", "50",
@@ -644,7 +680,8 @@ def shutdown_time_left() -> Optional[float]:
     return None if _shutdown_deadline is None else _shutdown_deadline - time.monotonic()
 
 
-def git_safe(*args: str, cwd: Path, env: Optional[dict] = None, timeout: int = 60) -> subprocess.CompletedProcess:
+def git_safe(*args: str, cwd: Path, env: Optional[dict] = None, timeout: int = 60,
+             input: Optional[str] = None) -> subprocess.CompletedProcess:
     """Run git for the work-saving step: never raises, and a hung git (a push) ends after `timeout`
     (or earlier, when the shutdown budget is nearly used up: then the call fails at once, like a timeout)."""
     left = shutdown_time_left()
@@ -654,7 +691,7 @@ def git_safe(*args: str, cwd: Path, env: Optional[dict] = None, timeout: int = 6
         timeout = max(1, min(timeout, int(left) + 1))
     try:
         return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False,
-                              env=env, timeout=timeout)
+                              env=env, timeout=timeout, input=input)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 124, "", f"git {args[0]} timed out after {timeout}s")
     except OSError as error:
@@ -799,6 +836,8 @@ def preserve_work(workdir: Path, job_id: str, problems: List[str], log) -> dict:
         primary = ""
         if dirty:
             primary = safety_commit(workdir, job_id, head, skipped)
+        if primary == head and not (head_branch in problems or "HEAD (detached)" in problems):
+            primary = ""  # nothing but skipped files changed: HEAD itself is not unsaved work
         if not primary and (head_branch in problems or "HEAD (detached)" in problems):
             primary = head
         if primary:
@@ -818,6 +857,8 @@ def preserve_work(workdir: Path, job_id: str, problems: List[str], log) -> dict:
         record["skipped_total"] = len(skipped)
         log(f"{len(skipped)} untracked files were not put on the safety branch (secrets, big files, "
             f"dependency folders); see {RESULT_FILE}")
+    if not targets and not reasons:
+        return record  # status stays clean; "skipped" lists what was left out
     pushed = []
     for sha, name in targets:
         reason = push_checked(workdir, sha, name)
@@ -1140,10 +1181,10 @@ def _raise_terminated(signum, _frame) -> None:
     raise Terminated(signum)
 
 
-def git_read(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+def git_read(*args: str, cwd: Path, input: Optional[str] = None) -> subprocess.CompletedProcess:
     """Like git(check=False) for the push check. Never raises and never blocks for good: a git that does not
     answer within GIT_TIMEOUT_SECONDS counts as a failure (return code 124), as in git_safe."""
-    return git_safe(*args, cwd=cwd, timeout=GIT_TIMEOUT_SECONDS)
+    return git_safe(*args, cwd=cwd, timeout=GIT_TIMEOUT_SECONDS, input=input)
 
 
 def kill_process_group(proc: subprocess.Popen) -> None:
@@ -1186,16 +1227,55 @@ def kill_process_group(proc: subprocess.Popen) -> None:
                 pass
 
 
+def _kill_new_sessions_of_ours() -> None:
+    """Kill the process groups of direct children that lead their own session (jobs started with
+    start_new_session). Covers a termination that lands inside Popen, after the fork but before the
+    Popen object exists, so the new group is not left running. Best effort: /proc may be unreadable."""
+    me = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+            ppid, sid = int(fields[1]), int(fields[3])
+        except (OSError, IndexError, ValueError):
+            continue
+        if ppid == me and sid == int(entry):
+            try:
+                os.killpg(int(entry), signal.SIGKILL)
+            except OSError:
+                pass
+
+
 def run_job_process(cmd: List[str], timeout: float, **kwargs) -> int:
     """Run cmd in its own session and return its exit status. On timeout or when kr-remote itself is
-    terminated, the whole process group (kiro-cli, test runners, sleep ...) is stopped, not just the child."""
-    proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
-    try:
-        return proc.wait(timeout=timeout)
-    except BaseException:  # TimeoutExpired, Terminated, KeyboardInterrupt
-        kill_process_group(proc)
-        raise
+    terminated, the whole process group (kiro-cli, test runners, sleep ...) is stopped, not just the child.
 
+    Signals are not blocked around the spawn: a child inherits the signal mask, so blocking SIGTERM
+    here would leave every job unable to receive SIGTERM, SIGINT or SIGHUP (kr cancel, timeout,
+    Ctrl-C). A termination during the spawn itself is handled by _kill_new_sessions_of_ours."""
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+        code = proc.wait(timeout=timeout)
+    except BaseException:  # TimeoutExpired, Terminated, KeyboardInterrupt
+        if proc is not None:
+            kill_process_group(proc)
+        else:
+            _kill_new_sessions_of_ours()
+        raise
+    # The job exited by itself: stop what it left running in the group (background servers, watchers).
+    try:
+        os.killpg(proc.pid, 0)
+    except OSError:
+        return code
+    kill_process_group(proc)
+    return code
 
 def unpushed_work(workdir: Path, start: str, log) -> List[str]:
     """Describe work that exists only in this workspace; an empty list means everything is on origin.
@@ -1252,8 +1332,13 @@ def unpushed_work(workdir: Path, start: str, log) -> List[str]:
              if git_read("cat-file", "-e", f"{sha}^{{commit}}", cwd=workdir).returncode == 0]
 
     def on_remote(local: str, remote_sha: str) -> bool:
-        return remote_sha == local or git_read("merge-base", "--is-ancestor", local, remote_sha,
-                                               cwd=workdir).returncode == 0
+        if remote_sha == local:
+            return True
+        result = git_read("merge-base", "--is-ancestor", local, remote_sha, cwd=workdir)
+        if result.returncode == 128:  # an unknown object (the remote commit is not here yet), not "no"
+            git_read("fetch", "--quiet", "origin", remote_sha, cwd=workdir)
+            result = git_read("merge-base", "--is-ancestor", local, remote_sha, cwd=workdir)
+        return result.returncode == 0  # still unknown (128): not proven pushed, so it is reported
 
     for name, sha in ahead.items():
         if name.startswith("agent/"):
@@ -1267,8 +1352,9 @@ def unpushed_work(workdir: Path, start: str, log) -> List[str]:
                     f"the workspace has {sha[:12]}). The latest push did not happen.")
                 problems.append(name)
         else:
-            left = git_read("rev-list", "--count", sha, f"^{start}", *[f"^{k}" for k in known],
-                            cwd=workdir).stdout.strip()
+            exclude = "".join(f"^{k}\n" for k in [start, *known])
+            left = git_read("rev-list", "--count", sha, "--stdin", cwd=workdir,
+                            input=exclude).stdout.strip()
             if left != "0":
                 log(f"error: {name} has commits that are not contained in any origin ref. "
                     "The work is only on this session's disk.")

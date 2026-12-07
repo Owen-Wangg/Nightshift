@@ -1,15 +1,18 @@
 # Pinned by digest; Dependabot (docker ecosystem) proposes updates. Tag: 2023.
-FROM public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:47a249649c57ca32b2d4bd5f46149383d5852610eb2c6230e33ce9c3ab8c8459
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:3e7b0ffe7af430d7af252a12ecb419209afb008e3a3552fab7474ae3e513bbda
 LABEL org.opencontainers.image.title="kr agent" \
       org.opencontainers.image.description="Kiro CLI, Node, uv, AWS CLI, AWS CDK and Playwright for AgentCore Runtime (kr)" \
-      org.opencontainers.image.source="https://github.com/Owen-Wangg/Kiro-AgentCore"
+      org.opencontainers.image.source="https://github.com/UBC-CIC/Kiro-AgentCore"
 
 # Fail a RUN step when any command in a pipe fails (hadolint DL4006).
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # This image is arm64-only (AgentCore Runtime and the CodeBuild project are arm64): the Node and uv
 # downloads below are arm64 builds, so build it on arm64 hardware.
-# Base tooling plus the shared libraries headless Chromium needs (Playwright).
+# Fail early and clearly on other architectures, before the arm64 downloads below.
+RUN test "$(uname -m)" = aarch64 || { echo "ERROR: this image builds on arm64 only (got $(uname -m))" >&2; exit 1; }
+# Base tooling plus the shared libraries headless Chromium needs (Playwright). Weak dependencies stay
+# installed on purpose: skipping them (install_weak_deps=False) saved only 4.5 MB of about 950 MB.
 RUN dnf install -y --allowerasing git curl python3 python3-pip jq tar gzip xz unzip which findutils libatomic tmux zip gcc gcc-c++ make awscli-2 \
       nss atk at-spi2-atk cups-libs libdrm libxkbcommon libXcomposite libXdamage libXrandr libXfixes \
       mesa-libgbm pango alsa-lib libxshmfence \
@@ -17,16 +20,19 @@ RUN dnf install -y --allowerasing git curl python3 python3-pip jq tar gzip xz un
     && rm -rf /var/cache/dnf
 
 # Node.js 24 LTS (the version the UBC CIC standards use), pinned from nodejs.org and verified by SHA256.
-# https://nodejs.org/dist/
+# The checksum is pinned here rather than read from SHASUMS256.txt on the same host, so a tampered or
+# replaced tarball fails the build. On a version bump, take the new value from
+# https://nodejs.org/dist/v<VERSION>/SHASUMS256.txt (the node-v<VERSION>-linux-arm64.tar.xz line).
 ARG NODE_VERSION=24.23.0
+ARG NODE_SHA256=2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b
 RUN set -eux; \
     cd /tmp; \
     tarball="node-v${NODE_VERSION}-linux-arm64.tar.xz"; \
     curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}"; \
-    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"; \
-    grep " ${tarball}\$" SHASUMS256.txt | sha256sum -c -; \
-    tar -xJf "${tarball}" -C /usr/local --strip-components=1 --no-same-owner; \
-    rm -f "${tarball}" SHASUMS256.txt; \
+    echo "${NODE_SHA256}  ${tarball}" | sha256sum -c -; \
+    tar -xJf "${tarball}" -C /usr/local --strip-components=1 --no-same-owner \
+      --exclude='CHANGELOG.md' --exclude='README.md' --exclude='LICENSE'; \
+    rm -f "${tarball}"; \
     node --version; npm --version
 
 # Versions are pinned to what the current image ships, so a rebuild can't change them silently.
@@ -42,15 +48,17 @@ RUN npm install -g "typescript@${TYPESCRIPT_VERSION}" "ts-node@${TS_NODE_VERSION
 
 # uv: per-project Python versions and virtual environments, without root and without
 # touching the system Python 3.9 that kr's own scripts use. https://docs.astral.sh/uv/
+# Checksum pinned for the same reason as Node; on a bump take it from the release's
+# uv-aarch64-unknown-linux-gnu.tar.gz.sha256 file.
 ARG UV_VERSION=0.13.12
+ARG UV_SHA256=33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc
 RUN set -eux; \
     cd /tmp; \
     tarball="uv-aarch64-unknown-linux-gnu.tar.gz"; \
     curl -fsSLO "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${tarball}"; \
-    curl -fsSLO "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${tarball}.sha256"; \
-    sha256sum -c "${tarball}.sha256"; \
+    echo "${UV_SHA256}  ${tarball}" | sha256sum -c -; \
     tar -xzf "${tarball}" -C /usr/local/bin --strip-components=1 --no-same-owner; \
-    rm -f "${tarball}" "${tarball}.sha256"; \
+    rm -f "${tarball}"; \
     uv --version
 
 # Playwright CLI for agent-driven browser checks (token-efficient alternative to Playwright MCP).
@@ -81,6 +89,8 @@ RUN playwright-cli install-browser chromium
 # Python 3.12 (the version the UBC CIC standards use), in uv's default per-user folder, so the
 # first `uv run` doesn't download it. Other versions still download on demand.
 RUN uv python install 3.12 && uv cache clean
+# Fail the build if the agent user cannot run the browser CLI the steering tells it to use.
+RUN playwright-cli --version
 USER root
 
 # boto3 + awscurl for AgentCore Identity Token Vault and MCP tool calls
@@ -91,16 +101,16 @@ ARG AWSCURL_VERSION=0.45
 # environment. Unlike the system site-packages, it ignores ~/.local, so packages a project
 # installs with `pip install --user` can never replace the boto3 kr depends on.
 # boto3 is pinned to a release known to work on the system Python 3.9 (same pin as the system install).
+# pip-constraints.txt pins every transitive dependency of the /opt/kr venv install (regenerate it with uv;
+# a test checks the two pins above against it). The system install can't use it: awscli-2's RPM owns
+# packages such as awscrt, and pip cannot replace RPM-installed packages. It is removed in the same layer.
 # One layer for both installs; --no-cache-dir keeps pip's download cache out of the image.
+COPY --chown=root:root --chmod=0644 pip-constraints.txt /tmp/pip-constraints.txt
 RUN pip3 install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}" "awscurl==${AWSCURL_VERSION}" \
     && python3 -m venv /opt/kr \
-    && /opt/kr/bin/pip install --quiet --no-cache-dir "boto3==${SYSTEM_BOTO3_VERSION}" \
+    && /opt/kr/bin/pip install --quiet --no-cache-dir --constraint /tmp/pip-constraints.txt "boto3==${SYSTEM_BOTO3_VERSION}" \
+    && rm -f /tmp/pip-constraints.txt \
     && awscurl --help >/dev/null && aws --version && /opt/kr/bin/python -c 'import boto3'
-
-# Fail the build if the agent user cannot run the browser CLI the steering tells it to use.
-USER agent
-RUN playwright-cli --version
-USER root
 
 # kr's launcher and tools are root-owned and not writable by the agent user, so a job cannot rewrite
 # run.sh (which starts the guard) for later jobs on the same microVM. healthcheck.py is only read
@@ -134,6 +144,10 @@ COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/
 RUN find /home/agent/.kiro/steering -maxdepth 1 -name 'ubc-cic-*.md' \
       ! -name 'ubc-cic-production-safety.md' ! -name 'ubc-cic-security-best-practices.md' \
       -exec sed -i -E '1,/^---[[:space:]]*$/ s/^inclusion:.*/inclusion: manual/' {} +
+# Fail the build if an organization file is still not manual (for example one without an inclusion line).
+RUN ! find /home/agent/.kiro/steering -maxdepth 1 -name 'ubc-cic-*.md' \
+      ! -name 'ubc-cic-production-safety.md' ! -name 'ubc-cic-security-best-practices.md' \
+      -exec grep -L '^inclusion: manual' {} + | grep .
 # Fallback git identity. With kr, each developer's runtime sets GIT_USER_NAME and
 # GIT_USER_EMAIL, and run.sh / kr-remote commit as that developer instead.
 ARG GIT_USER_NAME="Agent"
@@ -141,7 +155,7 @@ ARG GIT_USER_EMAIL="agent@example.com"
 RUN git config --global user.name "${GIT_USER_NAME}" && \
     git config --global user.email "${GIT_USER_EMAIL}" && \
     git config --global --add safe.directory '*' && \
-    su - agent -c "git config --global user.name '${GIT_USER_NAME}' && git config --global user.email '${GIT_USER_EMAIL}'"
+    chown agent:agent /home/agent/.gitconfig
 
 # Fail the build when the agent user could rewrite kr's own files (symlinks are skipped: their
 # mode is always 777 and only the target counts).

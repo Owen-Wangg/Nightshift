@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import shutil
@@ -42,7 +43,7 @@ def parse_github(url_or_slug: str) -> tuple[str, str] | None:
     owner, name = match.group("owner"), match.group("name")
     if name.lower().endswith(".git"):
         name = name[:-4]
-    if not name or set(name) == {"."} or set(owner) == {"."}:
+    if not name or set(name) == {"."} or set(owner) == {"."} or owner.startswith("-"):
         return None
     return owner, name
 
@@ -80,13 +81,15 @@ def repo_root(cwd: Path | str | None = None, hint: str = "") -> Path:
 
 
 def remotes(root: Path) -> dict[str, str]:
-    out = _git("remote", "-v", cwd=root, check=False)
+    # Not `git remote -v`: splitting it on whitespace breaks on URLs and names containing spaces.
+    out = _git("config", "--get-regexp", r"^remote\..*\.url$", cwd=root, check=False)
     found: dict[str, str] = {}
     for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] not in found:
-            found[parts[0]] = parts[1]
-    return found
+        key, _, url = line.partition(" ")
+        name = key[len("remote."):-len(".url")]
+        if name and url.strip() and name not in found:
+            found[name] = url.strip()
+    return dict(sorted(found.items()))  # the order `git remote -v` used
 
 
 def detect_repo(github_user: str, cwd: Path | str | None = None) -> RepoSpec:
@@ -148,13 +151,16 @@ class Snapshot:
 # Untracked files like these are not bundled: they usually hold secrets. Matched on the file name,
 # or on a directory in the path (.aws/, .ssh/, ...).
 _SECRET_NAME = re.compile(
-    r"^(\.env(\..*)?|.*\.(pem|key|p8|p12|pfx|jks|keystore|gpg|asc|tfvars|auto\.tfvars|tfvars\.json)"
+    r"^(\.env(\..*)?|.*\.env|\.envrc|\.(pgpass|boto|s3cfg)|.*\.(pem|key|p8|p12|pfx|jks|keystore|gpg|asc|tfvars|auto\.tfvars|tfvars\.json)"
     r"|id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$).*"
     r"|credentials(\.(json|csv|ini|txt|yaml|yml))?|secrets?\.(json|ya?ml|toml|ini|txt|env)"
     r"|service[-_]account.*\.json|kubeconfig(\..*)?"
-    r"|\.(npmrc|pypirc|netrc|git-credentials|htpasswd|dockercfg)|terraform\.tfstate.*)$", re.IGNORECASE)
+    r"|\.(npmrc|pypirc|netrc|git-credentials|htpasswd|dockercfg)|terraform\.tfstate.*"
+    r"|tokens?\.(txt|json|ya?ml)|.+-key\.json|firebase-adminsdk-.*\.json)$", re.IGNORECASE)
 _SECRET_OK = re.compile(r"^\.env\.(example|sample|template|dist)$", re.IGNORECASE)
 _SECRET_DIRS = frozenset({".aws", ".ssh", ".gnupg", ".kube"})
+_SECRET_CONTENT = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])")
+MAX_SCAN_BYTES = 1024 * 1024  # larger files are not content-scanned
 MAX_UNTRACKED_BYTES = 10 * 1024 * 1024
 MAX_UNTRACKED_TOTAL_BYTES = 100 * 1024 * 1024  # all new files together
 STALE_REF_SECONDS = 24 * 3600
@@ -176,11 +182,42 @@ def _should_skip(root: Path, rel: str, max_bytes: int) -> bool:
     name = parts[-1]
     if _SECRET_DIRS.intersection(p.lower() for p in parts[:-1]):
         return True
+    if name.lower() == "config.json" and len(parts) > 1 and parts[-2].lower() == ".docker":
+        return True  # registry credentials; the rest of .docker/ is ordinary
     try:
         too_big = (root / rel).lstat().st_size > max_bytes  # a symlink is stored as a link, not its target
     except OSError:
         too_big = False
-    return (bool(_SECRET_NAME.match(name)) and not _SECRET_OK.match(name)) or too_big
+    if too_big or (_SECRET_NAME.match(name) and not _SECRET_OK.match(name)):
+        return True
+    return _has_secret_content(root / rel)
+
+
+def _has_secret_content(path: Path) -> bool:
+    """True when a small text file holds a private-key header or an AWS access key id."""
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_SCAN_BYTES:
+            return False
+        with path.open("rb") as handle:
+            data = handle.read(MAX_SCAN_BYTES + 1)
+    except OSError:
+        return False
+    if b"\0" in data[:8192]:
+        return False  # binary
+    return bool(_SECRET_CONTENT.search(data))
+
+
+def _warn_modified_secrets(root: Path, env: dict) -> None:
+    """Modified tracked files with secret-looking names are still sent; say so."""
+    out = _git("diff", "--cached", "--name-only", "--diff-filter=M", "--no-renames", "-z", cwd=root, env=env,
+               check=False, strip=False)
+    for rel in filter(None, out.split("\0")):
+        parts = rel.split("/")
+        name = parts[-1]
+        named = _SECRET_NAME.match(name) and not _SECRET_OK.match(name)
+        if named or _SECRET_DIRS.intersection(p.lower() for p in parts[:-1]):
+            print(f"kr: warning: tracked file {rel} looks like a secret and its changes are being sent",
+                  file=progress_stream(), flush=True)
 
 
 def _file_size(root: Path, rel: str) -> int:
@@ -255,10 +292,16 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
         tmp_index = tmpdir / "index"
         if index.exists():
             shutil.copyfile(index, tmp_index)
+            # Keep the index mtime: git treats an entry whose file mtime is not older than the index
+            # as racily clean and re-reads it. A fresh mtime on the copy would hide a same-size edit
+            # made in the same second as the last index write, and that change would not be sent.
+            st = index.stat()
+            os.utime(tmp_index, ns=(st.st_atime_ns, st.st_mtime_ns))
         env["GIT_INDEX_FILE"] = str(tmp_index)
         # Stage tracked changes, then only the untracked files that pass the filter, so secrets
         # and huge files are never written to the object store.
         _git("add", "--update", cwd=root, env=env)
+        _warn_modified_secrets(root, env)
         untracked = _git("ls-files", "--others", "--exclude-standard", "-z", cwd=root, strip=False)
         skipped, wanted, total = [], [], 0
         for rel in filter(None, untracked.split("\0")):
@@ -286,16 +329,26 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
 
     unique = uuid.uuid4().hex[:12]
     ref = f"{SNAPSHOT_REF}-{unique}"
-    bundle = Path(tempfile.gettempdir()) / f"kr-{unique}.bundle"
+    # A private directory (0700), so the bundle is unreadable by other users also where chmod does nothing
+    # (Windows). Callers delete the file; the directory goes with it at exit.
+    bundle_dir = Path(tempfile.mkdtemp(prefix="kr-bundle-"))
+    atexit.register(shutil.rmtree, bundle_dir, True)
+    bundle = bundle_dir / f"kr-{unique}.bundle"
     _git("update-ref", "--no-deref", ref, commit, cwd=root)
     try:
         args = ["bundle", "create", "--quiet", str(bundle), ref]
         if kind == "changes":
             args += ["--not", "--remotes"]
-        _git(*args, cwd=root)
-        bundle.chmod(0o600)  # it holds your uncommitted code: keep it private
+        # It holds your uncommitted code: create it private, not chmod it afterwards (the file would be
+        # readable by other users of a shared machine in between).
+        old_umask = os.umask(0o077)
+        try:
+            _git(*args, cwd=root)
+        finally:
+            os.umask(old_umask)
+        bundle.chmod(0o600)
     except BaseException:
-        bundle.unlink(missing_ok=True)  # don't leave a partial bundle in the temp folder
+        shutil.rmtree(bundle_dir, ignore_errors=True)  # don't leave a partial bundle in the temp folder
         raise
     finally:
         _git("update-ref", "-d", ref, cwd=root, check=False)

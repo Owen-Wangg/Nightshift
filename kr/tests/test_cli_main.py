@@ -56,7 +56,7 @@ def test_closed_stdin_prompt_exits_cleanly(monkeypatch, capsys):
     def boom(args):
         raise EOFError
 
-    assert _run(monkeypatch, ["sessions"], boom) == 2
+    assert _run(monkeypatch, ["offboard"], boom) == 2
     assert "--yes" in capsys.readouterr().err
 
 

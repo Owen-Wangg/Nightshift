@@ -94,14 +94,19 @@ def test_lock_retries_permission_error_as_contention(cfg_dir, monkeypatch):
     real_open = os.open
     calls = {"n": 0}
 
+    lock = cfg_dir / "x.lock"
+
     def flaky(path, flags, *args):
-        calls["n"] += 1
-        if calls["n"] <= 2:
-            raise PermissionError("sharing violation")
+        # Windows contention refuses only the lock file (another process is deleting it); other
+        # files in the folder can still be created, which is how file_lock tells it from a read-only folder.
+        if os.fspath(path) == os.fspath(lock):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise PermissionError("sharing violation")
         return real_open(path, flags, *args)
 
     monkeypatch.setattr(config.os, "open", flaky)
-    with file_lock(cfg_dir / "x.lock", timeout=5):
+    with file_lock(lock, timeout=5):
         pass
     assert calls["n"] == 3
 

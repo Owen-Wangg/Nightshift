@@ -58,7 +58,7 @@ def split_script(script: str, limit: int = SEND_LIMIT) -> list[str]:
     pieces: list[str] = []
     current: list[str] = []
     size = 0
-    for line in script.splitlines(keepends=True):
+    for line in re.findall(r"[^\n]*\n|[^\n]+", script):  # split on \n only: bash does not break on U+2028, \x0b, \x0c, \x85
         length = len(line.encode("utf-8"))
         if length > limit:
             raise KrError("A line in the command is too long to send to the runtime.")
@@ -84,6 +84,8 @@ RECONNECT_WINDOW = 300
 # AgentCore answers "Session operation in progress, please retry" when several kr commands wake the
 # same cold session at once (for example three kr exec --bg in a row). They all get through if they retry.
 WAKE_RETRY_SECONDS = 150
+# A WebSocket that fails before any of the command was sent is opened again this many times in total.
+RUN_CONNECT_ATTEMPTS = 3
 
 
 async def _within(awaitable, what: str, timeout: float | None = None, phase: str = "open"):
@@ -318,14 +320,13 @@ class Remote:
         self.session_id = session_id
         self._woken = False
         self._shells = 0
+        self._script_sent = False
 
     def wake(self) -> None:
         """Start (or wake) the microVM over HTTP. Opening the shell on a cold session can time out."""
         if self._woken:
             return
-        # A cold start can take a minute or two; the session-wide default read timeout is shorter.
-        client = self.boto.client("bedrock-agentcore",
-                                  config=BotoConfig(read_timeout=180, retries={"total_max_attempts": 2, "mode": "standard"}))
+        client = self._http_client()
         deadline = time.monotonic() + WAKE_RETRY_SECONDS
         delay = 1.0
         while True:
@@ -333,17 +334,26 @@ class Remote:
                 client.invoke_agent_runtime(agentRuntimeArn=self.runtime_arn, runtimeSessionId=self.session_id,
                                             payload=b"{}")["response"].read()
                 break
-            except ClientError as error:
-                busy = error.response.get("Error", {}).get("Code") in _WAKE_RETRY_CODES
-                if not busy or time.monotonic() + delay > deadline:
+            except Exception as error:
+                if isinstance(error, ClientError):
+                    busy = error.response.get("Error", {}).get("Code") in _WAKE_RETRY_CODES
+                else:  # ReadTimeout, ConnectionError and similar: the same backoff and deadline
+                    busy = _transient(error) and not isinstance(error, KrError)
+                pause = delay + random.random()  # jitter, so parallel commands don't retry in step
+                if not busy or time.monotonic() + pause > deadline:
                     raise
-                time.sleep(delay + random.random())  # jitter, so parallel commands don't retry in step
+                time.sleep(pause)
                 delay = min(delay * 2, 10.0)
         self._woken = True
 
+    def _http_client(self):
+        # A cold start can take a minute or two; the session-wide default read timeout is shorter.
+        return self.boto.client("bedrock-agentcore",
+                                config=BotoConfig(read_timeout=180, retries={"total_max_attempts": 2, "mode": "standard"}))
+
     def stop(self) -> bool:
         """End the microVM. Returns False if the session had already ended."""
-        client = self.boto.client("bedrock-agentcore")
+        client = self._http_client()
         try:
             client.stop_runtime_session(agentRuntimeArn=self.runtime_arn, runtimeSessionId=self.session_id)
             return True
@@ -372,7 +382,18 @@ class Remote:
         script = build_script(command, flt.token, stdin, tty_stdin)
         try:
             self.wake()
-            asyncio.run(self._run_script(script, flt))
+            for attempt in range(RUN_CONNECT_ATTEMPTS):
+                self._script_sent = False
+                try:
+                    asyncio.run(self._run_script(script, flt))
+                    break
+                except Exception as error:
+                    # Only a failure before the first piece of the script went out is safe to retry:
+                    # after that the command may already be running.
+                    if (self._script_sent or isinstance(error, KrError) or not _transient(error)
+                            or attempt + 1 >= RUN_CONNECT_ATTEMPTS):
+                        raise
+                    time.sleep(1.0 + random.random())
         except Exception as error:
             if isinstance(error, KrError) or not _transient(error):
                 raise
@@ -409,7 +430,9 @@ class Remote:
                                          "get a reply from the shell on the runtime", "ready"):
                 return
             # 2. Send the script in small pieces. The reader task keeps draining output meanwhile.
-            for piece in split_script(script):
+            pieces = split_script(script)
+            for piece in pieces:
+                self._script_sent = True
                 await _within(shell.send(piece), "send the command to the runtime", SEND_TIMEOUT, "send")
             # 3. Until the command starts, silence means the shell isn't working. After that,
             # a quiet job is normal; WebSocket pings catch a dead connection.

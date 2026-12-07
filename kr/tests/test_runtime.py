@@ -254,6 +254,7 @@ def test_cache_setup_is_serialized_so_parallel_jobs_dont_collide(kr_remote, tmp_
     assert calls[0][:2] == ("init", "--bare") and (tmp_path / "repos" / "a__b.git.lock").exists()
     assert cache == tmp_path / "repos" / "a__b.git"
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="healthcheck.py runs in the Linux image")
 def test_healthcheck_process_keeps_serving_ping():
     """Run the real script: AgentCore marks the runtime unhealthy if the server exits."""
     import socket
@@ -1303,7 +1304,7 @@ def test_a_failed_bundle_download_leaves_no_file_in_tmp(kr_remote, tmp_path, mon
     monkeypatch.setenv("KR_BUCKET", "b")
     monkeypatch.setattr(kr_remote, "s3_client", lambda: S3())
     monkeypatch.setattr(kr_remote, "ensure_cache", lambda *a: tmp_path)
-    spec = {"bundle": {"key": "exchange/dev/x.bundle", "ref": "HEAD"}, "repo": {"slug": "a/b"}}
+    spec = {"bundle": {"key": "exchange/dev/x.bundle", "ref": "refs/kr/exec"}, "repo": {"slug": "a/b"}}
     monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO(json.dumps(spec)))
     with pytest.raises(OSError):
         kr_remote.cmd_import_bundle("job-dl")

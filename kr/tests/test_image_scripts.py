@@ -19,7 +19,7 @@ HELPER = KIRO / "git-credential-tokenvault"
 TOKEN = "ghp_SECRET_TOKEN_VALUE"
 
 posix_only = pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("bash") is None, reason="needs bash on a POSIX system"
+    not sys.platform.startswith("linux") or shutil.which("bash") is None, reason="needs bash on a POSIX system"
 )
 
 

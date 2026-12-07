@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -47,6 +49,9 @@ def _check_config_types(path: Path, data: dict) -> None:
     timeout = data.get("idle_timeout", 3600)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not IDLE_TIMEOUT_RANGE[0] <= timeout <= IDLE_TIMEOUT_RANGE[1]:
         bad.append("idle_timeout")
+    empty = [key for key in ("region", "bucket", "runtime_arn") if isinstance(data.get(key), str) and not data[key].strip()]
+    if empty:
+        raise KrError(f"{path} has an empty value for {', '.join(empty)}, so it looks corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
     if bad:
         raise KrError(f"{path} has a wrong value for {', '.join(bad)}. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
 
@@ -69,8 +74,9 @@ class Config:
         if not path.exists():
             raise KrError("kr isn't set up on this machine yet. Run `kr onboard` (see the README).")
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            # utf-8-sig: Windows editors and PowerShell 5.1 add a byte order mark to files they save.
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, RecursionError):
             raise KrError(f"{path} is unreadable or corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.") from None
         if not isinstance(data, dict):
             raise KrError(f"{path} is corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
@@ -128,6 +134,32 @@ def _unlink_if_token(path: Path, token: str | None) -> None:
                 time.sleep(0.05 * (attempt + 1))
 
 
+def _dir_writable(directory: Path) -> bool:
+    """Whether a new file can be created in directory, found by creating one.
+
+    os.access is unreliable for directories on Windows (it ignores ACLs). A probe with a different
+    name also tells a read-only folder apart from Windows lock contention, where only the lock file
+    itself is refused while another process deletes it. Unknown errors count as writable, so the
+    caller keeps its normal wait-and-time-out behavior.
+    """
+    # One create attempt, not tempfile.mkstemp: on Windows mkstemp retries PermissionError up to
+    # TMP_MAX (2**31 - 1) times whenever os.access says the folder is writable, which is exactly
+    # the ACL case this probe exists for, so it would spin for a very long time.
+    name = directory / f".kr-probe-{secrets.token_hex(8)}"
+    try:
+        fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except PermissionError:
+        return False
+    except OSError:
+        return True
+    os.close(fd)
+    try:
+        os.unlink(name)
+    except OSError:
+        pass
+    return True
+
+
 @contextmanager
 def file_lock(path: Path, timeout: float = 10.0, stale: float = 30.0) -> Iterator[None]:
     """Cross-process lock using an exclusively created lock file (works on Windows and POSIX).
@@ -147,6 +179,8 @@ def file_lock(path: Path, timeout: float = 10.0, stale: float = 30.0) -> Iterato
                 os.close(fd)
             break
         except (FileExistsError, PermissionError) as error:
+            if isinstance(error, PermissionError) and not path.exists() and not _dir_writable(path.parent):
+                raise  # the directory isn't writable: waiting won't help
             # Windows raises PermissionError while another process has the lock file open and it is
             # being deleted or replaced (no FILE_SHARE_DELETE). That is contention: retry.
             try:
@@ -198,13 +232,23 @@ class SessionRecord:
 
 
 def _number(value: object, default: float = 0.0) -> float:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return float(value) if ok else default
 
 
 def _job_types_ok(job: dict) -> bool:
     return (all(isinstance(job[key], str) for key in ("id", "session", "mode", "summary"))
             and (job["repo"] is None or isinstance(job["repo"], str))
-            and isinstance(job["started"], (int, float)) and not isinstance(job["started"], bool))
+            and isinstance(job["started"], (int, float)) and not isinstance(job["started"], bool)
+            and math.isfinite(job["started"]))
+
+
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{32,255}")  # what InvokeAgentRuntime accepts
+
+
+def valid_session_id(session_id: str) -> bool:
+    """True if AWS would accept this as a runtimeSessionId (33 to 256 characters)."""
+    return _SESSION_ID_RE.fullmatch(session_id) is not None
 
 
 @dataclass
@@ -236,7 +280,7 @@ class State:
         text = None
         for attempt in range(5):
             try:
-                text = path.read_text(encoding="utf-8")
+                text = path.read_text(encoding="utf-8-sig")  # tolerate a BOM
                 break
             except PermissionError:  # Windows: a concurrent os.replace holds the file for a moment
                 time.sleep(0.05 * (attempt + 1))
@@ -256,11 +300,11 @@ class State:
         try:
             data = json.loads(text)
             data.get("jobs")  # raises AttributeError unless this is a JSON object
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, RecursionError):
             # Only a cache of recent jobs; set the damaged file aside and start fresh.
             try:
                 try:
-                    again = path.read_text(encoding="utf-8")
+                    again = path.read_text(encoding="utf-8-sig")
                 except UnicodeDecodeError:
                     again = text = "\0"
                 if again == text:  # not replaced by a writer since we read it
@@ -298,6 +342,10 @@ class State:
             started = min((j.started for j in jobs if j.session == session and j.started > 0), default=0.0)
             sessions.append(SessionRecord(session, started, session_used, "other"))
         return cls(session=session, session_used=session_used, jobs=jobs, stopped=stopped, sessions=sessions)
+
+    def malformed_sessions(self) -> list[str]:
+        """Tracked session ids AWS would reject. They are kept (not dropped) so `kr stop` can remove them."""
+        return [r.id for r in self.sessions if not valid_session_id(r.id)]
 
     def _payload(self) -> dict:
         return {"session": self.session, "session_used": self.session_used,

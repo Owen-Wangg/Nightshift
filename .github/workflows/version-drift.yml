@@ -98,7 +98,7 @@ jobs:
             echo "| --- | --- | --- | --- |"
             cat drift.md
             echo
-            echo "Update a pin on purpose: change the \`ARG\` (and, for Node.js, check its SHA-256 step), run the tests, then \`kr admin build-image\` and \`kr upgrade\`. See docs/dependency-management.md."
+            echo "Update a pin on purpose: change the \`ARG\` (and, for Node.js and uv, the matching `NODE_SHA256` or `UV_SHA256`), run the tests, then \`kr admin build-image\` and \`kr upgrade\`. See docs/dependency-management.md."
             echo "This issue is updated weekly by .github/workflows/version-drift.yml and closed when nothing is behind."
           } > body.md
 

@@ -9,6 +9,7 @@ import concurrent.futures
 import contextlib
 import json
 import math
+import random
 import re
 import secrets
 import shlex
@@ -23,7 +24,7 @@ from pathlib import Path
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, make_session
-from .config import Config, JobRecord, KrError, State, progress_stream
+from .config import Config, JobRecord, KrError, State
 from .gitlocal import (
     RepoSpec,
     detect_repo,
@@ -33,22 +34,27 @@ from .gitlocal import (
     repo_spec,
     snapshot_bundle,
 )
+from .output import say
 from .remote import MAX_STDIN, Remote, new_session_id, parse_json_output
-from .sessions import session_ended, within_lifetime
+from .sessions import rejected_session_id, session_ended, within_lifetime
 
 EXIT_MARKER = "__KR_EXIT__"  # runtimes before framed logs
 BLOCK_MARKER = "__KR_BLK__"
 END_MARKER = "__KR_END__"
 KR_REMOTE = "/app/kr-remote"
 _MAX_RECONNECTS = 20
+_BACKOFF_BASE = 0.25  # seconds before the first retry of a dropped log stream
+_BACKOFF_CAP = 8.0
+
+
+def _backoff(attempt: int) -> None:
+    """Sleep before reconnect number `attempt` (1-based): capped exponential delay with jitter."""
+    delay = min(_BACKOFF_CAP, _BACKOFF_BASE * 2 ** (attempt - 1))
+    time.sleep(delay * random.uniform(0.5, 1.0))
 
 
 def new_job_id() -> str:
     return "j" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3)
-
-
-def say(message: str = "") -> None:
-    print(message, file=progress_stream(), flush=True)
 
 
 class Context:
@@ -265,7 +271,10 @@ def follow(remote: Remote, job_id: str, keep_following: bool = True) -> str:
         failures = 0 if reader.position > before else failures + 1
         if failures > _MAX_RECONNECTS:
             raise problem or KrError(f"Lost the output of job {job_id}. Check it with `kr logs {job_id}`.")
+        if failures:
+            _backoff(failures)
         reader.restart()
+
 
 def follow_legacy(remote: Remote, job_id: str, keep_following: bool, start: int) -> str:
     """Stream output from a runtime that predates framed logs (no loss detection)."""
@@ -282,6 +291,7 @@ def follow_legacy(remote: Remote, job_id: str, keep_following: bool, start: int)
             if not keep_following or reconnects >= _MAX_RECONNECTS:
                 raise
             reconnects += 1
+            _backoff(reconnects)
             flt.reset_for_reconnect()
             continue
         flt.finish()
@@ -296,7 +306,9 @@ def exit_status(state: str) -> int:
         code = int(state)
     except ValueError:
         return 1
-    return code if code >= 0 else 128 + min(-code, 127)
+    if code < 0:
+        return 128 + min(-code, 127)
+    return code if code <= 255 else 1  # a process exit status is 8 bits: 256 would reach the shell as 0
 
 
 def watch_hint(job_id: str) -> str:
@@ -854,7 +866,10 @@ def _exec_repo(ctx: Context, root: Path) -> dict:
         repo = detect_repo(ctx.cfg.github_user, root)
         slug, upstream = repo.slug, repo.upstream
     except KrError:
-        slug, upstream = "local/" + re.sub(r"[^A-Za-z0-9_.-]", "-", root.name), None
+        name = re.sub(r"[^A-Za-z0-9_.-]", "-", root.name)
+        if not re.search(r"[A-Za-z0-9]", name):  # e.g. the root of a drive: no usable folder name
+            name = "repo"
+        slug, upstream = "local/" + name, None
     return {"slug": slug, "upstream": upstream, "remotes": github_remote_urls(root)}
 
 
@@ -926,7 +941,8 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
     if background:
         say(f"Running in the background. Watch it with: kr logs {job_id[-4:]}")
         if fetch_paths:
-            say(f"Download files when it's done: kr fetch {' '.join(fetch_paths)} --job {job_id[-4:]}")
+            say(f"Download files when it's done: kr fetch {' '.join(shlex.quote(p) for p in fetch_paths)} "
+                f"--job {job_id[-4:]}")
         return 0
     try:
         state = follow(remote, job_id)
@@ -1059,6 +1075,8 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
     if not isinstance(spec, dict):
         return None
     repo = spec.get("repo")
+    summary = next((v for v in (spec.get("command"), spec.get("prompt")) if isinstance(v, str) and v), "")
+    mode = spec.get("mode")
     code = (get("exit_code") or "").strip()
     if code:
         state = f"finished:{code}"
@@ -1071,9 +1089,10 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
         # With no exit code and an old heartbeat the job either stopped or the S3 copy is behind.
         # S3 alone cannot tell which, so say so instead of guessing "stopped".
         state = "running" if now - beat < HEARTBEAT_STALE_SECONDS else "stale"
-    return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], "mode": spec.get("mode"),
-            "repo": repo.get("slug") if isinstance(repo, dict) else None,
-            "summary": (spec.get("command") or spec.get("prompt") or "")[:120],
+    slug = repo.get("slug") if isinstance(repo, dict) else None
+    return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], "mode": mode if isinstance(mode, str) else None,
+            "repo": slug if isinstance(slug, str) else None,
+            "summary": summary[:120],
             "started_at": (get("started_at") or "").strip(), "state": state}
 
 
@@ -1112,12 +1131,32 @@ def cmd_office(ctx: Context, port: int = 0, open_browser: bool = True) -> int:
     return run_office(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer, port, open_browser)
 
 
-def cmd_status(ctx: Context) -> int:
+def _clean_rows(rows) -> list[dict]:
+    """Keep only well-formed job rows (a dict with string id, state and started_at); fill the optional fields."""
+    if not isinstance(rows, list):
+        return []
+    clean = []
+    for row in rows:
+        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("id", "state")):
+            continue
+        started = row.get("started_at")
+        clean.append({"id": row["id"], "state": row["state"], "started_at": started if isinstance(started, str) else "",
+                      "mode": row["mode"] if isinstance(row.get("mode"), str) else None,
+                      "repo": row["repo"] if isinstance(row.get("repo"), str) else None,
+                      "summary": row["summary"] if isinstance(row.get("summary"), str) else ""})
+    return clean
+
+
+def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: str | None = None) -> int:
+    """List recent jobs. select: keep only jobs it accepts (among the latest 20). as_json: JSON array on stdout."""
     fresh = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
     jobs = None if fresh else _jobs_from_s3(ctx)
+    if jobs is not None:
+        jobs = _clean_rows(jobs)
     if jobs is None:
         with ctx.tool_session() as remote:
             jobs = remote.run_json(f"{KR_REMOTE} status")
+        jobs = _clean_rows(jobs)
     else:
         say("(From the S3 copy of the job folders; it can lag the live state by a short time.)")
         sessions = {record.id: record.session for record in ctx.state.jobs}
@@ -1131,13 +1170,21 @@ def cmd_status(ctx: Context) -> int:
                 "`kr logs <job>` checks it live.")
     if not jobs:
         say("No jobs yet. Start one with `kr run` or `kr exec`.")
-    else:
+    shown = jobs[:20]
+    if select is not None:
+        shown = [job for job in shown if select(job)]
+    if as_json:
+        keys = ("id", "state", "mode", "started_at", "repo", "summary")
+        print(json.dumps([{key: job.get(key) for key in keys} for job in shown], indent=2), flush=True)
+    elif shown:
         print(f"{'JOB':<6} {'STATE':<12} {'MODE':<7} {'AGE':>4}  {'REPO':<24} SUMMARY", flush=True)
-        for job in jobs[:20]:
+        for job in shown:
             state = job["state"].replace("finished:", "exit ")
             summary = " ".join(job["summary"].split())[:60]
             print(f"{job['id'][-4:]:<6} {state:<12} {job['mode'] or '':<7} {_age(job['started_at']):>4}  "
                   f"{(job['repo'] or '')[:24]:<24} {summary}", flush=True)
+    if select is not None and not shown and none_note:
+        say(none_note)
     if ctx.state.session_is_fresh(ctx.cfg.idle_timeout):
         say(f"\nCurrent session ...{ctx.state.session[-6:]} is probably still running. End it with: kr stop")
     return 0
@@ -1171,25 +1218,85 @@ def _link_escapes(root: Path, member: tarfile.TarInfo) -> bool:
     return resolved != root and root not in resolved.parents
 
 
+_WINDOWS_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$", re.IGNORECASE)
+
+
+def _check_member(root: Path, member: tarfile.TarInfo, links: set[str]) -> None:
+    """Raise KrError unless extracting this member is as safe as the Python 3.12 "data" filter."""
+    name = member.name
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    bad = (
+        name.startswith("/") or "\\" in name or "\0" in name or re.match(r"^[A-Za-z]:", name) is not None
+        or ".." in parts
+        or any(_WINDOWS_RESERVED.match(part.rstrip(" .")) for part in parts)
+        or member.isdev()  # character/block devices and FIFOs
+        or any("/".join(parts[:i]) in links for i in range(1, len(parts)))  # path through an archived link
+    )
+    if not bad:
+        target = (root / name).resolve()
+        bad = target != root and root not in target.parents
+    if not bad and (member.issym() or member.islnk()):
+        link = member.linkname
+        bad = link.startswith("/") or "\\" in link or re.match(r"^[A-Za-z]:", link) is not None \
+            or _link_escapes(root, member)
+    if bad:
+        raise KrError(f"Refusing unsafe path in archive: {name}")
+    if member.issym() or member.islnk():
+        links.add("/".join(parts))
+
+
+def _safe_extract(tar: tarfile.TarFile, dest: Path) -> None:
+    """Fallback for Python < 3.12 (no filter="data"): refuse anything that would land outside dest."""
+    root = dest.resolve()
+    members = tar.getmembers()
+    links: set[str] = set()
+    for member in members:
+        _check_member(root, member, links)
+        member.mode &= 0o755  # no setuid/setgid/sticky or group/other write
+    tar.extractall(dest, members=members)  # nosec B202 - every member was checked above
+
+
 def _extract(archive: Path, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive) as tar:
         if hasattr(tarfile, "data_filter"):
             tar.extractall(dest, filter="data")
-        else:  # Python < 3.12: refuse anything that would land outside dest
-            root = dest.resolve()
-            members = tar.getmembers()
-            for member in members:
-                target = (root / member.name).resolve()
-                if (target != root and root not in target.parents) or member.isdev() or member.isfifo() \
-                        or ((member.issym() or member.islnk()) and _link_escapes(root, member)):
-                    raise KrError(f"Refusing unsafe path in archive: {member.name}")
-                member.mode &= 0o755  # no setuid/setgid/sticky or group/other write
-            tar.extractall(dest, members=members)  # nosec B202 - every member was checked above
+        else:
+            _safe_extract(tar, dest)
+
+
+def _check_fetch_paths(paths: list[str]) -> None:
+    if any(not p.strip() for p in paths):
+        raise KrError("A path to fetch is empty (that would download the whole workspace). Name the files.")
+
+
+_GIT_BASH_PREFIX = re.compile(
+    r"^[A-Za-z]:[\\/](?:Program Files(?: \(x86\))?|Users[\\/][^\\/]+[\\/]AppData[\\/]Local[\\/]Programs)[\\/]Git[\\/](.+)$")
+_DRIVE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+
+
+def _normalize_fetch_path(path: str) -> str:
+    """Make one `kr fetch` argument usable on the runtime.
+
+    Git Bash on Windows rewrites /mnt/s3files/x to C:/Program Files/Git/mnt/s3files/x; that is mapped back.
+    Other drive-letter or UNC paths cannot exist on the runtime and are rejected. A relative path written
+    with backslashes only (dir\\file) is converted to slashes; anything else is left as given.
+    """
+    match = _GIT_BASH_PREFIX.match(path)
+    if match:
+        return "/" + match.group(1).replace("\\", "/")
+    if _DRIVE_PATH.match(path):
+        raise KrError(f"{path!r} is a Windows path, but the files are on the Linux runtime. Use a path relative "
+                      "to the workspace or an absolute /path. In Git Bash, set MSYS_NO_PATHCONV=1 so "
+                      "/mnt/s3files/... is not rewritten to C:/Program Files/Git/...")
+    if "\\" in path and "/" not in path:
+        return path.replace("\\", "/")
+    return path
 
 
 def _fetch(ctx: Context, remote: Remote, job_id: str, paths: list[str], dest: Path) -> None:
-    normalized = [p if p.startswith("/") else p.replace("\\", "/") for p in paths]
+    _check_fetch_paths(paths)
+    normalized = [_normalize_fetch_path(p) for p in paths]
     key = f"exchange/{ctx.cfg.developer}/{job_id}/fetch-{uuid.uuid4().hex[:8]}.tar.gz"
     quoted = " ".join(shlex.quote(p) for p in normalized)
     result = remote.run_json(f"{KR_REMOTE} fetch {job_id} {key} -- {quoted}")
@@ -1203,6 +1310,8 @@ def _fetch(ctx: Context, remote: Remote, job_id: str, paths: list[str], dest: Pa
 
 
 def cmd_fetch(ctx: Context, paths: list[str], job_ref: str | None, dest: str) -> int:
+    _check_fetch_paths(paths)
+    paths = [_normalize_fetch_path(p) for p in paths]
     job = ctx.state.find_job(job_ref)
     if any(not p.startswith("/") for p in paths):
         # Workspace files live on that session's local disk.
@@ -1236,14 +1345,21 @@ def cmd_attach(ctx: Context, job_ref: str | None, new_session: bool) -> int:
 
 def _unfinished_jobs(ctx: Context, session_id: str) -> list[str]:
     """Tracked jobs of this session with no exit_code in S3. Best effort: unreadable S3 gives []."""
-    found = []
+    ids = [job.id for job in ctx.state.jobs if job.session == session_id]
+    if not ids:
+        return []
     try:
-        for job in ctx.state.jobs:
-            if job.session == session_id and _exit_code(ctx, job.id) is None:
-                found.append(job.id)
+        s3, bucket = ctx.s3(), ctx.cfg.bucket
+
+        def finished(job_id: str) -> bool:
+            code = _s3_text(s3, bucket, job_prefix(ctx.cfg.developer, job_id) + "exit_code")
+            return bool(code and code.strip())
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            done = list(pool.map(finished, ids))
     except Exception:  # noqa: BLE001 - only informational
         return []
-    return found
+    return [job_id for job_id, is_done in zip(ids, done, strict=True) if not is_done]
 
 
 def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -> int:
@@ -1253,6 +1369,8 @@ def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -
         from .sessions import stop_all
 
         return stop_all(ctx)
+    if session_id is not None and not session_id.strip():
+        raise KrError("The session ID is empty. Leave --session out to stop the current session.")
     target = session_id or ctx.state.session
     if not target:
         say("No current session.")
@@ -1264,6 +1382,12 @@ def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -
     try:
         stopped = ctx.remote(target).stop()
     except Exception as error:  # noqa: BLE001 - same as stop_all: report and keep the session listed
+        if rejected_session_id(error, target):
+            say(f"Session ID ...{target[-6:]} is not valid (AWS rejected it: {error}), so it can't be running. "
+                "Removed it from local state.")
+            ctx.state.forget_session(target)
+            ctx.state.save()
+            return 0
         say(f"Couldn't stop session ...{target[-6:]}: {error}\n"
             f"It is still listed. It ends at the idle timeout, or retry: kr stop --session {target}")
         return 1

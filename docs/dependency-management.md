@@ -10,11 +10,11 @@ Pinned image versions, from the `ARG`s in `kiro/Dockerfile` (`kr/tests/test_docs
 
 | Tool | Version | Source |
 | --- | --- | --- |
-| Node.js | 24.23.0 LTS | `NODE_VERSION`, SHA-256 verified |
+| Node.js | 24.23.0 LTS | `NODE_VERSION`, SHA-256 pinned in `NODE_SHA256` |
 | TypeScript | 5.9.3 | `TYPESCRIPT_VERSION` |
 | ts-node | 10.9.2 | `TS_NODE_VERSION` |
 | AWS CDK CLI | 2.1149.0 | `AWS_CDK_VERSION` |
-| uv | 0.13.12 | `UV_VERSION`, SHA-256 verified |
+| uv | 0.13.12 | `UV_VERSION`, SHA-256 pinned in `UV_SHA256` |
 | Playwright CLI | 0.1.25 | `PLAYWRIGHT_CLI_VERSION` |
 | Kiro CLI | 3.8.1 | `KIRO_CLI_VERSION`, the installer checks the package against the vendor's release manifest (no fixed hash or signature is published) |
 | boto3 (system Python and `/opt/kr`) | 1.42.97 | `SYSTEM_BOTO3_VERSION` |
@@ -26,7 +26,7 @@ Pinned image versions, from the `ARG`s in `kiro/Dockerfile` (`kr/tests/test_docs
 
 - **Client:** change the range in `kr/pyproject.toml`, run `uv lock --upgrade-package <name>`, run the tests, and commit `uv.lock`.
 - **Image tools:** change the `ARG`, then run `kr admin build-image` and `kr upgrade`. Find current versions with `npm view typescript version`, `npm view ts-node version`, `pip index versions awscurl`, and the [Kiro CLI releases](https://kiro.dev).
-- **Node.js:** stay on an LTS line. Change `NODE_VERSION` and its checksum, then rebuild.
+- **Node.js:** stay on an LTS line. Change `NODE_VERSION` and `NODE_SHA256` together (the arm64 `.tar.xz` line of that release's `SHASUMS256.txt`), then rebuild. The same applies to `UV_VERSION` and `UV_SHA256`.
 - **AWS CDK:** `npm view aws-cdk version`, then change `AWS_CDK_VERSION` in `kiro/Dockerfile`.
 - **AWS CLI:** it comes from the AL2023 package, so a rebuild picks up the latest package. Check with `dnf info awscli-2` on Amazon Linux 2023.
 - **Python 3.12:** change the `uv python install 3.12` line in `kiro/Dockerfile`.

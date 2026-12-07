@@ -6,18 +6,19 @@ kr lost track of, is not listed; AWS is not asked, so "probably alive" is an est
 
 from __future__ import annotations
 
+import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
-from .config import SESSION_MAX_SECONDS, KrError, SessionRecord, State, progress_stream
+from botocore.exceptions import ClientError, ParamValidationError
+
+from .config import SESSION_MAX_SECONDS, KrError, SessionRecord, State, valid_session_id
+from .output import say
 
 if TYPE_CHECKING:
     from .commands import Context
 
-
-
-def say(message: str = "") -> None:
-    print(message, file=progress_stream(), flush=True)
 
 
 def duration(seconds: float) -> str:
@@ -81,6 +82,24 @@ def describe(records: list[SessionRecord], current: str | None, idle_timeout: in
     return lines
 
 
+def session_rows(records: list[SessionRecord], current: str | None, idle_timeout: int, now: float) -> list[dict]:
+    """Structured form of the table, newest use first. Seconds are null when kr has no timestamps."""
+    rows = []
+    for record in sorted(records, key=lambda r: r.last_used, reverse=True):
+        known = record.started > 0 and record.last_used > 0
+        rows.append({
+            "id": record.id,
+            "mode": record.mode,
+            "current": record.id == current,
+            "started": record.started if record.started > 0 else None,
+            "last_used": record.last_used if record.last_used > 0 else None,
+            "age_seconds": int(now - record.started) if known else None,
+            "idle_seconds": int(now - record.last_used) if known else None,
+            "probably_alive": probably_alive(record, idle_timeout, now),
+        })
+    return rows
+
+
 def _refuse_unreadable(state: State) -> None:
     """An unreadable state file is not an empty one: live sessions may be running."""
     if state._unreadable:
@@ -88,9 +107,13 @@ def _refuse_unreadable(state: State) -> None:
                       "Close whatever has state.json open and try again.")
 
 
-def cmd_sessions(ctx: Context) -> int:
+def cmd_sessions(ctx: Context, as_json: bool = False) -> int:
     state = State.load()
     _refuse_unreadable(state)
+    if as_json:
+        rows = session_rows(state.sessions, state.session, ctx.cfg.idle_timeout, time.time())
+        print(json.dumps(rows, indent=2), flush=True)
+        return 0
     if not state.sessions:
         print("No sessions tracked by kr.")
         return 0
@@ -102,6 +125,17 @@ def cmd_sessions(ctx: Context) -> int:
     return 0
 
 
+def rejected_session_id(error: Exception, session_id: str) -> bool:
+    """True if AWS refused to stop this session because its id is malformed (a parameter-validation error).
+
+    Both conditions are needed: a validation error alone, or a malformed id with a network error, says
+    nothing certain, so the session stays listed.
+    """
+    validation = isinstance(error, ParamValidationError) or (
+        isinstance(error, ClientError) and error.response.get("Error", {}).get("Code") == "ValidationException")
+    return validation and not valid_session_id(session_id)
+
+
 def stop_all(ctx: Context) -> int:
     """Stop every tracked session. One line each; a failure doesn't end the loop. Non-zero if any failed."""
     state = State.load()
@@ -111,11 +145,28 @@ def stop_all(ctx: Context) -> int:
         say("No tracked sessions to stop.")
         return 0
     failed = 0
-    for session_id in targets:
-        label = f"...{session_id[-6:]}"
+    remotes = {session_id: ctx.remote(session_id) for session_id in targets}
+
+    def stop_one(session_id: str):
         try:
-            stopped = ctx.remote(session_id).stop()
+            return remotes[session_id].stop(), None
         except Exception as error:  # noqa: BLE001 - report it and go on with the next session
+            return None, error
+
+    with ThreadPoolExecutor(max_workers=min(len(targets), 8)) as pool:
+        outcomes = list(pool.map(stop_one, targets))  # results come back in target order
+    for session_id, (stopped, error) in zip(targets, outcomes, strict=True):
+        label = f"...{session_id[-6:]}"
+        if error is not None:
+            if rejected_session_id(error, session_id):
+                say(f"{label}: not a valid session ID (AWS rejected it: {error}); removed it from local state")
+                state.forget_session(session_id)
+                try:
+                    state.save()
+                except Exception as save_error:  # noqa: BLE001 - the id is unusable either way
+                    failed += 1
+                    say(f"{label}: couldn't update the local state: {save_error}")
+                continue
             failed += 1
             say(f"{label}: FAILED to stop: {error}")
             continue

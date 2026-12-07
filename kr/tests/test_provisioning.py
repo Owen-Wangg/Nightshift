@@ -246,8 +246,10 @@ def test_offboard_removes_local_settings_when_everything_worked(monkeypatch, tmp
     Config(profile=None, region="ca-central-1", prefix="kr", developer="jane-doe", github_user="j", bucket="bkt",
            runtime_arn="arn:x:runtime/kr_jane_doe-AbC", stack="kr-dev-jane-doe").save()
     control = MagicMock()
+    control.list_tags_for_resource.return_value = {"tags": {p.IDENTITY_TAG: "jane-doe"}}
     monkeypatch.setattr(p, "make_session", lambda *a: session_with(
-        cloudformation=FakeCloudFormation(None), logs=logs_mock(), **{"bedrock-agentcore-control": control}))
+        cloudformation=FakeCloudFormation(None), logs=logs_mock(), sts=sts_as("jane-doe"),
+        **{"bedrock-agentcore-control": control}))
     assert p.cmd_offboard(None, None, False, True) == 0
     assert not (tmp_path / "config.json").exists()
 
@@ -690,7 +692,10 @@ def onboarding(monkeypatch, tmp_path):
     ssm.get_parameter.return_value = {"Parameter": {"Value": "img:build-3"}}
     sts = sts_as("jane-doe")
     sts.get_caller_identity.return_value["Account"] = "123456789012"
-    session = session_with(sts=sts, ssm=ssm, cloudformation=FakeCloudFormation(None))
+    runtimes = MagicMock()
+    runtimes.get_paginator.return_value.paginate.return_value = [{"agentRuntimes": []}]
+    session = session_with(sts=sts, ssm=ssm, cloudformation=FakeCloudFormation(None),
+                           **{"bedrock-agentcore-control": runtimes})
     done["session"], done["ssm"] = session, ssm
     monkeypatch.setattr(p, "make_session", lambda *a: session)
     monkeypatch.setattr(p, "stack_outputs", lambda *a: {"BucketName": "bkt"})
@@ -894,10 +899,11 @@ def offboard_setup(monkeypatch, tmp_path, cf):
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     saved_config().save()
     control = control_client()
+    control.list_tags_for_resource.return_value = {"tags": {p.IDENTITY_TAG: "jane-doe"}}  # my key providers
     s3 = MagicMock()
     logs = logs_mock()
     monkeypatch.setattr(p, "make_session", lambda *a: session_with(
-        cloudformation=cf, s3=s3, logs=logs, **{"bedrock-agentcore-control": control}))
+        cloudformation=cf, s3=s3, logs=logs, sts=sts_as("jane-doe"), **{"bedrock-agentcore-control": control}))
     return control, s3, logs
 
 
@@ -1265,7 +1271,7 @@ def test_image_zip_is_an_allow_list_without_dotfiles_or_stray_folders(tmp_path):
     import zipfile
 
     src = tmp_path / "src"
-    for name in ("Dockerfile", "run.sh", "kr-remote", "healthcheck.py", "git-credential-tokenvault",
+    for name in ("Dockerfile", "run.sh", "kr-remote", "healthcheck.py", "git-credential-tokenvault", "pip-constraints.txt",
                  "guard/a.sh", "steering/a.md", "steering/.hidden.md", "guard/.secret",
                  ".env", ".git/config", "node_modules/x/index.js", "notes.txt", "steering/project.md"):
         (src / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1273,7 +1279,8 @@ def test_image_zip_is_an_allow_list_without_dotfiles_or_stray_folders(tmp_path):
     target = tmp_path / "out.zip"
     p._zip_image_source(src, target)
     assert sorted(zipfile.ZipFile(target).namelist()) == [
-        "Dockerfile", "git-credential-tokenvault", "guard/a.sh", "healthcheck.py", "kr-remote", "run.sh",
+        "Dockerfile", "git-credential-tokenvault", "guard/a.sh", "healthcheck.py", "kr-remote", "pip-constraints.txt",
+        "run.sh",
         "steering/a.md"]
 
 

@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
 import re
 import shlex
 import time
 
-from .config import KrError, progress_stream
+from .config import KrError
+from .output import say
 
 JOB_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")  # same rule as kiro/kr-remote
 JOBS_DIR = "/mnt/s3files/jobs"
-
-
-def say(message: str = "") -> None:
-    print(message, file=progress_stream(), flush=True)
 
 
 # ------------------------------------------------------------------ kr whoami
@@ -87,60 +82,72 @@ def cmd_cancel(ctx, job_ref: str | None) -> int:
 
 # ------------------------------------------------------------------ kr status --running / --failed
 
-_ROW = re.compile(r"^.{6} (running|stale|stopped|exit -?\d+)\s")
+def job_matches(job: dict, running: bool, failed: bool) -> bool:
+    """True when a job record is wanted by --running / --failed. Works on the structured record."""
+    state = str(job.get("state") or "")
+    if state.startswith("finished:"):
+        state = state.replace("finished:", "exit ")
+    return (running and state == "running") or (
+        failed and (state == "stopped" or (state.startswith("exit ") and state != "exit 0")))
 
 
-def filter_status_lines(lines: list[str], running: bool, failed: bool) -> tuple[list[str], int]:
-    """Keep the table rows that match, and every other line. Returns (lines, matching row count)."""
-    kept, matches = [], 0
-    for line in lines:
-        row = _ROW.match(line)
-        if row is None:
-            kept.append(line)
-            continue
-        state = row.group(1)
-        wanted = (running and state == "running") or (
-            failed and (state == "stopped" or (state.startswith("exit ") and state != "exit 0")))
-        if wanted:
-            kept.append(line)
-            matches += 1
-    return kept, matches
-
-
-def cmd_status(ctx, running: bool = False, failed: bool = False) -> int:
+def cmd_status(ctx, running: bool = False, failed: bool = False, as_json: bool = False) -> int:
     """kr status, narrowed to running and/or failed jobs among the ones it lists."""
     from . import commands as c
 
     if not (running or failed):
-        return c.cmd_status(ctx)
-    buffer = io.StringIO()
-    with contextlib.redirect_stdout(buffer):
-        rc = c.cmd_status(ctx)
-    lines, matches = filter_status_lines(buffer.getvalue().splitlines(), running, failed)
-    if matches == 0:
-        lines = [line for line in lines if not line.startswith("JOB ")]
-    print("\n".join(lines), flush=True)
-    if matches == 0:
-        what = " or ".join(name for name, on in (("running", running), ("failed", failed)) if on)
-        say(f"No {what} jobs among the latest ones. Plain `kr status` lists all.")
-    return rc
+        return c.cmd_status(ctx, as_json=as_json) if as_json else c.cmd_status(ctx)
+    what = " or ".join(name for name, on in (("running", running), ("failed", failed)) if on)
+    return c.cmd_status(ctx, select=lambda job: job_matches(job, running, failed), as_json=as_json,
+                        none_note=f"No {what} jobs among the latest ones. Plain `kr status` lists all.")
 
 
 # ------------------------------------------------------------------ kr completion
 
 
-def completion_script(shell: str, commands: dict[str, list[str]]) -> str:
-    """A completion script for bash or zsh. commands maps each subcommand to its options."""
+def completion_script(shell: str, commands: dict[str, list[str]], values: dict[str, list[str]] | None = None) -> str:
+    """A completion script for bash or zsh.
+
+    commands maps a command path to the options and fixed words that complete after it: "run",
+    "admin" (its subcommands) and "admin deploy-base" for a nested command. The key "" holds the
+    top-level options (--help, --version). values maps "path --flag" to that flag's choices."""
     if shell not in ("bash", "zsh"):
         raise KrError("Supported shells: bash, zsh.")
-    cases = "\n".join(f"    {name}) opts=\"{' '.join(sorted(options))}\";;" for name, options in sorted(commands.items()))
+    values = values or {}
+    top = sorted({path.split()[0] for path in commands if path})
+    top_words = sorted(set(top) | set(commands.get("", [])))
+
+    def case(label: str, words: list[str]) -> str:
+        pattern = f'"{label}"' if " " in label else label
+        return f"    {pattern}) opts=\"{' '.join(sorted(words))}\";;"
+
+    cases = "\n".join(case(path, options) for path, options in sorted(commands.items()) if path)
+    nested = sorted(path for path in commands if " " in path)
+    nested_check = "".join(f'      "{path}") key="{path}";;\n' for path in nested)
+    value_cases = "".join(f'    "{key}") opts="{" ".join(sorted(choices))}";;\n'
+                          for key, choices in sorted(values.items()) if key)
     script = (
         "_kr_complete() {\n"
-        "  local cur=\"${COMP_WORDS[COMP_CWORD]}\" opts\n"
+        "  local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"\" key opts=\"\"\n"
+        "  [ \"$COMP_CWORD\" -ge 1 ] && prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n"
         "  if [ \"$COMP_CWORD\" -eq 1 ]; then\n"
-        f"    COMPREPLY=($(compgen -W \"{' '.join(sorted(commands))}\" -- \"$cur\")); return\n"
+        f"    COMPREPLY=($(compgen -W \"{' '.join(top_words)}\" -- \"$cur\")); return\n"
         "  fi\n"
-        "  case \"${COMP_WORDS[1]}\" in\n"
+        "  key=\"${COMP_WORDS[1]}\"\n"
+        "  if [ \"$COMP_CWORD\" -gt 2 ]; then\n"
+        "    case \"$key ${COMP_WORDS[2]}\" in\n"
+        f"{nested_check}"
+        "      *) ;;\n"
+        "    esac\n"
+        "  fi\n"
+        "  case \"$key $prev\" in\n"
+        f"{value_cases}"
+        "    *) opts=\"\";;\n"
+        "  esac\n"
+        "  if [ -n \"$opts\" ]; then\n"
+        "    COMPREPLY=($(compgen -W \"$opts\" -- \"$cur\")); return\n"
+        "  fi\n"
+        "  case \"$key\" in\n"
         f"{cases}\n"
         "    *) opts=\"\";;\n"
         "  esac\n"

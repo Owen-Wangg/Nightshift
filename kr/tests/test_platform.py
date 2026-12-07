@@ -87,7 +87,7 @@ def test_bundle_keeps_line_endings_and_works_in_a_temp_path_with_spaces(tmp_path
     spaced.mkdir()
     monkeypatch.setattr(gitlocal.tempfile, "tempdir", str(spaced))
     snap = gitlocal.snapshot_bundle(repo, kind="files")
-    assert snap.path.parent == spaced and snap.path.read_bytes().startswith(b"# v2 git bundle\n")
+    assert snap.path.parent.parent == spaced and snap.path.read_bytes().startswith(b"# v2 git bundle\n")
     clone = tmp_path / "clone"
     clone.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=clone, check=True)
@@ -97,7 +97,8 @@ def test_bundle_keeps_line_endings_and_works_in_a_temp_path_with_spaces(tmp_path
     assert (clone / "a.txt").read_bytes() == b"one\r\ntwo\n"
     assert (clone / "b.txt").read_bytes() == b"x\r\ny\r\n"
     snap.path.unlink()
-    assert not list(spaced.glob("kr-*"))  # the temporary index folder is gone too
+    assert not list(spaced.glob("kr-*.bundle")) and not list(spaced.glob("kr-????????"))  # index folder gone
+    assert [p for p in spaced.glob("kr-bundle-*") if not list(p.iterdir())]  # only the empty private bundle dir
 
 
 def test_a_failed_bundle_leaves_no_file_behind(tmp_path, monkeypatch):
@@ -109,8 +110,9 @@ def test_a_failed_bundle_leaves_no_file_behind(tmp_path, monkeypatch):
 
     def failing(*args, **kwargs):
         if args[0] == "bundle":
-            (spaced / next(a for a in args if a.endswith(".bundle")).rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-             ).write_bytes(b"partial")
+            from pathlib import Path
+
+            Path(next(a for a in args if a.endswith(".bundle"))).write_bytes(b"partial")
             raise KrError("git bundle failed")
         return real(*args, **kwargs)
 

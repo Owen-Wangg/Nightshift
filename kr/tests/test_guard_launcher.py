@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -160,7 +161,7 @@ def test_dockerfile_fails_the_build_when_kr_files_are_writable_or_agent_owned() 
     assert DOCKERFILE.index(step.group(0)) < DOCKERFILE.rindex("USER agent")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="uses find and POSIX modes")
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="uses GNU find, as run.sh does in the Linux image")
 def test_permission_check_command_catches_writable_and_agent_owned(tmp_path: Path) -> None:
     """Run the Dockerfile's find expression on a tree, with the owner terms pointed at this user."""
     expr = re.search(r'bad="\$\(find /app /opt/kr (.*?) -print\)"', DOCKERFILE).group(1)

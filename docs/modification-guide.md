@@ -12,7 +12,7 @@ The agent's behavior is controlled by `kiro/steering/agent.md`. Key rules:
 
 `agent.md` uses the placeholders `<FORK_OWNER>` and `<UPSTREAM_OWNER>`. For `kr run` and `kr resume` jobs, `kr` fills them in: each task starts with a block named "Context for this task (from kr)" that names the repository, the upstream and fork remotes and the working directory. You do not need to edit `agent.md` for that.
 
-`kiro/steering/project.example.md` is a template for your own defaults (repository, build and test commands). `project.md` and `project.example.md` are **not** copied into the image: `kiro/.dockerignore` and `kr admin build-image` leave them out, so the agent never sees them. Put project defaults in the prompt or in the repository's own `.kiro/steering/` instead. Organization standards you copy into `kiro/steering/` (for example `ubc-cic-*.md`) are git-ignored but are copied into the image, so they need a rebuild: `kr admin build-image`, then `kr upgrade`.
+`kiro/steering/project.example.md` is a template for your own defaults (repository, build and test commands). `project.md` and `project.example.md` are **not** copied into the image: `kiro/.dockerignore` and `kr admin build-image` leave them out, so the agent never sees them. Put project defaults in the prompt or in the repository's own `.kiro/steering/` instead. Organization standards you copy into `kiro/steering/` (for example `ubc-cic-*.md`) are git-ignored but are copied into the image, so they need a rebuild: `kr admin build-image`, then `kr upgrade`. In the image, all of them except `ubc-cic-production-safety.md` and `ubc-cic-security-best-practices.md` are set to `inclusion: manual`: the agent reads them on demand from the list in `agent.md`, they are not sent on every turn.
 
 ## Adding a tool to the image
 
@@ -122,7 +122,7 @@ kiro/steering/
 └── infrastructure.md     # Rules for infra/CDK changes
 ```
 
-No Dockerfile change is needed: it already copies the whole `kiro/steering/` directory into the image (`COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/`). Rebuild the image after adding a file. Kiro reads all `.md` files in the steering directory, so each file adds to the agent's knowledge without replacing the others.
+No Dockerfile change is needed: it already copies the whole `kiro/steering/` directory into the image (`COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/`). Rebuild the image after adding a file. Whether Kiro loads a file on every turn depends on its `inclusion:` front matter, which the image keeps as you wrote it. The only exception is the Dockerfile step that rewrites every `ubc-cic-*.md` file except `ubc-cic-production-safety.md` and `ubc-cic-security-best-practices.md` to `inclusion: manual` (and fails the build if one is not manual). Manual files are not in the agent's context until it reads them: `agent.md` has an "On-demand steering" list that tells it to read `agent-tools.md` and the matching `ubc-cic-*.md` files, and a new file that is not in that list (or in your prompt) is never read. Add a line to that list, or set `inclusion: always` for a short file that applies to every task. Always-on files cost context on every turn.
 
 ### 5. Pass context at invocation time (no rebuild needed)
 

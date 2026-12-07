@@ -20,13 +20,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Explicit combinations: kr runs on Windows, macOS and Linux laptops. The 3.10 entry tests the floor in
+        # Explicit combinations: kr runs on Windows, macOS and Linux laptops, so each has a runner. The 3.10 entry tests the floor in
         # pyproject.toml (requires-python >=3.10). An `include` entry that only adds a key would merge into
         # the existing ubuntu entry and drop ubuntu on 3.12, so each combination is listed in full.
         include:
           - {os: ubuntu-latest, python: '3.12'}
           - {os: ubuntu-latest, python: '3.10'}
           - {os: windows-latest, python: '3.12'}
+          - {os: macos-latest, python: '3.12'}
     env:
       UV_PYTHON: ${{ matrix.python || '3.12' }}
     defaults:
@@ -37,7 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       - name: Install (fails if uv.lock is stale)
         run: uv sync --locked
       # ruff and pytest-cov are pinned in the dev group (uv.lock), so CI and CONTRIBUTING.md match.
@@ -48,6 +49,21 @@ jobs:
       - name: Dependency audit
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: uv run --frozen --project ../ci pip-audit --strict --progress-spinner off -r <(uv export --frozen --no-hashes --no-emit-project)
+      # The scanner tools themselves (ci/uv.lock) only run on throwaway CI runners with read-only
+      # permissions and are never shipped. The ignored advisories are in versions that semgrep
+      # (mcp ==1.29.0, wcmatch <9) and checkov (asteval ==1.0.6) pin, or have no fix (ecdsa); a full
+      # `uv lock --upgrade` does not clear them. Any other advisory fails the build. Re-check and
+      # drop each ignore when the scanners release a fix (see docs/security-guide.md).
+      - name: Dependency audit (CI scanner tools)
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: >
+          uv run --frozen --project ../ci pip-audit --strict --progress-spinner off
+          --ignore-vuln PYSEC-2026-3807 --ignore-vuln GHSA-9w56-46f6-3qhx
+          --ignore-vuln PYSEC-2026-1325
+          --ignore-vuln CVE-2026-59951 --ignore-vuln CVE-2026-116685 --ignore-vuln CVE-2026-116684
+          --ignore-vuln CVE-2026-116686 --ignore-vuln CVE-2026-115563
+          --ignore-vuln CVE-2026-132276
+          -r <(uv export --project ../ci --frozen --no-hashes --no-emit-project)
 
   runtime:
     name: in-VM code (guard, Python 3.9)
@@ -57,7 +73,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       # The guard hook is the only check between an agent and a push to main; its cases are its tests.
       - name: kr-guard cases
         run: bash kiro/guard/test-guard.sh
@@ -78,7 +94,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       # cfn-lint's schema doesn't know the newest AgentCore and S3 Files resource types yet,
       # so those checks are ignored: E3006 (unknown resource type), E3002 (unknown property),
       # W3037 (unknown IAM service prefix), W3005 (redundant DependsOn).
@@ -102,7 +118,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       - name: Bandit (medium and above)
         # kiro/kr-remote has no .py extension, so bandit -r skips it unless it is named.
         run: uv run --frozen --project ci bandit -q -r kr/src kiro kiro/kr-remote -ll
@@ -124,7 +140,7 @@ jobs:
         run: >
           docker run --rm -v "$PWD:/repo"
           -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo
-          ghcr.io/gitleaks/gitleaks:v8.24.2@sha256:b5918eb91b8d2473cec722f066abb4352e4ffdc4ec9f4283ec143aba9ec9ebc4
+          ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
           detect --source /repo --redact --no-banner --verbose
 
   image:
@@ -144,7 +160,7 @@ jobs:
           ghcr.io/hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
           hadolint --failure-threshold warning Dockerfile
       - name: Build image
-        run: docker build -t kr-agent:ci kiro
+        run: docker build -t kr-agent:ci kiro && docker image ls kr-agent:ci
       # Fails on CRITICAL findings that have a fix available (the same bar as the standards' ECR rule).
       - name: Trivy
         run: >
@@ -164,3 +180,16 @@ jobs:
         run: |
           docker run --rm --entrypoint kiro-cli kr-agent:ci --version
           docker run --rm --entrypoint /opt/kr/bin/python kr-agent:ci -s -E -c "import ast,sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]" /app/healthcheck.py /app/kr-remote
+      # Exercise the tools agents rely on, including a real headless Chromium launch, so a missing
+      # shared library (for example after a dnf package change) fails here instead of in a job.
+      - name: Smoke test the agent tools
+        run: |
+          docker run --rm -i --entrypoint bash kr-agent:ci -euo pipefail -s <<'EOF'
+          git --version; aws --version; gcc --version | head -1; node --version; uv --version
+          tsc --version; cdk --version; playwright-cli --help >/dev/null
+          uv python find 3.12
+          chrome=$(find ~/.cache/ms-playwright -type f -name chrome | head -1)
+          test -n "$chrome"
+          "$chrome" --headless --no-sandbox --disable-gpu --dump-dom "data:text/html,<p>kr-ok</p>" 2>/dev/null | grep -q kr-ok
+          echo "chromium ok"
+          EOF

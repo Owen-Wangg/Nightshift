@@ -105,3 +105,35 @@ def test_sigint_is_turned_into_a_clean_exit_code(kr_remote):
         signal.signal = real
     assert signal.SIGINT in handler_calls
     assert os.path.exists(d / "exit_code")
+
+
+@pytest.mark.parametrize("field, url", [
+    ("upstream", "--upload-pack=touch /tmp/pwned"),
+    ("upstream", "ext::sh -c id"),
+    ("fork", "file:///etc"),
+    ("fork", "http://github.com/a/b.git"),
+    ("upstream", "https://evil.example/a/b.git"),
+])
+def test_spec_rejects_repository_urls_that_are_not_github_https(kr_remote, field, url):
+    spec = {"mode": "run", "prompt": "p", "repo": {"slug": "a/b", "upstream": "https://github.com/a/b.git", field: url}}
+    with pytest.raises(kr_remote.JobError, match=field):
+        kr_remote.validate_spec(spec)
+
+
+def test_spec_accepts_github_https_repository_urls(kr_remote):
+    kr_remote.validate_spec({"mode": "run", "prompt": "p", "repo": {
+        "slug": "a/b", "upstream": "https://github.com/a/b.git", "fork": "https://github.com/me/b.git"}})
+
+
+def test_import_bundle_rejects_remote_urls_that_could_be_git_options(kr_remote, tmp_path, monkeypatch):
+    import io
+    monkeypatch.setenv("KR_DEVELOPER", "dev")
+    monkeypatch.setattr(kr_remote, "JOBS_DIR", tmp_path / "jobs")
+    called = []
+    monkeypatch.setattr(kr_remote, "ensure_cache", lambda *a: called.append(a) or tmp_path)
+    spec = {"bundle": {"key": "exchange/dev/x.bundle", "ref": "refs/kr/exec"},
+            "repo": {"slug": "a/b", "remotes": ["--upload-pack=touch /tmp/pwned"]}}
+    monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO(json.dumps(spec)))
+    with pytest.raises(kr_remote.JobError, match="remote URLs"):
+        kr_remote.cmd_import_bundle("job-opt")
+    assert not called

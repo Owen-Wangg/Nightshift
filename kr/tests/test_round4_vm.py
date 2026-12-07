@@ -135,8 +135,10 @@ def test_kill_process_group_does_not_sigkill_a_group_that_is_already_empty(kr_re
 @posix_only
 def test_kill_process_group_still_kills_a_group_that_ignores_sigterm(kr_remote, monkeypatch):
     monkeypatch.setattr(kr_remote, "KILL_GRACE_SECONDS", 0.3)
-    proc = subprocess.Popen(["bash", "-c", "trap '' TERM; while :; do sleep 1; done"], start_new_session=True)
-    time.sleep(0.3)
+    proc = subprocess.Popen(["bash", "-c", "trap '' TERM; echo ready; while :; do sleep 1; done"],
+                            start_new_session=True, stdout=subprocess.PIPE)
+    assert proc.stdout.readline().strip() == b"ready"  # the trap is installed; no fixed sleep to race against
+    proc.stdout.close()
     kr_remote.kill_process_group(proc)
     assert proc.poll() == -signal.SIGKILL
 

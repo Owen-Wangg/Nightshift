@@ -482,3 +482,12 @@ def test_same_build_number_in_another_repository_is_not_latest(env, capsys):
     out = capsys.readouterr().out
     assert "pinned" in out
     assert "(latest)" not in out
+
+
+def test_expired_github_token_fails(env, remote, capsys):
+    gone = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    remote["report"] = healthy_report(github_token_expires=gone)
+    assert run(quick=False) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] GitHub token (alice) expired" in out
+    assert "kr keys" in out

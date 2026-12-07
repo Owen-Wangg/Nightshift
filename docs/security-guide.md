@@ -185,7 +185,32 @@ findings on the base stack are skipped for now. They are recommendations, not co
 | CKV_AWS_18 | S3 server access logging is off on the shared bucket | Add a logging bucket and LoggingConfiguration |
 | CKV_AWS_158 | Flow-log and build log groups use default encryption | Add a KMS key and KmsKeyId |
 | CKV_AWS_136 | The ECR repository uses AES256, not a customer KMS key | Set EncryptionConfiguration to KMS |
-| CKV_AWS_51 | ECR image tags are mutable | Set ImageTagMutability: IMMUTABLE after checking that nothing re-pushes a tag |
+| CKV_AWS_51 | `latest` and `git-*-dirty` ECR tags are mutable on purpose (`IMMUTABLE_WITH_EXCLUSION`); `build-<number>` tags are immutable | Drop the exclusions and use `IMMUTABLE` only after the build stops moving `latest` |
 
 cfn-lint ignores E3006, E3002, W3037 and W3005, because its schema doesn't know the AgentCore runtime and
 S3 Files resource types yet. Bandit and Semgrep findings that are false positives carry a # nosec comment with the reason.
+
+### Advisories in the CI scanner tools
+
+CI runs pip-audit on both lock files. `kr/uv.lock` (what users install) must be clean. `ci/uv.lock` holds
+the scanner tools themselves, which run only on throwaway CI runners with read-only permissions and are
+never shipped. These advisories in it are ignored, because the scanners pin the affected versions and a
+full `uv lock --upgrade` does not clear them. Any other advisory fails the build.
+
+| Package | Advisories | Why it can't be upgraded |
+| --- | --- | --- |
+| mcp 1.29.0 | CVE-2026-59951, CVE-2026-116684, CVE-2026-116685, CVE-2026-116686, CVE-2026-115563 | semgrep pins `mcp==1.29.0` |
+| wcmatch 8.5.2 | CVE-2026-132276 | semgrep requires `wcmatch<9` |
+| asteval 1.0.6 | PYSEC-2026-3807, GHSA-9w56-46f6-3qhx | checkov pins `asteval==1.0.6` |
+| ecdsa 0.19.2 | PYSEC-2026-1325 | no fixed release |
+
+When Dependabot raises semgrep or checkov, re-run the audit and remove each `--ignore-vuln` in
+.github/workflows/ci.yml that is no longer needed.
+
+### Image downloads
+
+The Node.js and uv tarballs are checked against SHA-256 values pinned in kiro/Dockerfile (`NODE_SHA256`,
+`UV_SHA256`), not against checksum files from the same host. Two downloads are not checksum-pinned: the
+Kiro CLI installer (`https://cli.kiro.dev/install`, pinned by `KIRO_CLI_VERSION` only) and the Chromium
+build that `playwright-cli install-browser` fetches (pinned by `PLAYWRIGHT_CLI_VERSION`, which fixes the
+browser revision, but Playwright does not verify a checksum). Both come over HTTPS from the vendor.

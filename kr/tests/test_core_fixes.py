@@ -39,7 +39,9 @@ def test_build_image_accepts_allow_dirty_and_passes_it_on(monkeypatch):
 @pytest.mark.parametrize("value", ["59", "28801", "0", "-5"])
 def test_onboard_rejects_idle_timeout_before_any_aws_call(monkeypatch, value, capsys):
     monkeypatch.setattr(p, "make_session", lambda *a: pytest.fail("AWS must not be touched"))
-    assert cli.main(["onboard", "--idle-timeout", value]) == 2
+    with pytest.raises(SystemExit) as exit_info:  # rejected by the argparse type, exit code 2 as before
+        cli.main(["onboard", "--idle-timeout", value])
+    assert exit_info.value.code == 2
     assert "--idle-timeout" in capsys.readouterr().err
 
 
