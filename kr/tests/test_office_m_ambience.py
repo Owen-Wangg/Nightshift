@@ -51,7 +51,7 @@ const rec = () => { const log = []; const c = { canvas: { width: 1600, height: 9
 const draw = () => { const r = rec(); mod.drawFront(r.c, 0, api); return r.log; };
 const out = {};
 out.header = header.kids.length === 1 && header.kids[0].props.id === 'kroExtras';
-const full = l => l.some(r => r[2] === 800 && r[3] === 480);
+const full = l => l.some(r => r[2] === 800 && r[3] === 390);
 out.dayDim = full(draw());
 api.prefs.set('ambience-time', 'night');
 out.nightDim = full(draw());

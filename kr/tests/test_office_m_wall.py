@@ -77,7 +77,7 @@ def test_it_draws_inside_the_room_and_has_keyboard_regions():
     res = run_driver(flags={"still": "1"})
     assert [r["id"] for r in res["regions"]] == ["toggle", "clock", "calendar", "banner"]
     assert all(r["label"] for r in res["regions"])
-    assert "10:08" in res["drawn"] and "DEC 2026" in res["drawn"] and "8" in res["drawn"] and "TUESDAY" in res["drawn"]
+    assert "DEC 2026" in res["drawn"] and "8" in res["drawn"] and "TUE" in res["drawn"]
     assert res["inside"] is True
 
 

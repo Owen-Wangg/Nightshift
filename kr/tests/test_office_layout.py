@@ -21,4 +21,4 @@ def test_lobby_labels_are_stacked_in_one_column_without_overlap():
     assert const("LOBBY_LABEL_PITCH") >= 8
     slots = int(re.search(r"for \(let i = 0; i < (\d+); i\+\+\) addSlot\('lobby'", PAGE).group(1))
     last = const("LOBBY_LABEL_TOP") + (slots - 1) * const("LOBBY_LABEL_PITCH") + 8
-    assert last < 478  # the stack ends above the door
+    assert last < 388  # the stack ends above the door

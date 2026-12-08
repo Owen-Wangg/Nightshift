@@ -1,5 +1,5 @@
 'use strict';
-// kr office module "wall": the empty wall room of the annex (top right) gets a pixel-art wall clock with the local time,
+// kr office module "wall": the wall room, a strip of the office's back wall, holds a pixel-art wall clock with the local time,
 // a wall calendar with the date and a small framed banner with the number of jobs that run, finished today and failed
 // today. The counts come from the jobs the page has loaded only (the banner and the panel say so). A click or Enter on
 // any of them zooms in and opens a small panel. Day and night follow the ambience module's time of day (its
@@ -46,10 +46,10 @@
     init(api) {
       const room = api.rooms.get(ROOM), th = api.theme;
       const still = api.flag('still') === '1';
-      const CX = room.x + 74, CY = room.y + 41, R = 30;
-      const CAL = { x: room.x + 158, y: room.y + 10, w: 82, h: 64 };
-      const BAN = { x: room.x + 262, y: room.y + 18, w: 112, h: 44 };
-      const TOG = { x: room.x + room.w - 12, y: room.y + 3, w: 9, h: 9 };
+      const CX = room.x + 18, CY = room.y + 18, R = 14;
+      const CAL = { x: room.x + 38, y: room.y + 5, w: 38, h: 28 };
+      const BAN = { x: room.x + 86, y: room.y + 5, w: 104, h: 28 };
+      const TOG = { x: room.x + room.w - 14, y: room.y + 3, w: 9, h: 9 };
       let on = api.prefs.get(PREF, true) !== false, hover = '', counts = count(api.jobs(), api.now(), api.demo.active);
       let regs = [], visible = true, minuteKey = -1;
 
@@ -81,7 +81,7 @@
         if (on) {
           const mk = (id, box, name) => regs.push(api.regions.add({ id, x: box.x, y: box.y, w: box.w, h: box.h, z: 1, cursor: 'pointer', label: name,
             onClick: openWall, onHover: h => { hover = h ? id : (hover === id ? '' : hover); } }));
-          mk('clock', { x: CX - R - 2, y: CY - R - 2, w: 2 * R + 4, h: 2 * R + 14 }, 'Wall clock');
+          mk('clock', { x: CX - R - 2, y: CY - R - 2, w: 2 * R + 4, h: 2 * R + 4 }, 'Wall clock');
           mk('calendar', CAL, 'Wall calendar');
           mk('banner', BAN, 'Job banner');
         }
@@ -126,51 +126,46 @@
       function drawClock(d, night) {
         disc(CX, CY + 1, R, th.shadow);
         disc(CX, CY, R, night ? th.metal : th.floorDark);
-        disc(CX, CY, R - 3, night ? th.panel : th.paper);
+        disc(CX, CY, R - 2, night ? th.panel : th.paper);
         const ink = night ? th.accent : th.paperInk;
-        for (let i = 0; i < 12; i++) {
-          const a = i * Math.PI / 6, big = i % 3 === 0, r0 = R - 5, x = Math.round(CX + Math.sin(a) * r0), y = Math.round(CY - Math.cos(a) * r0);
-          api.rect(x - (big ? 1 : 0), y - (big ? 1 : 0), big ? 3 : 2, big ? 3 : 2, ink);
+        for (let i = 0; i < 4; i++) {   // the marks at 12, 3, 6 and 9
+          const a = i * Math.PI / 2;
+          api.rect(Math.round(CX + Math.sin(a) * (R - 4)) - 1, Math.round(CY - Math.cos(a) * (R - 4)) - 1, 2, 2, ink);
         }
         const s = d.getSeconds(), m = d.getMinutes() + s / 60, h = (d.getHours() % 12) + m / 60;
-        hand(h * 30, 12, ink, 2);
-        hand(m * 6, 19, ink, 1);
-        hand(api.reduced() || still ? 0 : s * 6, 22, th.bad, 1);   // the second hand stands still at 12 under reduced motion and in still mode
+        hand(h * 30, 6, ink, 2);
+        hand(m * 6, 9, ink, 1);
+        hand(api.reduced() || still ? 0 : s * 6, 10, th.bad, 1);   // the second hand stands still at 12 under reduced motion and in still mode
         api.rect(CX - 1, CY - 1, 3, 3, th.bad);
-        api.text(timeText(d), CX, CY + R + 8, night ? th.accent : th.ink, 5, 'center');
       }
       function drawCalendar(d, night) {
         const x = CAL.x, y = CAL.y, w = CAL.w, h = CAL.h;
-        api.rect(x + 2, y + 2, w, h, th.shadow);
+        api.rect(x + 1, y + 1, w, h, th.shadow);
         api.rect(x, y, w, h, night ? th.ink : th.paper);
-        api.rect(x, y, w, 15, th.bad);
-        api.rect(x + 10, y - 3, 3, 5, th.metal); api.rect(x + w - 13, y - 3, 3, 5, th.metal);   // the rings
-        api.text(MONTHS[d.getMonth()] + ' ' + d.getFullYear(), x + w / 2, y + 8, th.paper, 5, 'center');
-        api.text(String(d.getDate()), x + w / 2, y + 36, th.paperInk, 22, 'center');
-        api.text(DAYS[d.getDay()].toUpperCase(), x + w / 2, y + h - 7, th.paperInk, 5, 'center');
+        api.rect(x, y, w, 8, th.bad);
+        api.rect(x + 6, y - 2, 2, 4, th.metal); api.rect(x + w - 8, y - 2, 2, 4, th.metal);   // the rings
+        api.text(MONTHS[d.getMonth()] + ' ' + d.getFullYear(), x + w / 2, y + 4.5, th.paper, 4.5, 'center');
+        api.text(String(d.getDate()), x + w / 2, y + 17, th.paperInk, 12, 'center');
+        api.text(DAYS[d.getDay()].slice(0, 3).toUpperCase(), x + w / 2, y + h - 3.5, th.paperInk, 4.5, 'center');
         if (hover === 'calendar') api.rect(x, y + h, w, 1, th.accent);
       }
       function drawBanner(night) {
         const x = BAN.x, y = BAN.y, w = BAN.w, h = BAN.h;
         api.rect(x - 2, y - 2, w + 4, h + 4, hover === 'banner' ? th.accent : th.floorDark);   // frame
         api.rect(x, y, w, h, th.panel);
-        api.rect(x + w / 2 - 1, y - 6, 3, 4, th.metal);   // the hook
-        api.text('JOBS TODAY', x + w / 2, y + 6, th.accent, 5, 'center');
-        const rows = [['running', counts.running, th.info], ['finished', counts.finished, th.good], ['failed', counts.failed, th.bad]];
-        rows.forEach((r, i) => {
-          const yy = y + 16 + i * 9;
-          api.rect(x + 6, yy - 2, 4, 4, r[2]);
-          api.text(r[0], x + 14, yy, th.ink, 5, 'left');
-          api.text(String(r[1] > 999 ? '999+' : r[1]), x + w - 6, yy, th.paper, 5, 'right');
+        api.text('JOBS TODAY', x + w / 2, y + 4.5, th.accent, 4.5, 'center');
+        const cols = [['running', counts.running, th.info], ['finished', counts.finished, th.good], ['failed', counts.failed, th.bad]];
+        cols.forEach((c, i) => {
+          const cx = x + 18 + i * 34;
+          api.rect(cx - 12, y + 9, 24, 1, c[2]);
+          api.text(String(c[1] > 99 ? '99+' : c[1]), cx, y + 16, th.paper, 8, 'center');
+          api.text(c[0], cx, y + 23.5, th.ink, 4.5, 'center');
         });
-        if (night) { api.rect(x + w / 2 - 12, y - 8, 24, 1, th.accent); api.rect(x + w / 2 - 8, y - 7, 16, 1, th.warn); }   // the picture lamp
-        if (hover === 'banner' || hover === 'clock' || hover === 'calendar') api.text('loaded jobs only', x + w / 2, y + h + 8, th.accent, 5, 'center');
+        if (night) api.rect(x + w / 2 - 10, y - 4, 20, 1, th.warn);   // the picture lamp
       }
 
       paint = function () {
         const night = isNight(clockDate()), d = clockDate();
-        api.rect(room.x, room.y + 78, room.w, 14, th.wallDark);   // the wainscot
-        api.rect(room.x, room.y + 77, room.w, 1, th.floorDark);
         if (!on) { api.text('wall hidden', room.x + room.w / 2, room.y + room.h / 2, th.muted, 5, 'center'); }
         else { drawClock(d, night); drawCalendar(d, night); drawBanner(night); }
         api.rect(TOG.x, TOG.y, 9, 9, th.panelEdge); api.rect(TOG.x + 1, TOG.y + 1, 7, 7, th.panel);

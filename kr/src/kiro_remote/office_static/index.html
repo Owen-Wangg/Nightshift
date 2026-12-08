@@ -54,6 +54,9 @@
     background: #b98a55; color: #2a1a0c; border: calc(var(--u) * 2) solid #5a3a1c; box-shadow: 0 calc(var(--u) * 2) 0 #0005; }
   #pr h2 { background: #8a5f33; color: #fff4dc; }
   #prCards { grid-template-columns: 1fr 1fr 1fr; }
+  /* the fallback: without the small wall props (pref boards off, #off=boards) the boards stand in a band above the office */
+  body:not(.kr-boards-wall) #world { margin-top: calc(var(--u) * 122); }
+  body:not(.kr-boards-wall) #wb, body:not(.kr-boards-wall) #pr { top: calc(var(--u) * -118); }
   .pin { background: #fff8e6; padding: calc(var(--u) * 2); min-width: 0; display: flex; flex-direction: column; gap: calc(var(--u) * 1);
     box-shadow: calc(var(--u) * 0.8) calc(var(--u) * 0.8) 0 #0004; position: relative; border-left: calc(var(--u) * 1.5) solid #888; }
   .pin::before { content: ''; position: absolute; top: calc(var(--u) * -0.5); right: calc(var(--u) * 2); width: calc(var(--u) * 2.4);

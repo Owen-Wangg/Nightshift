@@ -30,7 +30,7 @@ def press(browser, label: str) -> None:  # noqa: F811
 def scrub(browser, fraction: float) -> None:  # noqa: F811
     """Press the mouse on the scrubber track at a fraction of its length (logical x 1012..1184 of the 1200 wide world)."""
     browser.js("(() => { const cv = document.getElementById('cv'), r = cv.getBoundingClientRect();"
-               f" const x = r.left + (1012 + {fraction} * 172) / 1200 * r.width, y = r.top + 460 / 480 * r.height;"
+               f" const x = r.left + (1012 + {fraction} * 172) / 1200 * r.width, y = r.top + 364 / 390 * r.height;"
                " cv.dispatchEvent(new PointerEvent('pointerdown', { clientX: x, clientY: y, button: 0, pointerId: 7, bubbles: true }));"
                " cv.dispatchEvent(new PointerEvent('pointerup', { clientX: x, clientY: y, button: 0, pointerId: 7, bubbles: true })); return 1; })()")
 

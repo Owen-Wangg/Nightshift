@@ -396,7 +396,8 @@ def test_page_polls_slowly_when_idle_and_uses_etags():
 
 def test_canvas_reuses_its_draw_list_and_caches_text_measuring():
     text = page_text()
-    assert "labelWidths" in text and "ctx.measureText" in text and text.count("measureText") == 1
+    # measureText appears twice: the desk labels (cached in labelWidths) and sign() (room signs, once per background paint)
+    assert "labelWidths" in text and "ctx.measureText" in text and text.count("measureText") == 2
     assert "items.length = 0" in text and "Array.from(chars.values())" not in text.split("function render")[1].split("drawVacantSign")[0]
     assert "if (fontCtx === target && fontSet === f) return;" in text
     assert "grayCache.size >= 2000" in text and "left.forEach(id => { if (!seen.has(id)) left.delete(id); })" in text

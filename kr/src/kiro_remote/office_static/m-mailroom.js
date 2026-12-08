@@ -13,15 +13,15 @@
   const HOUR = 3600 * 1000, ROWS_SHOWN = 4, ROWS_PANEL = 12, POOL = 10, SPEED = 150, DWELL = 0.9;
   // Desk slots in the order office.js claims them (a role's own pool, then the hot desks). Used only to guess where a
   // job sits so that an envelope can leave from its desk; a wrong guess just moves the start of the flight.
-  const POOLS = { ceo: [[88, 208]], board: [], dev: [], hot: [], qa: [[546, 212], [628, 212], [710, 212]], research: [[650, 338], [744, 338]], ops: [[650, 452], [744, 452]] };
-  for (let i = 0; i < 7; i++) POOLS.board.push([214 + i * 38, 196]);
-  [312, 357, 402].forEach(y => [58, 160, 262, 364, 466].forEach(x => POOLS.dev.push([x, y])));
-  [58, 160, 262, 364, 466].forEach(x => POOLS.hot.push([x, 447]));
-  const LOBBY = [560, 400];
+  const POOLS = { ceo: [[88, 118]], board: [], dev: [], hot: [], qa: [[546, 122], [628, 122], [710, 122]], research: [[650, 248], [744, 248]], ops: [[650, 362], [744, 362]] };
+  for (let i = 0; i < 7; i++) POOLS.board.push([214 + i * 38, 106]);
+  [222, 267, 312].forEach(y => [58, 160, 262, 364, 466].forEach(x => POOLS.dev.push([x, y])));
+  [58, 160, 262, 364, 466].forEach(x => POOLS.hot.push([x, 357]));
+  const LOBBY = [560, 310];
   // The aisles of the open office between the rows of desks: the cat only walks on them.
-  const AISLE_X = [109, 211, 313, 415, 517], AISLE_Y = [338, 383, 428, 472];
-  const CORRIDOR_Y = 228;   // the gap between the war room and the lounge: envelopes fly along it
-  const PLANT_SPOTS = [[12, 296], [790, 296]];
+  const AISLE_X = [109, 211, 313, 415, 517], AISLE_Y = [248, 293, 338, 382];
+  const CORRIDOR_Y = 129;   // the gap between the war room and the lounge: envelopes fly along it
+  const PLANT_SPOTS = [[12, 206], [790, 206]];
 
   const norm = r => (r === 'judge' ? 'board' : (POOLS[r] && r !== 'hot' ? r : 'dev'));
   const shortOf = id => { const s = String(id || '').split('-').pop(); return /^[0-9a-f]{3,8}$/.test(s) ? s : '?'; };

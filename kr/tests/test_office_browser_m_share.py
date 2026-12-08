@@ -37,7 +37,7 @@ def press_code(browser, keys=("ArrowUp", "ArrowUp", "ArrowDown", "ArrowDown", "A
 def strip_sum(browser) -> int:
     """A checksum of the dance floor strip of the canvas, to see whether something was drawn there."""
     return browser.js("(() => { const c = document.getElementById('cv'), k = c.width / 1200, x = c.getContext('2d');"
-                      " const d = x.getImageData(Math.round(44 * k), Math.round(440 * k), Math.round(560 * k), Math.round(36 * k)).data;"
+                      " const d = x.getImageData(Math.round(44 * k), Math.round(350 * k), Math.round(560 * k), Math.round(36 * k)).data;"
                       " let s = 0; for (let i = 0; i < d.length; i += 4) s = (s * 31 + d[i] + d[i + 1] * 3 + d[i + 2] * 7) % 1000000007; return s; })()")
 
 
@@ -84,7 +84,7 @@ def test_gif_records_the_canvas_and_saves_a_gif(browser, base):
     assert browser.js("window.__saved[0].name").endswith(".gif")
     browser.js(READ_BLOB)
     head = browser.wait("window.__head")
-    assert bytes(head[:6]) == b"GIF89a" and head[6] | head[7] << 8 == 600 and head[8] | head[9] << 8 == 240
+    assert bytes(head[:6]) == b"GIF89a" and head[6] | head[7] << 8 == 600 and head[8] | head[9] << 8 == 195
     assert browser.js("window.__size") > 5000
     assert browser.js("document.getElementById('bShare').textContent") == "share"
     assert console_errors(browser) == 0

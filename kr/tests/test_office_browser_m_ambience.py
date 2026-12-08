@@ -54,17 +54,17 @@ def test_night_dims_the_office_and_a_lamp_lights_a_busy_desk(browser, base):
     set_pref(browser, "ambience-time", "'day'")
     wait_frame(browser)
     keep_shot(browser, "ambience-day.png")
-    day = lum(browser, 400, 440)
+    day = lum(browser, 400, 350)
     set_pref(browser, "ambience-time", "'night'")
     wait_frame(browser)
     keep_shot(browser, "ambience-night.png")
-    assert lum(browser, 400, 440) < day * 0.8
+    assert lum(browser, 400, 350) < day * 0.95  # the night layer is light now (20 %), but still there
     set_pref(browser, "ambience-time", "'evening'")
     wait_frame(browser)
     keep_shot(browser, "ambience-evening.png")
     set_pref(browser, "ambience", "false")
     wait_frame(browser)
-    assert lum(browser, 400, 440) > day * 0.9  # the lighting switched off: the plain office
+    assert lum(browser, 400, 350) > day * 0.9  # the lighting switched off: the plain office
     assert console_errors(browser) == 0
 
 

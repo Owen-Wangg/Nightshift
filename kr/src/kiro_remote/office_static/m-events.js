@@ -13,13 +13,13 @@
   const ROLES = ['ceo', 'board', 'dev', 'qa', 'research', 'ops'];
   const SLOTS = [];
   const addSlot = (pool, x, y) => SLOTS.push({ pool, x, y });
-  addSlot('ceo', 88, 208);
-  for (let i = 0; i < 7; i++) addSlot('board', 214 + i * 38, 196);
-  [312, 357, 402].forEach(y => [58, 160, 262, 364, 466].forEach(x => addSlot('dev', x, y)));
-  [58, 160, 262, 364, 466].forEach(x => addSlot('hot', x, 447));
-  [546, 628, 710].forEach(x => addSlot('qa', x, 212));
-  addSlot('research', 650, 338); addSlot('research', 744, 338);
-  addSlot('ops', 650, 452); addSlot('ops', 744, 452);
+  addSlot('ceo', 88, 118);
+  for (let i = 0; i < 7; i++) addSlot('board', 214 + i * 38, 106);
+  [222, 267, 312].forEach(y => [58, 160, 262, 364, 466].forEach(x => addSlot('dev', x, y)));
+  [58, 160, 262, 364, 466].forEach(x => addSlot('hot', x, 357));
+  [546, 628, 710].forEach(x => addSlot('qa', x, 122));
+  addSlot('research', 650, 248); addSlot('research', 744, 248);
+  addSlot('ops', 650, 362); addSlot('ops', 744, 362);
   const fx = [], PAL = ['good', 'accent', 'info', 'bad', 'warn', 'paper'];
   for (let i = 0; i < MAX_FX; i++) fx.push({ live: false, kind: '', id: '', x: 0, y: 0, t0: 0, dur: 0, reg: null });
   let late = [], sleepy = [], ensureSwitch = () => {}, lamp = false;
@@ -158,7 +158,7 @@
     if (!moving && Math.floor(age * 3) % 2) api.rect(hx + 1, fy - 12, 1, 2, th.muted); else api.rect(hx, fy - 11, 1, 2, th.muted);
   }
   function drawStop(api, f, age, red) {
-    const th = api.theme, wob = !red && age < 0.8 ? (Math.floor(age * 10) % 2 ? 1 : -1) : 0, tight = f.y < 250;   // boardroom desks are 38 px apart: the sign stands above
+    const th = api.theme, wob = !red && age < 0.8 ? (Math.floor(age * 10) % 2 ? 1 : -1) : 0, tight = f.y < 160;   // boardroom desks are 38 px apart: the sign stands above
     const x = (tight ? f.x : f.x - 26) + wob, y = tight ? f.y - 36 : f.y - 12;
     if (!tight) api.rect(x - 1, y + 7, 2, 14, th.metal);
     api.rect(x - 9, y - 7, 18, 14, th.paper); api.rect(x - 7, y - 9, 14, 18, th.paper); api.rect(x - 9, y - 5, 18, 10, th.paper);

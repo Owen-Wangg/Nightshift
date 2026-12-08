@@ -28,7 +28,7 @@ def wait_for_sheet(browser):
 def sheet_pixels(browser):
     """How many pixels of the sheet's area on the canvas are blue-ish (the paper) and how many are not the wall."""
     return browser.js("(() => { const cv = document.getElementById('cv'), k = cv.width / 1200, c = cv.getContext('2d');"
-                      " const d = c.getImageData(Math.round(236 * k), Math.round(136 * k), Math.round(60 * k), Math.round(30 * k)).data;"
+                      " const d = c.getImageData(Math.round(236 * k), Math.round(46 * k), Math.round(60 * k), Math.round(30 * k)).data;"
                       " let blue = 0; for (let i = 0; i < d.length; i += 4) if (d[i + 2] > d[i] + 25) blue++;"
                       " return { blue, total: d.length / 4 }; })()")
 
@@ -108,8 +108,8 @@ def test_the_pref_hides_the_sheet_and_keeps_a_way_back(browser, base):
 def test_a_click_on_the_sheet_with_the_mouse_opens_the_panel(browser, base):
     open_demo(browser, base)
     wait_for_sheet(browser)
-    click_logical(browser, 300, 150)
+    click_logical(browser, 300, 60)
     browser.wait("document.querySelector('[role=dialog] .bp-wrap') !== null")
-    assert logical_to_client(browser, 300, 150)
+    assert logical_to_client(browser, 300, 60)
     browser.run("press", "Escape")
     assert browser.js("document.querySelector('[role=dialog]')") is None

@@ -1,19 +1,22 @@
 'use strict';
-// kr office module "boards": the task whiteboard (sticky notes) and the pull request corkboard (pinned branch cards) hang
-// on the back wall of the office as drawn objects. A click, or Enter on the hidden button, zooms the camera into a board and
-// opens an expanded version in a dialog: every job, the page's filters kept, a click on a note or card opens the job panel.
-// The page's own DOM boards (#wb, #pr) stay as the data source and the fallback: the pref "boards" (default on) hides them
-// while the wall boards are drawn, and off brings them back. All job text is untrusted: canvas text and textContent only.
-// The wall boards sit where the DOM boards were (x 8..792, y 8..122, the old back wall), not in the annex room "wall".
+// kr office module "boards": the task whiteboard (counts per column) and the pull request corkboard (the newest branches) are
+// small wall-mounted props on the back wall of the QA lab. A click, or Enter on the hidden button, zooms the camera into a
+// board and opens an expanded version in a dialog: every job, the page's filters kept, a click on a note or card opens the job
+// panel. The page's own DOM boards (#wb, #pr) stay as the data source and the fallback: the pref "boards" (default on) hides
+// them while the wall props are drawn, and off brings them back (above the office, see index.html). Hover or focus draws the
+// highlight and the tooltip of every clickable area. All job text is untrusted: canvas text and textContent only.
 (function () {
-  const WB = { x: 8, y: 8, w: 468, h: 114 }, PB = { x: 488, y: 8, w: 304, h: 114 };
+  // Two props on the QA lab wall (the lab spans x 480..800, its wall y 40..~100): the coffee machine stands at x 486..516 and the
+  // lab's desks start below y 94, so the props sit between them. The "QA LAB" sign moved to the right of the boards.
+  const PB = { x: 528, y: 44, w: 90, h: 46 }, WB = { x: 632, y: 44, w: 90, h: 46 };
+  const AREA = { x: 524, y: 40, w: 202, h: 56 };   // the offscreen picture of both props
+  const PR_ROWS = 3;
   const PREF = 'boards';
   const COLS = [
-    { key: 'prog', title: 'In progress', tone: 'info' }, { key: 'block', title: 'Blocked', tone: 'blocked' },
-    { key: 'done', title: 'Done', tone: 'good' }, { key: 'fail', title: 'Failed', tone: 'bad' },
+    { key: 'prog', title: 'In progress', short: 'active', tone: 'info' }, { key: 'block', title: 'Blocked', short: 'blocked', tone: 'blocked' },
+    { key: 'done', title: 'Done', short: 'done', tone: 'good' }, { key: 'fail', title: 'Failed', short: 'failed', tone: 'bad' },
   ];
   const STATE_TONE = { 's-done': 'good', 's-fail': 'bad', 's-block': 'blocked', 's-prog': 'info' };
-  const NOTE_W = 54, NOTE_H = 15, NOTE_PITCH = 17, NOTE_ROWS = 5, CARD_W = 92, CARD_H = 21, CARD_PITCH = 24, CARD_ROWS = 4;
   const FONT = 'ui-monospace, Menlo, Consolas, monospace';
   const CSS = 'body.kr-boards-wall #wb, body.kr-boards-wall #pr { visibility: hidden; }'
     + '.kro-overlay.kb-overlay { background: transparent; align-items: flex-end; pointer-events: none; }'
@@ -47,7 +50,6 @@
     return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
   };
   const contrast = (a, b) => { const x = hexLum(a), y = hexLum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
-  const num = v => (typeof v === 'number' && isFinite(v) ? v : 0);
 
   let drawer = null;
   krOffice.register({
@@ -57,7 +59,7 @@
       if (!B) return;   // an office.js without the board data: the floating boards stay
       const inkOn = {};
       const textOn = bg => inkOn[bg] || (inkOn[bg] = contrast(bg, '#ffffff') >= contrast(bg, th.paperInk) ? '#ffffff' : th.paperInk);
-      let on = false, dirty = true, shownVer = -1, scale = 0, shown = [], wallBtn = null;
+      let on = false, dirty = true, shownVer = -1, scale = 0, wallBtn = null;
       const regs = {};
       const oc = document.createElement('canvas');
       const octx = oc.getContext('2d');
@@ -68,86 +70,69 @@
       const TX = (str, x, y, c, size, align) => {
         octx.font = 'bold ' + size + 'px ' + FONT; octx.textAlign = align || 'left'; octx.textBaseline = 'middle'; octx.fillStyle = c; octx.fillText(str, x, y);
       };
-      const frame = (b, wood, face) => { F(b.x, b.y + 2, b.w, b.h, th.shadow); F(b.x, b.y, b.w, b.h, wood); F(b.x + 2, b.y + 2, b.w - 4, b.h - 4, face); };
+      let shownSel = null;
+      const frame = (b, wood, face) => { F(b.x, b.y + 2, b.w, b.h, th.shadow); F(b.x, b.y, b.w, b.h, wood); F(b.x + 1, b.y + 1, b.w - 2, b.h - 2, face); };
       function drawTasks(by, total) {
-        frame(WB, th.floorDark, th.paper);
-        F(WB.x + 2, WB.y + 2, WB.w - 4, 10, th.shadow);
-        TX('TASKS', WB.x + 6, WB.y + 7.5, th.paperInk, 6);
-        const filt = B.active();
-        TX((filt ? 'filtered: ' : '') + total + ' job' + (total === 1 ? '' : 's') + ' | click to expand', WB.x + WB.w - 6, WB.y + 7.5, th.paperInk, 5, 'right');
-        const colW = (WB.w - 4) / 4;
+        const filt = B.active(), ox = WB.x - AREA.x, oy = WB.y - AREA.y, b = { x: ox, y: oy, w: WB.w, h: WB.h };
+        frame(b, th.floorDark, th.paper);
+        F(b.x + 1, b.y + 1, b.w - 2, 9, th.shadow);
+        TX('TASKS', b.x + 4, b.y + 5.5, th.paperInk, 5.5);
+        TX(total + ' job' + (total === 1 ? '' : 's'), b.x + b.w - 4, b.y + 5.5, th.paperInk, 4.5, 'right');
+        const colW = (b.w - 2) / 4;
         COLS.forEach((c, i) => {
-          const x0 = Math.round(WB.x + 2 + i * colW), list = by[c.key];
-          if (i) F(x0, WB.y + 12, 1, WB.h - 14, th.shadow);
-          TX(c.title, x0 + 4, WB.y + 17.5, th.paperInk, 5);
-          TX(String(list.length), x0 + Math.round(colW) - 5, WB.y + 17.5, th.paperInk, 5, 'right');
-          F(x0 + 3, WB.y + 22, Math.round(colW) - 7, 2, th[c.tone]);
-          if (!list.length) { TX(filt ? 'no match' : 'nothing here', x0 + 5, WB.y + 32, th.paperInk, 5); return; }
-          const cap = list.length > NOTE_ROWS * 2 ? NOTE_ROWS * 2 - 2 : list.length;
-          for (let k = 0; k < cap; k++) {
-            const j = list[k], role = j.nrole, bg = th.roles[role] || th.roles.dev, fg = textOn(bg);
-            const nx = x0 + 3 + (k % 2) * (NOTE_W + 2), ny = WB.y + 26 + Math.floor(k / 2) * NOTE_PITCH;
-            F(nx + 1, ny + 1, NOTE_W, NOTE_H, th.shadow); F(nx, ny, NOTE_W, NOTE_H, bg);
-            if (j.id === shownSel) { F(nx - 1, ny - 1, NOTE_W + 2, 1, th.paperInk); F(nx - 1, ny + NOTE_H, NOTE_W + 2, 1, th.paperInk); F(nx - 1, ny, 1, NOTE_H, th.paperInk); F(nx + NOTE_W, ny, 1, NOTE_H, th.paperInk); }
-            TX(j.l1, nx + 2, ny + 4.5, fg, 5);
-            TX(j.l2, nx + 2, ny + 10.5, fg, 5);
-          }
-          if (cap < list.length) TX('+' + (list.length - cap) + ' more', x0 + 5, WB.y + 26 + (NOTE_ROWS - 1) * NOTE_PITCH + 7, th.paperInk, 5);
+          const x0 = Math.round(b.x + 1 + i * colW), w = Math.round(b.x + 1 + (i + 1) * colW) - x0;
+          if (i) F(x0, b.y + 11, 1, b.h - 20, th.shadow);
+          F(x0 + 2, b.y + 12, w - 4, 2, th[c.tone]);
+          TX(String(by[c.key].length), x0 + w / 2, b.y + 22, th.paperInk, 10, 'center');
+          TX(c.short, x0 + w / 2, b.y + 31, th.paperInk, 4.5, 'center');
         });
+        TX(filt ? 'filtered' : 'click to expand', b.x + b.w / 2, b.y + b.h - 6, th.paperInk, 4, 'center');
       }
       function drawCork(cards, total) {
-        frame(PB, th.floorDark, th.floor);
-        for (let i = 0; i < 140; i++) {   // cork grain: the same specks every time
-          const px = PB.x + 3 + ((i * 53) % (PB.w - 6)), py = PB.y + 13 + ((i * 29) % (PB.h - 16));
+        const ox = PB.x - AREA.x, oy = PB.y - AREA.y, b = { x: ox, y: oy, w: PB.w, h: PB.h };
+        frame(b, th.floorDark, th.floor);
+        for (let i = 0; i < 60; i++) {   // cork grain: the same specks every time
+          const px = b.x + 2 + ((i * 53) % (b.w - 4)), py = b.y + 11 + ((i * 29) % (b.h - 13));
           F(px, py, 1, 1, i % 3 ? th.shadow : th.floorDark);
         }
-        F(PB.x + 2, PB.y + 2, PB.w - 4, 10, th.floorDark);
-        TX('PULL REQUESTS', PB.x + 6, PB.y + 7.5, th.paper, 6);
-        TX(total + ' branch' + (total === 1 ? '' : 'es') + ' | click to expand', PB.x + PB.w - 6, PB.y + 7.5, th.paper, 5, 'right');
-        if (!cards.length) { TX(B.active() ? 'no match: clear the filters' : 'no pushed branches yet', PB.x + 8, PB.y + 24, th.paperInk, 5); return; }
-        const cap = Math.min(cards.length, CARD_ROWS * 3);
+        F(b.x + 1, b.y + 1, b.w - 2, 9, th.floorDark);
+        TX('PULL REQUESTS', b.x + 4, b.y + 5.5, th.paper, 4.5);
+        TX(String(total), b.x + b.w - 4, b.y + 5.5, th.paper, 5, 'right');
+        if (!cards.length) { TX(B.active() ? 'no match' : 'no branches yet', b.x + b.w / 2, b.y + 24, th.paperInk, 5, 'center'); return; }
+        const cap = Math.min(cards.length, PR_ROWS);
         for (let k = 0; k < cap; k++) {
-          const c = cards[k], cx = PB.x + 6 + (k % 3) * (CARD_W + 4), cy = PB.y + 15 + Math.floor(k / 3) * CARD_PITCH;
-          F(cx + 1, cy + 1, CARD_W, CARD_H, th.shadow); F(cx, cy, CARD_W, CARD_H, th.paper); F(cx, cy, 2, CARD_H, th[c.tone]);
-          F(cx + CARD_W - 9, cy - 1, 3, 3, th.bad); F(cx + CARD_W - 9, cy - 1, 1, 1, th.paper);   // the pin
-          if (c.id === shownSel) { F(cx - 1, cy - 1, CARD_W + 2, 1, th.paperInk); F(cx - 1, cy + CARD_H, CARD_W + 2, 1, th.paperInk); F(cx - 1, cy, 1, CARD_H, th.paperInk); F(cx + CARD_W, cy, 1, CARD_H, th.paperInk); }
-          TX(c.l1, cx + 5, cy + 4.5, th.paperInk, 5);
-          TX(c.l2, cx + 5, cy + 10.5, th.paperInk, 5);
-          TX(c.l3, cx + 5, cy + 16.5, th.paperInk, 5);
+          const c = cards[k], cx = b.x + 4, cy = b.y + 13 + k * 10, cw = b.w - 8;
+          F(cx + 1, cy + 1, cw, 9, th.shadow); F(cx, cy, cw, 9, th.paper); F(cx, cy, 2, 9, th[c.tone]);
+          F(cx + cw - 4, cy - 1, 2, 2, th.bad);   // the pin
+          if (c.id === shownSel) { F(cx - 1, cy - 1, cw + 2, 1, th.paperInk); F(cx - 1, cy + 9, cw + 2, 1, th.paperInk); }
+          TX(c.l1, cx + 4, cy + 4.5, th.paperInk, 4.5);
         }
-        if (cap < cards.length) F(PB.x + PB.w - 40, PB.y + PB.h - 6, 38, 5, th.floorDark), TX('+' + (cards.length - cap) + ' more', PB.x + PB.w - 21, PB.y + PB.h - 3.5, th.paper, 5, 'center');
       }
-      let shownSel = null;
-      function model() {   // the jobs as the filters leave them, with the short strings the wall shows
+      function model() {   // the jobs as the filters leave them: the counts per column and the branches, newest first
         const by = { prog: [], block: [], done: [], fail: [] }, cards = [];
         let total = 0;
         api.jobs().forEach(j => {
           if (!B.matches(j)) return;
           total++;
-          const role = ['ceo', 'board', 'dev', 'qa', 'research', 'ops'].indexOf(j.role) >= 0 ? j.role : (j.role === 'judge' ? 'board' : 'dev');
-          const sid = /^[0-9a-f]{4}$/.test(j.short) ? j.short : String(j.id);
-          by[B.bucket(j)].push({ id: j.id, nrole: role, l1: clip(sid + (j.role_source === 'inferred' ? '?' : '') + (j.error ? ' !' : ''), 16), l2: clip(j.summary, 16) });
+          by[B.bucket(j)].push({ id: j.id });
           if (typeof j.branch === 'string' && j.branch) {
-            const [label, cls] = B.pin(j), d = j.result && j.result.diff, lk = B.link(j);
-            const diff = d && (d.commits || d.files) ? num(d.files) + 'f +' + num(d.added) + ' -' + num(d.deleted) : '';
-            const tests = j.tests ? num(j.tests.passed) + ' ok' + (j.tests.failed ? ' ' + num(j.tests.failed) + ' fail' : '') : '';
-            cards.push({ id: j.id, tone: th[STATE_TONE[cls]] ? STATE_TONE[cls] : 'info', l1: clip(j.branch, 27),
-              l2: clip(sid + ' ' + label, 27), l3: clip([diff, tests, lk ? (lk.kind === 'pr' ? 'PR' : 'compare') : ''].filter(Boolean).join(' | ') || 'no diff data', 27) });
+            const cls = B.pin(j)[1];
+            cards.push({ id: j.id, tone: th[STATE_TONE[cls]] ? STATE_TONE[cls] : 'info', branch: j.branch, l1: clip(j.branch, 22) });
           }
         });
+        cards.sort((x, y) => (x.id < y.id ? 1 : x.id > y.id ? -1 : 0));   // job ids start with the start time
         return { by, cards, total };
       }
       function rebuild(ctx) {
         const a = ctx.getTransform().a || 1;
-        if (a !== scale) { scale = a; oc.width = Math.ceil(800 * a); oc.height = Math.ceil(126 * a); }
+        if (a !== scale) { scale = a; oc.width = Math.ceil(AREA.w * a); oc.height = Math.ceil(AREA.h * a); }
         octx.setTransform(1, 0, 0, 1, 0, 0); octx.clearRect(0, 0, oc.width, oc.height); octx.setTransform(a, 0, 0, a, 0, 0);
         shownSel = B.selected();
         const m = model();
-        shown = m;
         drawTasks(m.by, m.total); drawCork(m.cards, m.cards.length);
-        const n = k => m.by[k].length;
-        if (regs.wb) regs.wb.update({ label: 'Task board: ' + m.total + ' jobs, ' + n('prog') + ' in progress, ' + n('block') + ' blocked, ' + n('done') + ' done, ' + n('fail') + ' failed. Press Enter to zoom in and expand it.' });
-        if (regs.pb) regs.pb.update({ label: 'Pull request board: ' + m.cards.length + ' branches. Press Enter to zoom in and expand it.' });
+        const n = k => m.by[k].length, f = B.active() ? ' (filtered)' : '';
+        if (regs.wb) regs.wb.update({ label: 'Task board' + f + ': ' + m.total + ' jobs, ' + n('prog') + ' in progress, ' + n('block') + ' blocked, ' + n('done') + ' done, ' + n('fail') + ' failed. Press Enter to expand.' });
+        if (regs.pb) regs.pb.update({ label: 'Pull request board' + f + ': ' + m.cards.length + ' branches' + (m.cards.length ? ', newest ' + clip(m.cards[0].branch, 28) : '') + '. Press Enter to expand.' });
       }
 
       /* ---- the expanded boards ---- */
@@ -170,7 +155,7 @@
       function expand(kind) {
         if (api.panel.isOpen()) api.panel.close();   // switching boards: the old dialog's onClose zooms out, the zoom below takes over
         const box = kind === 'wb' ? WB : PB;
-        const rect = { x: box.x - 6, y: 0, w: box.w + 12, h: 290 };
+        const rect = { x: box.x - 60, y: box.y - 6, w: box.w + 120, h: 150 };   // the prop in the top of the view: the dialog covers the bottom
         const all = api.jobs().length;
         const open = () => api.panel.open({
           title: kind === 'wb' ? 'Task board' : 'Pull request board',
@@ -259,7 +244,7 @@
         if (!on || document.hidden) return;
         const v = B.version();
         if (dirty || v !== shownVer) { rebuild(ctx); shownVer = v; dirty = false; }
-        ctx.drawImage(oc, 0, 0, oc.width, oc.height, 0, 0, 800, 126);
+        ctx.drawImage(oc, 0, 0, oc.width, oc.height, AREA.x, AREA.y, AREA.w, AREA.h);
       };
     },
     drawBehind(ctx, t, api) { if (drawer) drawer(ctx); },

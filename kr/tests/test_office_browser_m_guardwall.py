@@ -28,7 +28,7 @@ def test_demo_wall_pins_notes_sorted_by_count_and_opens_a_panel_with_job_links(b
     assert labels[0].startswith("Guard wall leaderboard")
     assert labels[1].startswith("Guard block, 6 times: git push to main")  # 3 + 2 whole-log counts and the live line of a running job
     keep_shot(browser, "guardwall-wall.png")
-    click_logical(browser, 1038, 388)  # the first note
+    click_logical(browser, 1038, 292)  # the first note
     info = browser.wait("(() => { const d = document.querySelector('[role=dialog]'); return d && { text: d.textContent,"
                         " jobs: d.querySelectorAll('.gw-jobs button').length }; })()")
     assert "git push to main is not allowed" in info["text"] and "Hint: push your own" in info["text"]

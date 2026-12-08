@@ -11,7 +11,7 @@
   const STATE_WORD = { running: 'running', blocked: 'blocked', stale: 'stale', done: 'done', failed: 'failed', pending: 'not started' };
   const SHORT = { plan: 'PLN', work: 'WRK', test: 'TST', fix: 'FIX', review: 'REV', integrate: 'INT', 'final-test': 'FIN' };
   const LONG = { plan: 'Plan', work: 'Work', test: 'Test', fix: 'Fix', review: 'Review', integrate: 'Integrate', 'final-test': 'Final test' };
-  const SHEET = { x: 232, y: 132, w: 236, h: 40 };   // on the back wall of the boardroom, over the projector screen
+  const SHEET = { x: 232, y: 42, w: 236, h: 40 };   // on the back wall of the boardroom, over the projector screen
   const ROLE_STEP = { ceo: 'plan', research: 'plan', dev: 'work', qa: 'test', ops: 'test', board: 'review' };
 
   // ---- model: pure functions of the job list, tested in Node without a page

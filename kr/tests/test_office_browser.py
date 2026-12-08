@@ -394,13 +394,13 @@ def module_api(browser, name: str = "t1") -> None:
 def logical_to_client(browser, x: float, y: float):
     """Client coordinates of a logical point of the canvas (right under a camera transform too)."""
     return browser.js(f"(() => {{ const r = document.getElementById('cv').getBoundingClientRect();"
-                      f" return [r.left + {x} / 1200 * r.width, r.top + {y} / 480 * r.height]; }})()")
+                      f" return [r.left + {x} / 1200 * r.width, r.top + {y} / 390 * r.height]; }})()")
 
 
 def click_logical(browser, x: float, y: float) -> None:
     browser.js(f"(() => {{ const r = document.getElementById('cv').getBoundingClientRect();"
                f" document.getElementById('cv').dispatchEvent(new MouseEvent('click', {{ bubbles: true,"
-               f" clientX: r.left + {x} / 1200 * r.width, clientY: r.top + {y} / 480 * r.height }})); return 1; }})()")
+               f" clientX: r.left + {x} / 1200 * r.width, clientY: r.top + {y} / 390 * r.height }})); return 1; }})()")
 
 
 def test_every_stub_module_registers_and_the_page_stays_quiet(browser, base, tmp_path):
@@ -446,28 +446,31 @@ def test_rooms_are_inside_the_world_outside_the_office_and_never_overlap(browser
     rooms = browser.js("window.__api.t1.rooms.list()")
     assert [r["name"] for r in rooms] == ["wall", "warroom", "serverroom", "lounge", "mailroom", "ledger", "gallery"]
     for a in rooms:
-        assert a["x"] >= 800 and a["y"] >= 0 and a["x"] + a["w"] <= 1200 and a["y"] + a["h"] <= 480, a  # the annex, inside the world
+        if a["name"] == "wall":   # a strip of the office's back wall (the first 40 px of the office)
+            assert a["x"] >= 0 and a["x"] + a["w"] <= 800 and a["y"] >= 0 and a["y"] + a["h"] <= 40, a
+            continue
+        assert a["x"] >= 800 and a["y"] >= 0 and a["x"] + a["w"] <= 1200 and a["y"] + a["h"] <= 390, a  # the annex, inside the world
         for b in rooms:
             if a is not b:
                 assert a["x"] + a["w"] <= b["x"] or b["x"] + b["w"] <= a["x"] or a["y"] + a["h"] <= b["y"] or b["y"] + b["h"] <= a["y"], (a, b)
     # the world fits the stage: the canvas is as wide as the stage allows and is not taller than it
     fit = browser.js("(() => { const c = document.getElementById('cv').getBoundingClientRect(), s = document.getElementById('stage').getBoundingClientRect();"
                      " return { w: c.width, h: c.height, sw: s.width, sh: s.height, ratio: c.width / c.height }; })()")
-    assert abs(fit["ratio"] - 2.5) < 0.02 and fit["w"] <= fit["sw"] + 1
+    assert abs(fit["ratio"] - 1200 / 390) < 0.02 and fit["w"] <= fit["sw"] + 1
 
 
 def test_regions_are_hit_before_characters_and_work_from_the_keyboard(browser, base):
     open_demo(browser, base)
     module_api(browser)
     browser.js("(() => { window.__hits2 = []; const api = window.__api.t1;"
-               " api.regions.add({ id: 'over-ceo', x: 70, y: 180, w: 40, h: 40, label: 'Test region over a character', cursor: 'help',"
+               " api.regions.add({ id: 'over-ceo', x: 70, y: 90, w: 40, h: 40, label: 'Test region over a character', cursor: 'help',"
                " onClick: e => window.__hits2.push(e.id + ':' + e.via), onHover: (on) => window.__hits2.push('hover:' + on) });"
-               " api.regions.add({ id: 'room', x: 808, y: 108, w: 100, h: 50, label: 'Room region', onClick: e => window.__hits2.push(e.id + ':' + e.via) });"
+               " api.regions.add({ id: 'room', x: 808, y: 8, w: 100, h: 50, label: 'Room region', onClick: e => window.__hits2.push(e.id + ':' + e.via) });"
                " return 1; })()")
-    click_logical(browser, 88, 200)  # on a character: the region wins and the job panel stays shut
+    click_logical(browser, 88, 110)  # on a character: the region wins and the job panel stays shut
     assert "over-ceo:mouse" in browser.js("window.__hits2")
     assert browser.js("document.getElementById('panel').classList.contains('open')") is False
-    click_logical(browser, 820, 120)
+    click_logical(browser, 820, 20)
     assert "room:mouse" in browser.js("window.__hits2")
     buttons = browser.js("Array.from(document.querySelectorAll('#regions button')).map(b => b.getAttribute('aria-label'))")
     assert [b for b in buttons if b.startswith(("Test region", "Room region"))] == ["Test region over a character", "Room region"]  # modules add their own
@@ -476,7 +479,7 @@ def test_regions_are_hit_before_characters_and_work_from_the_keyboard(browser, b
     assert "room:keyboard" in browser.js("window.__hits2")
     # a click outside every region still reaches the characters
     browser.js("(() => { window.__hits2 = []; return 1; })()")
-    click_logical(browser, 300, 140)
+    click_logical(browser, 300, 60)
     assert browser.js("window.__hits2") == []
     # removing the module's regions removes the buttons
     browser.js("(() => { window.__api.t1.regions.remove('room'); return 1; })()")
@@ -487,7 +490,7 @@ def test_regions_are_hit_before_characters_and_work_from_the_keyboard(browser, b
 def test_camera_zooms_to_a_rect_keeps_hit_testing_exact_and_escape_resets(browser, base):
     open_demo(browser, base)
     module_api(browser)
-    browser.js("(() => { window.__hits3 = []; const api = window.__api.t1; api.regions.add({ id: 'spot', x: 1000, y: 140, w: 20, h: 20,"
+    browser.js("(() => { window.__hits3 = []; const api = window.__api.t1; api.regions.add({ id: 'spot', x: 1000, y: 50, w: 20, h: 20,"
                " label: 'Spot', onClick: () => window.__hits3.push('spot') }); return 1; })()")
     before = browser.js("(() => { const r = document.getElementById('cv').getBoundingClientRect(); return [r.width, r.height]; })()")
     browser.js("(() => { window.__done = null; window.__api.t1.camera.zoomTo(window.__api.t1.rooms.get('warroom'), 300).then(v => { window.__done = v; }); return 1; })()")
@@ -498,7 +501,7 @@ def test_camera_zooms_to_a_rect_keeps_hit_testing_exact_and_escape_resets(browse
     assert after[0] > before[0] * 1.5
     assert browser.js("document.getElementById('world').style.transform").startswith("translate(")
     # the region is where the canvas shows it: a click at its zoomed place reaches it, a click at its old place does not
-    click_logical(browser, 1010, 150)
+    click_logical(browser, 1010, 60)
     assert browser.js("window.__hits3") == ["spot"]
     keep_shot(browser, "camera-zoom.png")
     browser.js("(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 1; })()")

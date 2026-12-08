@@ -1,7 +1,7 @@
 'use strict';
 (function () {
 const SCRIPT_NONCE = (document.currentScript && document.currentScript.nonce) || '';
-const OW = 800, H = 480;   // the original office: 800 x 480 logical pixels
+const OW = 800, H = 390;   // the office: 800 x 390 logical pixels (a 40 px back wall, then the rooms)
 const W = 1200;   // the whole world: the office (x 0..800) and the annex of rooms for the modules (x 800..1200). SC: device pixels per logical pixel
 let SC = 2, DPR = 1;
 const params = new URLSearchParams(location.search);
@@ -89,6 +89,14 @@ function T(str, x, y, c, size, align) {
   setFont(g, size || 6);
   g.textAlign = align || 'center'; g.textBaseline = 'middle'; g.fillStyle = c; g.fillText(str, Math.round(x * SC) / SC, Math.round(y * SC) / SC);
 }
+// A room sign: light text on a dark plate (contrast 4.5:1 or more on any floor; THEME.signInk and THEME.signPlate).
+function sign(str, x, y, size, align) {
+  setFont(g, size);
+  const w = Math.ceil(g.measureText(str).width) + 4, h = Math.ceil(size) + 3;
+  const x0 = align === 'left' ? x - 2 : x - w / 2;
+  R(x0, y - h / 2, w, h, THEME.signPlate);
+  T(str, align === 'left' ? x0 + 2 : x, y + 0.3, THEME.signInk, size, align);
+}
 function normRole(r) { return r === 'judge' ? 'board' : (ROLES.indexOf(r) >= 0 ? r : 'dev'); }
 // What an exit code means (docs/troubleshooting.md has the full table). Short form for pins, long form for the panel.
 const EXIT_SHORT = { 1: 'error', 2: 'not run', 3: 'no key', 4: 'setup', 5: 'not pushed', 6: 'guard', 124: 'timeout', 130: 'interrupted', 137: 'killed', 143: 'cancelled' };
@@ -118,19 +126,19 @@ function fmtDur(s) {
 /* ------------------------------------------------------------ slots */
 const SLOTS = [];
 function addSlot(pool, x, y, w, desk) { SLOTS.push({ pool, x, y, w, desk: desk !== false, occ: null }); }
-addSlot('ceo', 88, 208, 70);
-for (let i = 0; i < 7; i++) addSlot('board', 214 + i * 38, 196, 38);
+addSlot('ceo', 88, 118, 70);
+for (let i = 0; i < 7; i++) addSlot('board', 214 + i * 38, 106, 38);
 // Desk rows are 45 px apart. A desk overlay (label, status icon, interns) sits side by side in the band
 // DESK_OVERLAY.top..bottom below the slot's y, so it must stay shorter than that pitch.
-const DESK_ROWS = [312, 357, 402, 447], DESK_OVERLAY = { top: 10, bottom: 32 };
+const DESK_ROWS = [222, 267, 312, 357], DESK_OVERLAY = { top: 10, bottom: 32 };
 DESK_ROWS.slice(0, 3).forEach(y => [58, 160, 262, 364, 466].forEach(x => addSlot('dev', x, y, 40)));
 [58, 160, 262, 364, 466].forEach(x => addSlot('hot', x, DESK_ROWS[3], 36));
-[546, 628, 710].forEach(x => addSlot('qa', x, 212, 54));
-addSlot('research', 650, 338, 46); addSlot('research', 744, 338, 46);
-addSlot('ops', 650, 452, 48); addSlot('ops', 744, 452, 48);
-for (let i = 0; i < 9; i++) addSlot('lobby', 548 + (i % 3) * 14, 372 + Math.floor(i / 3) * 24, 0, false);
-const DOOR = { x: 560, y: 478 };
-const LOBBY_SLOTS = SLOTS.filter(s => s.pool === 'lobby'), LOBBY_LABEL_X = 560, LOBBY_LABEL_TOP = 376, LOBBY_LABEL_PITCH = 10;
+[546, 628, 710].forEach(x => addSlot('qa', x, 122, 54));
+addSlot('research', 650, 248, 46); addSlot('research', 744, 248, 46);
+addSlot('ops', 650, 362, 48); addSlot('ops', 744, 362, 48);
+for (let i = 0; i < 9; i++) addSlot('lobby', 548 + (i % 3) * 14, 282 + Math.floor(i / 3) * 24, 0, false);
+const DOOR = { x: 560, y: 388 };
+const LOBBY_SLOTS = SLOTS.filter(s => s.pool === 'lobby'), LOBBY_LABEL_X = 560, LOBBY_LABEL_TOP = 286, LOBBY_LABEL_PITCH = 10;
 function claimSlot(role) {
   for (const pool of [role, 'hot', 'lobby']) {
     const s = SLOTS.find(s => s.pool === pool && !s.occ);
@@ -205,7 +213,7 @@ function paintBackground() {
   b.clearRect(0, 0, W, H);
   const rc = (x, y, w, h, c) => R(x, y, w, h, c);
   // wooden floor
-  for (let y = 130; y < H; y += 8) {
+  for (let y = 40; y < H; y += 8) {
     for (let x = -((y / 8 % 3) * 20); x < OW; x += 60) {
       const v = hashStr(x + ',' + y) % 5;
       rc(x, y, 59, 7, ['#c68b52', '#bf834b', '#cb9358', '#b97c45', '#c48850'][v]);
@@ -213,73 +221,71 @@ function paintBackground() {
       rc(x + 6 + v * 7, y + 3, 9, 1, '#00000010');
     }
   }
-  // top wall (boards hang here)
-  rc(0, 0, OW, 130, '#5b4a68');
-  for (let x = 0; x < OW; x += 16) rc(x, 0, 1, 124, '#00000014');
-  rc(0, 124, OW, 6, '#3a2c46'); rc(0, 123, W, 1, '#7a6a8a');
+  // top wall: a low back wall; the wall clock, calendar and job banner (m-wall.js) hang on it
+  rc(0, 0, OW, 40, '#5b4a68');
+  for (let x = 0; x < OW; x += 16) rc(x, 0, 1, 34, '#00000014');
+  rc(0, 34, OW, 6, '#3a2c46'); rc(0, 33, OW, 1, '#7a6a8a');
   // CEO office carpet
-  rc(0, 130, 170, 140, '#7a2f3b'); for (let x = 0; x < 170; x += 4) rc(x, 130, 2, 140, '#00000012');
-  rc(24, 166, 128, 96, '#9a4150'); rc(27, 169, 122, 90, '#8a3646');
+  rc(0, 40, 170, 140, '#7a2f3b'); for (let x = 0; x < 170; x += 4) rc(x, 40, 2, 140, '#00000012');
+  rc(24, 76, 128, 96, '#9a4150'); rc(27, 79, 122, 90, '#8a3646');
   // boardroom floor
-  rc(172, 130, 308, 140, '#a9b4c2');
-  for (let y = 130; y < 270; y += 8) for (let x = 172 + ((y / 8) % 2) * 8; x < 480; x += 16) rc(x, y, 8, 8, '#b4bfcc');
-  rc(196, 176, 270, 5, '#00000018');
-  rc(194, 207, 268, 4, '#0000002a');
+  rc(172, 40, 308, 140, '#b6a5cc');
+  for (let y = 40; y < 180; y += 8) for (let x = 172 + ((y / 8) % 2) * 8; x < 480; x += 16) rc(x, y, 8, 8, '#a695be');
+  rc(196, 86, 270, 5, '#00000018');
+  rc(194, 117, 268, 4, '#0000002a');
   // QA lab floor
-  rc(480, 130, 320, 140, '#d5dde2');
-  for (let y = 130; y < 270; y += 8) for (let x = 480 + ((y / 8) % 2) * 8; x < 800; x += 16) rc(x, y, 8, 8, '#c4ced5');
+  rc(480, 40, 320, 140, '#c4e3d6');
+  for (let y = 40; y < 180; y += 8) for (let x = 480 + ((y / 8) % 2) * 8; x < 800; x += 16) rc(x, y, 8, 8, '#b2d6c7');
   // dev floor mats
   DESK_ROWS.forEach(y => [58, 160, 262, 364, 466].forEach(x => rc(x - 46, y - 14, 92, 36, '#00000012')));
-  rc(0, 272, 530, 3, '#00000020');
+  rc(0, 182, 530, 3, '#00000020');
   // library carpet
-  rc(590, 270, 210, 106, '#2f5a45'); for (let y = 270; y < 376; y += 4) rc(590, y, 210, 1, '#00000014');
+  rc(590, 180, 210, 106, '#2f5a45'); for (let y = 180; y < 286; y += 4) rc(590, y, 210, 1, '#00000014');
   // ops floor
-  rc(590, 376, 210, 104, '#3c434d'); for (let y = 376; y < 480; y += 8) rc(590, y, 210, 1, '#2d333b'); for (let x = 590; x < 800; x += 8) rc(x, 376, 1, 104, '#2d333b');
+  rc(590, 286, 210, 104, '#3c434d'); for (let y = 286; y < H; y += 8) rc(590, y, 210, 1, '#2d333b'); for (let x = 590; x < 800; x += 8) rc(x, 286, 1, 104, '#2d333b');
   // lobby rug and door
-  rc(536, 360, 50, 120, '#6a4a34'); rc(539, 363, 44, 114, '#7a5640');
-  rc(536, 476, 48, 4, '#2a2230'); rc(540, 478, 40, 2, '#5a3a2a');
+  rc(536, 270, 50, 120, '#6a4a34'); rc(539, 273, 44, 114, '#7a5640');
+  rc(536, 386, 48, 4, '#2a2230'); rc(540, 388, 40, 2, '#5a3a2a');
   // dividers (low walls with gaps)
-  rc(168, 130, 4, 90, '#3a2c46'); rc(168, 250, 4, 20, '#3a2c46');
-  rc(478, 130, 4, 60, '#3a2c46'); rc(478, 222, 4, 48, '#3a2c46');
-  rc(586, 270, 4, 70, '#3a2c46'); rc(586, 372, 4, 108, '#3a2c46');
-  rc(590, 372, 80, 4, '#3a2c46'); rc(700, 372, 100, 4, '#3a2c46');
+  rc(168, 40, 4, 90, '#3a2c46'); rc(168, 160, 4, 20, '#3a2c46');
+  rc(478, 40, 4, 60, '#3a2c46'); rc(478, 132, 4, 48, '#3a2c46');
+  rc(586, 180, 4, 70, '#3a2c46'); rc(586, 282, 4, 108, '#3a2c46');
+  rc(590, 282, 80, 4, '#3a2c46'); rc(700, 282, 100, 4, '#3a2c46');
   rc(0, 0, 4, H, '#4a3b57'); rc(OW - 4, 0, 4, H, '#4a3b57'); rc(0, H - 4, 536, 4, '#4a3b57'); rc(584, H - 4, OW - 584, 4, '#4a3b57');
   // CEO bookshelf + window
-  rc(8, 136, 44, 24, '#4b2e1a'); for (let i = 0; i < 2; i++) { rc(10, 138 + i * 11, 40, 9, '#2e1b0f'); for (let k = 0; k < 9; k++) rc(11 + k * 4.4, 139 + i * 11, 3, 7, hsl(hashStr('bk' + i + k) % 360, 55, 50)); }
-  rc(118, 136, 40, 24, '#9fd0f0'); rc(118, 136, 40, 2, '#fff8'); rc(137, 136, 2, 24, '#e8e0d0'); rc(118, 147, 40, 2, '#e8e0d0');
+  rc(8, 46, 44, 24, '#4b2e1a'); for (let i = 0; i < 2; i++) { rc(10, 48 + i * 11, 40, 9, '#2e1b0f'); for (let k = 0; k < 9; k++) rc(11 + k * 4.4, 49 + i * 11, 3, 7, hsl(hashStr('bk' + i + k) % 360, 55, 50)); }
+  rc(118, 46, 40, 24, '#9fd0f0'); rc(118, 46, 40, 2, '#fff8'); rc(137, 46, 2, 24, '#e8e0d0'); rc(118, 57, 40, 2, '#e8e0d0');
   // projector screen in boardroom
-  rc(250, 134, 140, 26, '#eef0f2'); rc(250, 134, 140, 1, '#999'); for (let i = 0; i < 4; i++) rc(258, 139 + i * 4.8, 50 + (i % 2) * 40, 1.8, '#7a8fb0');
-  rc(340, 142, 36, 12, '#7bc4a0');
+  rc(250, 44, 140, 26, '#eef0f2'); rc(250, 44, 140, 1, '#999'); for (let i = 0; i < 4; i++) rc(258, 49 + i * 4.8, 50 + (i % 2) * 40, 1.8, '#7a8fb0');
+  rc(340, 52, 36, 12, '#7bc4a0');
   // coffee machine in QA
-  rc(486, 136, 30, 22, '#6b4a30'); rc(488, 134, 26, 16, '#2b2f36'); rc(492, 138, 8, 6, '#7ec8e3'); rc(504, 139, 6, 3, '#e74c3c');
-  rc(493, 150, 6, 6, '#fff'); rc(494, 151, 4, 3, '#6b3b1a');
-  // QA lab whiteboard / test rack
-  rc(560, 134, 100, 22, '#7b6a58'); rc(562, 136, 96, 18, '#f4f6f8');
-  rc(566, 141, 30, 2, '#3cb371'); rc(566, 146, 50, 2, '#e74c3c'); rc(620, 140, 30, 10, '#00000008');
+  rc(486, 46, 30, 22, '#6b4a30'); rc(488, 44, 26, 16, '#2b2f36'); rc(492, 48, 8, 6, '#7ec8e3'); rc(504, 49, 6, 3, '#e74c3c');
+  rc(493, 60, 6, 6, '#fff'); rc(494, 61, 4, 3, '#6b3b1a');
+  // QA lab back wall: the task whiteboard and the pull request corkboard (m-boards.js) hang at x 528..722, y 44..90
   // plants
-  const plants = [[176, 262], [8, 262], [474, 262], [792, 262], [584, 266], [584, 440], [530, 466], [794, 474], [160, 466]];
+  const plants = [[176, 172], [8, 172], [474, 172], [792, 172], [584, 176], [584, 350], [530, 376], [794, 384], [160, 376]];
   plants.forEach(p => {
     rc(p[0] - 4, p[1] - 3, 8, 7, '#a0522d'); rc(p[0] - 5, p[1] - 4, 10, 2, '#b8693a');
     rc(p[0] - 5, p[1] - 12, 4, 9, '#2e8b3a'); rc(p[0] + 1, p[1] - 12, 4, 9, '#3aa04a'); rc(p[0] - 2, p[1] - 15, 4, 10, '#46b857');
   });
   // library shelves
-  rc(598, 274, 196, 24, '#4b2e1a');
-  for (let sh = 0; sh < 2; sh++) { rc(600, 276 + sh * 11, 192, 9, '#2e1b0f'); for (let k = 0; k < 40; k++) { const hh = 5 + (hashStr('s' + sh + k) % 4); rc(601 + k * 4.75, 285 + sh * 11 - hh, 3.6, hh, hsl(hashStr('b' + sh + k) % 360, 50, 48)); } }
+  rc(598, 184, 196, 24, '#4b2e1a');
+  for (let sh = 0; sh < 2; sh++) { rc(600, 186 + sh * 11, 192, 9, '#2e1b0f'); for (let k = 0; k < 40; k++) { const hh = 5 + (hashStr('s' + sh + k) % 4); rc(601 + k * 4.75, 195 + sh * 11 - hh, 3.6, hh, hsl(hashStr('b' + sh + k) % 360, 50, 48)); } }
   // server racks
   for (let i = 0; i < 7; i++) {
     const x = 604 + i * 27;
-    rc(x, 380, 22, 36, '#1d2127'); rc(x + 1, 381, 20, 34, '#2b3139');
-    for (let u = 0; u < 6; u++) { rc(x + 2, 383 + u * 5.2, 18, 4, '#3a424d'); rc(x + 3, 384 + u * 5.2, 2, 2, '#444'); }
+    rc(x, 290, 22, 36, '#1d2127'); rc(x + 1, 291, 20, 34, '#2b3139');
+    for (let u = 0; u < 6; u++) { rc(x + 2, 293 + u * 5.2, 18, 4, '#3a424d'); rc(x + 3, 294 + u * 5.2, 2, 2, '#444'); }
   }
   // room signs
-  T('CEO CORNER OFFICE', 88, 168, '#ffd58a', 6);
-  T('BOARDROOM', 178, 141, '#4a3b57', 5.5, 'left');
-  T('QA LAB', 640, 168, '#4d6a78', 6);
-  T('DEV OPEN SPACE', 160, 281, '#6b4a30', 6);
-  T('HOT DESKS', 28, 431, '#6b4a30', 5);
-  T('RESEARCH LIBRARY', 596, 304, '#a8d8b8', 5, 'left');
-  T('OPS', 695, 423, '#9fb3c8', 6);
-  T('LOBBY', 561, 366, '#e8d8c0', 5);
+  sign('CEO CORNER OFFICE', 88, 78, 6);
+  sign('BOARDROOM', 178, 51, 5.5, 'left');
+  sign('QA LAB', 762, 78, 6);
+  sign('DEV OPEN SPACE', 160, 191, 6);
+  sign('HOT DESKS', 28, 341, 5);
+  sign('RESEARCH LIBRARY', 596, 214, 5, 'left');
+  sign('OPS', 695, 333, 6);
+  sign('LOBBY', 561, 276, 5);
   paintAnnex();
   b.setTransform(1, 0, 0, 1, 0, 0);
   g = ctx;
@@ -477,8 +483,8 @@ function drawOverlay(c, t, idx) {
 
 let bgReady = false;
 const VACANT = {
-  ceo: { x: 88, y: 246, lines: ['CEO: vacant', '(kr run --role ceo)'] },
-  board: { x: 338, y: 236, lines: ['Board: vacant', '(kr run --role board)'] },
+  ceo: { x: 88, y: 156, lines: ['CEO: vacant', '(kr run --role ceo)'] },
+  board: { x: 338, y: 146, lines: ['Board: vacant', '(kr run --role board)'] },
 };
 function drawVacantSign(role) {
   if (SLOTS.some(s => s.pool === role && s.occ)) return;
@@ -519,11 +525,11 @@ function render(t) {
   });
   drawVacantSign('ceo'); drawVacantSign('board');
   // glass wall of the boardroom in front of the table
-  R(172, 266, 308, 3, '#9fd8ee66'); R(172, 130, 2, 139, '#9fd8ee88'); R(478, 130, 2, 139, '#9fd8ee88');
-  ctx.save(); ctx.globalAlpha = 0.12; ctx.fillStyle = '#9fd8ee'; ctx.fillRect(172, 130, 308, 138);
+  R(172, 176, 308, 3, '#9fd8ee66'); R(172, 40, 2, 139, '#9fd8ee88'); R(478, 40, 2, 139, '#9fd8ee88');
+  ctx.save(); ctx.globalAlpha = 0.12; ctx.fillStyle = '#9fd8ee'; ctx.fillRect(172, 40, 308, 138);
   ctx.globalAlpha = 0.2; ctx.fillStyle = '#fff';
-  ctx.beginPath(); ctx.moveTo(190, 268); ctx.lineTo(210, 268); ctx.lineTo(260, 130); ctx.lineTo(240, 130); ctx.fill();
-  ctx.beginPath(); ctx.moveTo(280, 268); ctx.lineTo(290, 268); ctx.lineTo(330, 130); ctx.lineTo(320, 130); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(190, 178); ctx.lineTo(210, 178); ctx.lineTo(260, 40); ctx.lineTo(240, 40); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(280, 178); ctx.lineTo(290, 178); ctx.lineTo(330, 40); ctx.lineTo(320, 40); ctx.fill();
   ctx.restore();
   const nav = navOrder();
   chars.forEach(c => drawOverlay(c, t, nav.indexOf(c.id)));
@@ -1294,6 +1300,12 @@ function renderBoards() {
 }
 
 /* ------------------------------------------------------------ layout: integer scale where possible */
+// The page's own task and pull request boards (#wb, #pr) are the fallback of the wall props (m-boards.js, pref "boards", #off=boards):
+// while the props are not drawn (body class kr-boards-wall unset) the boards stand in a band above the office, BOARDS_BAND logical pixels high.
+const BOARDS_BAND = 122;
+const boardsAbove = () => (document.body.classList.contains('kr-boards-wall') ? 0 : BOARDS_BAND);
+let boardsWasAbove = boardsAbove();
+if (typeof MutationObserver === 'function') new MutationObserver(() => { const v = boardsAbove(); if (v !== boardsWasAbove) { boardsWasAbove = v; layout(); } }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
 function layout() { layoutCanvas(); camReapply(); }
 function layoutCanvas() {
   const st = $('stage');
@@ -1301,7 +1313,7 @@ function layoutCanvas() {
   const availW = st.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
   const availH = st.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
   DPR = window.devicePixelRatio || 1;
-  const fit = Math.max(DPR, Math.min(availW * DPR / W, availH * DPR / H));   // never below 1 CSS px per logical px: the stage scrolls instead of clipping
+  const fit = Math.max(DPR, Math.min(availW * DPR / W, availH * DPR / (H + boardsAbove())));   // never below 1 CSS px per logical px: the stage scrolls instead of clipping
   const k = Math.floor(fit);
   // keep an integer factor when it uses most of the room, else fill the window with a fractional one
   let s = k >= 1 && (k / fit) * (k / fit) >= 0.8 ? k : fit;
@@ -1310,6 +1322,7 @@ function layoutCanvas() {
   const ph = Math.max(1, Math.round(H * s));
   if (cv.width === pw && cv.height === ph && SC === s) return;
   SC = s; cv.width = pw; cv.height = ph; bg.width = pw; bg.height = ph;
+  ctx.imageSmoothingEnabled = false; bg.getContext('2d').imageSmoothingEnabled = false;   // a resize resets the state; nothing here is ever resampled
   cv.style.width = pw / DPR + 'px'; cv.style.height = ph / DPR + 'px';
   const w = $('world'); w.style.width = pw / DPR + 'px'; w.style.height = ph / DPR + 'px';
   w.style.setProperty('--u', (s / DPR) + 'px');
@@ -1375,15 +1388,17 @@ if (readHash()) setTimeline(true);
 refreshFilterOptions();
 /* ------------------------------------------------------------ rooms: reserved space for the modules (the annex, x 800..1200) */
 // Fixed rectangles in logical canvas pixels. A module draws only inside its own room, so two modules never overlap.
-// The wall room is the back wall of the annex: the old back wall is covered by the DOM boards (tasks, pull requests).
+// The wall room is a strip of the office's own back wall (y 2..38, over the middle of the office): the wall clock, calendar and job
+// banner hang there. The six annex rooms stand in three rows of two. The task whiteboard and the pull request corkboard (m-boards.js)
+// are small props on the QA lab wall and need no room of their own.
 const ROOM_DEFS = [
-  { name: 'wall', label: 'Task wall and corkboard', x: 808, y: 8, w: 384, h: 92, tint: '#4a3b57' },
-  { name: 'warroom', label: 'War room', x: 808, y: 108, w: 232, h: 116, tint: '#3c2630' },
-  { name: 'serverroom', label: 'Server room', x: 1048, y: 108, w: 144, h: 116, tint: '#222831' },
-  { name: 'lounge', label: 'Lounge and trophy shelf', x: 808, y: 232, w: 232, h: 116, tint: '#33402e' },
-  { name: 'mailroom', label: 'Mail room', x: 1048, y: 232, w: 144, h: 116, tint: '#40342a' },
-  { name: 'ledger', label: 'Ledger: accountant desk and cost display', x: 808, y: 356, w: 188, h: 116, tint: '#2c3b3a' },
-  { name: 'gallery', label: 'Gallery: guard wall and replay', x: 1004, y: 356, w: 188, h: 116, tint: '#2a2f45' },
+  { name: 'wall', label: 'Back wall: clock, calendar and job banner', x: 294, y: 2, w: 212, h: 36, tint: '#5b4a68', onWall: true },
+  { name: 'warroom', label: 'War room', x: 808, y: 8, w: 232, h: 116, tint: '#3c2630' },
+  { name: 'serverroom', label: 'Server room', x: 1048, y: 8, w: 144, h: 116, tint: '#222831' },
+  { name: 'lounge', label: 'Lounge and trophy shelf', x: 808, y: 134, w: 232, h: 116, tint: '#33402e' },
+  { name: 'mailroom', label: 'Mail room', x: 1048, y: 134, w: 144, h: 116, tint: '#40342a' },
+  { name: 'ledger', label: 'Ledger: accountant desk and cost display', x: 808, y: 260, w: 188, h: 116, tint: '#2c3b3a' },
+  { name: 'gallery', label: 'Gallery: guard wall and replay', x: 1004, y: 260, w: 188, h: 116, tint: '#2a2f45' },
 ];
 const ROOMS = {};
 ROOM_DEFS.forEach(r => { ROOMS[r.name] = Object.freeze(r); });
@@ -1394,6 +1409,7 @@ function paintAnnex() {   // the floor of the annex; each room is an empty tinte
   rc(OW - 4, 0, 4, H, '#4a3b57');   // the east wall of the office: the annex is its back yard, reached by the rooms' own doors
   rc(W - 4, 0, 4, H, '#4a3b57'); rc(OW, 0, W - OW, 4, '#4a3b57'); rc(OW, H - 4, W - OW, 4, '#4a3b57');
   ROOM_DEFS.forEach(r => {
+    if (r.onWall) return;   // part of the office's back wall, already painted
     rc(r.x - 2, r.y - 2, r.w + 4, r.h + 4, '#3a2c46');
     rc(r.x, r.y, r.w, r.h, r.tint);
     for (let y = r.y; y < r.y + r.h; y += 6) rc(r.x, y, r.w, 1, '#ffffff08');
@@ -1408,6 +1424,7 @@ const THEME = Object.freeze({
   ink: '#e8e0d0', muted: '#9d8fb0', paper: '#f4f6f8', paperInk: '#20242b',
   wall: '#5b4a68', wallDark: '#3a2c46', floor: '#c68b52', floorDark: '#8f5f33', carpet: '#7a2f3b', metal: '#3c434d', glass: '#9fd8ee',
   accent: '#ffd58a', good: '#3cb371', bad: '#d62839', warn: '#e6a23c', info: '#3d8bd9', blocked: '#e67e22', stale: '#8a8a92',
+  signInk: '#ffe9b8', signPlate: '#1d1624',
   panel: '#231c29', panelEdge: '#3d3247', shadow: '#00000044',
   roles: Object.freeze(Object.assign({}, ROLE_COL)),
 });

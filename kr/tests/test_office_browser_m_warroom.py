@@ -13,7 +13,7 @@ s3 = tob.s3
 base = tob.base
 browser = tob.browser
 
-ROOM_X, ROOM_Y = 808, 108
+ROOM_X, ROOM_Y = 808, 8
 LABELS = "Array.from(document.querySelectorAll('#regions button')).map(b => b.getAttribute('aria-label'))"
 
 

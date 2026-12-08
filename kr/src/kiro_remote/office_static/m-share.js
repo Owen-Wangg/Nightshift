@@ -8,8 +8,8 @@
 // Nothing leaves the page: the files are saved by the browser from a blob.
 (function () {
   const NAME = 'share';
-  const W = 1200, H = 480;                    // the logical world of the canvas
-  const GIF_W = 600, GIF_H = 240, GIF_FPS = 5, GIF_SECONDS = 5;
+  const W = 1200, H = 390;                    // the logical world of the canvas
+  const GIF_W = 600, GIF_H = 195, GIF_FPS = 5, GIF_SECONDS = 5;
   const KONAMI = ['arrowup', 'arrowup', 'arrowdown', 'arrowdown', 'arrowleft', 'arrowright', 'arrowleft', 'arrowright', 'b', 'a'];
   const PARTY_MS = 30000, MAX_DANCERS = 20, BULB_STEP = 12;
 
@@ -254,25 +254,25 @@
         for (let i = 0; i < 6; i++) {
           const x0 = 100 + i * 200, dx = Math.round(Math.sin(t * 1.3 + i * 1.7) * 130);
           ctx.fillStyle = cols[(i + beat) % cols.length];
-          ctx.beginPath(); ctx.moveTo(x0, 8); ctx.lineTo(x0 + dx - 26, 474); ctx.lineTo(x0 + dx + 26, 474); ctx.closePath(); ctx.fill();
+          ctx.beginPath(); ctx.moveTo(x0, 8); ctx.lineTo(x0 + dx - 26, 384); ctx.lineTo(x0 + dx + 26, 384); ctx.closePath(); ctx.fill();
         }
         // a dance floor of flashing tiles under the dancers
         ctx.globalAlpha = 0.35;
-        for (let r = 0; r < 2; r++) for (let k = 0; k < 36; k++) api.rect(44 + k * 16, 456 + r * 9, 16, 9, cols[(k + r + Math.floor(t * 3)) % cols.length]);
+        for (let r = 0; r < 2; r++) for (let k = 0; k < 36; k++) api.rect(44 + k * 16, 366 + r * 9, 16, 9, cols[(k + r + Math.floor(t * 3)) % cols.length]);
         ctx.globalAlpha = 1;
         // the mirror ball
-        api.rect(468, 122, 1, 8, th.muted);   // below the boards, which cover the top of the canvas
+        api.rect(478, 40, 1, 10, th.muted);   // hangs from the back wall, on the wall between the boardroom and the QA lab
         for (let cy = 0; cy < 5; cy++) for (let cx = 0; cx < 5; cx++) {
           if ((cx === 0 || cx === 4) && (cy === 0 || cy === 4)) continue;
-          api.rect(463 + cx * 2, 130 + cy * 2, 2, 2, (cx + cy + Math.floor(t * 4)) & 1 ? th.paper : th.stale);
+          api.rect(473 + cx * 2, 50 + cy * 2, 2, 2, (cx + cy + Math.floor(t * 4)) & 1 ? th.paper : th.stale);
         }
         for (let i = 0; i < 8; i++) {
           const a = t * 2 + i * 0.785, r = 14 + (i & 1) * 6;
-          api.rect(Math.round(468 + Math.cos(a) * r), Math.round(135 + Math.sin(a) * r * 0.7), 2, 2, i & 1 ? th.accent : th.paper);
+          api.rect(Math.round(478 + Math.cos(a) * r), Math.round(55 + Math.sin(a) * r * 0.7), 2, 2, i & 1 ? th.accent : th.paper);
         }
         // one dancer per job (at most MAX_DANCERS), standing on the dance floor
         for (let i = 0; i < roleCols.length; i++) {
-          const f = Math.floor(t * 6) + i, up = f & 1, x = 62 + i * 27, y = 470 - up, col = roleCols[i];
+          const f = Math.floor(t * 6) + i, up = f & 1, x = 62 + i * 27, y = 380 - up, col = roleCols[i];
           api.rect(x - 3, y - 4, 2, 4 - up, th.paperInk); api.rect(x + 1, y - 4, 2, 3 + up, th.paperInk);
           api.rect(x - 3, y - 10, 6, 6, col);
           api.rect(x - 3, y - 16, 6, 5, th.accent); api.rect(x - 3, y - 17, 6, 2, th.paperInk);

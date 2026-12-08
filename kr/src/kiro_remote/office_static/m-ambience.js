@@ -13,7 +13,7 @@
   const THEMES = [['default', 'Default'], ['retro', 'Retro terminal'], ['cozy', 'Cozy night'], ['contrast', 'High contrast']];
   const TIMES = [['clock', 'Follow the clock'], ['day', 'Always day'], ['evening', 'Always evening'], ['night', 'Always night']];
   const FIXED_HOUR = { day: 12, evening: 18.6, night: 23 };
-  const MAX_DIM = 0.5;          // alpha of the night dimming
+  const MAX_DIM = 0.2;          // alpha of the night dimming (it was 0.5 and washed the whole office out)
   const CLOCK_MS = 20000;       // the time of day is read this often
   const CSS = [
     '#kroExtras { font: inherit; color: #ffd58a; background: #3d3247; border: 1px solid #5a4a68; padding: 2px 10px; cursor: pointer; }',
@@ -42,11 +42,11 @@
     'html.kra-contrast #world { filter: contrast(1.4) saturate(1.3); }',
   ].join('\n');
 
-  const darkness = h => {       // 0 by day, 1 at night, a ramp at dawn (5 to 8) and at dusk (17 to 21)
+  const darkness = h => {       // 0 by day (7 to 18), 1 at night, a ramp at dawn (5 to 7) and at dusk (18 to 21)
     if (h < 5 || h >= 21) return 1;
-    if (h < 8) return (8 - h) / 3;
-    if (h < 17) return 0;
-    return (h - 17) / 4;
+    if (h < 7) return (7 - h) / 2;
+    if (h < 18) return 0;
+    return (h - 18) / 3;
   };
 
   krOffice.register({
@@ -74,7 +74,7 @@
         if (st.time !== 'clock') hour = FIXED_HOUR[st.time];
         else { const d = new Date(hourAt); hour = d.getHours() + d.getMinutes() / 60; }
         level = darkness(hour);
-        if (st.theme === 'cozy') level = Math.max(level, 0.65);   // a cozy night is always evening or later
+        if (st.theme === 'cozy') level = Math.max(level, 0.8);   // a cozy night is always evening or later
       };
       const set = (key, value) => { api.prefs.set(key, value); readPrefs(); applyTheme(); clock(); };
 
@@ -143,7 +143,7 @@
       api.on('pref', readAndApply);
       function readAndApply() { readPrefs(); applyTheme(); clock(); }
 
-      const SKY = { x: 118, y: 136, w: 40, h: 24 };   // the window of the CEO corner
+      const SKY = { x: 118, y: 46, w: 40, h: 24 };   // the window of the CEO corner
       const glow = (ctx, x, y, w, h, a) => { ctx.globalAlpha = a; ctx.fillStyle = th.accent; for (let i = 0; i < 3; i++) ctx.fillRect(x + i * 7, y + i * 5, w - i * 14, h - i * 10); };
 
       const scanlines = ctx => {
@@ -165,17 +165,17 @@
         // the window: sky colour by the hour, stars at night
         if (level > 0.05) {
           ctx.globalAlpha = Math.min(0.9, level * 0.9); ctx.fillStyle = th.panel; ctx.fillRect(SKY.x, SKY.y, SKY.w, SKY.h);
-          if (level > 0.6) { ctx.globalAlpha = 1; ctx.fillStyle = th.paper; ctx.fillRect(123, 141, 1, 1); ctx.fillRect(146, 145, 1, 1); ctx.fillRect(130, 153, 1, 1); ctx.fillRect(150, 140, 3, 3); ctx.fillStyle = th.panel; ctx.fillRect(151, 140, 2, 2); }
+          if (level > 0.6) { ctx.globalAlpha = 1; ctx.fillStyle = th.paper; ctx.fillRect(123, 51, 1, 1); ctx.fillRect(146, 55, 1, 1); ctx.fillRect(130, 63, 1, 1); ctx.fillRect(150, 50, 3, 3); ctx.fillStyle = th.panel; ctx.fillRect(151, 50, 2, 2); }
         }
         // window light on the carpet while there is daylight
         if (day > 0.05) {
-          ctx.globalAlpha = 0.16 * day; ctx.fillStyle = level > 0.15 ? th.accent : th.paper;
-          ctx.beginPath(); ctx.moveTo(120, 162); ctx.lineTo(156, 162); ctx.lineTo(166, 232); ctx.lineTo(124, 232); ctx.closePath(); ctx.fill();
-          ctx.globalAlpha = 0.1 * day; ctx.fillRect(130, 232, 28, 12);
+          ctx.globalAlpha = 0.07 * day; ctx.fillStyle = level > 0.15 ? th.accent : th.paper;
+          ctx.beginPath(); ctx.moveTo(120, 72); ctx.lineTo(156, 72); ctx.lineTo(166, 142); ctx.lineTo(124, 142); ctx.closePath(); ctx.fill();
+          ctx.globalAlpha = 0.05 * day; ctx.fillRect(130, 142, 28, 12);
         }
         if (level > 0.02) {   // the dimming of the whole office, then the lamps
-          ctx.globalAlpha = MAX_DIM * level; ctx.fillStyle = th.wallDark; ctx.fillRect(0, 0, 800, 480);
-          ctx.globalAlpha = 0.1 * level; ctx.fillStyle = th.info; ctx.fillRect(0, 0, 800, 480);
+          ctx.globalAlpha = MAX_DIM * level; ctx.fillStyle = th.wallDark; ctx.fillRect(0, 0, 800, 390);
+          ctx.globalAlpha = 0.04 * level; ctx.fillStyle = th.info; ctx.fillRect(0, 0, 800, 390);
           if (level > 0.3) {
             const k = Math.min(1, (level - 0.3) / 0.4);
             for (let i = 0; i < lamps.length; i++) {

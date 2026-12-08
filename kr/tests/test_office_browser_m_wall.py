@@ -25,13 +25,13 @@ def test_wall_draws_in_its_room_and_the_still_clock_reads_ten_oh_eight(browser, 
     assert any(label.startswith("Wall clock: 10:08") for label in labels)
     assert any("Tuesday 8 December 2026" in label for label in labels)
     assert any("loaded jobs only" in label for label in labels)
-    browser.js("(() => { krOffice.api('wall').camera.zoomTo({ x: 808, y: 8, w: 384, h: 92 }, 0); return 1; })()")
+    browser.js("(() => { krOffice.api('wall').camera.zoomTo({ x: 294, y: 2, w: 212, h: 36 }, 0); return 1; })()")
     time.sleep(0.8)
     keep_shot(browser, "wall-still.png")
     browser.js("(() => { krOffice.api('wall').camera.reset(0); return 1; })()")
     regions = browser.js("krOffice.api('wall').regions.list()")
     for r in regions:
-        assert 808 <= r["x"] and 8 <= r["y"] and r["x"] + r["w"] <= 1192 and r["y"] + r["h"] <= 100, r
+        assert 294 <= r["x"] and 2 <= r["y"] and r["x"] + r["w"] <= 506 and r["y"] + r["h"] <= 38, r  # on the back wall, over the middle of the office
     assert console_errors(browser) == 0
 
 
