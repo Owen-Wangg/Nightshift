@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). No version has
 
 ## Unreleased
 
+### Changed (CI)
+- The Windows and macOS test jobs in `.github/workflows/ci.yml` run only in UBC-CIC/Kiro-AgentCore. Forks run the two Linux test jobs: on a private fork GitHub bills Windows minutes at 2x and macOS minutes at 10x against the fork owner's quota. The matrix is chosen with an expression on `github.repository`.
+
 ### Changed (kr office sharp zoom)
 - `kr office` zoom is sharp. The camera used to scale the finished bitmap with a CSS transform, so text and pixel art looked coarse when you zoomed into a board, room or prop. Now the canvas gets as many pixels as the zoomed view shows (the CSS size is unchanged) and the whole world, office and annex, is redrawn at that scale. A zoom in redraws once as the move starts, so the animation stays smooth and sharp; a zoom out redraws at normal size when it arrives. The bitmap is capped at 8192 pixels a side and 16 million pixels, so a very deep zoom on a large screen is sharp up to that cap and then scales. Clicks, `#still=1`, `#off=NAME` and reduced motion work as before. `camera.state()` also returns `sharp` and `sc`. Tests: `tests/test_office_m_zoom.py` and a Chromium test that measures the edge density of a sign at full zoom against the stretched bitmap.
 ### Added (kr office hover cards)

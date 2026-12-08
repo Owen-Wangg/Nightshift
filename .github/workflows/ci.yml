@@ -23,11 +23,12 @@ jobs:
         # Explicit combinations: kr runs on Windows, macOS and Linux laptops, so each has a runner. The 3.10 entry tests the floor in
         # pyproject.toml (requires-python >=3.10). An `include` entry that only adds a key would merge into
         # the existing ubuntu entry and drop ubuntu on 3.12, so each combination is listed in full.
-        include:
-          - {os: ubuntu-latest, python: '3.12'}
-          - {os: ubuntu-latest, python: '3.10'}
-          - {os: windows-latest, python: '3.12'}
-          - {os: macos-latest, python: '3.12'}
+        # Windows and macOS run only in the upstream repository. On a private fork GitHub bills Windows minutes at 2x and
+        # macOS minutes at 10x against the fork owner's quota, so forks run the two Linux entries.
+        include: >-
+          ${{ fromJSON(github.repository == 'UBC-CIC/Kiro-AgentCore'
+          && '[{"os":"ubuntu-latest","python":"3.12"},{"os":"ubuntu-latest","python":"3.10"},{"os":"windows-latest","python":"3.12"},{"os":"macos-latest","python":"3.12"}]'
+          || '[{"os":"ubuntu-latest","python":"3.12"},{"os":"ubuntu-latest","python":"3.10"}]') }}
     env:
       UV_PYTHON: ${{ matrix.python || '3.12' }}
     defaults:
