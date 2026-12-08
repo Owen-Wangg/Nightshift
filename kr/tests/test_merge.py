@@ -365,6 +365,13 @@ def test_markers_in_test_fixtures_are_allowed(fork):
 
 
 @posix_only
+def test_a_failure_before_a_pipe_still_blocks_the_push(fork):
+    fork.branch("agent/a", {"a.txt": b"a\n"})
+    code, _out, result = fork.run("agent/a", test="(exit 4) | cat")
+    assert code == 9 and result["status"] == "tests-failed" and result["test_exit"] == 4 and result["pushed"] is False
+
+
+@posix_only
 def test_failing_tests_block_the_push(fork):
     fork.branch("agent/a", {"a.txt": b"a\n"})
     code, out, result = fork.run("agent/a", test="echo running-tests; exit 3")

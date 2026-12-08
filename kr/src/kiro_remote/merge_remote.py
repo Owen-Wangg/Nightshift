@@ -460,7 +460,8 @@ class Merger:
             started = time.time()
             say("[merge] running tests: " + args.test)
             sys.stdout.flush()
-            code = subprocess.call(args.test, shell=True, cwd=wt, executable=shutil.which("bash"))
+            # pipefail: "pytest | tail" must fail when pytest fails
+            code = subprocess.call([shutil.which("bash") or "bash", "-o", "pipefail", "-c", args.test], cwd=wt)
             result["test_exit"] = code
             self.timed("test", started)
             result["status"] = "ok" if code == 0 else "tests-failed"
