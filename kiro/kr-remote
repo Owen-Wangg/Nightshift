@@ -990,6 +990,68 @@ def diff_summary(workdir: Path, start_commit: str) -> Optional[dict]:
     return {"files": len(lines), "added": added, "deleted": deleted, "commits": int(count.stdout), "subject": subject}
 
 
+COUNT_MAX_BYTES = 64 * 1024 * 1024  # output.log bytes read for the counts in result.json; more is left out ("truncated")
+COUNT_GUARD_KINDS = 10  # distinct guard messages kept in the counts
+COUNT_LINE_BYTES = 65536  # a longer line is read in pieces and only its first piece is looked at
+
+
+def log_counts(path: Path) -> Optional[dict]:
+    """Whole-log counters for result.json and kr office: {"tools", "subagents", "blocked", "guard": [{"msg", "hint",
+    "count"}], "truncated"}. Counts the lines kr office counts in a log tail: `[tool]` lines (not `[tool] status`),
+    `[tool] Sub-agent` lines and `kr-guard BLOCKED` lines; a block's `Hint:` line follows it. Guard messages are
+    grouped by their first 80 characters, at most COUNT_GUARD_KINDS kinds. Streams at most COUNT_MAX_BYTES.
+    None when the log cannot be read. Never raises."""
+    mark = "kr-guard BLOCKED"
+    tools = subagents = blocked = read = 0
+    kinds: dict = {}
+    pending = None  # the guard entry waiting for its Hint: line
+    truncated = skipping = False
+    try:
+        with open(path, "rb") as f:
+            while True:
+                raw = f.readline(COUNT_LINE_BYTES)
+                if not raw:
+                    break
+                read += len(raw)
+                if read > COUNT_MAX_BYTES:
+                    truncated = True
+                    break
+                whole = raw.endswith(b"\n")
+                if skipping:  # the rest of a very long line
+                    skipping = not whole
+                    continue
+                skipping = not whole and len(raw) >= COUNT_LINE_BYTES
+                line = raw.decode("utf-8", "replace").rstrip()
+                if mark in line:
+                    blocked += 1
+                elif line.startswith("[tool]") and not line.startswith("[tool] status"):
+                    if line.startswith("[tool] Sub-agent"):
+                        subagents += 1
+                    else:
+                        tools += 1
+                pending = _count_line(line, mark, kinds, pending)
+    except OSError:
+        return None
+    return {"tools": tools, "subagents": subagents, "blocked": blocked, "truncated": truncated,
+            "guard": list(kinds.values())}
+
+
+def _count_line(line: str, mark: str, kinds: dict, pending: Optional[dict]) -> Optional[dict]:
+    """One log line for log_counts' guard list: adds or counts a block message, or attaches a Hint: line."""
+    if mark in line:
+        msg = line.split(mark, 1)[1].lstrip(": ").strip()[:200] or mark
+        key = msg[:80]
+        entry = kinds.get(key)
+        if entry is None and len(kinds) < COUNT_GUARD_KINDS:
+            entry = kinds[key] = {"msg": msg, "hint": "", "count": 0}
+        if entry is not None:
+            entry["count"] += 1
+        return entry
+    if pending is not None and line.startswith("Hint:") and not pending["hint"]:
+        pending["hint"] = line[5:].strip()[:200]
+    return None
+
+
 def previous_repo(previous: str) -> dict:
     """The repository of an earlier job; a resume job's spec carries only the slug, so follow the chain."""
     for _ in range(50):
@@ -1729,6 +1791,9 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
     elif workdir is not None:
         record["reason"] = "exec jobs have no branch to save; their workspace is a copy of your local changes"
     record.update(began_at=int(began), ended_at=int(time.time()))  # kr office shows how long the job ran
+    counts = log_counts(d / "output.log")  # whole-log counters; kr office falls back to its log tail without them
+    if counts:
+        record["counts"] = counts
     try:
         write_atomic(d / RESULT_FILE, json.dumps(record, indent=1, sort_keys=True))
     except OSError as error:

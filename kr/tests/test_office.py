@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import os
 import re
 import threading
 import time as _time
@@ -46,6 +45,7 @@ class StubS3:
         self.modified: dict[str, datetime.datetime] = {}  # key -> LastModified, when a test sets one
         self.metadata: dict[str, dict] = {}  # key -> user metadata of the object
         self.key_errors: dict[str, Exception] = {}  # key -> error raised for that key only
+        self.listings: list[str] = []  # the StartAfter of every folder listing ("" for a full one)
         self.not_modified = 0  # conditional GETs answered with 304
         self.server_now: datetime.datetime | None = None  # when set, whole-object replies carry this as S3's Date header
 
@@ -88,10 +88,12 @@ class StubS3:
         stub = self
 
         class Pager:
-            def paginate(self, Bucket, Prefix, Delimiter):
+            def paginate(self, Bucket, Prefix, Delimiter, StartAfter=""):
                 if stub.error:
                     raise stub.error
-                seen = sorted({k[len(Prefix):].split("/")[0] for k in stub.objects if k.startswith(Prefix)})
+                stub.listings.append(StartAfter)
+                seen = sorted({k[len(Prefix):].split("/")[0] for k in stub.objects
+                               if k.startswith(Prefix) and k > StartAfter})
                 return [{"CommonPrefixes": [{"Prefix": f"{Prefix}{name}/"} for name in seen]}]
 
         return Pager()
@@ -289,6 +291,7 @@ def test_jobs_are_cached_for_five_seconds(s3):
     srv.data.clock = lambda: now[0]
     try:
         s3.put(J1, "spec.json", json.dumps({"mode": "run", "prompt": "p"}))
+        s3.put(J1, "heartbeat-live", str(int(__import__("time").time())))  # a running job: the 5 s cache applies
         first = srv.data.jobs()
         reads = len(s3.gets)
         now[0] += 4.9
@@ -373,7 +376,7 @@ def test_host_header_must_be_loopback_with_the_port(server):
     for host in ("evil.example", f"evil.example:{port}", "127.0.0.1", f"127.0.0.1:{port + 1}", f"localhost.evil:{port}"):
         assert call(server, "/api/jobs", {"X-Kr-Token": "tok"}, host=host)[0] == 403, host
         assert call(server, "/?token=tok", host=host)[0] == 403, host
-        assert call(server, "/static/index.html", host=host)[0] == 403, host
+        assert call(server, "/static/office.js", host=host)[0] == 403, host
 
 
 def test_index_needs_the_token_in_the_query(server):
@@ -387,7 +390,8 @@ def test_index_needs_the_token_in_the_query(server):
 
 
 def test_static_files_need_no_token_but_only_safe_names(server, tmp_path):
-    assert call(server, "/static/index.html")[0] == 200
+    assert call(server, "/static/office.js")[0] == 200
+    assert call(server, "/static/index.html")[0] == 404 and call(server, "/static/INDEX.HTML")[0] == 404
     for name in ("..", ".", "...", "a/b", "nope.js", "%2e%2e%2fsecret", "a%2fb", "x%20y"):
         assert call(server, f"/static/{name}")[0] == 404, name
     assert call(server, "/static/")[0] == 404
@@ -646,7 +650,7 @@ def test_jobs_cache_is_five_seconds_and_finished_exit_code_is_read_once(s3):
         reads = len(s3.gets)
         srv.data.jobs()
         assert len(s3.gets) == reads
-        now[0] += 0.2
+        now[0] += office.IDLE_CACHE_SECONDS  # nothing runs: the longer cache
         srv.data._finished.clear()  # force a re-read of the job itself
         s3.gets.clear()
         srv.data.jobs()
@@ -688,14 +692,14 @@ def test_a_failing_job_keeps_its_last_good_read(s3):
 
 def test_security_headers_on_every_response(server):
     for path, headers in (("/?token=tok", {}), ("/api/jobs", {"X-Kr-Token": "tok"}), ("/api/jobs", {}),
-                          ("/static/index.html", {}), ("/nope", {})):
+                          ("/static/office.js", {}), ("/nope", {})):
         _, got, _ = call(server, path, headers)
         csp = got["Content-Security-Policy"]
-        assert "unsafe-inline'; style" not in csp and "script-src 'unsafe-inline'" not in csp, path
+        assert "unsafe-inline" not in csp, path
         if path.startswith("/?"):
-            assert re.search(r"script-src 'nonce-[\w-]+'; style-src 'unsafe-inline'", csp), path
+            assert re.search(r"script-src 'nonce-([\w-]+)'; style-src 'nonce-\1'", csp), path
         else:
-            assert "script-src 'none'; style-src 'unsafe-inline'" in csp, path
+            assert "script-src 'none'; style-src 'none'" in csp, path
         assert got["X-Frame-Options"] == "DENY" and got["Cross-Origin-Resource-Policy"] == "same-origin"
 
 
@@ -712,8 +716,15 @@ def test_index_gets_the_token_and_a_matching_fresh_nonce(server):
     assert len(seen) == 2
 
 
-def test_the_listener_does_not_share_its_port_on_windows():
-    assert office.OfficeServer.allow_reuse_address == (os.name != "nt")
+def test_the_listener_does_not_share_its_port_on_windows(s3):
+    # Binding a port that is in use must fail. With SO_REUSEADDR on Windows the second bind would succeed.
+    first = office.make_server(s3, BUCKET, DEV)
+    try:
+        port = first.server_address[1]
+        with pytest.raises(office.KrError, match=f"Can't listen on 127.0.0.1:{port}"):
+            office.make_server(s3, BUCKET, DEV, port=port)
+    finally:
+        first.server_close()
 
 
 def test_reload_works_from_the_page_cookie_after_the_token_leaves_the_url(server):
@@ -812,8 +823,8 @@ def test_a_log_window_starting_on_a_line_boundary_keeps_that_line(server, s3):
 def test_static_types_do_not_come_from_the_os_registry(server, monkeypatch):
     import mimetypes
     monkeypatch.setattr(mimetypes, "guess_type", lambda name: ("text/plain", None))
-    status, headers, _ = call(server, "/static/index.html")
-    assert status == 200 and headers["Content-Type"] == "text/html; charset=utf-8"
+    status, headers, _ = call(server, "/static/office.js")
+    assert status == 200 and headers["Content-Type"] == "application/javascript; charset=utf-8"
 
 
 def test_the_log_offset_follows_a_log_that_shrank(server, s3):
@@ -1217,6 +1228,7 @@ def test_cmd_office_gives_the_server_a_reader_of_the_local_session_record(monkey
         def s3(self):
             return "s3"
 
+    monkeypatch.setattr(c, "_local_repo_slugs", lambda: ["me/repo"])
     assert c.cmd_office(Ctx(), 0, False, 12) == 0
     assert seen["args"][-1] == 12 and seen["kwargs"]["profile"] == "dev"
     info = seen["kwargs"]["sessions"]()
@@ -1224,7 +1236,8 @@ def test_cmd_office_gives_the_server_a_reader_of_the_local_session_record(monkey
     (row,) = info["sessions"]
     assert row["probably_alive"] is True and 600 < row["idle_seconds"] < 800 and row["current"] is True
     state._unreadable = True
-    assert seen["kwargs"]["sessions"]() == {"sessions": [], "idle_timeout": 3600, "unreadable": True}
+    assert seen["kwargs"]["sessions"]() == {"sessions": [], "idle_timeout": 3600, "unreadable": True,
+                                            "trusted_repos": ["me/repo"]}
 
 
 def test_an_expired_login_gets_the_command_that_fixes_it_not_a_bare_status(s3):
@@ -1394,7 +1407,7 @@ def test_clean_text_escapes_bidi_and_controls():
 
 
 def test_log_text_and_prompt_have_no_bidi_controls(server, s3):
-    finished_job(s3, J1, spec={"mode": "run", "prompt": "Fix \u202eit", "repo": {"slug": "o/r"}}, log="ok \u202e\u200b\n")
+    finished_job(s3, J1, spec={"mode": "run", "prompt": "Fix \u202eit\nmore", "repo": {"slug": "o/r"}}, log="ok \u202e\u200b\n")
     jobs = api(server, "/api/jobs")[2]["jobs"]
     assert "\u202e" not in jobs[0]["prompt"] and "\u202e" not in jobs[0]["summary"]
     text = api(server, f"/api/jobs/{J1}/log?offset=0")[2]["text"]
@@ -1481,3 +1494,280 @@ def test_live_exit_code_wins_over_the_mounted_file(s3):
     finished_job(s3, J1, "0")
     s3.put(J1, "exit_code-live", "143")
     assert office._exit_code_object(s3, BUCKET, f"agents/users/{DEV}/jobs/{J1}/exit_code")[0] == "143"
+
+
+# ------------------------------------------------------------------ performance round 2
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_listing_is_full_at_first_then_windowed_and_full_again_each_hour(s3):
+    import time as _time
+    recent = _time.strftime("j%Y%m%d-%H%M%S-abcd", _time.gmtime())
+    for n in range(5):
+        finished_job(s3, f"j20200101-0000{n:02d}-abcd", "0")  # old folders: outside the window
+    finished_job(s3, recent, "0")
+    clock = Clock()
+    data = office.OfficeData(s3, BUCKET, DEV, clock=clock)
+    first = data._load_jobs()
+    assert s3.listings == [""] and first["total"] == 6
+    newer = _time.strftime("j%Y%m%d-%H%M%S-beef", _time.gmtime(_time.time() + 5))
+    finished_job(s3, newer, "0")
+    clock.now += 100
+    second = data._load_jobs()
+    assert s3.listings[-1].startswith(f"agents/users/{DEV}/jobs/j20") and s3.listings[-1] != ""
+    assert second["total"] == 7 and newer in [j["id"] for j in second["jobs"]]  # old ones still counted
+    assert len(second["jobs"]) == 7
+    clock.now += office.FULL_LIST_SECONDS
+    data._load_jobs()
+    assert s3.listings[-1] == ""
+
+
+def test_jobs_cache_is_longer_while_nothing_runs_and_refresh_skips_it(s3):
+    finished_job(s3, J1, "0")
+    clock = Clock()
+    data = office.OfficeData(s3, BUCKET, DEV, clock=clock)
+    first = data.jobs()
+    clock.now += 10
+    assert data.jobs() is first  # idle: 20 s
+    assert data.jobs(fresh=True) is not first
+    clock.now += 25
+    assert data.jobs() is not first
+    running_job(s3, J2)
+    data = office.OfficeData(s3, BUCKET, DEV, clock=clock)
+    first = data.jobs()
+    clock.now += 6
+    assert data.jobs() is not first  # a job runs: 5 s
+
+
+def test_jobs_answer_304_to_a_matching_etag_and_drop_a_prompt_that_repeats_the_summary(server, s3):
+    finished_job(s3, J1, "0", spec={"mode": "run", "prompt": "Fix it", "repo": {"slug": "o/r"}})
+    finished_job(s3, J2, "0", spec={"mode": "run", "prompt": "Line one\nline two", "repo": {"slug": "o/r"}})
+    status, headers, data = api(server, "/api/jobs")
+    by = {j["id"]: j for j in data["jobs"]}
+    assert "prompt" not in by[J1] and by[J1]["summary"] == "Fix it"
+    assert by[J2]["prompt"] == "Line one\nline two"
+    etag = headers["ETag"]
+    status, headers, body = call(server, "/api/jobs", {"X-Kr-Token": "tok", "If-None-Match": etag})
+    assert (status, body, headers["ETag"]) == (304, b"", etag)
+    assert call(server, "/api/jobs", {"X-Kr-Token": "tok", "If-None-Match": '"other"'})[0] == 200
+    assert call(server, "/api/jobs?limit=33", {"X-Kr-Token": "tok", "If-None-Match": etag})[0] == 200  # another list
+    assert call(server, "/api/jobs", {"If-None-Match": etag})[0] == 403  # no token, no 304
+
+
+def test_log_reuses_the_exit_code_of_the_job_list_and_rechecks_the_live_tail_rarely(s3):
+    finished_job(s3, J1, "0", log="one\n")
+    clock = Clock()
+    data = office.OfficeData(s3, BUCKET, DEV, clock=clock)
+    data.jobs()
+    s3.gets.clear()
+    assert data.log(J1, 0)["done"] is True
+    assert not [k for k, _ in s3.gets if k.endswith(("exit_code", "exit_code-live"))]
+    running_job(s3, J2)
+    put_live(s3, J2, "old line\nnew\n", size=500)
+    assert data.log(J2, -1)["live"] is True
+    s3.gets.clear()
+    data.log(J2, -1)
+    assert not [k for k, _ in s3.gets if k.endswith("log-tail-live")]  # asked less than 10 s ago
+    clock.now += office.LIVE_RECHECK_SECONDS + 1
+    data.log(J2, -1)
+    assert [k for k, _ in s3.gets if k.endswith("log-tail-live")]
+
+
+def test_the_cached_live_tail_of_a_job_is_dropped_when_its_grace_is_over(s3):
+    import time as _time
+    running_job(s3, J1)
+    put_live(s3, J1, "old line\nnew\n", size=500)
+    data = office.OfficeData(s3, BUCKET, DEV)
+    data.jobs()
+    assert data._meta[J1]["live"]
+    data.log(J1, -1)
+    assert data._live[J1]
+    s3.put(J1, "exit_code", "0")
+    s3.modified[key(J1, "exit_code")] = datetime.datetime.fromtimestamp(_time.time() - office.LIVE_GRACE_SECONDS - 5, datetime.timezone.utc)
+    data._meta[J1].pop("exit_code", None)
+    prefix = f"agents/users/{DEV}/jobs/{J1}/"
+    office.read_job(s3, BUCKET, prefix, _time.time(), data._meta[J1])
+    assert "live" not in data._meta[J1]
+    data._load_jobs()
+    assert J1 not in data._live or not data._live[J1]
+
+
+# ------------------------------------------------------------------ run_office error paths
+
+
+def _stop_at_once(monkeypatch):
+    monkeypatch.setattr(office.OfficeServer, "serve_forever", lambda self, *a, **k: (_ for _ in ()).throw(KeyboardInterrupt))
+
+
+def test_run_office_serves_when_no_browser_can_be_opened(s3, monkeypatch, capsys):
+    served = []
+
+    def no_browser(url):
+        raise office.webbrowser.Error("could not locate runnable browser")
+
+    monkeypatch.setattr(office.webbrowser, "open", no_browser)
+    monkeypatch.setattr(office.OfficeServer, "serve_forever", lambda self, *a, **k: served.append(1))
+    assert office.run_office(s3, BUCKET, DEV, 0, True) == 0 and served == [1]
+    assert "Could not open a browser" in capsys.readouterr().err
+
+
+def test_run_office_does_not_open_a_browser_when_told_not_to(s3, monkeypatch):
+    def fail(url):
+        raise AssertionError("the browser must not be opened")
+
+    monkeypatch.setattr(office.webbrowser, "open", fail)
+    _stop_at_once(monkeypatch)
+    assert office.run_office(s3, BUCKET, DEV, 0, False) == 0
+
+
+def test_run_office_closes_the_server_when_serving_fails(s3, monkeypatch):
+    closed = []
+    real_close = office.OfficeServer.server_close
+    monkeypatch.setattr(office.OfficeServer, "server_close", lambda self: (closed.append(1), real_close(self)))
+
+    def boom(self, *a, **k):
+        raise RuntimeError("serve failed")
+
+    monkeypatch.setattr(office.OfficeServer, "serve_forever", boom)
+    with pytest.raises(RuntimeError, match="serve failed"):
+        office.run_office(s3, BUCKET, DEV, 0, False)
+    assert closed == [1]
+
+
+# ------------------------------------------------------------------ read_job, _complete_utf8 and the job list
+
+
+@pytest.mark.parametrize("text, code", [("abc", None), ("0x1", None), ("-1", -1)])
+def test_an_exit_code_that_is_not_a_plain_number_still_finishes_the_job(s3, text, code):
+    finished_job(s3, J1, text)
+    job = office.read_job(s3, BUCKET, key(J1, ""), _time.time())
+    assert job["state"] == "finished" and job["exit_code"] == code and job["activity"] == "failed"
+
+
+def test_a_heartbeat_from_the_future_does_not_make_a_job_stale(s3):
+    running_job(s3, J1)
+    s3.put(J1, "heartbeat-live", str(int(_time.time()) + 3600))
+    job = office.read_job(s3, BUCKET, key(J1, ""), _time.time())
+    assert job["state"] == "running" and job["beat_age"] == 0
+
+
+@pytest.mark.parametrize("spec", [[], "text", 5, {"repo": "o/r"}, {"repo": {"slug": "o/r", "fork": 7}}, {"repo": ["o/r"]}])
+def test_a_spec_of_the_wrong_shape_gives_a_job_without_links(s3, spec):
+    finished_job(s3, J1, "0", spec=spec, log="https://github.com/o/r/pull/1\n")
+    job = office.read_job(s3, BUCKET, key(J1, ""), _time.time())
+    assert job["state"] == "finished" and job["links"]["compare"] is None and job["repo"] in (None, "o/r")
+
+
+def test_complete_utf8_only_cuts_an_unfinished_character_at_the_end():
+    for char in ("a", "é", "€", "😀"):
+        raw = char.encode()
+        for cut in range(1, len(raw) + 1):
+            data = b"xy" + raw[:cut]
+            out = office._complete_utf8(data)
+            assert data.startswith(out) and len(data) - len(out) <= 3
+            assert out == data if cut == len(raw) else out == b"xy"
+    assert office._complete_utf8(b"") == b"" and office._complete_utf8(b"ab\x80") == b"ab\x80"  # a lone continuation byte stays
+
+
+class PagedS3(StubS3):
+    """Lists the jobs in three pages, one of them without CommonPrefixes, and records parallel reads."""
+
+    def __init__(self):
+        super().__init__()
+        self.active = self.peak = 0
+        self.lock = threading.Lock()
+
+    def get_paginator(self, name):
+        stub = self
+
+        class Pager:
+            def paginate(self, Bucket, Prefix, Delimiter):
+                names = sorted({k[len(Prefix):].split("/")[0] for k in stub.objects if k.startswith(Prefix)})
+                third = len(names) // 3 or 1
+                yield {"CommonPrefixes": [{"Prefix": f"{Prefix}{n}/"} for n in names[:third]]}
+                yield {"KeyCount": 0}
+                yield {"CommonPrefixes": [{"Prefix": f"{Prefix}{n}/"} for n in names[third:]]}
+
+        return Pager()
+
+    def get_object(self, **kw):
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            _time.sleep(0.002)
+            return super().get_object(**kw)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+def test_the_job_list_joins_pages_sorts_across_them_and_reads_at_most_eight_jobs_at_once():
+    store = PagedS3()
+    ids = [f"j20261203-2200{n:02d}-{n:04x}" for n in range(30)]
+    for job in ids:
+        finished_job(store, job, "0")
+    data = office.OfficeData(store, BUCKET, DEV, max_jobs=100)
+    data._want = 100
+    listed = data._load_jobs()["jobs"]
+    assert [j["id"] for j in listed] == sorted(ids, reverse=True)
+    assert 1 < store.peak <= 8
+
+
+GUARD_LOG = "[tool] a\n[tool] b\n[tool] Sub-agent: x\nkr-guard BLOCKED: git push to main\nHint: push your branch\n"
+
+
+def test_whole_log_counts_from_result_json_replace_the_tail_numbers(server, s3):
+    finished_job(s3, J1, "0", spec=RESULT_SPEC, log=GUARD_LOG)
+    put_result(s3, J1, status="clean", counts={"tools": 40, "subagents": 3, "blocked": 7, "truncated": True,
+               "guard": [{"msg": "git push to main", "hint": "push your branch", "count": 6}, "junk"]})
+    finished_job(s3, J2, "0", spec=RESULT_SPEC, log=GUARD_LOG)
+    put_result(s3, J2, status="clean")  # an older runtime: no counts
+    jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
+    assert (jobs[J1]["tools"], jobs[J1]["subagents"], jobs[J1]["blocked"], jobs[J1]["result"]["counts"]["blocked"]) == (40, 3, 7, 7)
+    assert jobs[J1]["result"]["counts"]["guard"] == [{"msg": "git push to main", "hint": "push your branch", "count": 6}]
+    assert jobs[J1]["result"]["counts"]["truncated"] is True
+    assert (jobs[J2]["tools"], jobs[J2]["blocked"]) == (2, 1)
+    assert "counts" not in jobs[J2]["result"]
+
+
+def test_odd_counts_in_result_json_are_cleaned(server, s3):
+    finished_job(s3, J1, "0")
+    put_result(s3, J1, status="clean", counts={"tools": -1, "subagents": "x", "blocked": True, "guard": "no"})
+    job = api(server, "/api/jobs")[2]["jobs"][0]
+    assert job["result"]["counts"] == {"tools": 0, "subagents": 0, "blocked": 0, "guard": [], "truncated": False}
+
+
+def test_index_puts_the_script_nonce_on_the_style_tag(server):
+    _, headers, body = call(server, "/?token=tok")
+    nonce = re.search(r"style-src 'nonce-([\w-]+)'", headers["Content-Security-Policy"]).group(1)
+    assert f'<style nonce="{nonce}">' in body.decode()
+    raw = resources.files("kiro_remote").joinpath("office_static/index.html").read_text(encoding="utf-8")
+    assert "style=" not in raw
+
+
+def test_local_repo_slugs_come_from_the_remotes_of_the_current_repository(monkeypatch):
+    from kiro_remote import commands as c
+    from kiro_remote import gitlocal
+    monkeypatch.setattr(gitlocal, "repo_root", lambda: "root")
+    monkeypatch.setattr(gitlocal, "github_remote_urls",
+                        lambda root: ["https://github.com/Me/Repo.git", "https://github.com/Up/Repo.git"])
+    assert c._local_repo_slugs() == ["me/repo", "up/repo"]
+
+    def no_repo():
+        raise gitlocal.KrError("not a repository")
+    monkeypatch.setattr(gitlocal, "repo_root", no_repo)
+    assert c._local_repo_slugs() == []
+
+
+def test_the_page_marks_links_to_other_repositories_as_unverified():
+    js = resources.files("kiro_remote").joinpath("office_static/office.js").read_text(encoding="utf-8")
+    assert "trusted_repos" in js and "unverified link to" in js and "'Open ' + repoName" in js
+

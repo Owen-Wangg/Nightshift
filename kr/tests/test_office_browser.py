@@ -29,6 +29,22 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+class DelayS3(StubS3):
+    """A stub that makes reads of some keys slow, and notes when a slow read has been answered."""
+
+    def __init__(self):
+        super().__init__()
+        self.delays: dict[str, float] = {}  # a part of a key -> seconds to wait before the read
+        self.answered: list[str] = []
+
+    def get_object(self, Bucket, Key, **kw):
+        for part, seconds in self.delays.items():
+            if part in Key:
+                time.sleep(seconds)
+                self.answered.append(Key)
+        return super().get_object(Bucket=Bucket, Key=Key, **kw)
+
+
 class Browser:
     def __init__(self, session: str, tmp_path):
         self.session, self.tmp = session, tmp_path
@@ -76,13 +92,14 @@ def base(s3):
     srv.shutdown()
     srv.server_close()
     thread.join(5)
+    assert not thread.is_alive(), "the server thread did not stop"
 
 
 @pytest.fixture
 def browser(tmp_path):
     session = f"krt{os.getpid()}"
     shot = Browser(session, tmp_path)
-    shot.run("kill-all")
+    shot.run("close")  # only this session: kill-all would end a developer's other playwright-cli sessions
     yield shot
     shot.run("close")
 
@@ -101,10 +118,24 @@ def keep_shot(browser, name: str) -> None:
         browser.run("screenshot", f"--filename={pathlib.Path(folder) / name}")
 
 
+def count_requests(browser) -> None:
+    """Count what the page asks the server from now on: every api() path lands in window.__hits."""
+    browser.js("(() => { window.__hits = []; const o = window.krDemo || window; const k = window.krDemo ? 'api' : 'fetch';"
+               " const f = o[k]; o[k] = function (p, ...rest) { window.__hits.push(String(p)); return f.call(this, p, ...rest); }; return 1; })()")
+
+
+def hits(browser, part: str) -> int:
+    """How many counted requests contain part (see count_requests)."""
+    return browser.js(f"window.__hits.filter(u => u.includes({json.dumps(part)})).length")
+
+
 def console_errors(browser) -> int:
     """How many errors the page logged (playwright-cli prints: Total messages: N (Errors: E, Warnings: W))."""
-    match = re.search(r"Errors: (\d+)", browser.run("console", "error"))
+    output = browser.run("console", "error")
+    match = re.search(r"Errors: (\d+)", output)
     assert match, "no console summary"
+    if int(match.group(1)):
+        print(output)  # pytest shows this with the failure, so the message is not lost
     return int(match.group(1))
 
 
@@ -154,11 +185,79 @@ def test_log_buttons_pause_filter_wrap_and_copy(browser, base):
     assert only is True
     browser.js("(() => { document.getElementById('lPause').click(); return 1; })()")
     assert browser.js("document.getElementById('lPause').getAttribute('aria-pressed')") == "true"
-    frozen = browser.js("document.getElementById('term').textContent.length")
-    time.sleep(4)
-    assert browser.js("document.getElementById('term').textContent.length") == frozen  # paused: the view stays
     browser.js("(() => { document.getElementById('lWrap').click(); return 1; })()")
     assert browser.js("document.getElementById('term').classList.contains('nowrap')") is True
+
+
+@pytest.fixture
+def running_base():
+    """Two running jobs with different log text, for the log polling tests."""
+    store = DelayS3()
+    for job, text in ((J1, "alpha-line\n"), (J2, "beta-line\n")):
+        running_job(store, job, log=text)
+    srv = office.make_server(store, BUCKET, DEV, port=0, token="tok")
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    yield store, f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+    thread.join(5)
+    assert not thread.is_alive(), "the server thread did not stop"
+
+
+def click_note(browser, short: str) -> None:
+    browser.wait(f"Array.from(document.querySelectorAll('.note')).some(n => n.textContent.includes('{short}'))")
+    browser.js(f"(() => {{ Array.from(document.querySelectorAll('.note')).find(n => n.textContent.includes('{short}')).click(); return 1; }})()")
+
+
+def test_a_paused_log_keeps_its_view_while_polls_bring_new_text(browser, running_base):
+    store, url = running_base
+    open_page(browser, f"{url}/?token=tok")
+    click_note(browser, J1[-4:])
+    browser.wait("document.getElementById('term').textContent.includes('alpha-line')")
+    count_requests(browser)
+    browser.js("(() => { document.getElementById('lPause').click(); return 1; })()")
+    frozen = browser.js("document.getElementById('term').textContent")
+    store.put(J1, "output.log", "alpha-line\nnew-line\n")
+    start = hits(browser, "/log")
+    browser.wait(f"window.__hits.filter(u => u.includes('/log')).length >= {start + 2}", seconds=30)  # polls ran after the text changed
+    assert browser.js("document.getElementById('term').textContent") == frozen  # paused: the view stays
+    browser.js("(() => { document.getElementById('lPause').click(); return 1; })()")
+    browser.wait("document.getElementById('term').textContent.includes('new-line')")  # the kept text shows on resume
+
+
+def test_switching_jobs_mid_request_never_shows_the_old_jobs_log(browser, running_base):
+    store, url = running_base
+    open_page(browser, f"{url}/?token=tok")
+    count_requests(browser)
+    store.delays[f"{J1}/output.log"] = 1.5
+    click_note(browser, J1[-4:])
+    click_note(browser, J2[-4:])
+    browser.wait("document.getElementById('term').textContent.includes('beta-line')")
+    end = time.time() + 20
+    while not store.answered and time.time() < end:
+        time.sleep(0.1)  # the server side of the slow read: a condition, not a guess about timing
+    assert store.answered, "the slow read of the first job never happened"
+    logs = hits(browser, "/log")
+    browser.wait(f"window.__hits.filter(u => u.includes('/log')).length > {logs}", seconds=20)  # the page went on after the old reply
+    assert "alpha-line" not in browser.js("document.getElementById('term').textContent")
+    assert hits(browser, J1 + "/log") == 1  # no poll chain was left running for the first job
+
+
+def test_a_hidden_tab_stops_polling_the_log_and_polls_at_once_when_shown(browser, running_base):
+    _, url = running_base
+    open_page(browser, f"{url}/?token=tok")
+    click_note(browser, J1[-4:])
+    browser.wait("document.getElementById('term').textContent.includes('alpha-line')")
+    count_requests(browser)
+    seen = browser.js("(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true });"
+                      " document.dispatchEvent(new Event('visibilitychange')); window.__t0 = performance.now();"
+                      " return window.__hits.filter(u => u.includes('/log')).length; })()")
+    browser.wait("performance.now() - window.__t0 > 5000", seconds=30)  # more than two log poll periods, by the page's own clock
+    assert hits(browser, "/log") == seen
+    browser.js("(() => { Object.defineProperty(document, 'hidden', { value: false, configurable: true });"
+               " document.dispatchEvent(new Event('visibilitychange')); return 1; })()")
+    browser.wait(f"window.__hits.filter(u => u.includes('/log')).length > {seen}", seconds=5)
 
 
 def test_real_page_shows_the_live_tail_and_stays_quiet_in_the_console(browser, base):
@@ -190,6 +289,7 @@ def quiet_base():
     srv.shutdown()
     srv.server_close()
     thread.join(5)
+    assert not thread.is_alive(), "the server thread did not stop"
 
 
 @pytest.fixture
@@ -204,6 +304,7 @@ def expired_base():
     srv.shutdown()
     srv.server_close()
     thread.join(5)
+    assert not thread.is_alive(), "the server thread did not stop"
 
 
 def test_batch_chips_filter_and_the_timeline_lists_the_same_jobs(browser, base):
@@ -218,10 +319,12 @@ def test_batch_chips_filter_and_the_timeline_lists_the_same_jobs(browser, base):
     assert browser.js("document.getElementById('stage').style.display") == "none"
     keep_shot(browser, "timeline.png")
     rows_before = browser.js("Array.from(document.querySelectorAll('.tl-row')).map(r => r.title)")
-    time.sleep(2.5)  # the clock moves the bars; the rows themselves are kept
-    kept = browser.js("(() => { const r = document.querySelector('.tl-row'); r.dataset.mark = 'kept'; return 1; })()")
-    time.sleep(2.5)
-    assert kept and browser.js("document.querySelector('.tl-row').dataset.mark") == "kept"
+    count_requests(browser)
+    browser.js("(() => { document.querySelector('.tl-row').dataset.mark = 'kept'; return 1; })()")
+    is_list = "u => u === '/api/jobs' || u.startsWith('/api/jobs?')"  # the list poll, with or without a query
+    polls = browser.js(f"window.__hits.filter({is_list}).length")
+    browser.wait(f"window.__hits.filter({is_list}).length >= {polls + 1}", seconds=30)  # a poll ran: the rows are kept
+    assert browser.js("document.querySelector('.tl-row').dataset.mark") == "kept"
     assert len(rows_before) == 3
     widths = browser.js("Array.from(document.querySelectorAll('.tl-bar')).map(b => parseFloat(b.style.width) > 0)")
     assert all(widths)
@@ -255,7 +358,8 @@ def test_an_idle_session_shows_the_hint_and_a_running_job_hides_it(browser, quie
 
 def test_a_running_job_means_no_idle_hint(browser, base):
     open_page(browser, f"{base}/?token=tok")  # the stub has a running job and no session source
-    time.sleep(2)
+    count_requests(browser)
+    browser.wait("window.__hits.filter(u => u.includes('/api/session')).length >= 2", seconds=30)  # the second reply is handled: the first one was
     assert browser.js("document.getElementById('hint').hidden") is True
 
 

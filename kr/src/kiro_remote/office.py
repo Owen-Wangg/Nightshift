@@ -9,6 +9,7 @@ from __future__ import annotations
 import calendar
 import concurrent.futures
 import email.utils
+import hashlib
 import hmac
 import json
 import math
@@ -45,6 +46,10 @@ BATCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,59}$")  # a spec's 
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,59}$")
 JOBS_CACHE_SECONDS = 5.0
+IDLE_CACHE_SECONDS = 20.0  # the same cache while no job runs: only a job started elsewhere can change the list
+LIST_WINDOW_DAYS = 7  # between full listings only folders newer than this are listed (see OfficeData._list_ids)
+FULL_LIST_SECONDS = 3600.0  # the whole history is listed again this often (it also catches an odd or deleted folder)
+LIVE_RECHECK_SECONDS = 10.0  # the log view asks for log-tail-live at most this often; kr-remote puts it every 60 s
 FAILURE_CACHE_SECONDS = 3.0  # a failed listing is not retried by every request of every tab
 FINISHED_CACHE_SECONDS = 60.0
 STALE_CACHE_AFTER_SECONDS = 600  # a job with no heartbeat for this long is not read again on every poll
@@ -67,7 +72,7 @@ REQUEST_QUEUE_SIZE = 16
 MAX_REQUEST_THREADS = 32  # concurrent request threads; further connections wait, then are dropped
 THREAD_WAIT_SECONDS = 5.0
 HIDE_TOKEN_ENV = "KR_OFFICE_HIDE_TOKEN"  # "1": print and open a one-time URL instead of one holding the token
-CSP = ("default-src 'none'; script-src {script}; style-src 'unsafe-inline'; connect-src 'self'; "
+CSP = ("default-src 'none'; script-src {script}; style-src {style}; connect-src 'self'; "
        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 STATIC_TYPES = {".html": "text/html", ".js": "application/javascript", ".css": "text/css", ".json": "application/json",
                 ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}  # not the OS registry
@@ -121,12 +126,15 @@ def _exit_code_one(s3, bucket: str, key: str) -> tuple[str, float | None]:
     return reply["Body"].read().decode("utf-8", errors="replace").strip(), modified.timestamp() if modified else None
 
 
-def read_live_tail(s3, bucket: str, key: str, cache: dict) -> tuple[bytes, int] | None:
+def read_live_tail(s3, bucket: str, key: str, cache: dict, recheck: float = 0.0, now: float = 0.0) -> tuple[bytes, int] | None:
     """(last bytes of the log, the log's full size) from the log-tail-live object, or None when there is none.
 
     kr-remote puts it every 60 s while a job runs, because the mounted output.log reaches S3 only after it has
     stopped changing. cache (one dict per job) keeps the last ETag and body, so an unchanged object costs a
-    conditional request that answers 304. The tail is optional: any failure reading it gives None."""
+    conditional request that answers 304. With recheck > 0 a cached answer less than that many seconds old (by
+    the caller's clock, now) is returned without any request. The tail is optional: any failure gives None."""
+    if recheck and "data" in cache and 0 <= now - cache.get("checked", -1e9) < recheck:
+        return cache["data"], cache["size"]
     request = {"Bucket": bucket, "Key": key}
     if cache.get("etag"):
         request["IfNoneMatch"] = cache["etag"]
@@ -135,6 +143,7 @@ def read_live_tail(s3, bucket: str, key: str, cache: dict) -> tuple[bytes, int] 
     except ClientError as error:
         code = error.response.get("Error", {}).get("Code")
         if code in ("304", "NotModified") and "data" in cache:
+            cache["checked"] = now
             return cache["data"], cache["size"]
         if code in ("NoSuchKey", "404", "NotFound"):
             cache.clear()
@@ -147,7 +156,7 @@ def read_live_tail(s3, bucket: str, key: str, cache: dict) -> tuple[bytes, int] 
     except ValueError:
         size = len(data)
     size = max(size, len(data))
-    cache.update(etag=reply.get("ETag"), data=data, size=size)
+    cache.update(etag=reply.get("ETag"), data=data, size=size, checked=now)
     return data, size
 
 
@@ -177,6 +186,20 @@ def _epoch(value) -> int | None:
     return int(value) if value > 0 else None
 
 
+def _result_counts(raw) -> dict | None:
+    """The whole-log counters kr-remote put in result.json ({"tools", "subagents", "blocked", "guard", "truncated"}),
+    cleaned, or None for an older runtime that wrote none."""
+    if not isinstance(raw, dict):
+        return None
+    guard = []
+    for entry in raw.get("guard") if isinstance(raw.get("guard"), list) else []:
+        if isinstance(entry, dict) and len(guard) < 10:
+            guard.append({"msg": clean_text(str(entry.get("msg") or "")[:DETAIL_CHARS]),
+                          "hint": clean_text(str(entry.get("hint") or "")[:DETAIL_CHARS]), "count": _count(entry.get("count"))})
+    return {"tools": _count(raw.get("tools")), "subagents": _count(raw.get("subagents")), "blocked": _count(raw.get("blocked")),
+            "guard": guard, "truncated": raw.get("truncated") is True}
+
+
 def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | None:
     """What became of a finished job's work, from the result.json kr-remote writes at the end of the job.
 
@@ -203,6 +226,9 @@ def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | 
                           "branch": _branch_name(data.get("branch")), "head_branch": _branch_name(data.get("head_branch")),
                           "reason": reason, "began_at": _epoch(data.get("began_at")), "ended_at": _epoch(data.get("ended_at")),
                           "diff": diff}
+        counts = _result_counts(data.get("counts"))
+        if counts:
+            meta["result"]["counts"] = counts  # absent from results of older runtimes
         return meta["result"]
     exit_at = meta.get("exit_at")
     if tries >= RESULT_MAX_TRIES or (exit_at and now - exit_at > RESULT_RETRY_SECONDS):
@@ -457,6 +483,8 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
         if live and live[1] > total:
             data = live[0][-(TAIL_BYTES + 1):]
             start, total, live_log = live[1] - len(data), live[1], True
+    else:
+        meta.pop("live", None)  # the grace is over: the tail (up to 64 KB per job) is not read again
     tail = _tail_lines(data, start)
     info = classify(tail)
     text = "\n".join(tail)
@@ -464,6 +492,9 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     if state == "finished":
         info["activity"] = "done" if exit_code == 0 else "failed"
     result = read_result(s3, bucket, prefix, meta, now) if state == "finished" else None
+    counts = (result or {}).get("counts")
+    if counts:  # whole-log numbers from kr-remote replace the ones from the log tail
+        info.update(tools=counts["tools"], subagents=counts["subagents"], blocked=counts["blocked"])
     repo = spec.get("repo")
     slugs = job_slugs(spec)
     mode = spec.get("mode")
@@ -554,14 +585,21 @@ class OfficeData:
         self._last: dict[str, dict] = {}  # job id -> the last job read without an error
         self._live: dict[str, dict] = {}  # job id -> the log-tail-live cache of the log view (see read_live_tail)
         self._failure: tuple[float, Exception] | None = None
+        self._all_ids: set[str] = set()  # every job folder seen; see _list_ids
+        self._all_at: float | None = None  # when the whole history was last listed
+        self._idle = False  # the last result had no running job: the longer cache applies
         self._want = max_jobs  # how many jobs the next _load_jobs reads (set by jobs() under the lock)
 
-    def jobs(self, limit: int | None = None) -> dict:
+    def jobs(self, limit: int | None = None, fresh: bool = False) -> dict:
         """limit raises the number of jobs for this call (the page's "load older jobs"); it never goes below
-        max_jobs or above MAX_JOBS_LIMIT. The cache holds one result, so a different limit reads again."""
+        max_jobs or above MAX_JOBS_LIMIT. The cache holds one result, so a different limit reads again. It lasts
+        5 s, or 20 s while no job runs; fresh skips it when it is over 1 s old (the page's refresh key)."""
         limit = max(self.max_jobs, min(limit, MAX_JOBS_LIMIT)) if limit else self.max_jobs
         with self._lock:
-            if self._cache and self._cache[1].get("limit", limit) == limit and self.clock() - self._cache[0] < JOBS_CACHE_SECONDS:
+            ttl = IDLE_CACHE_SECONDS if self._idle else JOBS_CACHE_SECONDS
+            if fresh:
+                ttl = 1.0
+            if self._cache and self._cache[1].get("limit", limit) == limit and self.clock() - self._cache[0] < ttl:
                 return self._cache[1]
             if self._failure and self.clock() - self._failure[0] < FAILURE_CACHE_SECONDS:
                 raise self._failure[1]
@@ -572,6 +610,7 @@ class OfficeData:
                 self._failure = (self.clock(), error)
                 raise
             self._failure = None
+            self._idle = not any(job.get("state") == "running" for job in result["jobs"])
             self._cache = (self.clock(), result)
             return result
 
@@ -587,14 +626,32 @@ class OfficeData:
             return float("inf")
         return FINISHED_CACHE_SECONDS
 
+    def _list_ids(self, base: str) -> list[str]:
+        """The job folder prefixes. Folders are never deleted, so listing them all costs one request per 1,000
+        jobs ever run. The whole history is listed on the first call and then once an hour; in between only the
+        folders from the last LIST_WINDOW_DAYS days are listed (job IDs start with a UTC date) and added to the
+        ones known. A job whose ID is older than the window shows up at the next full listing."""
+        tick = self.clock()
+        kwargs = {}
+        full = self._all_at is None or tick - self._all_at >= FULL_LIST_SECONDS
+        if not full:
+            since = time.strftime("%Y%m%d", time.gmtime(time.time() - LIST_WINDOW_DAYS * 86400))
+            kwargs["StartAfter"] = f"{base}j{since}"
+        found: set[str] = set()
+        for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=base, Delimiter="/", **kwargs):
+            found.update(entry["Prefix"] for entry in page.get("CommonPrefixes", []))
+        # job IDs start with a UTC timestamp; other folders (such as latest/) must not take a place
+        found = {p for p in found if JOB_ID.fullmatch(p.rstrip("/").rsplit("/", 1)[-1])}
+        if full:
+            self._all_ids, self._all_at = found, tick
+        else:
+            self._all_ids |= found
+        return list(self._all_ids)
+
     def _load_jobs(self) -> dict:
         limit = self._want
         base = job_prefix(self.developer)
-        prefixes: list[str] = []
-        for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=base, Delimiter="/"):
-            prefixes += [entry["Prefix"] for entry in page.get("CommonPrefixes", [])]
-        # job IDs start with a UTC timestamp; other folders (such as latest/) must not take a place
-        ids = [p for p in prefixes if JOB_ID.fullmatch(p.rstrip("/").rsplit("/", 1)[-1])]
+        ids = self._list_ids(base)
         newest = sorted(ids, reverse=True)[:limit]
         now, tick = time.time(), self.clock()
 
@@ -628,6 +685,10 @@ class OfficeData:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             jobs = list(pool.map(one, newest))
         keep = {prefix.rstrip("/").rsplit("/", 1)[-1] for prefix in newest}
+        for job_id, live_cache in list(self._live.items()):  # the log view reads the live tail only within the grace
+            exit_at = (self._meta.get(job_id) or {}).get("exit_at")
+            if live_cache and exit_at and time.time() - exit_at >= LIVE_GRACE_SECONDS:
+                self._live.pop(job_id, None)
         for table in (self._meta, self._finished, self._last, self._live):
             for stale in set(table) - keep:
                 del table[stale]
@@ -639,7 +700,11 @@ class OfficeData:
         # exit_code first: reading it after the log could report done while the job's last bytes arrived
         # between the two reads. The synced log can still lag the exit_code object, so a job counts as
         # done only once that object is LOG_SETTLE_SECONDS old.
-        code_text, exit_at = _exit_code_object(self.s3, self.bucket, prefix + "exit_code")
+        known = self._meta.get(job_id) or {}
+        if known.get("exit_code"):  # the jobs poll already read it, and an exit code never changes
+            code_text, exit_at = known["exit_code"], known.get("exit_at")
+        else:
+            code_text, exit_at = _exit_code_object(self.s3, self.bucket, prefix + "exit_code")
         finished = bool(code_text) and (exit_at is None or time.time() - exit_at >= LOG_SETTLE_SECONDS)
         if offset == -1:
             data, start, total = _ranged(self.s3, self.bucket, key, f"bytes=-{TAIL_BYTES}")
@@ -652,7 +717,8 @@ class OfficeData:
                                          empty_total=offset)
         live = None
         if not code_text or exit_at is None or time.time() - exit_at < LIVE_GRACE_SECONDS:
-            live = read_live_tail(self.s3, self.bucket, prefix + LIVE_TAIL_NAME, self._live.setdefault(job_id, {}))
+            live = read_live_tail(self.s3, self.bucket, prefix + LIVE_TAIL_NAME, self._live.setdefault(job_id, {}),
+                                  recheck=LIVE_RECHECK_SECONDS, now=self.clock())
         # The mounted log reaches S3 late. While the live tail (a longer, newer copy of the end) is ahead of it,
         # serve from the tail, so the offset never goes back to the old object's size (that would repeat text).
         if live and (live[1] > total if offset == -1 else (not data and live[1] >= offset)):
@@ -750,15 +816,17 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, status: int, body: bytes, content_type: str, no_store: bool = False, cookie: bool = False,
-              script_src: str = "'none'", location: str | None = None) -> None:
+              script_src: str = "'none'", location: str | None = None, etag: str | None = None) -> None:
         self.send_response(status)
+        if etag:
+            self.send_header("ETag", etag)
         if location:
             self.send_header("Location", location)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", CSP.format(script=script_src))
+        self.send_header("Content-Security-Policy", CSP.format(script=script_src, style=script_src))
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
@@ -836,7 +904,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", no_store=True, cookie=True, location="/")
         if path.startswith("/static/"):
             name = path[len("/static/"):]
-            if not STATIC_NAME.fullmatch(name) or not name.strip(".") \
+            if not STATIC_NAME.fullmatch(name) or not name.strip(".") or name.lower() == "index.html" \
                     or os.path.splitext(name)[1].lower() not in STATIC_TYPES:
                 return self._error(HTTPStatus.NOT_FOUND, "Not found.")
             return self._static(name, no_store=True)  # the page and its scripts are small and must match the server
@@ -845,13 +913,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
             if path == "/api/jobs":
                 raw = (query.get("limit") or [""])[0]
-                return self._json(HTTPStatus.OK, self.server.data.jobs(int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 4 else None))
+                data = self.server.data.jobs(int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 4 else None,
+                                             fresh=(query.get("refresh") or [""])[0] == "1")
+                return self._jobs(data)
             if path == "/api/session":
                 return self._json(HTTPStatus.OK, self.server.session_info())
             match = re.fullmatch(r"/api/jobs/([^/]+)/log", path)
             if match:
                 return self._log(match.group(1), query)
         self._error(HTTPStatus.NOT_FOUND, "Not found.")
+
+    def _jobs(self, data: dict) -> None:
+        """The list, with an ETag: the same list answers 304 to If-None-Match. generated_at is left out of the
+        tag. A prompt that only repeats the summary is not sent (the page falls back to the summary)."""
+        slim = {**data, "jobs": [{k: v for k, v in job.items() if not (k == "prompt" and v == job.get("summary"))}
+                                 for job in data["jobs"]]}
+        body = json.dumps(slim).encode()
+        tagged = {k: v for k, v in slim.items() if k != "generated_at"}
+        etag = '"' + hashlib.sha256(json.dumps(tagged, sort_keys=True).encode()).hexdigest()[:32] + '"'
+        if self.headers.get("If-None-Match") == etag:
+            return self._send(HTTPStatus.NOT_MODIFIED, b"", "application/json", no_store=True, etag=etag)
+        self._send(HTTPStatus.OK, body, "application/json", no_store=True, etag=etag)
 
     def _log(self, job_id: str, query: dict) -> None:
         if not JOB_ID.fullmatch(job_id):
@@ -976,7 +1058,10 @@ def run_office(s3, bucket: str, developer: str, port: int = 0, open_browser: boo
     print(url, flush=True)
     say("kr office is read-only and reads the S3 copy of your jobs, so it can lag a few seconds. Ctrl+C stops it.")
     if open_browser:
-        webbrowser.open(url)
+        try:
+            webbrowser.open(url)
+        except Exception:  # noqa: BLE001 (no browser to open is not a reason to stop: the URL is printed)
+            say("Could not open a browser. Open the URL above yourself.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -725,3 +725,9 @@ def test_a_resume_job_saves_the_sessions_it_restored_even_if_unchanged(kr_remote
     assert code == "0"
     assert (job / "kiro-state" / "sessions" / "s1" / "history.json").read_text() == "turn 1"
     assert (job / "kiro-state" / "state-complete").exists()
+
+
+def test_result_json_carries_whole_log_counts(kr_remote, tmp_path, monkeypatch):
+    _fork, work = _repo(tmp_path)
+    _, _code, _log, result = _job(kr_remote, tmp_path, monkeypatch, "job-counts-w9", work, lambda w: None)
+    assert result["counts"] == {"tools": 0, "subagents": 0, "blocked": 0, "truncated": False, "guard": []}

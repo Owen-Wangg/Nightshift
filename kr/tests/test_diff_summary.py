@@ -103,3 +103,37 @@ def test_result_json_has_no_diff_key_when_the_job_committed_nothing(repo, tmp_pa
                       lambda *_: None, None, None)
     record = json.loads((folder / "result.json").read_text())
     assert "diff" not in record and "ended_at" in record
+
+
+@linux_only
+def test_log_counts_count_tools_subagents_and_guard_blocks_over_the_whole_log(tmp_path):
+    mod = load()
+    log = tmp_path / "output.log"
+    log.write_text("[kr] start\n[tool] read\n[tool] status ok\n[tool] Sub-agent: explore\n"
+                   "kr-guard BLOCKED: git push to main\nHint: push your own branch\n[tool] write\n"
+                   "kr-guard BLOCKED: git push to main\nHint: push your own branch\nkr-guard BLOCKED: eval is blocked\n"
+                   + "x" * 200000 + "\n[tool] after a long line\n[tool] last, no newline")
+    got = mod.log_counts(log)
+    assert (got["tools"], got["subagents"], got["blocked"], got["truncated"]) == (4, 1, 3, False)
+    assert got["guard"] == [{"msg": "git push to main", "hint": "push your own branch", "count": 2},
+                            {"msg": "eval is blocked", "hint": "", "count": 1}]
+    assert mod.log_counts(tmp_path / "missing.log") is None
+
+
+@linux_only
+def test_log_counts_stop_at_the_byte_cap_and_say_so(tmp_path, monkeypatch):
+    mod = load()
+    monkeypatch.setattr(mod, "COUNT_MAX_BYTES", 100)
+    log = tmp_path / "output.log"
+    log.write_text("[tool] a\n" * 50)
+    got = mod.log_counts(log)
+    assert got["truncated"] is True and 0 < got["tools"] < 50
+
+
+@linux_only
+def test_log_counts_keep_at_most_ten_kinds_of_guard_message(tmp_path):
+    mod = load()
+    log = tmp_path / "output.log"
+    log.write_text("".join(f"kr-guard BLOCKED: rule {n}\n" for n in range(15)))
+    got = mod.log_counts(log)
+    assert got["blocked"] == 15 and len(got["guard"]) == 10

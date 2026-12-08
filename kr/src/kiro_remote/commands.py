@@ -1192,17 +1192,33 @@ def _jobs_from_s3(ctx: Context, limit: int = 20) -> list[dict] | None:
     return sorted(jobs, key=lambda job: job["started_at"], reverse=True)
 
 
+def _local_repo_slugs() -> list[str]:
+    """Lower-case owner/repo of the GitHub remotes of the repository kr office was started in (none outside one).
+    The page treats links to other repositories as unverified: job folders can be written by the job itself."""
+    from . import gitlocal
+    try:
+        found = (gitlocal.parse_github(url) for url in gitlocal.github_remote_urls(gitlocal.repo_root()))
+        return sorted({f"{owner}/{name}".lower() for owner, name in filter(None, found)})
+    except Exception:  # noqa: BLE001 - not in a repository, or no git: the page then only shows the target
+        return []
+
+
 def cmd_office(ctx: Context, port: int = 0, open_browser: bool = True, limit: int = 30) -> int:
     """Serve the read-only local office view of the developer's jobs (from S3; no session is started)."""
     from .office import run_office
     from .sessions import session_rows
+
+    trusted = _local_repo_slugs()
 
     def sessions() -> dict:
         """The sessions kr recorded on this machine, read from state.json on every request (AWS is not asked)."""
         state = State.load()
         rows = [] if state._unreadable else session_rows(state.sessions, state.session, ctx.cfg.idle_timeout,
                                                           time.time())
-        return {"sessions": rows, "idle_timeout": ctx.cfg.idle_timeout, "unreadable": bool(state._unreadable)}
+        info = {"sessions": rows, "idle_timeout": ctx.cfg.idle_timeout, "unreadable": bool(state._unreadable)}
+        if trusted:
+            info["trusted_repos"] = trusted
+        return info
 
     return run_office(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer, port, open_browser, limit,
                       profile=ctx.cfg.profile, sessions=sessions)

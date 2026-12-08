@@ -56,14 +56,14 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 
 - **What the token grants.** Anyone who holds the token can read the newest jobs (30 by default, at most 100) of that developer: prompts (up to 4000 characters), log tails and session ids. Logs are shown as written, not redacted.
 - **Checks on each request.** The `Host` header must be `127.0.0.1:PORT` or `localhost:PORT`. Requests with `Sec-Fetch-Site` of `cross-site` or `same-site` get 403. `/api/*` needs the token in the `X-Kr-Token` header. `/` takes the token in the query, a one-time `/open/<ticket>` (when `KR_OFFICE_HIDE_TOKEN=1`) or the cookie. No CORS headers are sent. `/static/` needs no token and serves only the page's own known file types.
-- **Page content.** Scripts run only with a per-response nonce; the page writes job text with `textContent`. Bidirectional, zero-width and control characters in job text are shown as escapes. Style still allows inline styles.
+- **Page content.** Scripts run only with a per-response nonce; the page writes job text with `textContent`. Bidirectional, zero-width and control characters in job text are shown as escapes. Styles run only with the same per-response nonce (no inline styles), and `/static/index.html` returns 404 (the page is served only at `/`).
 - **Limits.** At most 32 requests run at once and 16 connections queue. The request line and headers must arrive within 10 seconds. A job's links are used only when they point at its repository or fork and have no `.`/`..` path segment.
 
 Known limits, not fixed:
 
-- The default URL (printed and passed to the browser) holds the token, so it can show in the process list, the browser history and terminal scrollback. `KR_OFFICE_HIDE_TOKEN=1` avoids this, but the long-lived token still works in `?token=`.
+- The default URL (printed and passed to the browser) holds the token, so it can show in the process list, the browser history and terminal scrollback. This is a known limit and the default is unchanged. Setting `KR_OFFICE_HIDE_TOKEN=1` makes `kr office` print and open a one-time `/open/<ticket>` URL instead, but the long-lived token still works in `?token=`.
 - The cookie holds the API token, has no expiry, and browsers send cookies to every port on `127.0.0.1`. A local program with the cookie can read the page and the API.
-- The repository allow-list, state and branch come from `spec.json`, `result.json` and the log in the job folder, which the job itself (or an injected agent) can write. The Open button can be moved to another repository on github.com, and "blocked" or error badges can be faked by log lines.
+- The repository allow-list, state and branch come from `spec.json`, `result.json` and the log in the job folder, which the job itself (or an injected agent) can write. The Open button can be moved to another repository on github.com, and "blocked" or error badges can be faked by log lines. Mitigation, only when `kr office` runs inside a git repository with GitHub remotes: the page gets those remotes' owner/repo names from `/api/session` (`trusted_repos`) and shows a link to any other repository as plain text `unverified link to owner/repo`, without an anchor. Otherwise (outside a repository, or an older client) the button names its target (`Open owner/repo pr`) and its tooltip holds the full URL, so a moved link is visible but not blocked. State, branch and badges are not validated.
 
 ## Guard layer for jobs
 

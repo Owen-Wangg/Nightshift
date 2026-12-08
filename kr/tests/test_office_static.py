@@ -1,6 +1,8 @@
 """Static checks for the kr office page (office_static/index.html, office.js and demo.js)."""
 
 import itertools
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -57,8 +59,9 @@ def test_page_removes_the_token_from_the_address_bar_but_keeps_it():
 
 def test_page_polls_every_five_seconds_and_pauses_when_hidden():
     text = page_text()
-    assert "JOBS_POLL_MS = 5000" in text and "setInterval(pollJobs, JOBS_POLL_MS)" in text
-    assert "if (document.hidden && !(notifyOn && Date.now() - lastPollAt >= HIDDEN_POLL_MS)) return;" in text
+    assert "JOBS_POLL_MS = 5000" in text and "setTimeout(pollJobs, pollMs)" in text
+    assert "setInterval(pollJobs" not in text
+    assert "if (document.hidden && !(notifyOn && Date.now() - lastPollAt >= HIDDEN_POLL_MS))" in text
     assert "visibilitychange" in text
 
 
@@ -185,10 +188,18 @@ def test_page_has_no_inline_script_and_loads_the_demo_only_on_request():
     assert "DEMO_JOBS" not in app and "FAKE_MSGS" not in app
 
 
-def test_scripts_are_valid_javascript():
+def need_node() -> str:
+    """The node binary. Without it the test skips, or fails when KR_REQUIRE_NODE=1 (set it where Node must exist)."""
     node = shutil.which("node")
     if not node:
+        if os.environ.get("KR_REQUIRE_NODE") == "1":
+            pytest.fail("node is not installed but KR_REQUIRE_NODE=1")
         pytest.skip("node is not installed")
+    return node
+
+
+def test_scripts_are_valid_javascript():
+    node = need_node()
     for name in ("office.js", "demo.js"):
         done = subprocess.run([node, "--check", str(STATIC / name)], check=False, capture_output=True, text=True, timeout=60)
         assert done.returncode == 0, done.stderr
@@ -269,7 +280,7 @@ def test_page_polls_the_session_record_and_hints_about_an_idle_session():
 
 def test_page_shows_the_server_message_for_a_failed_request():
     text = page_text()
-    api_fn = text.split("function api(path)")[1].split("/* ----")[0]
+    api_fn = text.split("function api(path, etag)")[1].split("/* ----")[0]
     assert "body.error.slice(0, 300)" in api_fn and "'HTTP ' + r.status" in api_fn
 
 
@@ -287,7 +298,7 @@ def test_panel_and_pins_show_the_diffstat_tests_blocks_and_errors():
     text = page_text()
     for needle in ("function diffText(d)", "row(dl, 'changes', changes)", "row(dl, 'last commit',", "row(dl, 'tests', tests",
                    "row(dl, 'last error', String(j.error_line))", "String(j.blocked) + (j.blocked_last ? ': ' + j.blocked_last : '')",
-                   "j.subagent_names.join('; ')", "row(dl, 'continues job', String(j.resume_of))", "row(dl, 'model', String(j.model))",
+                   "j.subagent_names.join('; ')", "parentRow(dl, String(j.resume_of))", "row(dl, 'model', String(j.model))",
                    "d.className = 'diff'", "'tests: ' + tests"):
         assert needle in text, needle
 
@@ -326,7 +337,7 @@ def test_filters_view_and_job_are_kept_in_the_address_hash_and_checked_on_read()
 
 def test_older_jobs_can_be_loaded_up_to_a_cap():
     text = page_text()
-    for needle in ('id="bMore"', "'/api/jobs' + (jobLimit ? '?limit=' + jobLimit : '')", "const JOBS_LIMIT_MAX = 100;",
+    for needle in ('id="bMore"', "'/api/jobs' + (query ? '?' + query : '')", "jobLimit ? 'limit=' + jobLimit : ''", "const JOBS_LIMIT_MAX = 100;",
                    "Math.min(JOBS_LIMIT_MAX, Math.max(jobLimit, jobsById.size) + 30)", "'showing ' + cnt"):
         assert needle in text, needle
 
@@ -334,7 +345,7 @@ def test_older_jobs_can_be_loaded_up_to_a_cap():
 def test_keys_follow_the_filters_and_escape_in_a_field_keeps_the_panel():
     text = page_text()
     assert "function navOrder() { return order.filter(id => jobMatches(" in text
-    assert "const nav = navOrder();\n  list.forEach(c => drawOverlay(c, t, nav.indexOf(c.id)));" in text  # the numbers drawn are the numbers pressed
+    assert "const nav = navOrder();\n  chars.forEach(c => drawOverlay(c, t, nav.indexOf(c.id)));" in text  # the numbers drawn are the numbers pressed
     keys = text.split("document.addEventListener('keydown'")[1].split("/* ----")[0]
     assert keys.index("isTyping(el)") < keys.index("closePanel()")  # a field handles Escape first
     assert "ev.key === '/'" in keys and "ev.key === 't'" in keys and "'j' || ev.key === 'k'" in keys
@@ -343,7 +354,7 @@ def test_keys_follow_the_filters_and_escape_in_a_field_keeps_the_panel():
 
 def test_old_data_after_a_failed_poll_is_marked():
     text = page_text()
-    for needle in ("jobsStale = !!(apiError && lastOk && Date.now() - lastOk > 3 * JOBS_POLL_MS)", "(jobsStale ? '(stale) ' : '')",
+    for needle in ("jobsStale = !!(apiError && lastOk && Date.now() - lastOk > 3 * pollMs)", "(jobsStale ? '(stale) ' : '')",
                    "classList.toggle('stale', jobsStale)", "main.stale #world"):
         assert needle in text, needle
 
@@ -370,3 +381,86 @@ def test_log_search_marks_matches_with_text_nodes_and_copy_summary_omits_the_pro
         assert needle in text, needle
     summary = text.split("function summaryText(j)")[1].split("$('bSummary')")[0]
     assert ".slice(0, 120)" in summary and "j.prompt" not in summary and 'id="bSummary"' in text
+
+
+def test_page_polls_slowly_when_idle_and_uses_etags():
+    text = page_text()
+    assert "IDLE_POLL_MS = 20000" in text and "k === 'running' || k === 'blocked'" in text
+    assert "headers['If-None-Match'] = etag" in text and "r.status === 304" in text
+    assert "ev.key === 'r'" in text and "refresh=1" in text
+
+
+def test_canvas_reuses_its_draw_list_and_caches_text_measuring():
+    text = page_text()
+    assert "labelWidths" in text and "ctx.measureText" in text and text.count("measureText") == 1
+    assert "items.length = 0" in text and "Array.from(chars.values())" not in text.split("function render")[1].split("drawVacantSign")[0]
+    assert "if (fontCtx === target && fontSet === f) return;" in text
+    assert "grayCache.size >= 2000" in text and "left.forEach(id => { if (!seen.has(id)) left.delete(id); })" in text
+
+# ------------------------------------------------------------------ office.js run in Node (tests/office_js_harness.js)
+
+
+@pytest.fixture(scope="module")
+def js_run():
+    node = need_node()
+    harness = Path(__file__).resolve().parent / "office_js_harness.js"
+    done = subprocess.run([node, str(harness), str(STATIC / "office.js")], check=False, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_api_shapes_errors_from_the_server_message_or_the_status(js_run):
+    api = js_run["api"]
+    assert api["forbidden"]["error"] == "x" * 300  # the server's message, cut to 300 characters
+    assert api["short"]["error"] == "Your AWS login has expired."
+    assert api["html502"]["error"] == "HTTP 502 for /api/jobs/<id>/log"  # a body that is not JSON: status and path, id and query removed
+    assert api["emptyError"]["error"] == "HTTP 500 for /api/jobs"
+    assert api["ok"] == {"ok": {"a": 1}}
+
+
+def test_job_filters_combine_by_role_text_repo_and_batch(js_run):
+    f = js_run["filters"]
+    assert f["none"] == [True, True] and f["role"] == [False, True] and f["repo"] == [False, True]
+    assert f["text"] == [True, False]  # case-insensitive, over id, summary and branch
+    assert f["batch"] == [True, False] and f["noBatch"] == [False, True]
+
+
+def test_copy_falls_back_to_exec_command_and_reports_failure(js_run):
+    c = js_run["copy"]
+    assert c["clipboardOk"]["events"] == ["writeText:hello"] and c["clipboardOk"]["info"] == "copied: lbl"
+    assert c["noClipboard"]["events"] == ["execCommand:copy"] and c["noClipboard"]["info"] == "copied: lbl"
+    assert c["clipboardRejects"]["events"] == ["writeText:hello", "execCommand:copy"]
+    assert c["clipboardRejects"]["info"] == "copied: lbl"
+    assert c["execFails"]["info"] == "copy failed" and c["execThrows"]["info"] == "copy failed"
+
+
+def test_notifications_fire_only_when_granted_and_in_the_background(js_run):
+    n = js_run["notify"]
+    assert n["granted"] == [{"notification": "kr job j20260101-000000-abcd done",
+                             "opts": {"body": "dev", "tag": "kr-j20260101-000000-abcd"}}]  # no prompt text in it
+    assert n["focused"] == [] and n["denied"] == [] and n["unsupported"] == []
+    assert js_run["storageThrows"] == "ok"  # a localStorage that throws does not stop the page
+
+
+def test_counts_guard_summary_stats_and_exit_digest_are_in_the_page():
+    text = page_text()
+    for needle in ("(whole log)", "last 16 KB of the log only", "'guard block x'", "g.blocked + ' guard blocks'", 'id="stats"',
+                   "function renderStats()", "function exitNext(code)", "'what to do'", "not timed exactly"):
+        assert needle in text, needle
+    # every exit code the digest names has a row in the troubleshooting table
+    digest = text.split("const EXIT_NEXT = {")[1].split("};")[0]
+    table = (Path(__file__).resolve().parents[2] / "docs" / "troubleshooting.md").read_text(encoding="utf-8")
+    table = table.split("## Job exit codes", 1)[1]
+    for code in re.findall(r"(?:^|[ ,{])(\d+): '", digest):
+        assert f"| {code} |" in table, code
+
+
+def test_health_card_batch_hints_parent_link_and_tail_labels():
+    text = page_text()
+    assert 'id="health"' in text and "function healthLines()" in text and "/api/session" in text
+    health = text.split("function healthLines()")[1].split("function updateHealth")[0]
+    assert "innerHTML" not in health and "fetch(" not in health and "probably_alive" in health
+    for needle in ("'at least '", "(label reused?)", "BATCH_REUSE_SECONDS", "function parentRow(", "not in the loaded list",
+                   "' (whole log)'", "last 16 KB of the log only", "last 16 KB of the log so far"):
+        assert needle in text, needle
+    assert "innerHTML" not in text.split("function parentRow(")[1].split("let opener")[0]

@@ -151,3 +151,16 @@ Run tests. Commit and push to branch agent/fastify-migration.
 | Steering file | Permanent project rules and context | Yes |
 | Multiple steering files | Multi-project agent | Yes |
 | Inline prompt context | One-off instructions, experiment | No |
+
+## Running the office tests
+
+The `kr office` page has three kinds of test, all in `kr/tests`:
+
+- `test_office*.py` and `test_office_static.py` run everywhere. `test_office_static.py` also runs `office.js` in Node (`office_js_harness.js`). Without `node` those tests skip; with `KR_REQUIRE_NODE=1` they fail instead, so set it on a machine or CI job where Node must exist.
+- `test_office_browser.py` drives Chromium through `playwright-cli` and runs only with `KR_BROWSER_TESTS=1` (and `playwright-cli` on the PATH). No CI job runs it today. A step for the Ubuntu job that already checks `playwright-cli` and Chrome would run this, from the repository root:
+
+  ```
+  cd kr && KR_REQUIRE_NODE=1 KR_BROWSER_TESTS=1 uv run pytest -q -rs -p no:cacheprovider --no-cov tests/test_office_browser.py
+  ```
+
+  The first Chromium launch can take up to 240 s. The CI definition is protected from agents, so a person has to add the step.

@@ -6,7 +6,7 @@
 <meta name="kr-token" content="__KR_TOKEN__">
 <title>kr office</title>
 <link rel="icon" href="data:,">
-<style>
+<style nonce="__KR_NONCE__">
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: #1b1620; color: #e8e0d0;
@@ -95,9 +95,12 @@
   [hidden] { display: none !important; }
   #batches { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
   #batches:empty { display: none; }
+  #stats { flex-basis: 100%; font-size: 11px; color: #9d8fb0; }
+  #stats:empty { display: none; }
   .bchip { --p: 0%; background: linear-gradient(90deg, #256b35 var(--p), #3d3247 var(--p)); border-color: #5a4a6b; font-size: 12px; padding: 1px 8px; }
   .bchip.bad { border-color: #e8a43a; }
   .bchip[aria-pressed="true"] { outline: 2px solid #ffd58a; }
+  #health { padding: 3px 12px; background: #24313f; color: #cfe3f7; border-bottom: 1px solid #3f566e; font-size: 12px; }
   #hint { padding: 5px 12px; background: #4a3a14; color: #ffe9b0; border-bottom: 1px solid #8a6f2a; }
   #timeline { flex: 1; min-width: 0; min-height: 0; overflow: auto; background: #14101a; padding: 8px 12px; }
   .tl-axis { position: relative; height: 18px; margin-left: 150px; border-bottom: 1px solid #3d3247; color: #b9acc7; font-size: 11px; }
@@ -147,8 +150,10 @@
   <button id="bView" type="button" aria-pressed="false" title="Switch between the office and a timeline of when each job ran">timeline</button>
   <button id="bNotify" type="button" aria-pressed="false" title="Show a notification when a job finishes, fails or is blocked while this tab is in the background">notify: off</button>
   <div id="batches" aria-label="Batches of jobs"></div>
+  <div id="stats" role="status" aria-label="Outcome and run time of the listed jobs"></div>
 </div>
 <div id="hint" role="status" aria-live="polite" hidden></div>
+<div id="health" aria-label="Session health" hidden></div>
 <div id="banner" role="alert"></div>
 <main>
   <div id="stage"><div id="world">
