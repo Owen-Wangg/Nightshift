@@ -1,3 +1,4 @@
+// kr-order: 160
 'use strict';
 // kr office module "tour": a short guided walk through the rooms of the office.
 // One step per room or prop: the room is lit (the rest of the world is dimmed, the room gets an outline) and a card in a band above

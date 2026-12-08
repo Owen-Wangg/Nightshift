@@ -1,3 +1,4 @@
+// kr-order: 120
 'use strict';
 // kr office module "share": save the office as a PNG (with a caption) or a 5 second GIF, plus easter eggs:
 // a Konami code party mode and December lights. No dependency; the GIF encoder is below.

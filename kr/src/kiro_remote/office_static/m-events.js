@@ -1,3 +1,4 @@
+// kr-order: 40
 'use strict';
 // kr office module "events": visible events and character moods, driven by the event bus.
 //   job:finished  confetti and a "Yay!" bubble          job:failed   a flashing red lamp, a coworker brings coffee

@@ -144,6 +144,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=_minutes, metavar="MINUTES",
                    help="With --stop-when-done: stop waiting after this long and leave the session running "
                    "(default: 480, a little over the 7 h 30 min job limit)")
+    p.add_argument("--allow-overlap", action="store_true",
+                   help="Start even when lines declare overlapping [files: ...] (default: refuse)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
@@ -308,12 +310,14 @@ def _role(args: argparse.Namespace) -> dict:
 
 
 def _wait_options(args: argparse.Namespace) -> dict:
-    """--stop-when-done and --timeout as keyword arguments, left out when not given."""
+    """--stop-when-done, --timeout and --allow-overlap as keyword arguments, left out when not given."""
     options: dict = {}
     if args.stop_when_done:
         options["stop_when_done"] = True
     if args.timeout is not None:
         options["timeout_minutes"] = args.timeout
+    if getattr(args, "allow_overlap", False):
+        options["allow_overlap"] = True
     return options
 
 

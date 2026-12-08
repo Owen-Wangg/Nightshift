@@ -1,3 +1,4 @@
+// kr-order: 80
 'use strict';
 // kr office module "mailroom": the mail room, a cat and the plants.
 //   - A resumed job (resume_of) and a flow or fan handoff (batch:new, batch:done) send a small envelope along the

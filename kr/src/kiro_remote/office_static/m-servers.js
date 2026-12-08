@@ -1,3 +1,4 @@
+// kr-order: 50
 'use strict';
 // kr office module "servers": the server room. One rack per session that kr recorded (/api/session), with blinking
 // lights tied to the session's idle time, an uptime meter against the 8 h session limit (amber from 7 h, red from 8 h),

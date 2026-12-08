@@ -1,3 +1,4 @@
+// kr-order: 170
 'use strict';
 // kr office module "walk": a running agent walks to the room that matches what it does, stays a few seconds and walks back.
 // Running tests goes to the QA lab, a git push to the mail room, a guard block to the guard wall (the gallery) and a web

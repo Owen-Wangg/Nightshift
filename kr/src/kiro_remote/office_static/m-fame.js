@@ -1,3 +1,4 @@
+// kr-order: 210
 'use strict';
 // kr office module "fame": the hall of fame, the top room of the second annex column (x 1200..1400, y 0..130).
 // Five trophies stand for the records of the jobs the page has loaded: the fastest successful job, the longest successful

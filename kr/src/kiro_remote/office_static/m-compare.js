@@ -1,3 +1,4 @@
+// kr-order: 260
 'use strict';
 // kr office module "compare": put two jobs side by side (duration, state and exit reason, diff size, tests,
 // branch, summary). Typically two jobs of one kr fan batch. Open it from the compare button in the filter bar

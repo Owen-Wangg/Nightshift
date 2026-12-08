@@ -26,6 +26,7 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, make_session, read_beat, read_exit_code
 from .config import SESSION_MAX_SECONDS, Config, JobRecord, KrError, State
+from .flow import files_overlap, normalize_entry
 from .gitlocal import (
     RepoSpec,
     detect_repo,
@@ -451,10 +452,17 @@ def _read_stdin_text() -> str:
     return raw.read().decode("utf-8-sig")
 
 
-def read_fan_entries(prompt_file: str, max_jobs: int) -> list[tuple[str | None, str]]:
-    """One (role, prompt) per line. A line may start with '<role>:' to set its role; the prefix is stripped.
+_FAN_FILES_TAG = re.compile(r"^\[files:([^\]]*)\]\s*", re.IGNORECASE)
 
-    Refuses an unreadable or empty file, a blank line, or more than max_jobs prompts.
+
+def read_fan_lines(prompt_file: str, max_jobs: int) -> list[tuple[str | None, tuple[str, ...], str]]:
+    """One (role, files, prompt) per line.
+
+    A line may start with '<role>:' to set its role, then with '[files: a, b]' to declare the files or
+    folders its prompt may edit. Both prefixes are stripped; files is () when the line declares none.
+
+    Refuses an unreadable or empty file, a blank line, an empty or invalid [files: ...] list, or more
+    than max_jobs prompts.
     """
     if max_jobs < 1:
         raise KrError("--max-jobs must be at least 1.")
@@ -466,19 +474,57 @@ def read_fan_entries(prompt_file: str, max_jobs: int) -> list[tuple[str | None, 
     lines = text.splitlines()
     if not lines:
         raise KrError(f"{prompt_file} has no prompts. Put one prompt per line.")
-    entries: list[tuple[str | None, str]] = []
+    entries: list[tuple[str | None, tuple[str, ...], str]] = []
     for number, line in enumerate(lines, 1):
         line = line.strip()
         match = _FAN_ROLE_PREFIX.match(line)
         role = normalize_role(match.group(1)) if match else None
         prompt = line[match.end():].strip() if match else line
+        files: tuple[str, ...] = ()
+        tag = _FAN_FILES_TAG.match(prompt)
+        if tag:
+            files = tuple(item.strip() for item in tag.group(1).split(",") if item.strip())
+            prompt = prompt[tag.end():].strip()
+            if not files:
+                raise KrError(f"{prompt_file}, line {number}: [files: ...] lists no file. "
+                              "Name the files or folders this prompt may edit, or remove the tag.")
+            for entry in files:
+                if normalize_entry(entry) is None:
+                    raise KrError(f"{prompt_file}, line {number}: {entry!r} in [files: ...] must be a path "
+                                  "relative to the repository, without '..'.")
         if not prompt:
             raise KrError(f"{prompt_file}, line {number}: the prompt is empty. Remove the blank line.")
-        entries.append((role, prompt))
+        entries.append((role, files, prompt))
     if len(lines) > max_jobs:
         raise KrError(f"{prompt_file} has {len(lines)} prompts, over the limit of {max_jobs}. "
                       f"Each job uses the shared session's CPU and Kiro credits. Raise it with --max-jobs N.")
     return entries
+
+
+def fan_overlaps(entries: list[tuple[str | None, tuple[str, ...], str]]) -> list[str]:
+    """One message per pair of lines whose declared files can name the same file. Lines that declare
+    no files are not checked."""
+    found: list[str] = []
+    for first in range(len(entries)):
+        for second in range(first + 1, len(entries)):
+            clashes = [(a, b) for a in entries[first][1] for b in entries[second][1] if files_overlap(a, b)]
+            if clashes:
+                found.append(f"line {first + 1} and line {second + 1}: "
+                             + ", ".join(f"{a!r} overlaps {b!r}" for a, b in clashes))
+    return found
+
+
+def fan_prompt(prompt: str, files: tuple[str, ...]) -> str:
+    """The prompt, with a sentence that limits the agent to its declared files."""
+    if not files:
+        return prompt
+    return (f"{prompt}\n\nYou own only these paths: {', '.join(files)}. Edit only these paths and do not "
+            "change any other file; other agents are editing the rest of the repository at the same time.")
+
+
+def read_fan_entries(prompt_file: str, max_jobs: int) -> list[tuple[str | None, str]]:
+    """One (role, prompt) per line, as read_fan_lines gives them without the declared files."""
+    return [(role, prompt) for role, _, prompt in read_fan_lines(prompt_file, max_jobs)]
 
 
 def read_fan_prompts(prompt_file: str, max_jobs: int) -> list[str]:
@@ -518,7 +564,7 @@ def _start_many(remote: Remote, jobs: list[tuple[str, dict]]) -> list[dict] | No
 def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | None, model: str | None,
             new_session: bool, max_jobs: int = DEFAULT_MAX_FAN_JOBS,
             protect_tests: bool = False, role: str | None = None, stop_when_done: bool = False,
-            timeout_minutes: float | None = None) -> int:
+            timeout_minutes: float | None = None, allow_overlap: bool = False) -> int:
     """Start one background job per prompt line, all with the same repo and base.
 
     Wakes the session once and starts every job in a single `kr-remote start-many` call. A runtime
@@ -532,7 +578,12 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     if timeout_minutes is not None and not (math.isfinite(timeout_minutes) and timeout_minutes > 0):
         raise KrError("--timeout must be more than 0 minutes.")
     default_role = normalize_role(role)
-    entries = [(line_role or default_role, prompt) for line_role, prompt in read_fan_entries(prompt_file, max_jobs)]
+    lines = read_fan_lines(prompt_file, max_jobs)
+    overlaps = fan_overlaps(lines)
+    if overlaps and not allow_overlap:
+        raise KrError("Nothing was started: these prompts declare overlapping files.\n  " + "\n  ".join(overlaps)
+                      + "\nGive each prompt its own files, or pass --allow-overlap to start them anyway.")
+    entries = [(line_role or default_role, fan_prompt(prompt, files)) for line_role, files, prompt in lines]
     prompts = [prompt for _, prompt in entries]
     repo = resolve_repo(ctx, repo_arg)  # validate everything before anything starts
     remote = ctx.work_session(new_session, "fan")

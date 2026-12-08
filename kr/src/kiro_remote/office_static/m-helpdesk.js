@@ -1,3 +1,4 @@
+// kr-order: 220
 'use strict';
 // kr office module "helpdesk": a help desk in the lobby (the rug at x 536..586) with a receptionist who shows kr doctor
 // style health. Green when all is fine, otherwise a sign naming the problem (LOGIN, STOP, DATA, CHECK).

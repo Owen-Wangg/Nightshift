@@ -1,3 +1,4 @@
+// kr-order: 270
 'use strict';
 // kr office module "terminal": a read-only terminal panel that follows one job's live log.
 // A "terminal" button in the filter bar opens a dialog (api.panel) with a monospace view that reads

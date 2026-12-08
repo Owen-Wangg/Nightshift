@@ -1,3 +1,4 @@
+// kr-order: 190
 'use strict';
 // kr office module "celebrate": confetti and a short cheer when a kr flow is integrated or a kr fan batch is all done, and a
 // flashing alarm light in the war room when a flow or fan job fails. Under reduced motion the confetti is a static banner and the

@@ -1,3 +1,4 @@
+// kr-order: 10
 'use strict';
 // kr office module "boards": the task whiteboard (counts per column) and the pull request corkboard (the newest branches) are
 // small wall-mounted props on the back wall of the QA lab. A click, or Enter on the hidden button, zooms the camera into a

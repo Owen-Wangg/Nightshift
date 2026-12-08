@@ -1,3 +1,4 @@
+// kr-order: 180
 'use strict';
 // kr office module "clutter": desk clutter shows effort.
 //   - A desk whose job is running (or blocked) collects coffee cups the longer the job has run (one from 3 minutes, a

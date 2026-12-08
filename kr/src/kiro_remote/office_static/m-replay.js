@@ -1,3 +1,4 @@
+// kr-order: 100
 'use strict';
 // kr office module "replay": the timeline replay in the lower part of the gallery room.
 // It builds its own list of runs from api.jobs() (copies: the live data is never touched) and replays the loaded day on a

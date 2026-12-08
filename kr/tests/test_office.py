@@ -385,9 +385,8 @@ def test_index_needs_the_token_in_the_query(server):
     assert call(server, "/?token=bad")[0] == 403
     status, headers, body = call(server, "/?token=tok")
     assert status == 200 and headers["Content-Type"].startswith("text/html")
-    raw = resources.files("kiro_remote").joinpath("office_static/index.html").read_text(encoding="utf-8")
     nonce = re.search(r"script-src 'nonce-([\w-]+)'", headers["Content-Security-Policy"]).group(1)
-    assert body.decode() == raw.replace("__KR_TOKEN__", "tok").replace("__KR_NONCE__", nonce)
+    assert body.decode() == office.render_index("tok", nonce)
 
 
 def test_static_files_need_no_token_but_only_safe_names(server, tmp_path):

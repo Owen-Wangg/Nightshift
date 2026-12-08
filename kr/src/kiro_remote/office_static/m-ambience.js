@@ -1,3 +1,4 @@
+// kr-order: 60
 'use strict';
 // kr office module "ambience": light, themes and sound of the office, and the Office extras panel.
 //   - day and night light from the local clock: window light by day, a dim office at night, a lamp only on a desk

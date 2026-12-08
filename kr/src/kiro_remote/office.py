@@ -83,6 +83,10 @@ STATIC_TYPES = {".html": "text/html", ".js": "application/javascript", ".css": "
                 ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}  # not the OS registry
 INDEX_TOKEN = "__KR_TOKEN__"  # placeholders in index.html, filled in when the page is served
 INDEX_NONCE = "__KR_NONCE__"
+INDEX_MODULES = "<!-- __KR_MODULES__ -->"  # replaced by one script tag per office_static/m-*.js
+MODULE_FILE = re.compile(r"m-[a-z0-9][a-z0-9-]*\.js")
+MODULE_ORDER = re.compile(r"//\s*kr-order:\s*(\d{1,6})\s*")  # the first line of a module file; the default is DEFAULT_ORDER
+DEFAULT_ORDER = 1000
 
 
 # ------------------------------------------------------------------ reading S3
@@ -971,14 +975,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _index(self) -> None:
         """The page, with the token and a per-response script nonce filled in (so a cookie-only reload works)."""
-        target = resources.files("kiro_remote").joinpath("office_static", "index.html")
         nonce = secrets.token_urlsafe(16)
-        page = target.read_text(encoding="utf-8").replace(INDEX_TOKEN, self.server.token).replace(INDEX_NONCE, nonce)
+        page = render_index(self.server.token, nonce)
         self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8", no_store=True, cookie=True,
                    script_src=f"'nonce-{nonce}'")
 
     def _static(self, name: str, no_store: bool = False, cookie: bool = False) -> None:
-        folder = resources.files("kiro_remote").joinpath("office_static")
+        folder = static_dir()
         target = folder.joinpath(name)
         if not target.is_file():
             return self._error(HTTPStatus.NOT_FOUND, "Not found.")
@@ -986,6 +989,31 @@ class Handler(BaseHTTPRequestHandler):
         if kind.startswith("text/") or kind in ("application/javascript", "application/json"):
             kind += "; charset=utf-8"
         self._send(HTTPStatus.OK, target.read_bytes(), kind, no_store=no_store, cookie=cookie)
+
+
+def static_dir():
+    """The office_static folder (a Traversable; tests point this at a copy)."""
+    return resources.files("kiro_remote").joinpath("office_static")
+
+
+def module_files() -> list[str]:
+    """The names of the office_static/m-*.js files in load order: by the number in a first-line `// kr-order: N`
+    comment (1000 when there is none), then by file name, so the order is the same on every machine."""
+    ranked = []
+    for entry in static_dir().iterdir():
+        if not entry.is_file() or not MODULE_FILE.fullmatch(entry.name):
+            continue
+        with entry.open("r", encoding="utf-8") as handle:
+            found = MODULE_ORDER.fullmatch(handle.readline().strip())
+        ranked.append((int(found.group(1)) if found else DEFAULT_ORDER, entry.name))
+    return [name for _, name in sorted(ranked)]
+
+
+def render_index(token: str, nonce: str) -> str:
+    """index.html with the token, the nonce and one nonce-carrying script tag for every module file."""
+    raw = static_dir().joinpath("index.html").read_text(encoding="utf-8")
+    tags = "\n".join(f'<script nonce="{INDEX_NONCE}" src="/static/{name}"></script>' for name in module_files())
+    return raw.replace(INDEX_MODULES, tags).replace(INDEX_TOKEN, token).replace(INDEX_NONCE, nonce)
 
 
 TICKET_TTL_SECONDS = 600  # a /open/ ticket that nobody used in this time stops working

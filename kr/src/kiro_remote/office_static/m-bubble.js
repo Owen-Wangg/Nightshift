@@ -1,3 +1,4 @@
+// kr-order: 150
 'use strict';
 // kr office module "bubble": the latest log line of a running job as a small speech bubble beside the seated
 // character's head, in the free strip between two desks. The text is the `last_line` field the job list already

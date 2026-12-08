@@ -1,3 +1,4 @@
+// kr-order: 110
 'use strict';
 // kr office module "guardwall": the guard wall of the gallery. A cork board pins each distinct kr-guard block message
 // seen in the loaded jobs (result.counts.guard of finished jobs, and the last blocked line of jobs without counts, also

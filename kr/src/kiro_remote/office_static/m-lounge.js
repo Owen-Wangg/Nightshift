@@ -1,3 +1,4 @@
+// kr-order: 70
 'use strict';
 // kr office module "lounge": the break room and the trophy shelf.
 // Finished and stale jobs rest in the break room (at most six figures, newest first), a coffee counter counts the jobs

@@ -1,3 +1,4 @@
+// kr-order: 140
 'use strict';
 // kr office module "hover": a small card for a character. Hovering a character with the mouse, or moving keyboard focus to its
 // hidden button, shows the job id, role, the first line of the task, the state, the run time and the last tool call. The card

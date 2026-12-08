@@ -1,3 +1,4 @@
+// kr-order: 30
 'use strict';
 // kr office module "blueprint": a kr flow drawn as a blueprint on the boardroom wall.
 // Plan, work (one box per task), test, fix rounds, review and integrate are connected boxes coloured by the state of

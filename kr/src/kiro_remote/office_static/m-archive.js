@@ -1,3 +1,4 @@
+// kr-order: 290
 'use strict';
 // kr office module "archive": the archive basement room (annex column x 1200..1400, band y 130..260). Jobs that are no longer running
 // (finished, failed or stale) are filed as boxes, one box per day, newest day first. A box is as full as its day is busy. A click or

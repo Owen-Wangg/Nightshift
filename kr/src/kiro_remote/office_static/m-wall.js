@@ -1,3 +1,4 @@
+// kr-order: 130
 'use strict';
 // kr office module "wall": the wall room, a strip of the office's back wall, holds a pixel-art wall clock with the local time,
 // a wall calendar with the date and a small framed banner with the number of jobs that run, finished today and failed

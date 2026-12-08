@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from kiro_remote import office
+
 STATIC = Path(__file__).resolve().parents[1] / "src" / "kiro_remote" / "office_static"
 PAGE = STATIC / "index.html"
 
@@ -183,8 +185,9 @@ def test_page_has_no_inline_script_and_loads_the_demo_only_on_request():
     bodies = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
     assert bodies and set(bodies) == {""}  # every tag is a src tag and none has code in it
     sources = re.findall(r'<script nonce="__KR_NONCE__" src="/static/([^"]+)"></script>', html)
-    assert len(sources) == len(bodies) and sources[0] == "office.js" and "demo.js" not in html
-    assert sorted(sources[1:]) == sorted(p.name for p in STATIC.glob("m-*.js"))  # every module is listed once, and nothing else
+    assert sources == ["office.js"] and "demo.js" not in html and office.INDEX_MODULES in html  # the server adds the modules
+    served = re.findall(r'src="/static/([^"]+)"', office.render_index("tok", "n"))
+    assert served[0] == "office.js" and sorted(served[1:]) == sorted(p.name for p in STATIC.glob("m-*.js"))
     app = (STATIC / "office.js").read_text(encoding="utf-8")
     assert "if (DEMO) {" in app and "/static/demo.js" in app and "demo.nonce = SCRIPT_NONCE" in app
     assert "window.krDemo = { jobs: DEMO_JOBS, api: demoApi," in (STATIC / "demo.js").read_text(encoding="utf-8")

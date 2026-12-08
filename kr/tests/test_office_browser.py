@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import threading
 import time
+from importlib import resources
 
 import pytest
 from test_office import BUCKET, DEV, J1, J2, StubS3, finished_job, put_live, running_job
@@ -412,7 +413,8 @@ def test_an_expired_login_shows_the_fix_in_the_banner(browser, expired_base):
     assert "aws sso login --profile dev" in banner
 
 # ------------------------------------------------------------------ the module system (window.krOffice)
-STUBS = ["boards", "warroom", "blueprint", "events", "servers", "ambience", "lounge", "mailroom", "accountant", "replay", "guardwall", "share", "wall", "hover", "bubble", "tour", "walk", "clutter", "celebrate", "weather", "fame", "helpdesk", "elevator", "report", "triage", "compare", "terminal", "phone", "archive"]
+# every office_static/m-NAME.js is a module, so a new file needs no edit here
+STUBS = sorted(p.name[2:-3] for p in resources.files("kiro_remote").joinpath("office_static").iterdir() if p.name.startswith("m-") and p.name.endswith(".js"))
 
 
 def open_demo(browser, base, tail: str = ""):

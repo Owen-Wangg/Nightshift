@@ -1,3 +1,4 @@
+// kr-order: 200
 'use strict';
 // kr office module "weather": seasons and weather in the windows of the office.
 //   - the CEO window (118,46,40,24) and the break room window (910,142,24,16, only while the lounge module shows its room)

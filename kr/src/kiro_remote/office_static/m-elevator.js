@@ -1,3 +1,4 @@
+// kr-order: 230
 'use strict';
 // kr office module "elevator": one floor per AgentCore session, in the bottom room of the second annex column.
 // The sessions come from /api/session (the sessions kr recorded on this machine; AWS is not asked), newest use first, at most six

@@ -1,3 +1,4 @@
+// kr-order: 250
 'use strict';
 // kr office module "triage": a small failure triage board on the back wall of the ops room, right of the OPS sign, above the right desk. It groups the failed jobs (finished with an exit code other than 0) by the meaning of the exit code, the same codes as
 // EXIT_SHORT in office.js: guard block (6), not pushed (5), timeout (124), cancelled (143), command failure (1), setup (4) and

@@ -1,3 +1,4 @@
+// kr-order: 240
 'use strict';
 // kr office module "report": a one page summary of today's jobs as plain text and Markdown, with a copy button.
 //

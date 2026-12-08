@@ -1,3 +1,4 @@
+// kr-order: 20
 'use strict';
 // kr office module "warroom": the batch war room. Each kr fan or kr flow batch (the job field `batch`) gets a table with a plaque
 // (the batch name), one chair per job, a job token per job on To do / Doing / Done lanes and a progress bar. A click or Enter on a
