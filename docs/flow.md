@@ -50,10 +50,12 @@ The file lists go into each worker's prompt. kr also checks them after the worke
 
 ## Steps
 
+The steps below are the order of the state machine. kr does not wait for a whole step before it starts the next job of a task (see [Pipelining](#pipelining)).
+
 Every marker word in the prompts carries a random per-run suffix of 16 hex characters, for example `KR_REVIEW_DONE_3fa9c01d27b4e856`. kr reads only markers with this run's suffix, so a line in the repository, a test log or a tool output that looks like a marker (or a marker left by an earlier flow) is not taken for one. The step descriptions below use the short names. There is no flag for this.
 
 1. **Plan** (only with `planner`). One `ceo` job prints the plan between lines `KR_PLAN_BEGIN_<nonce>` and `KR_PLAN_END_<nonce>`. The plan (at most 3000 characters) goes into every worker prompt. No plan block stops the flow.
-2. **Work.** One `dev` job per task, started together like `kr fan`. Each prompt has the goal, the plan, the task, the owned files, the branch to push and the test command.
+2. **Work.** One `dev` job per task, started together like `kr fan`. The test of a task starts when that task's worker exits 0, not when all workers are done. Each prompt has the goal, the plan, the task, the owned files, the branch to push and the test command.
 3. **Test.** One `kr exec` job per worker that exited 0. A test job that fails to start (kr gets no job ID) is started again, up to 2 times per flow, without using a fix round (the new job still counts toward the job limit); after that it counts as a test failure. It runs `git fetch <your fork URL> <branch>`, checks out `FETCH_HEAD` and runs `test.command`. The exit code is the verdict.
 4. **Review.** When every task's tests pass, one `board` job reviews all branches. kr reads only lines that start with `KR_FINDING <task-id>: ...` and needs the reviewer to exit 0 and print a final `KR_REVIEW_DONE_<nonce>` line. Without both the flow stops. A line that starts with `KR_FINDING` but does not parse (wrong-case id, missing colon, a literal `<task-id>`, or a missing or wrong suffix) is reported as unresolved, and the flow never integrates on it.
 5. **Fix.** Tasks whose worker failed, whose tests failed, or that have findings get a new worker job. It starts from the task's branch (or from the base when the worker never exited 0, and then the prompt says the branch may not exist) and its prompt has the failures and findings, marked as data. A worker with no exit code that may still be running (a batch that timed out, see Waiting below) gets no fix round: the flow stops and lists it as unresolved. A worker that crashed (no exit code and a heartbeat stale for 15 minutes) or left an unreadable exit code is known to have ended, so it gets a fix round like any failed worker. Then steps 3 and 4 run again.
@@ -62,13 +64,30 @@ Every marker word in the prompts carries a random per-run suffix of 16 hex chara
 
 kr does not open a PR. Compare the integration branch on GitHub yourself.
 
+## Pipelining
+
+The state machine in `advance` still works one batch at a time and decides every step, so the rules above do not change. `run_flow` reads every running job on each poll and, as soon as one result is known, starts the job that `advance` would start for that task once its batch is complete:
+
+- A worker (work or fix) that exits 0: its test job starts at once, while the other workers still run.
+- A worker that failed, or a test that failed: that task's fix job starts at once, as long as the next fix round is within `max_fix_rounds`. A fixed task is tested again as soon as its own fix exits 0.
+- The review starts when the last test of the round has passed, as before. The fix jobs for review findings start when the review ends.
+
+The early job is built by the same code as the batch job (same key, prompt and command). When `advance` reaches the batch, a job with the same key and an identical request is taken over, not started again. A request that differs is started again, and the early job stays in the table as unused.
+
+The limits still hold, and they are checked in Python before an early start:
+
+- **Jobs.** An early job starts only when the jobs started so far, the early jobs nobody has taken over, this job, the tests still to come in the batch and the last three steps (review, integrate, final test; for a fix also its test) fit in the limit. Otherwise nothing starts early and `advance` applies the limit to the batch as before. In the fakes the outcome, job count and fix rounds match the batch-at-a-time flow for every limit tried.
+- **Fix rounds.** `fix_rounds` is still counted only by `advance`. An early fix has the key of the round it would get in the batch (`fix:<task>:<n+1>`), and it starts only when `n + 1` is within the limit. A task's retest therefore never counts as a new round.
+- **Stops.** A worker that may still be running (no exit code) starts nothing early and stops the flow as before. If the flow stops while jobs started early are not taken over (for example another worker timed out), they are added to the table with the note `started early, not used`, counted in "Jobs started", and left to finish; their ID is reported as possibly still running if they have no exit code, and the session is then left running.
+- **Waiting.** The 5 hour timeout counts from the moment a batch is reached, for each job of it.
+
 ## Limits counted by kr
 
 These are checked in Python by the orchestrator, not left to an agent prompt:
 
 - **Fix rounds.** `max_fix_rounds` (default 2, hard maximum 5, 0 allowed) caps how many fix rounds start. When failures or findings remain after the last round, the flow stops and prints them under "Unresolved". A finding for a task id that is not in the manifest cannot be given to a worker, so it also stops the flow.
 - **Jobs.** At most 8 jobs per flow unless you pass `--max-jobs N`. A flow whose minimum (every step once, no fix round) is over the limit is refused before anything starts, also with `--dry-run`. If fix rounds would pass the limit later, the flow stops before that step and reports it.
-- **Waiting.** kr polls S3 every 15 seconds. A failed S3 read is retried on the next poll; 5 failed reads in a row abort the flow. A batch whose jobs have no exit code after 5 hours counts those jobs as failed, but such a job may still be running and pushing. For a worker, kr starts no fix round on its branch and stops with the task under "Unresolved"; check it with `kr status` and run the flow again. A job with no exit code whose heartbeat has been missing for 15 minutes is reported at once as probably crashed, without waiting for the 5 hours, unless the session says the job is still running (kr asks it with `kr-remote status`; the S3 copy of the heartbeat can lag by many minutes) or the session can't be reached and only the S3 rule is left; for a worker this is a failure that takes a fix round. An exit code file that can't be read as a number is treated the same way. Only a job that timed out with no exit code at all stops the flow as "may still be running". A job with no heartbeat at all is still waited for. Such jobs leave the session running, so you can inspect them.
+- **Waiting.** kr polls S3 every 15 seconds. A failed S3 read is retried on the next poll; 5 failed reads in a row abort the flow. Jobs started early are read in the same poll. A batch whose jobs have no exit code after 5 hours counts those jobs as failed, but such a job may still be running and pushing. For a worker, kr starts no fix round on its branch and stops with the task under "Unresolved"; check it with `kr status` and run the flow again. A job with no exit code whose heartbeat has been missing for 15 minutes is reported at once as probably crashed, without waiting for the 5 hours, unless the session says the job is still running (kr asks it with `kr-remote status`; the S3 copy of the heartbeat can lag by many minutes) or the session can't be reached and only the S3 rule is left; for a worker this is a failure that takes a fix round. An exit code file that can't be read as a number is treated the same way. Only a job that timed out with no exit code at all stops the flow as "may still be running". A job with no heartbeat at all is still waited for. Such jobs leave the session running, so you can inspect them.
 - **Long logs.** kr keeps the first 50,000 and last 150,000 characters of a job log, plus every `KR_` marker line and `KR_PLAN` block from the middle (up to 50,000 characters), so markers printed early in a long run are still read.
 
 ## Session and output

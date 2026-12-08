@@ -6,6 +6,7 @@ kr lost track of, is not listed; AWS is not asked, so "probably alive" is an est
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -70,15 +71,16 @@ def session_ended(state: State, session_id: str, idle_timeout: int, now: float) 
     return started is not None and now - started >= SESSION_MAX_SECONDS
 
 
-def describe(records: list[SessionRecord], current: str | None, idle_timeout: int, now: float) -> list[str]:
-    """Table lines, newest use first."""
+def describe(records: list[SessionRecord], current: str | None, idle_timeout: int, now: float,
+             pooled: frozenset[str] = frozenset()) -> list[str]:
+    """Table lines, newest use first. Warm pool sessions (kr pool) show "pool" as their mode."""
     lines = [f"{'':1} {'SESSION':<40} {'MODE':<5} {'AGE':>6} {'IDLE':>6}  STATE"]
     for record in sorted(records, key=lambda r: r.last_used, reverse=True):
         known = record.started > 0 and record.last_used > 0
         age = duration(now - record.started) if known else "?"
         idle = duration(now - record.last_used) if known else "?"
         state = "probably alive" if probably_alive(record, idle_timeout, now) else "probably ended"
-        lines.append(f"{'*' if record.id == current else '':1} {record.id:<40} {record.mode:<5} {age:>6} {idle:>6}  {state}")
+        lines.append(f"{'*' if record.id == current else '':1} {record.id:<40} {'pool' if record.id in pooled else record.mode:<5} {age:>6} {idle:>6}  {state}")
     return lines
 
 
@@ -117,7 +119,9 @@ def cmd_sessions(ctx: Context, as_json: bool = False) -> int:
     if not state.sessions:
         print("No sessions tracked by kr.")
         return 0
-    print("\n".join(describe(state.sessions, state.session, ctx.cfg.idle_timeout, time.time())))
+    from .pool import pool_ids
+
+    print("\n".join(describe(state.sessions, state.session, ctx.cfg.idle_timeout, time.time(), frozenset(pool_ids()))))
     print()
     print(f"Idle timeout: {duration(ctx.cfg.idle_timeout)}. \"probably alive\" means used less than that ago and "
           "started under 8 hours ago; kr can't ask AWS. * is the current session.")
@@ -176,6 +180,10 @@ def stop_all(ctx: Context) -> int:
             state.save()
         except Exception as error:  # noqa: BLE001 - the session is stopped; only the local record is stale
             say(f"{label}: stopped, but couldn't update the local state: {error}")
+    from .pool import forget, pool_ids
+
+    with contextlib.suppress(Exception):  # only pool.json is stale
+        forget([s for s in pool_ids() if s in state.stopped])
     if failed:
         say(f"{failed} of {len(targets)} sessions could not be stopped; they stay in `kr sessions`. "
             "They end at the idle timeout. Run kr stop --all again to retry.")

@@ -33,6 +33,31 @@ HEARTBEAT_LIVE_NAME = "heartbeat-live"  # put to S3 by kr-remote every 60 s; the
 EXIT_CODE_LIVE_NAME = "exit_code-live"  # put to S3 by kr-remote when a job ends; the mount's "exit_code" arrives late
 
 
+POLL_FIRST_SECONDS = 3.0  # first wait between polls; a job that ends soon is noticed within a few seconds
+POLL_WORKERS = 8  # parallel S3 reads per poll
+
+
+def poll_delay(attempt: int, cap: float) -> float:
+    """Seconds to wait after poll number `attempt` (0 is the first): 3, 3, 6, 12 ... up to cap."""
+    return min(cap, POLL_FIRST_SECONDS * 2 ** min(10, max(0, attempt - 1)))
+
+
+def parallel_map(fn, items: list) -> list:
+    """[fn(item) ...] in order, run on a small thread pool. An exception from fn is returned in its slot, not raised."""
+    def call(item):
+        try:
+            return fn(item)
+        except Exception as error:  # noqa: BLE001 - the caller decides which errors count
+            return error
+
+    if len(items) < 2:
+        return [call(item) for item in items]
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(min(POLL_WORKERS, len(items))) as pool:
+        return list(pool.map(call, items))
+
+
 def read_exit_code(get, prefix: str) -> tuple[str, float | None]:
     """(text, LastModified as epoch seconds or None) of the job's exit code at prefix: exit_code-live first,
     then the mount's exit_code file (older runtimes, and the file that arrives after the job). get(key)

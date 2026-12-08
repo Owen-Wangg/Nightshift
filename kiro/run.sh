@@ -287,6 +287,15 @@ esac
 if [ "$ACTION" = "login" ]; then
   KIRO_API_KEY=""
 else
+  # The GitHub check is independent of the key fetch: start it now and collect it below, so the
+  # two Token Vault round trips overlap. Its output and exit status are replayed in the old place.
+  case "$ACTION" in
+    chat|resume)
+      GH_OUT="$(mktemp)"; GH_ERR="$(mktemp)"
+      check_github_token >"$GH_OUT" 2>"$GH_ERR" &
+      GH_PID=$!
+      ;;
+  esac
   echo "[auth] Fetching KIRO_API_KEY from AgentCore Identity Token Vault..."
   KIRO_API_KEY="$(fetch_api_key)" || KIRO_API_KEY=""
 fi
@@ -302,6 +311,7 @@ elif [ "$ACTION" = "interactive" ] && [ -t 0 ]; then
 else
   # A job (chat, resume, passthrough) or a detached session: device-flow login would wait for a person forever.
   echo "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: kr keys (then kr doctor)." >&2
+  if [ -n "${GH_PID:-}" ]; then kill "$GH_PID" 2>/dev/null || true; rm -f "$GH_OUT" "$GH_ERR"; fi
   exit 3
 fi
 
@@ -334,9 +344,14 @@ fi
 rm -f "$HOME/.git-credentials"
 # Only jobs that use git need a valid token; an interactive shell or a passthrough command
 # must not fail (or wait for api.github.com) because of it.
-case "$ACTION" in
-  chat|resume) check_github_token ;;
-esac
+if [ -n "${GH_PID:-}" ]; then
+  gh_rc=0
+  wait "$GH_PID" || gh_rc=$?
+  cat "$GH_OUT"
+  cat "$GH_ERR" >&2
+  rm -f "$GH_OUT" "$GH_ERR"
+  [ "$gh_rc" -eq 0 ] || exit "$gh_rc"
+fi
 
 # ── Launch kiro-cli ──────────────────────────────────────────
 case "$ACTION" in

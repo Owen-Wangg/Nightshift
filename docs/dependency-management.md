@@ -2,7 +2,7 @@
 
 | Component | Declared in | Locked in | Notes |
 | --- | --- | --- | --- |
-| `kr` client (Python 3.10+) | `kr/pyproject.toml` (`boto3`, `botocore[crt]`, `bedrock-agentcore`; `pytest`, `pytest-cov` and `ruff` as a dev group, the last two pinned) | `kr/uv.lock` | Install with `uv sync --frozen`, test with `uv run pytest -q` from `kr/`. |
+| `kr` client (Python 3.10+) | `kr/pyproject.toml` (`boto3`, `botocore[crt]`, `bedrock-agentcore`; `pytest`, `pytest-xdist`, `pytest-cov` and `ruff` as a dev group, the last two pinned) | `kr/uv.lock` | Install with `uv sync --frozen`, test with `uv run pytest -q` from `kr/` (parallel by default; `-n0` runs one process). |
 | `kr-remote` on the runtime (Python 3.9) | `kiro/Dockerfile` | `boto3==${SYSTEM_BOTO3_VERSION}` (`1.42.97`, one `ARG` shared with the system install) in a dedicated virtual environment at `/opt/kr` | Python 3.9 is the system Python of Amazon Linux 2023. |
 | Image tools | `kiro/Dockerfile` `ARG`s: `NODE_VERSION`, `AWS_CDK_VERSION`, `UV_VERSION`, `PLAYWRIGHT_CLI_VERSION`, `TYPESCRIPT_VERSION`, `TS_NODE_VERSION`, `KIRO_CLI_VERSION`, `SYSTEM_BOTO3_VERSION`, `AWSCURL_VERSION` | the same `ARG`s | Node and uv downloads are verified by SHA-256; the Kiro CLI installer checks its package against the vendor's release manifest (no fixed hash or signature is published). |
 

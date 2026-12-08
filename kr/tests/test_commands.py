@@ -1489,3 +1489,29 @@ def test_fan_labels_all_its_jobs_with_one_batch_for_kr_office(ctx, monkeypatch, 
     assert len(sent) == 3 and len(batches) == 1
     (batch,) = batches
     assert re.fullmatch(r"fan [0-9a-f]{6}", batch) and sent[0]["job"].endswith(batch[4:])
+
+def test_shared_snapshots_build_and_upload_once_for_many_imports(ctx, snapshots):
+    shared = c.SharedSnapshots(ctx, Path("."), "shard-x")
+    for job in ("j1", "j2", "j3"):
+        c._import_changes(ctx, FakeRemote(run_replies=[ok_reply()]), Path("."), job, {"slug": "o/r"}, False, shared=shared)
+    assert snapshots == ["changes"]
+    ctx.boto_mock.client.return_value.upload_file.assert_called_once()
+
+
+def test_shared_snapshots_fall_back_once_and_import_from_the_shared_key(ctx, snapshots):
+    shared = c.SharedSnapshots(ctx, Path("."), "shard-x")
+    remotes = [FakeRemote(run_replies=[refused("missing-prerequisites"), ok_reply()]) for _ in range(2)]
+    for i, remote in enumerate(remotes):
+        c._import_changes(ctx, remote, Path("."), f"j{i}", {"slug": "o/r"}, False, shared=shared)
+    assert snapshots == ["changes", "history"]
+    assert ctx.boto_mock.client.return_value.upload_file.call_count == 2
+
+
+def test_shared_snapshots_do_not_cache_a_failed_upload(ctx, snapshots):
+    shared = c.SharedSnapshots(ctx, Path("."), "shard-x")
+    upload = ctx.boto_mock.client.return_value.upload_file
+    upload.side_effect = [OSError("net"), None]
+    with pytest.raises(OSError):
+        shared.get("changes")
+    assert shared.get("changes")[0].endswith("shard-x/changes-changes.bundle")
+    assert snapshots == ["changes", "changes"]

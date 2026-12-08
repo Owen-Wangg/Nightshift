@@ -120,3 +120,14 @@ def test_github_check_survives_a_response_without_a_status_line(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "reached-end" in result.stdout
     assert "HTTP ?" in result.stdout
+
+
+@posix_only
+def test_github_check_overlaps_the_key_fetch_and_a_401_still_stops_the_job():
+    """The check starts before the key fetch; its output and exit 4 are replayed afterwards."""
+    text = RUN_SH.read_text()
+    start = text.index("check_github_token >\"$GH_OUT\"")
+    fetch = text.index('KIRO_API_KEY="$(fetch_api_key)"')
+    wait = text.index('wait "$GH_PID"')
+    assert start < fetch < wait
+    assert '[ "$gh_rc" -eq 0 ] || exit "$gh_rc"' in text

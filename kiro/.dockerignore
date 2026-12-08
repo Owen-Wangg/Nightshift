@@ -9,6 +9,7 @@
 !git-credential-tokenvault
 !guard
 !steering
+!kr-lock
 
 # Never in the image, even inside the folders above.
 **/.*

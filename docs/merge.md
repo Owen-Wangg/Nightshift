@@ -72,3 +72,21 @@ With `--resolve` the job also pushes the clean part of the integration branch (m
 - The job log starts with the whole command (the compressed script, about 10 KB), as for any `kr exec` job.
 - The script is run with the VM's `python3` and `git`. It checks pairs of branches, not the final order of every possible merge, so a conflict between a branch and the base that moved on is found when that branch is merged (it is then listed with an empty `with`).
 - The tests run in a new worktree without `node_modules` or other untracked caches.
+
+## `kr ship`
+
+```bash
+kr ship 'agent/office-*' --into integration/office --test "cd kr && uv run pytest -q" [--title T] [--upstream OWNER/NAME] [--dry-run]
+```
+
+One command for the whole path from branches to a merged upstream `main`. `--into` is required (`agent/integration-NAME` or `integration/NAME`); `--base` is always `main`. It reuses the `kr merge` code, then works on your local clone with `gh` and `git`:
+
+1. Detects the fork and the upstream: `gh repo view <slug of the origin remote>` gives the fork and its parent (override the parent with `--upstream OWNER/NAME`), and the clone's git remotes give the remote names. It stops if no remote points at either repository.
+2. Refuses if the worktree is dirty, or if local `main` has commits that the fork's `main` or the upstream's `main` lacks (unpushed or diverged). If the fork's `main` is behind the upstream's, it is fast-forwarded first with a plain push of `<upstream>/main` (no force); if it has commits the upstream lacks, `kr ship` stops. So the tested tree is the one that lands.
+3. Runs `kr merge` (with `--test`, if given). Anything other than exit 0 ends `kr ship` with that exit code and nothing else happens.
+4. Opens a PR from the fork's integration branch to the upstream's `main` (`gh pr create`; the title defaults to `Merge <into>`) and merges it with `gh pr merge --merge --match-head-commit <tested head>`, so a push to the branch after the test cannot land untested. An open PR for the same head is reused instead of creating another. If the merge fails, kr prints `PR open: <url>`; fix the cause and run `kr ship` again.
+5. Fast-forwards local `main` from the upstream remote (`git merge --ff-only`, or `git fetch <upstream> main:main` when another branch is checked out), then runs `git push <fork> main:main`. Neither can rewrite history; nothing is forced.
+6. For each branch that `kr merge` reported as merged (not the others that only match the globs) and the integration branch, runs `git merge-base --is-ancestor` against local `main` and deletes the branch on the fork only if it is in `main`. The others are kept and listed.
+7. Prints a summary: the PR URL, what happened to `main`, the deleted and kept branches.
+
+`--dry-run` does only step 1 (the read-only detection) and prints all the steps; it merges, pushes and deletes nothing. `--new-session` is passed on to `kr merge`. If step 5 or 6 fails after the PR merged, kr says the PR is merged and prints the git commands to finish by hand.

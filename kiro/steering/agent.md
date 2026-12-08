@@ -54,6 +54,19 @@ The built-in `general-task-execution` sub-agent works under the guard: kr instal
 - Build and run the relevant tests before every commit.
 - Use `git -P` for log, diff, show and blame so output never pages.
 
+## Speed rules
+
+These make a task finish sooner. They never replace the Guard, Git Workflow, Restrictions or Finishing rules.
+
+- Read only the files the task names and the files they import. Do not re-read large docs; search with `grep` and read the matching lines.
+- Batch related edits into one pass per file instead of many small edits.
+- While iterating, run targeted tests: `<test command> path/to/test_file.py::test_name` (with pytest and xdist, add `-n0`) or `-k expr`. `-n0` skips the xdist start-up cost for a few tests.
+- Run the project's full test suite once, just before pushing, with the command the repo documents (in this repo `cd kr && uv run pytest -n auto -q`, about 40 s on the 8-core VM). Do not repeat full runs; after a failure, rerun only the failing tests, then the full suite once more at most.
+- Run the Python 3.10 check (`uv run --python 3.10 ...`) once, at the end, and only when the change touches code. A docs-only change skips it.
+- Browser (Chromium) tests are the slowest thing you can run: a serial run of every browser file takes about 18 min. Run only the browser test files your change touches, with `-n 6`, and never every browser file; the all-file run happens after the merge. Measured on earlier jobs: 46% of agent time went to all-file browser runs.
+- Run tests in the foreground with a `timeout`. Do not start a test run in the background and poll it with `sleep N; tail`: those polls took 27% of agent time.
+- Push as soon as the checks pass, verify with `git ls-remote --heads origin <branch>`, and print a short final summary.
+
 ## Finishing a task
 
 - A task is done when a check you ran says so, not when you believe it is. Run the project's tests, lint and build and read their output. Never weaken, skip or delete an existing test to make a run pass. Updating or extending one is fine when the behaviour change is the task. Say so in the report. If a test is wrong, say so in your final output and leave it unchanged.
