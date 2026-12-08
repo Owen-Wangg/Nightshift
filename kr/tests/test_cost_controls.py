@@ -387,7 +387,7 @@ def test_stop_when_done_waits_for_every_job_then_stops_the_fan_session(ctx, monk
     clock = Clock(monkeypatch, on_sleep)
     # job b exits 1: the session is still stopped, but kr reports the failure
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False, stop_when_done=True) == 1
-    assert clock.sleeps == [c.FAN_POLL_SECONDS, c.FAN_POLL_SECONDS, c.FAN_GRACE_SECONDS]
+    assert clock.sleeps == [3.0, 3.0, c.FAN_GRACE_SECONDS]  # the first polls are short
     assert remote.stopped
     err = capsys.readouterr().err
     assert "All jobs finished; 1 failed" in err and "Stopped session ...aaaaaa" in err
@@ -401,7 +401,7 @@ def test_stop_when_done_waits_a_grace_period_before_stopping(ctx, monkeypatch, t
     remote.stop = lambda: stopped_at.append(list(clock.sleeps)) or True
     clock = Clock(monkeypatch, lambda n, clock: [finish(s3, j) for j in fan_jobs(ctx)])
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 0
-    assert stopped_at == [[c.FAN_POLL_SECONDS, c.FAN_GRACE_SECONDS]]
+    assert stopped_at == [[3.0, c.FAN_GRACE_SECONDS]]
     assert c.FAN_GRACE_SECONDS == 20
 
 
@@ -463,7 +463,7 @@ def test_stop_when_done_gives_up_on_a_job_whose_heartbeat_is_long_stale(ctx, mon
 
     monkeypatch.setattr(ctx, "record", record_as_started_two_hours_ago)
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 1
-    assert clock.sleeps == [c.FAN_POLL_SECONDS]  # gave up at the second poll (one to confirm), not after 450 minutes
+    assert clock.sleeps == [3.0]  # gave up at the second poll (one to confirm), not after 450 minutes
     assert not remote.stopped
     err = capsys.readouterr().err
     assert "looks dead" in err and "kr stop --session sess-fan-aaaaaa" in err

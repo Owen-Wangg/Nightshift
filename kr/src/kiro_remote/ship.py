@@ -1,0 +1,256 @@
+"""kr ship: kr merge, then PR, merge, fast-forward main, push main and clean up branches.
+
+The merge itself is `merge.cmd_merge`. Only when it exits 0 does this module run gh and git on the local clone.
+Nothing is forced: main moves by fast-forward only, and a branch is deleted on the fork only after
+`git merge-base --is-ancestor` says it is in main. Only branches kr merge reported as merged, and the
+integration branch, are candidates.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+from . import merge as mg
+from . import merge_remote as mr
+from .config import KrError
+from .gitlocal import parse_github, remotes, repo_root
+from .output import say
+
+MAIN = "main"
+
+
+def run(args: list[str], cwd: Path | str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    """One external command (git or gh). The single place the module starts processes."""
+    try:
+        result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", check=False)
+    except FileNotFoundError:
+        raise KrError(f"{args[0]} isn't installed or isn't on PATH.") from None
+    if check and result.returncode != 0:
+        raise KrError(f"{' '.join(args[:3])} failed: {(result.stderr or result.stdout).strip()}")
+    return result
+
+
+def git(root: Path | str, *args: str, check: bool = True) -> str:
+    return run(["git", *args], cwd=root, check=check).stdout.strip()
+
+
+def check_slug(slug: str) -> str:
+    if parse_github(slug) is None or slug.count("/") != 1:
+        raise KrError(f"--upstream must be OWNER/NAME, not {slug!r}.")
+    return slug
+
+
+def remote_for(found: dict[str, str], slug: str) -> str | None:
+    for name, url in found.items():
+        parsed = parse_github(url)
+        if parsed and f"{parsed[0]}/{parsed[1]}".lower() == slug.lower():
+            return name
+    return None
+
+
+def detect(root: Path, upstream_arg: str | None) -> dict:
+    """Fork and upstream slugs and remote names, from `gh repo view` and the clone's git remotes."""
+    found = remotes(root)
+    parsed = parse_github(found["origin"]) if "origin" in found else None
+    if not parsed:
+        raise KrError("The git remote origin is missing or not a GitHub URL, so the fork cannot be named.")
+    origin_slug = f"{parsed[0]}/{parsed[1]}"
+    def view(slug: str) -> tuple[str, str]:
+        info = json.loads(run(["gh", "repo", "view", slug, "--json", "nameWithOwner,parent"], cwd=root).stdout or "{}")
+        parent = info.get("parent") or {}
+        return info.get("nameWithOwner") or "", (f"{parent['owner']['login']}/{parent['name']}"
+                                                  if parent.get("name") else "")
+
+    fork, parent_slug = view(origin_slug)
+    upstream = upstream_arg or parent_slug
+    if fork and (not upstream or upstream.lower() == fork.lower()):
+        # origin is the upstream itself (a clone of the upstream with the fork as another remote): the fork is
+        # the remote whose GitHub parent is origin.
+        for name, url in sorted(found.items()):
+            other = parse_github(url) if name != "origin" else None
+            if other:
+                slug, its_parent = view(f"{other[0]}/{other[1]}")
+                if slug and its_parent.lower() == fork.lower():
+                    fork, upstream = slug, its_parent
+                    break
+    if not fork or not upstream:
+        raise KrError("Cannot tell the upstream repository. Pass --upstream OWNER/NAME.")
+    if fork.lower() == upstream.lower():
+        raise KrError(f"{fork} is the upstream itself; kr ship needs a fork to ship from.")
+    fork_remote, up_remote = remote_for(found, fork), remote_for(found, upstream)
+    if not fork_remote:
+        raise KrError(f"No git remote points at the fork {fork}.")
+    if not up_remote:
+        raise KrError(f"No git remote points at the upstream {upstream}. Add one: git remote add upstream <url>")
+    return {"fork": fork, "upstream": upstream, "fork_remote": fork_remote, "upstream_remote": up_remote,
+            "fork_url": found[fork_remote]}
+
+
+def check_clean(root: Path) -> None:
+    if git(root, "status", "--porcelain"):
+        raise KrError("The worktree is dirty. Commit or stash your changes before kr ship.")
+
+
+def check_main(root: Path, det: dict) -> None:
+    """Refuse unless local main is a plain ancestor of both mains, then make the fork's main equal the upstream's.
+
+    A fork main that is behind the upstream's is fast-forwarded with a plain (non-force) push, so the tested
+    tree is the one that lands upstream.
+    """
+    fr, ur = det["fork_remote"], det["upstream_remote"]
+    if run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{MAIN}"], cwd=root, check=False).returncode != 0:
+        raise KrError(f"There is no local {MAIN} branch.")
+    git(root, "fetch", fr, MAIN)
+    git(root, "fetch", ur, MAIN)
+    for remote in (fr, ur):
+        ref = f"refs/remotes/{remote}/{MAIN}"
+        if run(["git", "merge-base", "--is-ancestor", f"refs/heads/{MAIN}", ref], cwd=root, check=False).returncode != 0:
+            ahead = git(root, "rev-list", "--count", f"{ref}..refs/heads/{MAIN}")
+            raise KrError(f"Local {MAIN} has {ahead} commit(s) that {remote}/{MAIN} lacks (unpushed or diverged). "
+                          "Sort that out first; kr ship never rewrites main.")
+    fork_ref, up_ref = f"refs/remotes/{fr}/{MAIN}", f"refs/remotes/{ur}/{MAIN}"
+    if git(root, "rev-parse", fork_ref) == git(root, "rev-parse", up_ref):
+        return
+    if run(["git", "merge-base", "--is-ancestor", fork_ref, up_ref], cwd=root, check=False).returncode != 0:
+        raise KrError(f"{fr}/{MAIN} has commits that {ur}/{MAIN} lacks, so the fork's {MAIN} cannot be "
+                      "fast-forwarded. Sort that out first; kr ship never rewrites main.")
+    say(f"{fr}/{MAIN} is behind {ur}/{MAIN}; fast-forwarding it (no force).")
+    git(root, "push", fr, f"{up_ref}:refs/heads/{MAIN}")
+    git(root, "fetch", fr, MAIN)
+
+
+def fork_heads(root: Path, remote: str) -> list[str]:
+    out = git(root, "ls-remote", "--heads", remote)
+    return [line.split("refs/heads/", 1)[1] for line in out.splitlines() if "refs/heads/" in line]
+
+
+def plan_steps(det: dict, patterns: list[str], into: str, test: str | None, title: str) -> list[str]:
+    fr, ur = det["fork_remote"], det["upstream_remote"]
+    return [
+        (f"check: worktree clean; local {MAIN} not ahead of or diverged from {fr}/{MAIN} and {ur}/{MAIN}; "
+         f"fast-forward {fr}/{MAIN} to {ur}/{MAIN} (no force) when it is behind"),
+        f"kr merge {' '.join(patterns)} --into {into}" + (f" --test {test!r}" if test else "") + f" (fork {det['fork']})",
+        f"only if the merge exited 0: gh pr create --repo {det['upstream']} --head {into} --base {MAIN} --title {title!r}",
+        "gh pr merge <PR> --merge --match-head-commit <tested head sha> (an open PR for the same head is reused)",
+        f"update local {MAIN} from {ur}/{MAIN} (fast-forward only)",
+        f"git push {fr} {MAIN}:{MAIN} (no force)",
+        (f"for each branch kr merge reported as merged and {into}: delete on {fr} only if git merge-base "
+         f"--is-ancestor says it is in {MAIN}"),
+        "print a summary",
+    ]
+
+
+def tested_head(root: Path, det: dict, into: str, result: dict) -> str:
+    """The commit kr merge tested: the merge result's head, else the fork's current tip of the branch."""
+    head = str(result.get("head") or "")
+    if not head:
+        out = git(root, "ls-remote", det["fork_remote"], f"refs/heads/{into}")
+        head = out.split()[0] if out else ""
+    if not head:
+        raise KrError(f"Cannot tell which commit of {into} was tested; not opening a PR.")
+    return head
+
+
+def find_open_pr(root: Path, det: dict, into: str) -> str:
+    owner = det["fork"].split("/")[0]
+    out = run(["gh", "pr", "list", "--repo", det["upstream"], "--head", into, "--state", "open",
+               "--json", "url,headRepositoryOwner"], cwd=root).stdout or "[]"
+    for pr in json.loads(out):
+        if ((pr.get("headRepositoryOwner") or {}).get("login") or "").lower() == owner.lower() and pr.get("url"):
+            return pr["url"]
+    return ""
+
+
+def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str) -> str:
+    owner = det["fork"].split("/")[0]
+    body = f"Integration branch {into} from {det['fork']}, merged and tested by kr ship."
+    url = find_open_pr(root, det, into)
+    if url:
+        say(f"Reusing the open PR {url}")
+    else:
+        out = run(["gh", "pr", "create", "--repo", det["upstream"], "--head", f"{owner}:{into}", "--base", MAIN,
+                   "--title", title, "--body", body], cwd=root).stdout.strip()
+        url = out.splitlines()[-1].strip() if out else ""
+        if not url:
+            raise KrError("gh pr create printed no PR URL.")
+    try:
+        run(["gh", "pr", "merge", url, "--merge", "--match-head-commit", head], cwd=root)
+    except KrError:
+        say(f"PR open: {url}. It was not merged. Merge it (the tested head is {head}), then run kr ship again.")
+        raise
+    return url
+
+
+def fast_forward_main(root: Path, det: dict) -> None:
+    ur, fr = det["upstream_remote"], det["fork_remote"]
+    if git(root, "rev-parse", "--abbrev-ref", "HEAD") == MAIN:
+        git(root, "fetch", ur, MAIN)
+        git(root, "merge", "--ff-only", f"refs/remotes/{ur}/{MAIN}")
+    else:
+        git(root, "fetch", ur, f"{MAIN}:{MAIN}")  # git refuses this unless it is a fast-forward
+    git(root, "push", fr, f"{MAIN}:{MAIN}")
+
+
+def delete_merged(root: Path, remote: str, branches: list[str]) -> tuple[list[str], list[str]]:
+    """(deleted, kept). A branch goes only when the fork's copy is an ancestor of local main."""
+    git(root, "fetch", remote)
+    deleted, kept = [], []
+    for name in branches:
+        if name in mr.PROTECTED:
+            continue
+        ref = f"refs/remotes/{remote}/{name}"
+        if run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=root, check=False).returncode != 0:
+            continue  # already gone on the fork
+        if run(["git", "merge-base", "--is-ancestor", ref, f"refs/heads/{MAIN}"], cwd=root, check=False).returncode == 0:
+            git(root, "push", remote, "--delete", name)
+            deleted.append(name)
+        else:
+            kept.append(name)
+    return deleted, kept
+
+
+def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str | None, upstream: str | None,
+             dry_run: bool = False, new_session: bool = False) -> int:
+    mg.check_patterns(patterns)
+    into = mg.check_into(into)
+    if upstream:
+        check_slug(upstream)
+    root = repo_root()
+    det = detect(root, upstream)
+    title = title or f"Merge {into}"
+    if dry_run:
+        say(f"kr ship (dry run): {det['fork']} ({det['fork_remote']}) -> {det['upstream']} ({det['upstream_remote']})")
+        for number, step in enumerate(plan_steps(det, patterns, into, test, title), 1):
+            say(f"{number}. {step}")
+        return 0
+    check_clean(root)
+    check_main(root, det)
+    result: dict = {}
+    code = mg.cmd_merge(ctx, patterns, MAIN, into, test, False, det["fork"], new_session, result)
+    if code != 0:
+        say(f"kr merge exited {code}; nothing was shipped.")
+        return code
+    head = tested_head(root, det, into, result)
+    url = open_and_merge_pr(root, det, into, title, head)
+    say(f"Merged {url}")
+    fr, ur = det["fork_remote"], det["upstream_remote"]
+    try:
+        fast_forward_main(root, det)
+        deleted, kept = delete_merged(root, fr, [*result.get("merged", []), into])
+    except KrError as err:
+        say(f"The PR {url} is already merged; only the local clean-up failed: {err}")
+        say("Recover with:")
+        say(f"  git fetch {ur} {MAIN} && git checkout {MAIN} && git merge --ff-only {ur}/{MAIN}")
+        say(f"  git push {fr} {MAIN}:{MAIN}")
+        say(f"  git push {fr} --delete {into}   (and each merged source branch)")
+        raise
+    say("\nkr ship summary")
+    say(f"  PR: {url}")
+    say(f"  {MAIN}: fast-forwarded from {det['upstream_remote']} and pushed to {det['fork_remote']}")
+    say(f"  deleted on {det['fork_remote']}: {', '.join(deleted) or '(none)'}")
+    if kept:
+        say(f"  kept (not in {MAIN}): {', '.join(kept)}")
+    return 0

@@ -15,7 +15,7 @@ dependencies = [
 kr = "kiro_remote.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pyyaml>=6", "pytest-cov==7.1.0", "ruff==0.17.6"]
+dev = ["pytest>=8", "pyyaml>=6", "pytest-cov==7.1.0", "pytest-xdist>=3.6", "ruff==0.17.6"]
 
 [build-system]
 requires = ["hatchling>=1.27,<2"]
@@ -26,6 +26,8 @@ packages = ["src/kiro_remote"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Parallel by default. Opt out with `-n0` (one process, for a debugger or `-s`); `-n 4` sets the count.
+addopts = "-n auto"
 # Our own deprecations and leaked files/sockets fail the run; third-party warnings (pydantic) do not.
 filterwarnings = [
     "error::ResourceWarning",

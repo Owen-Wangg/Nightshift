@@ -23,3 +23,6 @@ kiro/steering/ubc-cic-*.md
 
 # playwright-cli console logs from browser test runs
 .playwright-cli/
+
+# kr's lock files, copied here for the image build (CI, kr admin build-image)
+kiro/kr-lock/

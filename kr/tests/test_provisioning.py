@@ -1282,6 +1282,7 @@ def test_image_zip_is_an_allow_list_without_dotfiles_or_stray_folders(tmp_path):
         "Dockerfile", "git-credential-tokenvault", "guard/a.sh", "healthcheck.py", "kr-remote", "pip-constraints.txt",
         "run.sh",
         "steering/a.md"]
+    assert "kr-lock" in p._IMAGE_INCLUDE
 
 
 def test_dockerignore_allows_what_the_zip_allows():

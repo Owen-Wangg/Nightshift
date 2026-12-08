@@ -38,14 +38,21 @@ def repo(tmp_path, monkeypatch):
     return tmp_path
 
 
-def verdict(guard, cmd, cwd, seconds=6):
-    """'block', 'allow', 'hang' or 'crash: ...' for one command."""
+def verdict(guard, cmd, cwd, seconds=6, wall_seconds=30):
+    """'block', 'allow', 'hang' or 'crash: ...' for one command.
+
+    A hang is more than `seconds` of this process's CPU time (a runaway parser) or more than
+    `wall_seconds` of wall time (a blocked call). CPU time, not wall time, keeps the test stable on
+    a busy 2-core CI runner where other test workers compete for the CPU."""
     def on_alarm(*_):
         raise TimeoutError
 
-    old_err, old_handler = sys.stderr, signal.signal(signal.SIGALRM, on_alarm)
+    old_err = sys.stderr
+    old_alarm = signal.signal(signal.SIGALRM, on_alarm)
+    old_prof = signal.signal(signal.SIGPROF, on_alarm)
     sys.stderr = io.StringIO()
-    signal.alarm(seconds)
+    signal.setitimer(signal.ITIMER_PROF, seconds)
+    signal.alarm(wall_seconds)
     try:
         guard.check_command(cmd, str(cwd))
         return "allow"
@@ -56,8 +63,10 @@ def verdict(guard, cmd, cwd, seconds=6):
     except BaseException as e:  # noqa: BLE001 - any escape is a finding
         return f"crash: {e!r}"
     finally:
+        signal.setitimer(signal.ITIMER_PROF, 0)
         signal.alarm(0)
-        signal.signal(signal.SIGALRM, old_handler)
+        signal.signal(signal.SIGALRM, old_alarm)
+        signal.signal(signal.SIGPROF, old_prof)
         sys.stderr = old_err
 
 
@@ -228,3 +237,12 @@ def test_nul_byte_is_blocked_not_crashed(guard, repo):
 def test_uv_run_pytest_with_a_python_file_does_not_parse_it_as_shell(guard, repo):
     (repo / "t.py").write_text("print('`')\n")  # an unterminated backtick: not valid shell
     assert verdict(guard, "uv run --frozen pytest -q t.py", repo) == "allow"
+
+
+def test_a_busy_loop_still_counts_as_a_hang(repo):
+    class Spinning:
+        def check_command(self, cmd, cwd):
+            while True:
+                pass
+
+    assert verdict(Spinning(), "ls", repo, seconds=1) == "hang"

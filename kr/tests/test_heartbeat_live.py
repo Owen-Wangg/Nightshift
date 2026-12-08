@@ -304,7 +304,7 @@ def test_exit_code_live_is_put_after_the_mount_write_and_never_by_the_heartbeat(
     text = SCRIPT.read_text()
     assert text.count('"/exit_code-live"') == 1
     assert "exit_code-live" not in text.split("def heartbeat(")[1].split("def heartbeat_live_key")[0]
-    assert text.index("write_exit_code(d, job_id, code, log)\n") < text.index("put_exit_code_live(job_id, code, log)")
+    assert text.index("write_exit_code(d, job_id, code, log)\n") < text.index("put_exit_code_live(job_id, code, late_log)")
 
 
 def test_read_exit_code_prefers_live_and_falls_back():
@@ -321,3 +321,49 @@ def test_read_exit_code_prefers_live_and_falls_back():
     store["p/exit_code-live"] = ("  ", 7.0)
     assert read_exit_code(get, "p/") == ("0", 9.0)
     assert read_exit_code(lambda key: (None, None), "p/") == ("", None)
+
+
+# ------------------------------------------------------------------ output-final.log
+
+
+@linux_only
+def test_output_final_is_put_beside_exit_code_live(monkeypatch, tmp_path):
+    mod = load()
+    monkeypatch.setenv("KR_DEVELOPER", "dev1")
+    monkeypatch.setenv("KR_BUCKET", "bkt")
+    fake = FakeS3()
+    monkeypatch.setattr(mod, "s3_client", lambda: fake)
+    monkeypatch.setattr(mod, "job_dir", lambda job_id: tmp_path)
+    (tmp_path / "output.log").write_bytes(b"line\n[kr] finished with exit code 0\n")
+    job = _unique("jobG")
+    assert mod.put_output_final_live(job) is True
+    put = fake.puts[0]
+    assert put["Key"] == f"agents/users/dev1/jobs/{job}/output-final.log"
+    assert put["Body"] == b"line\n[kr] finished with exit code 0\n"
+    assert mod.output_final_live_key(job).rsplit("/", 1)[0] == mod.exit_code_live_key(job).rsplit("/", 1)[0]
+
+
+@linux_only
+def test_output_final_is_capped_and_failure_never_raises(monkeypatch, tmp_path):
+    mod = load()
+    monkeypatch.setenv("KR_DEVELOPER", "dev1")
+    monkeypatch.setenv("KR_BUCKET", "bkt")
+    monkeypatch.setattr(mod, "OUTPUT_FINAL_MAX_BYTES", 10)
+    monkeypatch.setattr(mod, "job_dir", lambda job_id: tmp_path)
+    (tmp_path / "output.log").write_bytes(b"x" * 25)
+    fake = FakeS3()
+    monkeypatch.setattr(mod, "s3_client", lambda: fake)
+    assert mod.put_output_final_live(_unique("jobH")) is True and fake.puts[0]["Body"] == b"x" * 10
+    messages = []
+    monkeypatch.setattr(mod, "s3_client", lambda: FakeS3(fail_first=1))
+    assert mod.put_output_final_live(_unique("jobI"), messages.append) is False
+    assert messages[0].startswith("live final log put failed")
+
+
+@linux_only
+def test_finished_line_is_logged_before_the_final_tail_and_exit_code():
+    text = SCRIPT.read_text()
+    run = text.split("def cmd_run(")[1]
+    finished = run.index('log(f"finished with exit code {code}")')
+    assert finished < run.index("stop.set()") < run.index("write_exit_code(d, job_id, code, log)")
+    assert run.index("write_exit_code(d, job_id, code, log)") < run.index("put_output_final_live(job_id, late_log)") < run.index("put_exit_code_live(job_id, code, late_log)")

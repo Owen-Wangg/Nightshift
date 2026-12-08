@@ -13,7 +13,7 @@ You do not need Docker, Node.js or CDK to work on `kr`. The agent image is built
 
 ## Check your change
 
-Run these from `kr/` before every commit. `ruff` and `pytest-cov` are pinned in the dev dependency group of `kr/pyproject.toml`, so `uv run` uses the same versions everywhere.
+Run these from `kr/` before every commit. `ruff`, `pytest-cov` and `pytest-xdist` are in in the dev dependency group of `kr/pyproject.toml`, (`ruff` and `pytest-cov` are pinned), so `uv run` uses the same versions everywhere.
 
 ```bash
 uv sync --frozen
@@ -21,7 +21,7 @@ uv run ruff check .
 uv run pytest -q --cov=kiro_remote --cov-report=term-missing:skip-covered
 ```
 
-The coverage floor (`fail_under` in `kr/pyproject.toml`) applies to that last command.
+The coverage floor (`fail_under` in `kr/pyproject.toml`) applies to that last command. Tests run in parallel by default (`addopts = "-n auto"` in `kr/pyproject.toml`, about 45 s on 8 cores instead of 200 s). Use `-n0` for one process, for example with a debugger or `-s`, and `-n 4` to set the worker count. Tests must not share temp paths, fixed ports or global state: use `tmp_path`, port 0 and `monkeypatch`.
 
 If you change anything under `kiro/`, also run these from the repository root:
 
