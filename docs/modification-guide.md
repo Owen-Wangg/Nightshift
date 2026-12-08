@@ -208,7 +208,7 @@ The `kr office` page has three kinds of test, all in `kr/tests`:
 - `test_office_browser.py` drives Chromium through `playwright-cli` and runs only with `KR_BROWSER_TESTS=1` (and `playwright-cli` on the PATH). No CI job runs it today. A step for the Ubuntu job that already checks `playwright-cli` and Chrome would run this, from the repository root:
 
   ```
-  cd kr && KR_REQUIRE_NODE=1 KR_BROWSER_TESTS=1 uv run pytest -q -rs -p no:cacheprovider --no-cov tests/test_office_browser.py
+  cd kr && KR_REQUIRE_NODE=1 KR_BROWSER_TESTS=1 uv run pytest -q -rs -p no:cacheprovider --no-cov -n 6 tests/test_office_browser*.py
   ```
 
   The first Chromium launch can take up to 240 s. The CI definition is protected from agents, so a person has to add the step.
@@ -219,13 +219,25 @@ The Chromium suite (`tests/test_office_browser*.py`, 89 tests) took 20 min 45 s 
 
 - One Chromium per pytest process. The `browser` fixture in `test_office_browser.py` keeps one `playwright-cli` session for the whole run, and `open_page` navigates it with `goto`. Each test has its own server on its own port, so it has its own origin and its own `localStorage`. A test that calls `set-reduced-motion` is reset before the next one starts. Keep using `browser`, `base`, `s3`, `open_page`, `keep_shot`, `pin_day`, `console_errors`, `wait_frame` and `pytestmark` from `test_office_browser`; their names and arguments do not change.
 - `browser.wait(expr)` polls inside the page every 50 ms and costs one call. Use it, and `wait_frame(browser, n)` (n animation frames), instead of `time.sleep`.
-- Run the files in parallel with pytest-xdist. It is not a project dependency, so add it for the run (each worker gets its own Chromium, named by its process id):
+- Run the files in parallel with pytest-xdist. It is a dev dependency and `addopts` in `kr/pyproject.toml` sets `-n auto`, so every run is parallel; pass `-n 6` for the Chromium files (each worker gets its own Chromium, named by its process id, and its own servers on port 0):
 
   ```
-  cd kr && KR_BROWSER_TESTS=1 uv run --with pytest-xdist pytest -q --no-cov -p no:cacheprovider -n 8 tests/test_office_browser*.py
+  cd kr && KR_BROWSER_TESTS=1 uv run pytest -q --no-cov -p no:cacheprovider -n 6 tests/test_office_browser*.py
   ```
 
-  Measured on AgentCore (8 cores): one process 20 min 45 s before and 17 min 7 s after the shared browser and in-page waits; with `-n 4` 4 min 34 s; with `-n 8` 3 min 16 s. Use `-n 4` on a smaller machine: a loaded machine slows every call, which is what timing-sensitive tests feel first. Without `-n` the tests run one after another, as before. `KR_BROWSER_SHOTS=DIR` works with `-n`.
+  Measured on AgentCore (8 cores, all 156 tests of `test_office_browser*.py` passing every time):
+
+  | `-n` | wall time |
+  |------|-----------|
+  | 4 | 7 min 28 s |
+  | 6 | 5 min 35 s |
+  | 8 | 5 min 52 s |
+
+  Earlier numbers: one process 20 min 45 s before and 17 min 7 s after the shared browser and in-page waits. `-n 6` is fastest: with 8 workers the machine is fully loaded and every `playwright-cli` call slows down, which costs as much as the extra workers gain. No port or profile collisions showed up at `-n 8`: session names carry the process id, each session has its own profile, and servers bind port 0. Use `-n 4` on a smaller machine. `-n0` runs the tests one after another. `KR_BROWSER_SHOTS=DIR` works with `-n`.
+
+## Running the unit suite fast
+
+The whole suite is parallel by default (`addopts = "-n auto"` in `kr/pyproject.toml`; `pytest-xdist` is in the dev group, so `uv sync --locked` installs it). On the 8-core AgentCore VM it takes about 40 s of test time and 45 s in all, against about 200 s serial. Opt out with `-n0` (one process, for a debugger, `-s` or `--pdb`); `-n 4` sets the count. `-p no:xdist` does not work, because `addopts` would then fail on `-n`. After changing shared fixtures, run the suite several times with `-n auto` and once with `-n 8`; all such runs passed on Python 3.12 and 3.10. A new test must not use a fixed path or port, a job id shared with other tests, or global state it does not restore: use `tmp_path`, port 0 and `monkeypatch`.
 
 ## Adding a changelog entry
 

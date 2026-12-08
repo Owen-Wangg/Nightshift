@@ -7,6 +7,8 @@ never runs `git push` or `git merge` itself.
 The workflow is a state machine made of pure functions (`new_state`, `advance`) that know nothing about
 AWS. `run_flow` connects them to a starter (starts jobs) and a reader (reads results), both of which tests
 replace with fakes. The fix-round limit and the job cap are counted in `advance`, never by an agent.
+`run_flow` also pipelines: it starts a task's test or fix as soon as the result it depends on is known, with the
+same requests `advance` builds, and `advance` takes those jobs over when its batch is reached (see `_Pipeline`).
 """
 
 from __future__ import annotations
@@ -945,29 +947,33 @@ def _reserve(state: FlowState, batch: Sequence[JobRequest], phase: str) -> FlowS
     return dataclasses.replace(state, phase=phase, pending=tuple(batch), started=state.started + len(batch))
 
 
-def _work_batch(state: FlowState, kind: str, task_ids: Sequence[str]) -> FlowState:
+def _work_request(state: FlowState, kind: str, task_id: str) -> JobRequest:
     manifest = state.manifest
-    batch = []
-    for task_id in task_ids:
-        task = next(t for t in manifest.tasks if t.id == task_id)
-        current = _task(state, task_id)
-        fixing = kind == "fix"
-        # A worker that never pushed has no branch to continue on, so it starts again from the base.
-        continues = fixing and current.worker_exit == 0
-        batch.append(JobRequest(key=f"{kind}:{task_id}:{state.fix_rounds}", kind=kind, task=task_id, role="dev",
-                                prompt=worker_prompt(manifest, task, state.plan, current if fixing else None,
-                                                     continues),
-                                base=task.branch if continues else manifest.base))
-    return _reserve(state, batch, kind)
+    task = next(t for t in manifest.tasks if t.id == task_id)
+    current = _task(state, task_id)
+    fixing = kind == "fix"
+    # A worker that never pushed has no branch to continue on, so it starts again from the base.
+    continues = fixing and current.worker_exit == 0
+    return JobRequest(key=f"{kind}:{task_id}:{state.fix_rounds}", kind=kind, task=task_id, role="dev",
+                      prompt=worker_prompt(manifest, task, state.plan, current if fixing else None, continues),
+                      base=task.branch if continues else manifest.base)
+
+
+def _work_batch(state: FlowState, kind: str, task_ids: Sequence[str]) -> FlowState:
+    return _reserve(state, [_work_request(state, kind, tid) for tid in task_ids], kind)
+
+
+def _test_request(state: FlowState, task_id: str, retry: int = 0) -> JobRequest:
+    manifest = state.manifest
+    return JobRequest(key=f"test:{task_id}:{state.fix_rounds}" + (f"r{retry}" if retry else ""), kind="test",
+                      task=task_id, role="ops",
+                      command=exec_test_command(next(t for t in manifest.tasks if t.id == task_id).branch,
+                                                manifest.test_command, state.fetch_from, manifest.base,
+                                                check_files=True, nonce=state.nonce))
 
 
 def _test_batch(state: FlowState, task_ids: Sequence[str], retry: int = 0) -> FlowState:
-    manifest = state.manifest
-    batch = [JobRequest(key=f"test:{tid}:{state.fix_rounds}" + (f"r{retry}" if retry else ""), kind="test", task=tid, role="ops",
-                        command=exec_test_command(next(t for t in manifest.tasks if t.id == tid).branch,
-                                                 manifest.test_command, state.fetch_from, manifest.base,
-                                                 check_files=True, nonce=state.nonce)) for tid in task_ids]
-    return _reserve(state, batch, "test")
+    return _reserve(state, [_test_request(state, tid, retry) for tid in task_ids], "test")
 
 
 def new_state(manifest: Manifest, max_jobs: int = DEFAULT_MAX_JOBS, fetch_from: str = "origin",
@@ -1007,12 +1013,37 @@ def _branch_of(state: FlowState, task_id: str) -> str:
 
 def _fix_or_stop(state: FlowState, task_ids: Sequence[str]) -> FlowState:
     """The only place a fix round is counted. Stops with the unresolved list once the limit is used."""
-    limit = min(state.manifest.max_fix_rounds, HARD_MAX_FIX_ROUNDS)
-    if state.fix_rounds >= limit:
+    if state.fix_rounds >= _fix_limit(state):
         return _finish(state, "unresolved", _unfixed(state))
     nxt = _work_batch(dataclasses.replace(state, fix_rounds=state.fix_rounds + 1), "fix", task_ids)
     # A round the job cap refused never started: don't report it as used.
     return dataclasses.replace(nxt, fix_rounds=state.fix_rounds) if nxt.outcome == "job-cap" else nxt
+
+
+def _apply_worker(state: FlowState, request: JobRequest, result: JobResult) -> FlowState:
+    """Record a work or fix job's result on its task (and forget the older test and review verdicts)."""
+    # No exit code but a job ID: the job may still be running and pushing. Never fix over it.
+    # A job known to be dead (crashed, unreadable exit code) is not unknown: it can take a fix round.
+    unknown = result.exit_code is None and result.job_id is not None and not result.dead
+    current = dataclasses.replace(_task(state, request.task), worker_exit=result.exit_code,
+                                  worker_tail=result.error or tail(result.log, 400), test_exit=None,
+                                  test_tail="", findings=(), unknown=unknown, violations=(), unchecked=False)
+    return _with_task(state, current)
+
+
+def _apply_test(state: FlowState, request: JobRequest, result: JobResult) -> FlowState:
+    """Record a test job's result on its task, with the ownership check read from its log."""
+    task = _task(state, request.task)
+    changed = changed_files(result.log, state.nonce) if result.job_id is not None else None
+    violations = tuple(ownership_violations(
+        next(t for t in state.manifest.tasks if t.id == task.id).files, changed or ()))
+    return _with_task(state, dataclasses.replace(task, test_exit=result.exit_code, violations=violations,
+                                                 unchecked=changed is None and result.job_id is not None,
+                                                 test_tail=result.error or tail(result.log, 1500)))
+
+
+def _fix_limit(state: FlowState) -> int:
+    return min(state.manifest.max_fix_rounds, HARD_MAX_FIX_ROUNDS)
 
 
 def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
@@ -1035,15 +1066,7 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
 
     if phase in ("work", "fix"):
         for request in requests:
-            result = got[request.key]
-            # No exit code but a job ID: the job may still be running and pushing. Never fix over it.
-            # A job known to be dead (crashed, unreadable exit code) is not unknown: it can take a fix round.
-            unknown = result.exit_code is None and result.job_id is not None and not result.dead
-            current = dataclasses.replace(_task(state, request.task), worker_exit=result.exit_code,
-                                          worker_tail=result.error or tail(result.log, 400), test_exit=None,
-                                          test_tail="", findings=(), unknown=unknown, violations=(),
-                                          unchecked=False)
-            state = _with_task(state, current)
+            state = _apply_worker(state, request, got[request.key])
         lost = [t for t in state.tasks if t.unknown]
         if lost:
             return _finish(state, "unresolved", [
@@ -1062,14 +1085,7 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
             retry_ids = [r.task for r in requests if got[r.key].job_id is None]
             requests = tuple(r for r in requests if r.task not in retry_ids)
         for request in requests:
-            result = got[request.key]
-            task = _task(state, request.task)
-            changed = changed_files(result.log, state.nonce) if result.job_id is not None else None
-            violations = tuple(ownership_violations(
-                next(t for t in state.manifest.tasks if t.id == task.id).files, changed or ()))
-            state = _with_task(state, dataclasses.replace(task, test_exit=result.exit_code, violations=violations,
-                                                          unchecked=changed is None and result.job_id is not None,
-                                                          test_tail=result.error or tail(result.log, 1500)))
+            state = _apply_test(state, request, got[request.key])
         if retry_ids:
             retry = state.start_retries + 1
             return _test_batch(dataclasses.replace(state, start_retries=retry), retry_ids, retry)
@@ -1190,18 +1206,173 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
     return results
 
 
+TAIL_JOBS = 3  # review, integrate and final test: the jobs every successful flow still needs after the tests
+
+
+class _Pipeline:
+    """Runs the batches of the state machine, but starts some jobs before their batch is reached.
+
+    `advance` still decides everything, one batch at a time. While a batch is waited for, this class reads every
+    job that is running (also the ones started early) and, the moment one result is known, starts the job that
+    `advance` would start for that task after the batch: the test of a worker that exited 0, or the fix of a
+    task whose worker or test failed. It builds that job with the same functions `advance` uses. When the batch
+    that contains it is reached, a job with the same key and an identical request is taken over instead of being
+    started again; a different request is never reused. Jobs started early are counted against the job cap and
+    the fix-round limit here, with room left for the steps that must follow; a job that would not fit is simply
+    left to `advance`, which then applies the limits as before. A job started early that no batch takes over is
+    listed in the summary and counted as started."""
+
+    def __init__(self, starter: Starter, reader: Reader, sleep: Callable[[float], None],
+                 monotonic: Callable[[], float], poll: float, timeout: float,
+                 on_finish: Callable[[str], None] | None = None):
+        self.starter, self.reader, self.sleep, self.monotonic = starter, reader, sleep, monotonic
+        self.poll, self.timeout, self.on_finish = poll, timeout, on_finish
+        self.jobs: dict[str, tuple[JobRequest, Started]] = {}   # every job started by this flow, by key
+        self.results: dict[str, JobResult] = {}
+        self.claimed: set[str] = set()                          # keys a batch of the state machine has taken over
+        self.leftovers: list[tuple[JobRequest, Started, JobResult | None]] = []  # replaced by a different request
+        self.digested: set[str] = set()                         # results already used to start follow-up jobs
+        self.read_errors = 0
+        self.state: FlowState | None = None
+        self.scratch: FlowState | None = None                   # `state` plus the results read since, per task
+
+    # -- starting
+
+    def _start(self, requests: Sequence[JobRequest]) -> list[str]:
+        """Start requests, record them, and return the keys whose start failed (they have a result already)."""
+        started = self.starter.start(requests)
+        failed = []
+        for request in requests:
+            info = started.get(request.key) or Started(None, "the job was not started")
+            self.jobs[request.key] = (request, info)
+            if info.job_id is None:
+                self.results[request.key] = JobResult(None, None, "", info.error or "the job was not started")
+                failed.append(request.key)
+        return failed
+
+    def _unclaimed(self) -> int:
+        return sum(1 for key in self.jobs if key not in self.claimed) + len(self.leftovers)
+
+    def _room(self, extra: int) -> bool:
+        assert self.state is not None
+        return self.state.started + self._unclaimed() + extra <= self.state.max_jobs
+
+    # -- follow-up jobs
+
+    def _follow_up(self, request: JobRequest, result: JobResult) -> JobRequest | None:
+        """The job `advance` would start next for this task, when it is already known."""
+        state, scratch = self.state, self.scratch
+        assert state is not None and scratch is not None
+        if request.kind not in ("work", "fix", "test") or request.task is None:
+            return None
+        rnd = request_round(request)
+        if request.kind == "test":
+            if result.job_id is None and state.start_retries < MAX_START_RETRIES:
+                return None  # advance starts it again without a fix round
+            scratch = self.scratch = _apply_test(scratch, request, result)
+            failing = bool(_issues(_task(scratch, request.task)))
+        else:
+            if result.exit_code is None and result.job_id is not None and not result.dead:
+                return None  # it may still be running and pushing: the flow stops there, nothing is built on it
+            scratch = self.scratch = _apply_worker(scratch, request, result)
+            failing = result.exit_code != 0
+            if not failing:
+                waiting = sum(1 for r in state.pending if r.kind in ("work", "fix")
+                              and r.key not in self.digested and r.key != request.key)
+                if not self._room(1 + waiting + TAIL_JOBS):  # this test, the tests still to come, the last steps
+                    return None
+                return _test_request(dataclasses.replace(scratch, fix_rounds=rnd), request.task)
+        if failing and rnd < _fix_limit(state) and self._room(2 + TAIL_JOBS):  # the fix, its test, the last steps
+            return _work_request(dataclasses.replace(scratch, fix_rounds=rnd + 1), "fix", request.task)
+        return None
+
+    def _digest(self, keys: Sequence[str]) -> None:
+        early: list[JobRequest] = []
+        for key in keys:
+            if key in self.digested:
+                continue
+            self.digested.add(key)
+            request, _ = self.jobs[key]
+            follow = self._follow_up(request, self.results[key])
+            if follow is not None and follow.key not in self.jobs:
+                early.append(follow)
+        if early:
+            self._digest(self._start(early))
+
+    # -- waiting
+
+    def _read_all(self) -> list[str]:
+        done = []
+        for key, (_, info) in list(self.jobs.items()):
+            if key in self.results or info.job_id is None:
+                continue
+            try:
+                found = self.reader.read(info.job_id)
+            except KrError:
+                # One throttled or dropped S3 read must not abort a multi-hour flow; give up after repeats.
+                self.read_errors += 1
+                if self.read_errors >= MAX_READ_ERRORS:
+                    raise
+                continue
+            self.read_errors = 0
+            if found is not None:
+                self.results[key] = dataclasses.replace(found, job_id=info.job_id)
+                done.append(key)
+                if self.on_finish:
+                    self.on_finish(info.job_id)
+        return done
+
+    def run_batch(self, state: FlowState) -> dict[str, JobResult]:
+        self.state = self.scratch = state
+        fresh = []
+        for request in state.pending:
+            known = self.jobs.get(request.key)
+            if known is not None and known[0] != request:
+                self.leftovers.append((known[0], known[1], self.results.pop(request.key, None)))
+                self.digested.discard(request.key)
+                del self.jobs[request.key]
+                known = None
+            if known is None:
+                fresh.append(request)
+            self.claimed.add(request.key)
+        if fresh:
+            self._digest(self._start(fresh))
+        keys = [r.key for r in state.pending]
+        deadline = self.monotonic() + self.timeout
+        while any(key not in self.results for key in keys):
+            self._digest(self._read_all())
+            if all(key in self.results for key in keys):
+                break
+            if self.monotonic() >= deadline:
+                for key in keys:
+                    if key not in self.results:
+                        self.results[key] = JobResult(self.jobs[key][1].job_id, None, "",
+                                                      f"no exit code after {self.timeout / 60:g} minutes")
+                break
+            self.sleep(self.poll)
+        return {key: self.results[key] for key in keys}
+
+    def with_leftovers(self, state: FlowState) -> FlowState:
+        """Add the jobs started early that no batch took over to the rows and the job count."""
+        unused = [(r, i, self.results.get(k)) for k, (r, i) in self.jobs.items() if k not in self.claimed]
+        unused += self.leftovers
+        rows = tuple(_row(r, res or JobResult(i.job_id, None, "", i.error), "started early, not used")
+                     for r, i, res in unused)
+        return dataclasses.replace(state, rows=state.rows + rows, started=state.started + len(unused))
+
+
 def run_flow(manifest: Manifest, max_jobs: int, starter: Starter, reader: Reader,
              on_state: Callable[[FlowState], None] | None = None, poll: float = POLL_SECONDS,
              timeout: float = BATCH_TIMEOUT_SECONDS, sleep: Callable[[float], None] = time.sleep,
              monotonic: Callable[[], float] = time.monotonic, fetch_from: str = "origin",
-             resolve: bool = False) -> FlowState:
+             resolve: bool = False, on_finish: Callable[[str], None] | None = None) -> FlowState:
     state = new_state(manifest, max_jobs, fetch_from, nonce=secrets.token_hex(8), resolve=resolve)
+    pipeline = _Pipeline(starter, reader, sleep, monotonic, poll, timeout, on_finish)
     while state.outcome is None:
         if on_state:
             on_state(state)
-        started = starter.start(state.pending)
-        results = wait_for_batch(state.pending, started, reader, sleep, monotonic, poll, timeout)
-        state = advance(state, results)
+        state = advance(state, pipeline.run_batch(state))
+    state = pipeline.with_leftovers(state)
     if on_state:
         on_state(state)
     return state
@@ -1478,7 +1649,7 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
                              flow=manifest.name)
     reader.session_states = lambda: c.session_job_states(remote)
     seen: list[FlowState] = []
-    in_flight: list[str] = []   # job IDs of the batch that was started and has no result yet
+    in_flight: list[str] = []   # job IDs that were started and have no result yet
 
     class _Tracking:
         def start(self, requests: Sequence[JobRequest]) -> Mapping[str, Started]:
@@ -1488,12 +1659,15 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
 
     def show(state: FlowState) -> None:
         seen.append(state)
-        in_flight.clear()  # the previous batch has results by now
         if state.pending:
             c.say(f"[{state.phase}] starting {len(state.pending)} job(s); {state.started} of {limit} used")
 
+    def finished(job_id: str) -> None:
+        if job_id in in_flight:
+            in_flight.remove(job_id)
+
     try:
-        final = run_flow(manifest, limit, _Tracking(), reader, on_state=show,
+        final = run_flow(manifest, limit, _Tracking(), reader, on_state=show, on_finish=finished,
                          fetch_from=fetch_from, **({"resolve": True} if resolve else {}))
     finally:
         live = [r.job_id for r in (seen[-1].rows if seen else ()) if r.exit_code == "-" and r.job_id != "-"]

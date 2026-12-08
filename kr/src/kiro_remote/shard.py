@@ -1,0 +1,547 @@
+"""kr shard: run one pytest command split by test file across several microVMs.
+
+The split, the command rewriting and the result parsing are pure functions (testable without AWS).
+cmd_shard starts one `kr exec` style job per shard, each in its own new session, waits for all of
+them, prints one table and ends every session it started.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import re
+import shlex
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .config import KrError
+from .output import say
+from .remote import new_session_id
+
+WEIGHTS_NAME = ".kr-shard-weights.json"
+# Looked at after WEIGHTS_NAME. Same JSON shape; keys may be test ids (pytest-split writes `.test_durations`).
+WEIGHT_FALLBACKS = (".test_durations", ".pytest_cache/v/cache/durations")
+DEFAULT_TIMEOUT_MINUTES = 60.0
+POLL_SECONDS = 5.0
+MAX_SHARDS = 32
+START_ATTEMPTS = 2  # the first try and one retry
+PYTEST_NAMES = {"pytest", "py.test"}
+SKIP_DIRS = {"node_modules", "__pycache__", "venv", "site-packages", "build", "dist"}
+# pytest options whose next word is a value, never a path.
+VALUE_OPTIONS = {"-k", "-m", "-n", "-p", "-c", "-o", "-W", "--ignore", "--ignore-glob", "--deselect", "--rootdir",
+                 "--confcutdir", "--maxfail", "--durations", "--durations-min", "--junitxml", "--cov", "--cov-report",
+                 "--cov-fail-under", "--tb", "--basetemp", "--import-mode", "--dist", "--numprocesses",
+                 "--override-ini", "--log-level", "--timeout", "--color", "--capture", "--cache-dir"}
+
+
+# ------------------------------------------------------------------ the command
+
+
+@dataclass
+class Located:
+    """A shell command split around its pytest invocation."""
+
+    before: list[str]  # tokens up to and including `pytest` (or `python -m pytest`)
+    args: list[str]  # the pytest arguments
+    after: list[str]  # operator and the rest of the command line
+    workdir: str  # directory (relative to where kr runs) pytest starts in, from a leading `cd`
+
+
+def _is_operator(token: str) -> bool:
+    return bool(token) and all(ch in "();<>|&" for ch in token)
+
+
+def tokenize(command: str) -> list[str]:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError as error:
+        raise KrError(f"Can't read the command: {error}") from None
+
+
+def render(tokens: list[str]) -> str:
+    """Tokens back to one shell line: operators as they are, words quoted."""
+    return " ".join(token if _is_operator(token) else shlex.quote(token) for token in tokens)
+
+
+def locate_pytest(command: str) -> Located:
+    tokens = tokenize(command)
+    workdir = "."
+    for i, token in enumerate(tokens):
+        if token == "cd" and i + 2 < len(tokens) and tokens[i + 2] in ("&&", ";") and not _is_operator(tokens[i + 1]):
+            workdir = (Path(workdir) / tokens[i + 1]).as_posix()
+        name = token.rsplit("/", 1)[-1]
+        after_m = i > 0 and tokens[i - 1] == "-m"
+        if not ((name in PYTEST_NAMES and not token.startswith("-") and not after_m) or (name == "pytest" and after_m)):
+            continue
+        start = i
+        end = next((j for j in range(start + 1, len(tokens)) if _is_operator(tokens[j])), len(tokens))
+        return Located(tokens[:start + 1], tokens[start + 1:end], tokens[end:], workdir)
+    raise KrError("kr shard needs a pytest command, for example: kr shard --jobs 4 -- pytest -q tests")
+
+
+def split_paths(args: list[str], base: Path) -> tuple[list[str], list[str]]:
+    """(options and other words, test paths) of the pytest arguments. A path is an argument that exists
+    under base and is not the value of an option. A test id (`file.py::test`) is refused."""
+    rest: list[str] = []
+    paths: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            rest.append(arg)
+            skip = False
+        elif arg.startswith("-"):
+            rest.append(arg)
+            skip = arg in VALUE_OPTIONS
+        elif "::" in arg and (base / arg.split("::", 1)[0]).exists():
+            raise KrError(f"kr shard splits by test file; remove the test id {arg!r} or run it without kr shard.")
+        elif (base / arg).exists():
+            paths.append(arg)
+        else:
+            rest.append(arg)
+    return rest, paths
+
+
+def default_paths(base: Path) -> list[str]:
+    """What pytest would collect with no path: `testpaths` from pyproject.toml or pytest.ini, else ."""
+    for name in ("pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
+        try:
+            text = (base / name).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        found = re.search(r"^testpaths\s*[=:]\s*(\[[^\]]*\]|.+)$", text, re.MULTILINE | re.DOTALL)
+        if found:
+            raw = found.group(1)
+            words = re.findall(r"""["']([^"']+)["']""", raw) if raw.startswith("[") else raw.split("\n")[0].split()
+            words = [word for word in words if (base / word).exists()]
+            if words:
+                return words
+    return ["."]
+
+
+def is_test_file(name: str) -> bool:
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def find_test_files(base: Path, paths: list[str]) -> list[str]:
+    """Test files under the paths, as sorted posix paths relative to base. Explicit files count as given."""
+    found: set[str] = set()
+    for path in paths:
+        target = base / path
+        if target.is_file():
+            found.add(Path(path).as_posix().removeprefix("./"))
+            continue
+        for item in target.rglob("*.py"):
+            relative = item.relative_to(base)
+            if any(part.startswith(".") or part in SKIP_DIRS for part in relative.parts[:-1]):
+                continue
+            if is_test_file(item.name) and item.is_file():
+                found.add(relative.as_posix())
+    return sorted(found)
+
+
+def shard_command(located: Located, rest: list[str], files: list[str], durations: bool = False) -> str:
+    """The command one shard runs: the user's command with its paths replaced by this shard's files."""
+    extra = ["-rfE"] + (["--durations=0", "--durations-min=0"] if durations else [])
+    return render(located.before + rest + extra + files + located.after)
+
+
+# ------------------------------------------------------------------ the split
+
+
+def load_weights(candidates: list[Path], explicit: bool = False) -> dict[str, float]:
+    """Seconds per test file from the first readable weights file. Keys that are test ids ('f.py::t') add up
+    per file. explicit: a missing or broken file is an error instead of being skipped."""
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise TypeError("not a JSON object")
+        except (OSError, TypeError, ValueError) as error:
+            if explicit:
+                raise KrError(f"Can't use the weights file {path}: {error}") from None
+            continue
+        weights: dict[str, float] = {}
+        for key, value in data.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                name = str(key).split("::", 1)[0].replace("\\", "/").removeprefix("./")
+                weights[name] = weights.get(name, 0.0) + float(value)
+        return weights
+    return {}
+
+
+def estimate_weights(files: list[str], known: dict[str, float], sizes: dict[str, int]) -> dict[str, float]:
+    """A weight for every file. Files with no known time get their size times the seconds-per-byte of the
+    files that have both; with no known time at all the size itself is the weight."""
+    both = [f for f in files if known.get(f, 0) > 0 and sizes.get(f, 0) > 0]
+    scale = sum(known[f] for f in both) / sum(sizes[f] for f in both) if both else 1.0
+    return {f: known[f] if f in known else max(sizes.get(f, 0), 1) * scale for f in files}
+
+
+def split_files(files: list[str], weights: dict[str, float], shards: int) -> list[list[str]]:
+    """Longest-processing-time-first split: the heaviest file goes to the lightest shard. Deterministic
+    (ties by name and by shard number). Never returns an empty shard; the result is sorted per shard."""
+    if shards < 1:
+        raise ValueError("shards must be at least 1")
+    shards = min(shards, len(files)) or 1
+    bins: list[list[str]] = [[] for _ in range(shards)]
+    loads = [0.0] * shards
+    for name in sorted(files, key=lambda f: (-weights.get(f, 0.0), f)):
+        target = min(range(shards), key=lambda i: (loads[i], len(bins[i]), i))
+        bins[target].append(name)
+        loads[target] += weights.get(name, 0.0)
+    return [sorted(group) for group in bins if group]
+
+
+def merge_weights(old: dict[str, float], measured: dict[str, float]) -> dict[str, float]:
+    """Measured times replace old ones; files not measured keep theirs."""
+    merged = {**old, **measured}
+    return {name: round(merged[name], 2) for name in sorted(merged)}
+
+
+# ------------------------------------------------------------------ results
+
+
+_SUMMARY = re.compile(r"^=*\s*((?:\d+ [a-z][a-z ]*?(?:, )?)+) in ([\d.]+)s")
+_FAILED = re.compile(r"^(FAILED|ERROR) (\S+?)(?: - .*)?\s*$")
+_DURATION = re.compile(r"^\s*([\d.]+)s (?:call|setup|teardown)\s+(\S+?)::")
+
+
+def parse_summary(log: str) -> str:
+    """The pytest result line ('2 failed, 10 passed in 3.4s'), or '' when the log has none."""
+    for line in reversed(log.splitlines()):
+        found = _SUMMARY.match(line.strip())
+        if found:
+            return f"{found.group(1).strip()} in {found.group(2)}s"
+    return ""
+
+
+def parse_failed_ids(log: str) -> list[str]:
+    """Test ids of the FAILED/ERROR lines of pytest's short summary (-rfE), in order, once each."""
+    seen: dict[str, None] = {}
+    for line in log.splitlines():
+        found = _FAILED.match(line.rstrip())
+        if found and ("::" in found.group(2) or found.group(2).endswith(".py")):
+            seen.setdefault(found.group(2), None)
+    return list(seen)
+
+
+def parse_durations(log: str) -> dict[str, float]:
+    """Seconds per test file from `--durations=0` lines ('1.20s call tests/test_a.py::test_x')."""
+    totals: dict[str, float] = {}
+    for line in log.splitlines():
+        found = _DURATION.match(line)
+        if found:
+            name = found.group(2).replace("\\", "/")
+            totals[name] = totals.get(name, 0.0) + float(found.group(1))
+    return totals
+
+
+@dataclass
+class ShardResult:
+    index: int
+    files: list[str]
+    state: str = "waiting"  # passed, failed, not started, timeout, cancelled, error
+    code: int | None = None
+    job_id: str | None = None
+    session: str | None = None
+    seconds: float = 0.0
+    summary: str = ""
+    failed_ids: list[str] = field(default_factory=list)
+    durations: dict[str, float] = field(default_factory=dict)
+    error: str = ""
+
+
+def combine_exit(results: list[ShardResult], interrupted: bool = False) -> int:
+    """0 only when every shard ran and exited 0; 130 after Ctrl+C; otherwise 1."""
+    if interrupted:
+        return 130
+    return 0 if results and all(r.state == "passed" and r.code == 0 for r in results) else 1
+
+
+def all_failed_ids(results: list[ShardResult]) -> list[str]:
+    seen: dict[str, None] = {}
+    for result in results:
+        for test_id in result.failed_ids:
+            seen.setdefault(test_id, None)
+    return list(seen)
+
+
+def format_table(results: list[ShardResult]) -> str:
+    rows = [("SHARD", "FILES", "TIME", "RESULT", "PYTEST")]
+    for r in results:
+        result = r.state if r.code is None else f"{r.state} (exit {r.code})"
+        rows.append((str(r.index + 1), str(len(r.files)), f"{r.seconds:.0f}s", result, r.summary or r.error[:60]))
+    widths = [max(len(row[i]) for row in rows) for i in range(4)]
+    lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)) + "  " + row[4] for row in rows]
+    return "\n".join(line.rstrip() for line in lines)
+
+
+def format_report(results: list[ShardResult], interrupted: bool = False) -> str:
+    code = combine_exit(results, interrupted)
+    text = format_table(results)
+    failed = all_failed_ids(results)
+    if failed:
+        text += f"\n\nFailed tests ({len(failed)}):\n" + "\n".join(f"  {test_id}" for test_id in failed)
+    bad = [r for r in results if r.state not in ("passed", "failed")]
+    if bad:
+        text += "\n\nShards that did not finish:\n" + "\n".join(
+            f"  shard {r.index + 1}: {r.state}" + (f": {r.error}" if r.error else "") for r in bad)
+    return text + f"\n\nkr shard: {'PASSED' if code == 0 else 'FAILED'} (exit {code})"
+
+
+# ------------------------------------------------------------------ running
+
+
+class SessionRegistry:
+    """The sessions this run started. Only these are ever stopped."""
+
+    def __init__(self, ctx, keep: bool):
+        self.ctx = ctx
+        self.keep = keep
+        self.lock = threading.Lock()
+        self.live: set[str] = set()
+
+    def new(self) -> str:
+        session = new_session_id(self.ctx.cfg.developer)
+        with self.lock:
+            self.live.add(session)
+            self.ctx.state.track_session(session, "exec")
+            self.ctx.state.save()
+        return session
+
+    def stop(self, session: str) -> None:
+        with self.lock:
+            if session not in self.live:
+                return
+            self.live.discard(session)
+        try:
+            self.ctx.remote(session).stop()
+        except Exception as error:  # noqa: BLE001 - report, keep going: the other sessions must still be stopped
+            say(f"Couldn't stop session ...{session[-6:]}: {error}\nRun: kr stop --session {session}")
+            return
+        with self.lock:
+            self.ctx.state.forget_session(session)
+            try:
+                self.ctx.state.save()
+            except Exception as error:  # noqa: BLE001 - only the local record is stale
+                say(f"Couldn't update the local state: {error}")
+
+    def stop_all(self) -> None:
+        with self.lock:
+            sessions = sorted(self.live)
+        if self.keep:
+            for session in sessions:
+                say(f"Session kept running (and billing): kr stop --session {session}")
+            return
+        for session in sessions:
+            self.stop(session)
+
+
+class Run:
+    """What the shard workers share."""
+
+    def __init__(self, ctx, root: Path, repo: dict, subdir: str | None, history: bool, timeout: float,
+                 sessions: SessionRegistry, poll: float = POLL_SECONDS):
+        self.ctx, self.root, self.repo, self.subdir, self.history = ctx, root, repo, subdir, history
+        self.timeout, self.sessions, self.poll = timeout, sessions, poll
+        self.cancel = threading.Event()
+
+
+def _start_shard(run: Run, result: ShardResult, command: str) -> None:
+    """Start the shard's job in a new session; retry once in a fresh session. Raises KrError when both fail."""
+    from . import commands as c
+
+    last: Exception | None = None
+    for attempt in range(START_ATTEMPTS):
+        if run.cancel.is_set():
+            raise KrError("cancelled")
+        session = run.sessions.new()
+        result.session, result.job_id = session, c.new_job_id()
+        try:
+            remote = run.ctx.remote(session)
+            c._import_changes(run.ctx, remote, run.root, result.job_id, run.repo, run.history)
+            spec = {"mode": "exec", "command": command, "repo": run.repo, "subdir": run.subdir}
+            c._start_recorded(run.ctx, remote, result.job_id, "exec", run.repo["slug"], command, spec)
+            return
+        except Exception as error:  # noqa: BLE001 - any failure to start is retried, then reported
+            last = error
+            run.sessions.stop(session)
+            if attempt + 1 < START_ATTEMPTS and not run.cancel.is_set():
+                say(f"Shard {result.index + 1} didn't start ({error}); trying once more in a new session.")
+    raise KrError(str(last))
+
+
+def _wait_exit(run: Run, result: ShardResult) -> str | None:
+    """The job's exit code once S3 has it. None when cancelled, "timeout" or "dead" when it will never come."""
+    from . import commands as c
+
+    began, deadline = time.time(), time.monotonic() + run.timeout * 60
+    suspect, errors = False, 0
+    remote = run.ctx.remote(result.session)
+    while not run.cancel.is_set():
+        try:
+            code = c._exit_code(run.ctx, result.job_id)
+            errors = 0
+            if code is not None:
+                return code.strip()
+            if c.looks_dead(run.ctx, c.SessionStates(remote), result.job_id, began):
+                if suspect:
+                    return "dead"
+                suspect = True
+            else:
+                suspect = False
+        except Exception as error:  # noqa: BLE001 - S3 and AWS errors; give up after several in a row
+            errors += 1
+            if errors >= c.FAN_MAX_READ_ERRORS:
+                raise KrError(f"Couldn't read the job state: {error}") from None
+        if time.monotonic() >= deadline:
+            return "timeout"
+        run.cancel.wait(run.poll)
+    return None
+
+
+def _read_log(run: Run, job_id: str) -> str:
+    """output.log from S3. The log is synced after exit_code, so read until it shows pytest's last line or stops growing."""
+    from . import commands as c
+
+    s3, bucket = run.ctx.s3(), run.ctx.cfg.bucket
+    key = c.job_prefix(run.ctx.cfg.developer, job_id) + "output.log"
+    log, previous = "", None
+    for _ in range(8):
+        log = c._s3_text(s3, bucket, key) or ""
+        if parse_summary(log) or log == previous:
+            break
+        previous = log
+        time.sleep(min(3.0, run.poll))
+    return log
+
+
+def _cancel_job(run: Run, result: ShardResult) -> None:
+    from .extras import cancel_script
+
+    if result.session and result.job_id:
+        try:
+            run.ctx.remote(result.session).run(cancel_script(result.job_id))
+        except Exception as error:  # noqa: BLE001 - best effort; the session is stopped next
+            say(f"Couldn't cancel job {result.job_id[-4:]}: {error}")
+
+
+def run_shard(run: Run, result: ShardResult, command: str, durations: bool) -> ShardResult:
+    """One worker: start, wait, collect, stop the session. Never raises."""
+    began = time.monotonic()
+    started = False
+    try:
+        _start_shard(run, result, command)
+        started = True
+        say(f"Shard {result.index + 1}: job {result.job_id[-4:]} started ({len(result.files)} files).")
+        code = _wait_exit(run, result)
+        if code is None:
+            result.state = "cancelled"
+        elif code in ("timeout", "dead"):
+            result.state = code
+            result.error = ("no exit code after " + f"{run.timeout:g} min" if code == "timeout"
+                            else "no exit code and no heartbeat; the job looks dead")
+            if code == "timeout":
+                _cancel_job(run, result)
+        else:
+            from . import commands as c
+
+            result.code = c.exit_status(code)
+            log = _read_log(run, result.job_id)
+            result.summary, result.failed_ids = parse_summary(log), parse_failed_ids(log)
+            result.durations = parse_durations(log) if durations else {}
+            result.state = "passed" if result.code == 0 else "failed"
+    except KrError as error:
+        result.state = "cancelled" if run.cancel.is_set() else "error" if started else "not started"
+        result.error = str(error)
+    except Exception as error:  # noqa: BLE001 - one broken shard must not hide the others
+        result.state, result.error = "error", f"{type(error).__name__}: {error}"
+    finally:
+        result.seconds = time.monotonic() - began
+        if result.session and not run.sessions.keep:
+            run.sessions.stop(result.session)
+    return result
+
+
+def plan(command: str, jobs: int, cwd: Path, weights_file: str | None, root: Path):
+    """(located, rest, groups, base, weights): everything that doesn't need AWS."""
+    located = locate_pytest(command)
+    base = (cwd / located.workdir).resolve()
+    rest, paths = split_paths(located.args, base)
+    files = find_test_files(base, paths or default_paths(base))
+    if not files:
+        raise KrError(f"No test files (test_*.py or *_test.py) found under {', '.join(paths or default_paths(base))}.")
+    if weights_file:
+        known = load_weights([Path(weights_file)], explicit=True)
+    else:
+        names = (WEIGHTS_NAME, *WEIGHT_FALLBACKS)
+        known = load_weights([d / n for d in dict.fromkeys((base, root)) for n in names])
+    sizes = {f: (base / f).stat().st_size for f in files}
+    weights = estimate_weights(files, known, sizes)
+    return located, rest, split_files(files, weights, jobs), base, known
+
+
+def cmd_shard(ctx, jobs: int, command: str, history: bool = False, weights_file: str | None = None,
+              write_weights: str | None = None, timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES,
+              keep_sessions: bool = False) -> int:
+    from . import commands as c
+    from .gitlocal import repo_root
+
+    if not 1 <= jobs <= MAX_SHARDS:
+        raise KrError(f"--jobs must be between 1 and {MAX_SHARDS}.")
+    if not timeout_minutes > 0:
+        raise KrError("--timeout must be more than 0 minutes.")
+    if not command.strip():
+        raise KrError("The command is empty.")
+    root = repo_root()
+    located, rest, groups, base, _ = plan(command, jobs, Path.cwd(), weights_file, root)
+    if len(groups) < jobs:
+        say(f"Only {sum(len(g) for g in groups)} test file(s): using {len(groups)} shard(s) instead of {jobs}.")
+    durations = write_weights is not None
+    repo = c._exec_repo(ctx, root)
+    results = [ShardResult(i, group) for i, group in enumerate(groups)]
+    commands = [shard_command(located, rest, group, durations) for group in groups]
+    sessions = SessionRegistry(ctx, keep_sessions)
+    run = Run(ctx, root, repo, c._subdir(root), history, timeout_minutes, sessions)
+    ctx.s3()  # create the client before the threads share the AWS session
+    say(f"Starting {len(groups)} shard(s), each in its own microVM (a cold start takes about 25 s).")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(groups))
+    futures = [pool.submit(run_shard, run, r, cmd, durations) for r, cmd in zip(results, commands)]
+    interrupted = False
+    try:
+        pending = set(futures)
+        while pending:
+            _, pending = concurrent.futures.wait(pending, timeout=1.0)
+    except KeyboardInterrupt:
+        interrupted = True
+        say("\nInterrupted: cancelling every shard and stopping the sessions this run started.")
+        run.cancel.set()
+        try:
+            list(pool.map(lambda r: _cancel_job(run, r), [r for r in results if r.job_id and r.state == "waiting"]))
+        except KeyboardInterrupt:
+            say("Interrupted again: stopping the sessions now.")
+    finally:
+        if interrupted:
+            run.cancel.set()
+        pool.shutdown(wait=not interrupted, cancel_futures=True)
+        sessions.stop_all()
+    print(format_report(results, interrupted), flush=True)
+    if write_weights is not None:
+        _write_weights(Path(write_weights) if write_weights else base / WEIGHTS_NAME, results)
+    return combine_exit(results, interrupted)
+
+
+def _write_weights(path: Path, results: list[ShardResult]) -> None:
+    measured: dict[str, float] = {}
+    for result in results:
+        measured.update(result.durations)
+    if not measured:
+        say(f"No durations in the logs, so {path} was not changed.")
+        return
+    old = load_weights([path])
+    path.write_text(json.dumps(merge_weights(old, measured), indent=1) + "\n", encoding="utf-8")
+    say(f"Wrote {len(measured)} measured file time(s) to {path}.")

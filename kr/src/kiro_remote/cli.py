@@ -7,6 +7,7 @@ import difflib
 import math
 import os
 import re
+import shlex
 import sys
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -73,6 +74,7 @@ everyday:
   kr exec "npm test"                 run a command on your current changes (no AI, no Kiro credits)
   kr exec "npm ci && npm run build" --fetch dist
   kr run "Fix the flaky login test"  give Kiro a task; it pushes an agent/* branch to your fork
+  kr shard --jobs 4 -- pytest -q tests   split a pytest run by file across 4 microVMs, one table, one exit code
   kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
   kr merge 'agent/office-*' --test "npm test"   merge many branches deterministically, test, push one branch
   kr flow flow.yaml --dry-run        check a plan-work-test-review-integrate manifest and print its plan
@@ -186,6 +188,16 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--full", action="store_true", help="Send the whole git history up front instead of just your changes (kr falls back to this, and then to files only, automatically)")
     p.add_argument("--bg", action="store_true")
     p.add_argument("--new-session", action="store_true")
+
+    p = sub.add_parser("shard", parents=[common], help="Split a pytest command by test file across several microVMs")
+    p.add_argument("--jobs", type=_positive_int, required=True, metavar="N", help="Number of microVMs (1-32)")
+    p.add_argument("--full", action="store_true", help="Send the whole git history up front (as kr exec --full)")
+    p.add_argument("--weights", metavar="FILE", help="JSON file of seconds per test file (default: .kr-shard-weights.json)")
+    p.add_argument("--write-weights", nargs="?", const="", metavar="FILE",
+                   help="Measure test times in this run and write them (default file: .kr-shard-weights.json)")
+    p.add_argument("--timeout", type=float, default=60.0, metavar="MINUTES", help="Give up on a shard after this long (default 60)")
+    p.add_argument("--keep-sessions", action="store_true", help="Don't stop the sessions afterwards (they keep billing)")
+    p.add_argument("shard_command", nargs="+", metavar="COMMAND", help="After --: the pytest command (or one quoted string)")
 
     p = sub.add_parser("logs", parents=[common], help="Follow a job's output (default: the latest job)")
     p.add_argument("job", nargs="?")
@@ -397,6 +409,12 @@ def _dispatch(args: argparse.Namespace) -> int:
         return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args))
     if args.command == "exec":
         return c.cmd_exec(ctx, args.shell_command, args.bg, args.full, args.fetch, args.new_session)
+    if args.command == "shard":
+        from .shard import cmd_shard
+
+        words = args.shard_command
+        return cmd_shard(ctx, args.jobs, words[0] if len(words) == 1 else shlex.join(words), args.full, args.weights,
+                         args.write_weights, args.timeout, args.keep_sessions)
     if args.command == "merge":
         from .merge import cmd_merge
 
