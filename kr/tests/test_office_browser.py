@@ -110,6 +110,12 @@ def open_page(browser, url):
     browser.wait("document.querySelectorAll('.note').length > 0")
 
 
+def pin_day(browser) -> None:
+    """Fix the ambience module on daytime. Without it the night lighting follows the clock of the machine and tints every pixel of the office."""
+    browser.js("(() => { krOffice.api('ambience').prefs.set('ambience-time', 'day'); return 1; })()")
+    time.sleep(0.5)  # a frame or two with the daylight
+
+
 def keep_shot(browser, name: str) -> None:
     """With KR_BROWSER_SHOTS=<folder>, keep a picture of the page for a person to look at."""
     folder = os.environ.get("KR_BROWSER_SHOTS")
@@ -368,3 +374,211 @@ def test_an_expired_login_shows_the_fix_in_the_banner(browser, expired_base):
     assert "opened with pid" in out, out
     banner = browser.wait("(() => { const b = document.getElementById('banner'); return b.textContent; })()")
     assert "aws sso login --profile dev" in banner
+
+# ------------------------------------------------------------------ the module system (window.krOffice)
+STUBS = ["boards", "warroom", "blueprint", "events", "servers", "ambience", "lounge", "mailroom", "accountant", "replay", "guardwall", "share", "wall"]
+
+
+def open_demo(browser, base, tail: str = ""):
+    """The demo page; every module is registered and started when the call returns."""
+    open_page(browser, f"{base}/?token=tok&demo=1{tail}")
+    browser.wait("krOffice.modules().length >= 12 && document.querySelectorAll('.note').length > 0")
+
+
+def module_api(browser, name: str = "t1") -> None:
+    """Register a module of the test that keeps its api in window.__api[name]."""
+    assert browser.js(f"(() => {{ window.__api = window.__api || {{}}; return krOffice.register({{ name: {json.dumps(name)},"
+                      f" init(api) {{ window.__api[{json.dumps(name)}] = api; }} }}); }})()") is True
+
+
+def logical_to_client(browser, x: float, y: float):
+    """Client coordinates of a logical point of the canvas (right under a camera transform too)."""
+    return browser.js(f"(() => {{ const r = document.getElementById('cv').getBoundingClientRect();"
+                      f" return [r.left + {x} / 1200 * r.width, r.top + {y} / 480 * r.height]; }})()")
+
+
+def click_logical(browser, x: float, y: float) -> None:
+    browser.js(f"(() => {{ const r = document.getElementById('cv').getBoundingClientRect();"
+               f" document.getElementById('cv').dispatchEvent(new MouseEvent('click', {{ bubbles: true,"
+               f" clientX: r.left + {x} / 1200 * r.width, clientY: r.top + {y} / 480 * r.height }})); return 1; }})()")
+
+
+def test_every_stub_module_registers_and_the_page_stays_quiet(browser, base, tmp_path):
+    open_demo(browser, base)
+    mods = browser.js("krOffice.modules()")
+    assert sorted(m["name"] for m in mods) == sorted(STUBS) and all(m["state"] == "ok" for m in mods)
+    assert console_errors(browser) == 0
+    assert browser.js("document.querySelectorAll('.note').length") == 21  # the office itself is unchanged
+
+
+def test_a_module_that_throws_is_switched_off_alone_and_reported_once(browser, base):
+    open_demo(browser, base)
+    browser.js("(() => { window.__logged = []; const o = console.error; console.error = (...a) => { window.__logged.push(String(a[0])); };"
+               " krOffice.register({ name: 'boom-init', init() { throw new Error('bad init'); } });"
+               " krOffice.register({ name: 'boom-draw', drawFront() { throw new Error('bad draw'); } });"
+               " krOffice.register({ name: 'boom-on', init(api) { api.on('tick', () => { throw new Error('bad tick'); }); } });"
+               " krOffice.register({ name: 'fine', init(api) { window.__fine = 0; api.on('tick', () => { window.__fine++; }); } });"
+               " return 1; })()")
+    browser.wait("krOffice.modules().find(m => m.name === 'boom-draw').state === 'error'")
+    browser.js("(() => { krOffice.api('fine').refresh(); return 1; })()")
+    browser.wait("window.__fine >= 1 && krOffice.modules().find(m => m.name === 'boom-on').state === 'error'")
+    states = {m["name"]: m["state"] for m in browser.js("krOffice.modules()")}
+    assert states["boom-init"] == states["boom-draw"] == states["boom-on"] == "error" and states["fine"] == "ok"
+    assert all(states[n] == "ok" for n in STUBS)
+    time.sleep(1.0)  # more frames: the failing draw hook must not log again
+    logged = browser.js("window.__logged")
+    assert sum('"boom-draw"' in m for m in logged) == 1 and sum('"boom-init"' in m for m in logged) == 1 and sum('"boom-on"' in m for m in logged) == 1
+    assert browser.js("document.querySelectorAll('.note').length") == 21  # the page itself went on
+
+
+def test_off_flag_switches_modules_off_and_survives_filters(browser, base):
+    open_demo(browser, base, "#off=boards,Share")
+    states = {m["name"]: m["state"] for m in browser.js("krOffice.modules()")}
+    assert states["boards"] == "off" and states["share"] == "off" and states["warroom"] == "ok"
+    browser.js("(() => { const s = document.getElementById('fRole'); s.value = 'qa'; s.dispatchEvent(new Event('change')); return 1; })()")
+    browser.wait("document.querySelectorAll('.note').length === 2")
+    assert "off=boards" in browser.js("location.hash") and "role=qa" in browser.js("location.hash")  # the flag is kept
+
+
+def test_rooms_are_inside_the_world_outside_the_office_and_never_overlap(browser, base):
+    open_demo(browser, base)
+    module_api(browser)
+    rooms = browser.js("window.__api.t1.rooms.list()")
+    assert [r["name"] for r in rooms] == ["wall", "warroom", "serverroom", "lounge", "mailroom", "ledger", "gallery"]
+    for a in rooms:
+        assert a["x"] >= 800 and a["y"] >= 0 and a["x"] + a["w"] <= 1200 and a["y"] + a["h"] <= 480, a  # the annex, inside the world
+        for b in rooms:
+            if a is not b:
+                assert a["x"] + a["w"] <= b["x"] or b["x"] + b["w"] <= a["x"] or a["y"] + a["h"] <= b["y"] or b["y"] + b["h"] <= a["y"], (a, b)
+    # the world fits the stage: the canvas is as wide as the stage allows and is not taller than it
+    fit = browser.js("(() => { const c = document.getElementById('cv').getBoundingClientRect(), s = document.getElementById('stage').getBoundingClientRect();"
+                     " return { w: c.width, h: c.height, sw: s.width, sh: s.height, ratio: c.width / c.height }; })()")
+    assert abs(fit["ratio"] - 2.5) < 0.02 and fit["w"] <= fit["sw"] + 1
+
+
+def test_regions_are_hit_before_characters_and_work_from_the_keyboard(browser, base):
+    open_demo(browser, base)
+    module_api(browser)
+    browser.js("(() => { window.__hits2 = []; const api = window.__api.t1;"
+               " api.regions.add({ id: 'over-ceo', x: 70, y: 180, w: 40, h: 40, label: 'Test region over a character', cursor: 'help',"
+               " onClick: e => window.__hits2.push(e.id + ':' + e.via), onHover: (on) => window.__hits2.push('hover:' + on) });"
+               " api.regions.add({ id: 'room', x: 808, y: 108, w: 100, h: 50, label: 'Room region', onClick: e => window.__hits2.push(e.id + ':' + e.via) });"
+               " return 1; })()")
+    click_logical(browser, 88, 200)  # on a character: the region wins and the job panel stays shut
+    assert "over-ceo:mouse" in browser.js("window.__hits2")
+    assert browser.js("document.getElementById('panel').classList.contains('open')") is False
+    click_logical(browser, 820, 120)
+    assert "room:mouse" in browser.js("window.__hits2")
+    buttons = browser.js("Array.from(document.querySelectorAll('#regions button')).map(b => b.getAttribute('aria-label'))")
+    assert [b for b in buttons if b.startswith(("Test region", "Room region"))] == ["Test region over a character", "Room region"]  # modules add their own
+    browser.js("(() => { Array.from(document.querySelectorAll('#regions button')).find(b => b.getAttribute('aria-label') === 'Room region').focus(); return 1; })()")  # real modules add buttons of their own: find by label, not by position
+    browser.run("press", "Enter")
+    assert "room:keyboard" in browser.js("window.__hits2")
+    # a click outside every region still reaches the characters
+    browser.js("(() => { window.__hits2 = []; return 1; })()")
+    click_logical(browser, 300, 140)
+    assert browser.js("window.__hits2") == []
+    # removing the module's regions removes the buttons
+    browser.js("(() => { window.__api.t1.regions.remove('room'); return 1; })()")
+    # count only the buttons this test added (by label): the real modules add buttons of their own
+    assert browser.js("Array.from(document.querySelectorAll('#regions button')).map(b => b.getAttribute('aria-label')).filter(l => /^(Test|Room) region/.test(l))") == ["Test region over a character"]
+
+
+def test_camera_zooms_to_a_rect_keeps_hit_testing_exact_and_escape_resets(browser, base):
+    open_demo(browser, base)
+    module_api(browser)
+    browser.js("(() => { window.__hits3 = []; const api = window.__api.t1; api.regions.add({ id: 'spot', x: 1000, y: 140, w: 20, h: 20,"
+               " label: 'Spot', onClick: () => window.__hits3.push('spot') }); return 1; })()")
+    before = browser.js("(() => { const r = document.getElementById('cv').getBoundingClientRect(); return [r.width, r.height]; })()")
+    browser.js("(() => { window.__done = null; window.__api.t1.camera.zoomTo(window.__api.t1.rooms.get('warroom'), 300).then(v => { window.__done = v; }); return 1; })()")
+    browser.wait("window.__done === true")
+    state = browser.js("window.__api.t1.camera.state()")
+    assert state["zoomed"] is True and state["z"] > 1.5 and state["rect"]["x"] == 808
+    after = browser.js("(() => { const r = document.getElementById('cv').getBoundingClientRect(); return [r.width, r.height]; })()")
+    assert after[0] > before[0] * 1.5
+    assert browser.js("document.getElementById('world').style.transform").startswith("translate(")
+    # the region is where the canvas shows it: a click at its zoomed place reaches it, a click at its old place does not
+    click_logical(browser, 1010, 150)
+    assert browser.js("window.__hits3") == ["spot"]
+    keep_shot(browser, "camera-zoom.png")
+    browser.js("(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 1; })()")
+    browser.wait("window.__api.t1.camera.zoomed() === false && document.getElementById('world').style.transform === ''")
+    back = browser.js("(() => { const r = document.getElementById('cv').getBoundingClientRect(); return [r.width, r.height]; })()")
+    assert abs(back[0] - before[0]) < 1
+    assert "job panel" not in browser.js("document.getElementById('pTitle').textContent")  # Escape only zoomed out
+
+
+def test_module_events_fire_from_demo_data_and_carry_copies(browser, base):
+    open_demo(browser, base)
+    module_api(browser)
+    browser.js("(() => { window.__ev = {}; window.__first = {}; const api = window.__api.t1;"
+               " ['job:new', 'job:running', 'job:finished', 'job:failed', 'job:blocked', 'job:stale', 'job:resumed', 'batch:new', 'batch:done',"
+               " 'session:up', 'session:down', 'tick'].forEach(n => api.on(n, e => { window.__ev[n] = (window.__ev[n] || 0) + 1; window.__first[n] = window.__first[n] || e; }));"
+               " return api.demo.want('session') && api.demo.want('jobs'); })()")
+    browser.js("(() => { window.__api.t1.refresh(); return 1; })()")
+    browser.wait("window.__ev['session:up'] >= 1 && window.__ev['job:resumed'] >= 1")
+    browser.js("(() => { const api = window.__api.t1; let n = 0; while (api.demo.step()) n++; api.refresh(); return n; })()")
+    browser.wait("['job:new', 'job:running', 'job:finished', 'job:failed', 'job:blocked', 'job:stale', 'job:resumed', 'batch:new', 'batch:done',"
+                 " 'session:up', 'session:down', 'tick'].every(n => window.__ev[n] > 0)", seconds=30)
+    ev = browser.js("window.__first")
+    assert ev["job:failed"]["job"]["id"].startswith("j2026") and ev["job:failed"]["initial"] is False
+    assert ev["job:resumed"]["parent"] and ev["batch:done"]["batch"]["name"] == "fan 9d8e7f" and ev["session:up"]["session"]["probably_alive"] is True
+    assert ev["tick"]["jobs"] and ev["tick"]["developer"] == "demo-dev"
+    # a handler that changes its copy changes nothing on the page
+    assert browser.js("(() => { const a = window.__api.t1; const j = a.jobs()[0]; j.summary = 'changed'; return a.jobs()[0].summary === 'changed'; })()") is False
+    assert console_errors(browser) == 0
+
+
+def test_panel_traps_focus_closes_on_escape_and_uses_text_only(browser, base):
+    open_demo(browser, base)
+    module_api(browser)
+    browser.js("(() => { window.__closed = 0; document.getElementById('bView').focus(); const api = window.__api.t1;"
+               " api.panel.open({ title: 'Test <b>panel</b>', onClose: () => { window.__closed++; }, build(el) {"
+               " el.appendChild(api.el('div', { id: 'evil', text: '<img src=x onerror=alert(1)>' }));"
+               " el.appendChild(api.el('button', { id: 'pb1', text: 'one' })); el.appendChild(api.el('button', { id: 'pb2', text: 'two' })); } });"
+               " return 1; })()")
+    info = browser.js("(() => { const d = document.querySelector('[role=dialog]'); return { modal: d.getAttribute('aria-modal'),"
+                      " label: document.getElementById(d.getAttribute('aria-labelledby')).textContent, imgs: d.querySelectorAll('img').length,"
+                      " inside: d.contains(document.activeElement), active: document.activeElement.id }; })()")
+    assert info["modal"] == "true" and info["label"] == "Test <b>panel</b>" and info["imgs"] == 0 and info["inside"] is True and info["active"] == "pb1"
+    for _ in range(6):  # Tab and Shift+Tab never leave the dialog
+        browser.run("press", "Tab")
+        assert browser.js("document.querySelector('[role=dialog]').contains(document.activeElement)") is True
+    browser.run("press", "Shift+Tab")
+    assert browser.js("document.querySelector('[role=dialog]').contains(document.activeElement)") is True
+    browser.js("(() => { document.getElementById('bClear').focus(); return 1; })()")  # something behind the dialog cannot keep focus
+    assert browser.js("document.querySelector('[role=dialog]').contains(document.activeElement)") is True
+    browser.run("press", "Escape")
+    assert browser.js("document.querySelector('[role=dialog]')") is None and browser.js("window.__closed") == 1
+    assert browser.js("document.activeElement.id") == "bView"  # focus goes back to where it was
+    assert browser.js("document.getElementById('panel').classList.contains('open')") is False
+    assert browser.js("(() => { try { window.__api.t1.el('div', { innerHTML: 'x' }); return 'accepted'; } catch (e) { return 'refused'; } })()") == "refused"
+    assert browser.js("(() => { try { window.__api.t1.el('script', {}); return 'accepted'; } catch (e) { return 'refused'; } })()") == "refused"
+
+
+def test_css_works_under_the_page_csp_and_prefs_keep_to_one_prefix(browser, base):
+    open_demo(browser, base)
+    module_api(browser)
+    assert browser.js("(() => { const a = window.__api.t1; a.css('#age { text-decoration: underline; }'); return getComputedStyle(document.getElementById('age')).textDecorationLine; })()") == "underline"
+    assert browser.js("(() => { const a = window.__api.t1; a.prefs.set('sound', true); a.prefs.set('theme', 'night');"
+                      " return [a.prefs.get('sound', false), a.prefs.get('theme', ''), a.prefs.get('missing', 7)]; })()") == [True, "night", 7]
+    keys = browser.js("Object.keys(localStorage)")
+    assert keys and all(k.startswith("kr-office-pref-") or k == "krOfficeNotify" for k in keys)
+    refused = browser.js("(() => { const a = window.__api.t1, out = []; [() => a.prefs.set('x', { a: 1 }), () => a.prefs.set('Bad Key', 1), () => a.css('@import url(x);')]"
+                         ".forEach(f => { try { f(); out.push('accepted'); } catch (e) { out.push('refused'); } }); return out; })()")
+    assert refused == ["refused", "refused", "refused"]
+    # blocked storage fails silently and the value still lasts for this page
+    assert browser.js("(() => { const a = window.__api.t1; const o = Storage.prototype.setItem; Storage.prototype.setItem = () => { throw new Error('blocked'); };"
+                      " try { a.prefs.set('toggle', 'on'); return a.prefs.get('toggle', 'x'); } finally { Storage.prototype.setItem = o; } })()") == "on"
+    assert console_errors(browser) == 0
+
+
+def test_debug_rooms_draws_outlines_and_the_annex_is_free_of_overlap(browser, base, tmp_path):
+    open_demo(browser, base, "#debug=rooms")
+    time.sleep(0.6)
+    shots = pathlib.Path(os.environ.get("KR_BROWSER_SHOTS") or tmp_path)
+    shots.mkdir(parents=True, exist_ok=True)
+    browser.run("screenshot", f"--filename={shots / 'office-debug-rooms.png'}")
+    assert (shots / "office-debug-rooms.png").stat().st_size > 5000
+    assert console_errors(browser) == 0
+    assert "debug=rooms" in browser.js("location.hash")

@@ -1,7 +1,8 @@
 'use strict';
 (function () {
 const SCRIPT_NONCE = (document.currentScript && document.currentScript.nonce) || '';
-const W = 800, H = 480;   // logical size of the office; SC device pixels per logical pixel
+const OW = 800, H = 480;   // the original office: 800 x 480 logical pixels
+const W = 1200;   // the whole world: the office (x 0..800) and the annex of rooms for the modules (x 800..1200). SC: device pixels per logical pixel
 let SC = 2, DPR = 1;
 const params = new URLSearchParams(location.search);
 // The server writes the token into this meta tag when it serves "/", so a cookie-only reload works too.
@@ -205,7 +206,7 @@ function paintBackground() {
   const rc = (x, y, w, h, c) => R(x, y, w, h, c);
   // wooden floor
   for (let y = 130; y < H; y += 8) {
-    for (let x = -((y / 8 % 3) * 20); x < W; x += 60) {
+    for (let x = -((y / 8 % 3) * 20); x < OW; x += 60) {
       const v = hashStr(x + ',' + y) % 5;
       rc(x, y, 59, 7, ['#c68b52', '#bf834b', '#cb9358', '#b97c45', '#c48850'][v]);
       rc(x, y + 7, 60, 1, '#8f5f33'); rc(x + 59, y, 1, 8, '#8f5f33');
@@ -213,9 +214,9 @@ function paintBackground() {
     }
   }
   // top wall (boards hang here)
-  rc(0, 0, W, 130, '#5b4a68');
-  for (let x = 0; x < W; x += 16) rc(x, 0, 1, 124, '#00000014');
-  rc(0, 124, W, 6, '#3a2c46'); rc(0, 123, W, 1, '#7a6a8a');
+  rc(0, 0, OW, 130, '#5b4a68');
+  for (let x = 0; x < OW; x += 16) rc(x, 0, 1, 124, '#00000014');
+  rc(0, 124, OW, 6, '#3a2c46'); rc(0, 123, W, 1, '#7a6a8a');
   // CEO office carpet
   rc(0, 130, 170, 140, '#7a2f3b'); for (let x = 0; x < 170; x += 4) rc(x, 130, 2, 140, '#00000012');
   rc(24, 166, 128, 96, '#9a4150'); rc(27, 169, 122, 90, '#8a3646');
@@ -242,7 +243,7 @@ function paintBackground() {
   rc(478, 130, 4, 60, '#3a2c46'); rc(478, 222, 4, 48, '#3a2c46');
   rc(586, 270, 4, 70, '#3a2c46'); rc(586, 372, 4, 108, '#3a2c46');
   rc(590, 372, 80, 4, '#3a2c46'); rc(700, 372, 100, 4, '#3a2c46');
-  rc(0, 0, 4, H, '#4a3b57'); rc(W - 4, 0, 4, H, '#4a3b57'); rc(0, H - 4, 536, 4, '#4a3b57'); rc(584, H - 4, W - 584, 4, '#4a3b57');
+  rc(0, 0, 4, H, '#4a3b57'); rc(OW - 4, 0, 4, H, '#4a3b57'); rc(0, H - 4, 536, 4, '#4a3b57'); rc(584, H - 4, OW - 584, 4, '#4a3b57');
   // CEO bookshelf + window
   rc(8, 136, 44, 24, '#4b2e1a'); for (let i = 0; i < 2; i++) { rc(10, 138 + i * 11, 40, 9, '#2e1b0f'); for (let k = 0; k < 9; k++) rc(11 + k * 4.4, 139 + i * 11, 3, 7, hsl(hashStr('bk' + i + k) % 360, 55, 50)); }
   rc(118, 136, 40, 24, '#9fd0f0'); rc(118, 136, 40, 2, '#fff8'); rc(137, 136, 2, 24, '#e8e0d0'); rc(118, 147, 40, 2, '#e8e0d0');
@@ -279,6 +280,7 @@ function paintBackground() {
   T('RESEARCH LIBRARY', 596, 304, '#a8d8b8', 5, 'left');
   T('OPS', 695, 423, '#9fb3c8', 6);
   T('LOBBY', 561, 366, '#e8d8c0', 5);
+  paintAnnex();
   b.setTransform(1, 0, 0, 1, 0, 0);
   g = ctx;
 }
@@ -494,6 +496,7 @@ function render(t) {
   ctx.drawImage(bg, 0, 0);
   ctx.setTransform(SC, 0, 0, SC, 0, 0);
   g = ctx;
+  runLayer('drawBehind', t);   // modules: after the background and furniture
   const items = drawItems; items.length = 0;   // one array and its objects are reused by every frame
   let n = 0;
   const add = (y, kind, s, c) => {
@@ -506,10 +509,12 @@ function render(t) {
     add(s.y + 2, 1, s, s.occ && chars.get(s.occ));
   });
   chars.forEach(c => add((c.slot && c.slot.desk && !c.walking) ? c.slot.y - 1 : c.y, 2, null, c));
+  sceneItems.forEach(r => { if (r.mod.state === 'ok') add(typeof r.item.y === 'function' ? Number(guardY(r)) : r.item.y, 3, r, null); });
   items.sort((a, b) => a.y - b.y);
   items.forEach(i => {
     if (i.kind === 0) { if (!i.s.occ) drawChair(i.s.x, i.s.y); }
     else if (i.kind === 1) { drawDesk(i.s, i.c, t); if (i.c && i.c.drawnSeated) drawHands(i.c, t); }
+    else if (i.kind === 3) drawSceneItem(i.s, t);
     else drawChar(i.c, t);
   });
   drawVacantSign('ceo'); drawVacantSign('board');
@@ -522,7 +527,10 @@ function render(t) {
   ctx.restore();
   const nav = navOrder();
   chars.forEach(c => drawOverlay(c, t, nav.indexOf(c.id)));
+  runLayer('drawFront', t);   // modules: after the characters and their overlays
+  drawRegionFocus();
 }
+function guardY(r) { let y = 0; guard(r.mod, 'the y of a scene item', () => { y = r.item.y(); }); return isFinite(y) ? y : 0; }
 
 /* ------------------------------------------------------------ header / panel */
 const chipText = {};
@@ -575,7 +583,7 @@ const IDLE_HINT_SECONDS = 300;
 function pollSession() {
   let p;
   try { p = api('/api/session'); } catch (e) { return; }
-  p.then(d => { sessionInfo = d && Array.isArray(d.sessions) ? d : null; trustedRepos = d && Array.isArray(d.trusted_repos) ? d.trusted_repos.filter(x => typeof x === 'string') : []; updateHint(); }).catch(() => { sessionInfo = null; updateHint(); });
+  p.then(d => { sessionInfo = d && Array.isArray(d.sessions) ? d : null; if (sessionInfo) { try { diffSessions(sessionInfo); } catch (e) { console.error('kr office: the session diff failed: ' + (e && e.message)); } } trustedRepos = d && Array.isArray(d.trusted_repos) ? d.trusted_repos.filter(x => typeof x === 'string') : []; updateHint(); }).catch(() => { sessionInfo = null; updateHint(); });
 }
 function updateHint() {
   const el = $('hint');
@@ -639,7 +647,7 @@ function pollJobs() {
   try { p = api('/api/jobs' + (query ? '?' + query : ''), tag); } catch (e) { p = Promise.reject(e); }
   const askedFor = jobLimit;
   p.then(d => {
-    if (d === null) { lastOk = Date.now(); apiError = null; jobsStale = false; return; }   // 304: the list did not change
+    if (d === null) { lastOk = Date.now(); apiError = null; jobsStale = false; emitTick(false); return; }   // 304: the list did not change
     jobsEtag = lastEtag; jobsEtagFor = askedFor;
     developer = String(d.developer || '-'); lastOk = Date.now(); apiError = null;
     jobTotal = Number(d.total) || 0; jobsStale = false;
@@ -653,6 +661,7 @@ function pollJobs() {
     if (pendingJob) { const want = pendingJob; pendingJob = null; if (jobsById.has(want)) select(want); else writeHash(); }   // a job named in the address
     if (selected && !jobsById.has(selected)) closePanel();   // the job left the list; stop polling its log
     else if (selected) fillPanel();
+    emitPoll(list, askedFor);   // the events of this poll, after the page is up to date
   }).catch(e => { apiError = String(e && e.message || e); }).then(() => {
     jobsBusy = false; pollMs = nextPollMs(); pollTimer = setTimeout(pollJobs, pollMs); updateHeader();
   });
@@ -1031,6 +1040,7 @@ function writeHash() {
   if (filters.text) h.set('q', filters.text);
   if (timelineOn) h.set('view', 'timeline');
   if (selected || pendingJob) h.set('job', selected || pendingJob);
+  ['off', 'debug'].forEach(k => { if (hashFlags.get(k)) h.set(k, hashFlags.get(k)); });   // the module flags survive the filters
   const s = h.toString();
   if (location.hash.replace(/^#/, '') !== s) history.replaceState(null, '', location.pathname + location.search + (s ? '#' + s : ''));   // replace: Back still leaves the page
 }
@@ -1208,11 +1218,18 @@ function notifyChanges(list) {   // compares each job's state with the last poll
   prevKeys = now;
 }
 
-let boardsKey = '';
+function boardLink(j) {   // the pull request or compare link of a job: { kind, href, repo, trusted } or null (trusted: a remote of this folder, or no remotes known)
+  const links = j.links && typeof j.links === 'object' ? j.links : {};
+  const kind = safeGithubUrl(links.pr) ? 'pr' : (safeGithubUrl(links.compare) ? 'compare' : null);
+  if (!kind) return null;
+  const href = safeGithubUrl(links[kind]), repo = linkRepo(href);
+  return { kind, href, repo, trusted: !(trustedRepos.length && !trustedRepos.includes(repo)) };
+}
+let boardsKey = '', boardsVer = 0;   // boardsVer counts the rebuilds: the wall boards of m-boards.js redraw when it changes
 function renderBoards() {
   const key = selected + '|' + JSON.stringify(filters) + '|' + JSON.stringify(Array.from(jobsById.values()));
   if (key === boardsKey) return;   // nothing changed: keep hover and focus state
-  boardsKey = key;
+  boardsKey = key; boardsVer++;
   const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
   const jobs = Array.from(jobsById.values()).filter(jobMatches);
   const by = { prog: [], block: [], done: [], fail: [] };
@@ -1256,16 +1273,14 @@ function renderBoards() {
     card.appendChild(br); card.appendChild(meta);
     const size = diffText(j.result && j.result.diff), tests = testsText(j.tests);
     if (size || tests) { const d = document.createElement('div'); d.className = 'diff'; d.textContent = [size, tests ? 'tests: ' + tests : ''].filter(Boolean).join(' | '); card.appendChild(d); }
-    const links = j.links && typeof j.links === 'object' ? j.links : {};
-    const kind = safeGithubUrl(links.pr) ? 'pr' : (safeGithubUrl(links.compare) ? 'compare' : null);
-    if (kind) {
-      const href = safeGithubUrl(links[kind]), repoName = linkRepo(href);
-      const a = document.createElement(trustedRepos.length && !trustedRepos.includes(repoName) ? 'span' : 'a'); a.className = 'open';
+    const lk = boardLink(j);
+    if (lk) {
+      const a = document.createElement(lk.trusted ? 'a' : 'span'); a.className = 'open';
       if (a.tagName === 'A') {   // a link to a repository other than this folder's remotes is plain text: the job wrote it
-        a.textContent = 'Open ' + repoName + ' ' + kind; a.href = href;
-        a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = href + ' (from the job\'s own files)';
+        a.textContent = 'Open ' + lk.repo + ' ' + lk.kind; a.href = lk.href;
+        a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = lk.href + ' (from the job\'s own files)';
       } else {
-        a.style.background = '#6b4a1a'; a.textContent = 'unverified link to ' + repoName; a.title = href + ' (not a remote of this folder; not linked)';
+        a.style.background = '#6b4a1a'; a.textContent = 'unverified link to ' + lk.repo; a.title = lk.href + ' (not a remote of this folder; not linked)';
       }
       card.appendChild(a);
     }
@@ -1279,7 +1294,8 @@ function renderBoards() {
 }
 
 /* ------------------------------------------------------------ layout: integer scale where possible */
-function layout() {
+function layout() { layoutCanvas(); camReapply(); }
+function layoutCanvas() {
   const st = $('stage');
   const cs = getComputedStyle(st);
   const availW = st.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
@@ -1315,9 +1331,17 @@ function hit(p) {
   });
   return best;
 }
-cv.addEventListener('click', ev => { const c = hit(toLogical(ev)); if (c) select(c.id); });
+cv.addEventListener('click', ev => {
+  const p = toLogical(ev), r = hitRegion(p);   // regions first, then the characters
+  if (r) { fireRegion(r, 'mouse'); return; }
+  const c = hit(p); if (c) select(c.id);
+});
+cv.addEventListener('mouseleave', () => hoverTo(null));
 cv.addEventListener('mousemove', ev => {
-  const c = hit(toLogical(ev)); cv.style.cursor = c ? 'pointer' : 'default';
+  const p = toLogical(ev), r = hitRegion(p);
+  hoverTo(r);
+  if (r) { cv.style.cursor = r.cursor; cv.title = r.label; return; }
+  const c = hit(p); cv.style.cursor = c ? 'pointer' : 'default';
   const j = c && jobsById.get(c.id);
   cv.title = j ? String(j.prompt || j.summary || '').slice(0, 600) : '';   // native tooltip, text only
 });
@@ -1326,10 +1350,12 @@ function navOrder() { return order.filter(id => jobMatches(jobsById.get(id) || {
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') {
     const el = document.activeElement;
+    if (openModal && krEscape(ev)) return;
     if (isTyping(el)) {   // Escape in a field clears or leaves the field; it must not close the panel
       if (el.id === 'fText' && el.value) { el.value = ''; filters.text = ''; applyFilters(); } else if (el.id === 'lSearch' && el.value) { el.value = ''; setLogQuery(''); } else el.blur();
       return;
     }
+    if (krEscape(ev)) return;   // a zoomed camera: Escape zooms out first
     closePanel(); return;
   }
   if (ev.ctrlKey || ev.metaKey || ev.altKey || isTyping(document.activeElement)) return;
@@ -1347,6 +1373,465 @@ document.addEventListener('keydown', ev => {
 
 if (readHash()) setTimeline(true);
 refreshFilterOptions();
+/* ------------------------------------------------------------ rooms: reserved space for the modules (the annex, x 800..1200) */
+// Fixed rectangles in logical canvas pixels. A module draws only inside its own room, so two modules never overlap.
+// The wall room is the back wall of the annex: the old back wall is covered by the DOM boards (tasks, pull requests).
+const ROOM_DEFS = [
+  { name: 'wall', label: 'Task wall and corkboard', x: 808, y: 8, w: 384, h: 92, tint: '#4a3b57' },
+  { name: 'warroom', label: 'War room', x: 808, y: 108, w: 232, h: 116, tint: '#3c2630' },
+  { name: 'serverroom', label: 'Server room', x: 1048, y: 108, w: 144, h: 116, tint: '#222831' },
+  { name: 'lounge', label: 'Lounge and trophy shelf', x: 808, y: 232, w: 232, h: 116, tint: '#33402e' },
+  { name: 'mailroom', label: 'Mail room', x: 1048, y: 232, w: 144, h: 116, tint: '#40342a' },
+  { name: 'ledger', label: 'Ledger: accountant desk and cost display', x: 808, y: 356, w: 188, h: 116, tint: '#2c3b3a' },
+  { name: 'gallery', label: 'Gallery: guard wall and replay', x: 1004, y: 356, w: 188, h: 116, tint: '#2a2f45' },
+];
+const ROOMS = {};
+ROOM_DEFS.forEach(r => { ROOMS[r.name] = Object.freeze(r); });
+function paintAnnex() {   // the floor of the annex; each room is an empty tinted floor until its module draws in it
+  const rc = (x, y, w, h, c) => R(x, y, w, h, c);
+  rc(OW, 0, W - OW, H, '#241d2b');
+  for (let y = 0; y < H; y += 8) rc(OW, y, W - OW, 1, '#00000018');
+  rc(OW - 4, 0, 4, H, '#4a3b57');   // the east wall of the office: the annex is its back yard, reached by the rooms' own doors
+  rc(W - 4, 0, 4, H, '#4a3b57'); rc(OW, 0, W - OW, 4, '#4a3b57'); rc(OW, H - 4, W - OW, 4, '#4a3b57');
+  ROOM_DEFS.forEach(r => {
+    rc(r.x - 2, r.y - 2, r.w + 4, r.h + 4, '#3a2c46');
+    rc(r.x, r.y, r.w, r.h, r.tint);
+    for (let y = r.y; y < r.y + r.h; y += 6) rc(r.x, y, r.w, 1, '#ffffff08');
+  });
+}
+
+/* ------------------------------------------------------------ modules (window.krOffice) */
+// A module is a plain script office_static/m-NAME.js that calls krOffice.register({ name, init(api), drawBehind, drawFront }).
+// Every call into a module is wrapped: a module that throws is reported once on the console and switched off alone.
+const THEME = Object.freeze({
+  name: 'night',
+  ink: '#e8e0d0', muted: '#9d8fb0', paper: '#f4f6f8', paperInk: '#20242b',
+  wall: '#5b4a68', wallDark: '#3a2c46', floor: '#c68b52', floorDark: '#8f5f33', carpet: '#7a2f3b', metal: '#3c434d', glass: '#9fd8ee',
+  accent: '#ffd58a', good: '#3cb371', bad: '#d62839', warn: '#e6a23c', info: '#3d8bd9', blocked: '#e67e22', stale: '#8a8a92',
+  panel: '#231c29', panelEdge: '#3d3247', shadow: '#00000044',
+  roles: Object.freeze(Object.assign({}, ROLE_COL)),
+});
+const PREF_PREFIX = 'kr-office-pref-';
+const PREF_KEY = /^[a-z0-9][a-z0-9._-]{0,39}$/;
+const MODULE_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+const EVENT_NAMES = ['job:new', 'job:running', 'job:finished', 'job:failed', 'job:blocked', 'job:stale', 'job:resumed',
+  'batch:new', 'batch:done', 'session:up', 'session:down', 'tick', 'pref'];
+// The flags in the address (#off=a,b and #debug=rooms) are read once; writeHash keeps them.
+const hashFlags = new URLSearchParams(location.hash.replace(/^#/, ''));
+const flagList = k => new Set((hashFlags.get(k) || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+const OFF_MODULES = flagList('off'), DEBUG_TOPICS = flagList('debug');
+const clone = v => (v === undefined || v === null ? v : JSON.parse(JSON.stringify(v)));
+const modules = [];                 // { name, def, state: 'new' | 'ok' | 'off' | 'error', error, api, ... }
+const listeners = new Map();        // event name -> [{ mod, fn }]
+const regions = [];                 // clickable regions, in the order they were added
+const sceneItems = [];              // y-sorted items added by modules
+let modulesBooted = false, hoverRegion = null, focusRegion = null, openModal = null;
+
+function fail(mod, where, err) {
+  if (mod.state === 'error') return;   // report once
+  mod.state = 'error'; mod.error = String(err && err.message || err);
+  try { console.error('kr office: module "' + mod.name + '" is switched off after an error in ' + where + ': ' + mod.error); } catch (e) { /* no console */ }
+  releaseModule(mod);
+}
+function releaseModule(mod) {
+  for (let i = regions.length - 1; i >= 0; i--) if (regions[i].mod === mod) dropRegion(regions[i]);
+  for (let i = sceneItems.length - 1; i >= 0; i--) if (sceneItems[i].mod === mod) sceneItems.splice(i, 1);
+  listeners.forEach((list, name) => { listeners.set(name, list.filter(l => l.mod !== mod)); });
+  (mod.styles || []).forEach(s => { if (s.parentNode) s.parentNode.removeChild(s); }); mod.styles = [];
+  if (openModal && openModal.mod === mod) openModal.close();
+}
+function guard(mod, where, fn) {   // runs fn for a module; true when it did not throw
+  if (mod.state !== 'ok') return false;
+  try { fn(); return true; } catch (e) { fail(mod, where, e); return false; }
+}
+function emit(name, payload) {
+  const list = listeners.get(name);
+  if (!list || !list.length) return;
+  list.slice().forEach(l => { guard(l.mod, 'a "' + name + '" handler', () => l.fn(clone(payload))); });
+}
+
+/* data accessors (copies: a module cannot change what the page shows) */
+function jobsCopy() { return Array.from(jobsById.values()).map(clone); }
+
+/* events: a bus fed by diffing each poll */
+let prevKeys2 = null, prevBatchDone = new Set(), prevBatches = new Set(), prevAlive = null, prevLimit = 0;
+function batchInfo(list, name) {
+  const mine = list.filter(j => j.batch === name);
+  return { name, total: mine.length, done: mine.filter(j => j.state === 'finished').length,
+    failed: mine.filter(j => j.state === 'finished' && j.exit_code !== 0).length, ids: mine.map(j => j.id) };
+}
+function diffJobs(list, askedFor) {
+  const initial = prevKeys2 === null, backfill = !initial && askedFor !== prevLimit;   // "load older jobs" adds old jobs: not news
+  const next = new Map(list.map(j => [j.id, stateKey(j)]));
+  const old = prevKeys2 || new Map();
+  list.forEach(j => {
+    const k = next.get(j.id), was = old.get(j.id), quiet = initial || (backfill && was === undefined);
+    if (was === undefined) {
+      emit('job:new', { name: 'job:new', job: j, initial: quiet });
+      if (j.resume_of) emit('job:resumed', { name: 'job:resumed', job: j, parent: jobsById.get(j.resume_of) || null, initial: quiet });
+    }
+    if (quiet || k === was) return;
+    const ev = { name: '', job: j, prev: was || null, initial: false };
+    if (k === 'running') emit('job:running', Object.assign(ev, { name: 'job:running' }));
+    else if (k === 'blocked') emit('job:blocked', Object.assign(ev, { name: 'job:blocked' }));
+    else if (k === 'done') emit('job:finished', Object.assign(ev, { name: 'job:finished' }));
+    else if (k === 'failed') emit('job:failed', Object.assign(ev, { name: 'job:failed' }));
+    else if (k === 'stale') emit('job:stale', Object.assign(ev, { name: 'job:stale' }));
+  });
+  const names = Array.from(new Set(list.filter(j => j.batch).map(j => j.batch)));
+  names.forEach(name => {
+    const b = batchInfo(list, name), last = list.filter(j => j.batch === name).sort((x, y) => (x.id < y.id ? -1 : 1)).pop();
+    const complete = b.done === b.total;
+    if (!prevBatches.has(name)) emit('batch:new', { name: 'batch:new', job: last, batch: b, initial });
+    if (complete && !prevBatchDone.has(name) && !initial) emit('batch:done', { name: 'batch:done', job: last, batch: b, initial: false });
+    if (complete) prevBatchDone.add(name); else prevBatchDone.delete(name);
+    prevBatches.add(name);
+  });
+  prevKeys2 = next; prevLimit = askedFor;
+}
+function diffSessions(d) {
+  const rows = d && Array.isArray(d.sessions) ? d.sessions.filter(s => s && typeof s.id === 'string') : [];
+  const alive = new Map(rows.filter(s => s.probably_alive).map(s => [s.id, s]));
+  const initial = prevAlive === null, was = prevAlive || new Map();
+  alive.forEach((s, id) => { if (!was.has(id)) emit('session:up', { name: 'session:up', job: null, session: s, initial }); });
+  was.forEach((s, id) => { if (!alive.has(id)) emit('session:down', { name: 'session:down', job: null, session: rows.find(r => r.id === id) || s, initial: false }); });
+  prevAlive = alive;
+}
+function emitPoll(list, askedFor) {   // after a jobs poll has been applied: the events, then the tick
+  try { diffJobs(list, askedFor); } catch (e) { console.error('kr office: the event diff failed: ' + (e && e.message)); }
+  emitTick(true);
+}
+function emitTick(changed) {
+  emit('tick', { name: 'tick', job: null, jobs: jobsCopy(), developer, session: clone(sessionInfo), now: Date.now(), initial: !tickSeen, changed });
+  tickSeen = true;
+}
+let tickSeen = false;
+
+/* preferences: small settings only, under one key prefix; storage that is blocked fails silently (the value then lives in memory) */
+const prefMem = new Map();
+function prefCheck(key) { if (typeof key !== 'string' || !PREF_KEY.test(key)) throw new TypeError('prefs: the key must match ' + PREF_KEY); }
+const prefs = {
+  get(key, fallback) {
+    prefCheck(key);
+    let raw = null;
+    try { raw = localStorage.getItem(PREF_PREFIX + key); } catch (e) { /* blocked */ }
+    if (raw !== null) { try { const v = JSON.parse(raw); if (v === null || ['string', 'number', 'boolean'].indexOf(typeof v) >= 0) return v; } catch (e) { /* not ours */ } }
+    return prefMem.has(key) ? prefMem.get(key) : fallback;
+  },
+  set(key, value) {
+    prefCheck(key);
+    const t = typeof value;
+    if (!(t === 'boolean' || (t === 'number' && isFinite(value)) || (t === 'string' && value.length <= 200))) throw new TypeError('prefs: only a boolean, a number or a string of at most 200 characters');
+    prefMem.set(key, value);
+    try { localStorage.setItem(PREF_PREFIX + key, JSON.stringify(value)); } catch (e) { /* blocked: the choice lasts for this page only */ }
+    emit('pref', { name: 'pref', job: null, key, value });
+  },
+  remove(key) { prefCheck(key); prefMem.delete(key); try { localStorage.removeItem(PREF_PREFIX + key); } catch (e) { /* blocked */ } },
+};
+
+/* regions: clickable areas in logical coordinates, hit-tested before the characters, with a hidden button for the keyboard */
+const regionBox = $('regions');
+function dropRegion(r) {
+  const i = regions.indexOf(r); if (i >= 0) regions.splice(i, 1);
+  if (r.btn && r.btn.parentNode) r.btn.parentNode.removeChild(r.btn);
+  if (hoverRegion === r) hoverRegion = null;
+  if (focusRegion === r) focusRegion = null;
+}
+function hitRegion(p) {
+  let best = null;
+  regions.forEach(r => { if (p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h && (!best || r.z >= best.z)) best = r; });
+  return best;
+}
+function fireRegion(r, how) {
+  if (typeof r.onClick === 'function') guard(r.mod, 'the click of region "' + r.id + '"', () => r.onClick({ id: r.id, via: how, region: regionCopy(r) }));
+}
+function hoverTo(r) {
+  if (r === hoverRegion) return;
+  const was = hoverRegion; hoverRegion = r;
+  if (was && typeof was.onHover === 'function') guard(was.mod, 'the hover of region "' + was.id + '"', () => was.onHover(false, regionCopy(was)));
+  if (r && typeof r.onHover === 'function') guard(r.mod, 'the hover of region "' + r.id + '"', () => r.onHover(true, regionCopy(r)));
+}
+const regionCopy = r => ({ id: r.id, x: r.x, y: r.y, w: r.w, h: r.h, cursor: r.cursor, label: r.label });
+function regionsFor(mod) {
+  const mk = (spec) => {
+    if (!spec || typeof spec.id !== 'string' || !spec.id) throw new TypeError('regions.add: an id is needed');
+    if (regions.some(r => r.mod === mod && r.id === spec.id)) throw new Error('regions.add: the id "' + spec.id + '" is already used by this module');
+    const r = { mod, id: spec.id, x: 0, y: 0, w: 0, h: 0, z: 0, cursor: 'pointer', label: '', onClick: null, onHover: null };
+    const set = (s) => {
+      ['x', 'y', 'w', 'h', 'z'].forEach(k => { if (s[k] !== undefined) { if (!isFinite(s[k])) throw new TypeError('regions: ' + k + ' must be a number'); r[k] = Number(s[k]); } });
+      if (s.cursor !== undefined) r.cursor = String(s.cursor);
+      if (s.label !== undefined) r.label = String(s.label).slice(0, 120);
+      if (s.onClick !== undefined) r.onClick = s.onClick;
+      if (s.onHover !== undefined) r.onHover = s.onHover;
+    };
+    set(spec);
+    if (!(r.w > 0 && r.h > 0)) throw new TypeError('regions.add: w and h must be above 0');
+    const btn = document.createElement('button');
+    btn.type = 'button'; r.btn = btn;
+    const text = () => { btn.textContent = r.label || r.id; btn.setAttribute('aria-label', r.label || r.id); };
+    text();
+    btn.addEventListener('click', ev => fireRegion(r, ev.detail === 0 ? 'keyboard' : 'mouse'));
+    btn.addEventListener('focus', () => { focusRegion = r; hoverTo(r); });
+    btn.addEventListener('blur', () => { if (focusRegion === r) focusRegion = null; if (hoverRegion === r) hoverTo(null); });
+    regionBox.appendChild(btn);
+    regions.push(r);
+    return { id: r.id, remove() { dropRegion(r); }, update(patch) { set(patch || {}); text(); } };
+  };
+  return {
+    add: mk,
+    remove(id) { regions.filter(r => r.mod === mod && r.id === id).forEach(dropRegion); },
+    list() { return regions.filter(r => r.mod === mod).map(regionCopy); },
+  };
+}
+function drawRegionFocus() {   // a dashed outline on the region the mouse is over or the keyboard has reached
+  const r = focusRegion || hoverRegion;
+  if (!r) return;
+  ctx.save(); ctx.strokeStyle = THEME.accent; ctx.lineWidth = 1.2; ctx.setLineDash([3, 2]);
+  ctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1); ctx.restore();
+}
+
+/* camera: a smooth zoom and pan of the whole world (canvas and boards) by a CSS transform, so toLogical keeps working
+   (getBoundingClientRect includes the transform) */
+const cam = { z: 1, tx: 0, ty: 0, rect: null, run: 0 };
+function camApply() {
+  const w = $('world'), st = $('stage');
+  if (cam.z === 1 && cam.tx === 0 && cam.ty === 0 && !cam.rect) { w.style.transform = ''; st.classList.remove('zoomed'); return; }
+  st.classList.add('zoomed');
+  w.style.transform = 'translate(' + cam.tx.toFixed(2) + 'px,' + cam.ty.toFixed(2) + 'px) scale(' + cam.z.toFixed(4) + ')';
+}
+function camTarget(rect) {
+  const st = $('stage'), cs = getComputedStyle(st), box = cv.getBoundingClientRect(), sr = st.getBoundingClientRect();
+  const baseLeft = box.left - cam.tx, baseTop = box.top - cam.ty;   // where the world sits with no transform
+  const s = (cv.width / DPR) / W;   // CSS pixels per logical pixel
+  const padL = parseFloat(cs.paddingLeft) || 0, padT = parseFloat(cs.paddingTop) || 0;
+  const vw = st.clientWidth - padL - (parseFloat(cs.paddingRight) || 0), vh = st.clientHeight - padT - (parseFloat(cs.paddingBottom) || 0);
+  const x0 = Math.max(0, Math.min(W - 1, rect.x)), y0 = Math.max(0, Math.min(H - 1, rect.y));
+  const r = { x: x0, y: y0, w: Math.max(1, Math.min(W - x0, rect.w)), h: Math.max(1, Math.min(H - y0, rect.h)) };
+  const z = Math.max(0.25, Math.min(8, Math.min(vw / (r.w * s), vh / (r.h * s))));
+  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+  return { z, tx: sr.left + padL + vw / 2 - baseLeft - cx * s * z, ty: sr.top + padT + vh / 2 - baseTop - cy * s * z, rect: r };
+}
+function camGo(target, ms) {   // target: { z, tx, ty, rect | null }; resolves true when it arrived, false when another move took over
+  const id = ++cam.run, from = { z: cam.z, tx: cam.tx, ty: cam.ty }, t0 = performance.now();
+  return new Promise(resolve => {
+    cam.rect = target.rect;
+    if (REDUCED || !(ms > 0)) { cam.z = target.z; cam.tx = target.tx; cam.ty = target.ty; if (!target.rect) cam.z = 1; camApply(); resolve(true); return; }
+    const step = now => {
+      if (id !== cam.run) { resolve(false); return; }
+      const k = Math.min(1, (now - t0) / ms), e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+      cam.z = from.z + (target.z - from.z) * e; cam.tx = from.tx + (target.tx - from.tx) * e; cam.ty = from.ty + (target.ty - from.ty) * e;
+      if (k >= 1) { cam.z = target.z; cam.tx = target.tx; cam.ty = target.ty; }
+      camApply();
+      if (k < 1) requestAnimationFrame(step); else resolve(true);
+    };
+    requestAnimationFrame(step);
+  });
+}
+const camera = {
+  zoomTo(rect, ms) {
+    if (!rect || !['x', 'y', 'w', 'h'].every(k => isFinite(rect[k])) || !(rect.w > 0 && rect.h > 0)) throw new TypeError('camera.zoomTo: a rect { x, y, w, h } is needed');
+    return camGo(camTarget(rect), ms === undefined ? 450 : ms);
+  },
+  reset(ms) {
+    if (!cam.rect && cam.z === 1 && cam.tx === 0 && cam.ty === 0) return Promise.resolve(true);
+    return camGo({ z: 1, tx: 0, ty: 0, rect: null }, ms === undefined ? 350 : ms);
+  },
+  zoomed() { return !!cam.rect; },
+  state() { return { zoomed: !!cam.rect, z: cam.z, tx: cam.tx, ty: cam.ty, rect: cam.rect ? Object.assign({}, cam.rect) : null }; },
+};
+function camReapply() {   // the stage changed size (window, side panel): keep looking at the same rect
+  if (!cam.rect) return;
+  const t = camTarget(cam.rect); cam.z = t.z; cam.tx = t.tx; cam.ty = t.ty; cam.run++; camApply();
+}
+
+/* panel: a modal dialog with a focus trap, built with DOM calls only */
+const EL_TAGS = new Set(['div', 'span', 'p', 'h1', 'h2', 'h3', 'h4', 'ul', 'ol', 'li', 'button', 'label', 'input', 'select', 'option', 'textarea',
+  'pre', 'code', 'strong', 'em', 'small', 'b', 'i', 'br', 'hr', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'canvas', 'section', 'header', 'footer', 'nav', 'figure', 'figcaption', 'dl', 'dt', 'dd']);
+const EL_ATTRS = new Set(['id', 'title', 'role', 'type', 'placeholder', 'value', 'for', 'tabindex', 'hidden', 'disabled', 'min', 'max', 'step',
+  'maxlength', 'name', 'width', 'height', 'colspan', 'rowspan', 'checked', 'selected', 'readonly']);
+function elFor(mod) {
+  const add = (parent, kids) => {
+    if (kids === null || kids === undefined || kids === false) return;
+    if (Array.isArray(kids)) { kids.forEach(k => add(parent, k)); return; }
+    if (typeof kids === 'string' || typeof kids === 'number') { parent.appendChild(document.createTextNode(String(kids))); return; }
+    if (kids && kids.nodeType) { parent.appendChild(kids); return; }
+    throw new TypeError('el: a child must be a string, a number or a node');
+  };
+  return function el(tag, props, children) {
+    if (!EL_TAGS.has(tag)) throw new Error('el: the tag "' + tag + '" is not allowed');
+    const e = document.createElement(tag);
+    Object.keys(props || {}).forEach(k => {
+      const v = props[k];
+      if (v === null || v === undefined || v === false) return;
+      if (k === 'text') e.textContent = String(v);
+      else if (k === 'className' || k === 'class') e.className = String(v);
+      else if (k === 'style' && typeof v === 'object') Object.keys(v).forEach(p => { e.style[p] = String(v[p]); });   // CSSOM: the page's CSP allows it
+      else if (k === 'on' && typeof v === 'object') {
+        Object.keys(v).forEach(n => {
+          if (typeof v[n] !== 'function') throw new TypeError('el: on.' + n + ' must be a function');
+          e.addEventListener(n, ev => { guard(mod, 'a "' + n + '" listener', () => v[n](ev)); });
+        });
+      } else if (EL_ATTRS.has(k) || /^(aria|data)-[a-z0-9-]+$/.test(k)) e.setAttribute(k, v === true ? '' : String(v));
+      else throw new Error('el: the property "' + k + '" is not allowed (use text, never HTML)');
+    });
+    add(e, children);
+    return e;
+  };
+}
+const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+let modalSeq = 0;
+function panelFor(mod) {
+  const el = elFor(mod);
+  return {
+    open(opts) {
+      if (!opts || typeof opts.build !== 'function') throw new TypeError('panel.open: build(el) is needed');
+      if (openModal) openModal.close();
+      const opener = document.activeElement, tid = 'kro-title-' + (++modalSeq);
+      const body = el('div', { className: 'kro-body' });
+      const closeBtn = el('button', { type: 'button', text: 'close', 'aria-label': 'Close' });
+      const box = el('div', { className: 'kro-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': tid, tabindex: '-1' },
+        [el('div', { className: 'kro-head' }, [el('strong', { id: tid, text: String(opts.title || mod.name).slice(0, 120) }), closeBtn]), body]);
+      const overlay = el('div', { className: 'kro-overlay' }, [box]);
+      const inerted = [];
+      Array.from(document.body.children).forEach(c => { if (c.tagName !== 'SCRIPT' && !c.inert) { c.inert = true; inerted.push(c); } });
+      document.body.appendChild(overlay);
+      let closed = false;
+      const modal = { mod, close() {
+        if (closed) return; closed = true;
+        document.removeEventListener('focusin', keep, true);
+        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        inerted.forEach(c => { c.inert = false; });
+        if (openModal === modal) openModal = null;
+        if (opener && opener.focus && document.contains(opener)) opener.focus();
+        if (typeof opts.onClose === 'function') guard(mod, 'the onClose of a panel', () => opts.onClose());
+      } };
+      const focusables = () => Array.from(box.querySelectorAll(FOCUSABLE)).filter(n => !n.hidden);
+      const keep = ev => { if (!overlay.contains(ev.target)) { const f = focusables(); (f[0] || box).focus(); } };
+      document.addEventListener('focusin', keep, true);
+      overlay.addEventListener('keydown', ev => {
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); modal.close(); return; }
+        if (ev.key !== 'Tab') return;
+        const f = focusables();
+        if (!f.length) { ev.preventDefault(); box.focus(); return; }
+        const first = f[0], last = f[f.length - 1], at = document.activeElement;
+        if (ev.shiftKey && (at === first || at === box)) { ev.preventDefault(); last.focus(); }
+        else if (!ev.shiftKey && at === last) { ev.preventDefault(); first.focus(); }
+      });
+      overlay.addEventListener('mousedown', ev => { if (ev.target === overlay) modal.close(); });
+      closeBtn.addEventListener('click', () => modal.close());
+      openModal = modal;
+      if (!guard(mod, 'the build of a panel', () => opts.build(body))) { modal.close(); return null; }
+      const f = focusables(); (f.find(n => n !== closeBtn) || f[0] || box).focus();
+      return { close: modal.close, el: body, dialog: box };
+    },
+    close() { if (openModal && openModal.mod === mod) openModal.close(); },
+    isOpen() { return !!openModal && openModal.mod === mod; },
+  };
+}
+function krEscape(ev) {   // Escape: first the module panel, then the camera. True when it was used.
+  if (openModal) { openModal.close(); return true; }
+  if (cam.rect && !isTyping(document.activeElement)) { camera.reset(); return true; }
+  return false;
+}
+
+/* the api of one module */
+function makeApi(mod) {
+  const rooms = Object.freeze({
+    get(name) { const r = ROOMS[name]; if (!r) throw new Error('rooms.get: no room named "' + name + '"'); return { name: r.name, label: r.label, x: r.x, y: r.y, w: r.w, h: r.h }; },
+    list() { return ROOM_DEFS.map(r => ({ name: r.name, label: r.label, x: r.x, y: r.y, w: r.w, h: r.h })); },
+    names() { return ROOM_DEFS.map(r => r.name); },
+  });
+  const demo = Object.freeze({
+    active: DEMO,
+    fixtures() { return DEMO && window.krDemo && window.krDemo.fixtures ? window.krDemo.fixtures() : []; },
+    want(name) { return !!(DEMO && window.krDemo && window.krDemo.want && window.krDemo.want(String(name))); },
+    step() { return !!(DEMO && window.krDemo && window.krDemo.step && window.krDemo.step()); },
+    play(ms) { return !!(DEMO && window.krDemo && window.krDemo.play && window.krDemo.play(ms)); },
+    stop() { if (DEMO && window.krDemo && window.krDemo.stop) window.krDemo.stop(); },
+  });
+  return Object.freeze({
+    name: mod.name,
+    world: Object.freeze({ w: W, h: H, office: Object.freeze({ x: 0, y: 0, w: OW, h: H }) }),
+    rooms, demo, theme: THEME, prefs, camera,
+    boards: Object.freeze({   // the page's task and pull request data, for the wall boards (m-boards.js); the functions only read the job they get
+      version: () => boardsVer, selected: () => selected, filters: () => Object.assign({}, filters), active: filterActive, clear: clearFilters,
+      matches: j => jobMatches(j), bucket, pin: j => pinState(j), link: boardLink, diff: j => diffText(j.result && j.result.diff), tests: j => testsText(j.tests),
+    }),
+    regions: regionsFor(mod),
+    panel: panelFor(mod),
+    el: elFor(mod),
+    on(name, fn) {
+      if (EVENT_NAMES.indexOf(name) < 0) throw new Error('on: unknown event "' + name + '" (known: ' + EVENT_NAMES.join(', ') + ')');
+      if (typeof fn !== 'function') throw new TypeError('on: a function is needed');
+      const l = { mod, fn }, list = listeners.get(name) || [];
+      list.push(l); listeners.set(name, list);
+      return () => { const cur = listeners.get(name) || []; listeners.set(name, cur.filter(x => x !== l)); };
+    },
+    scene: Object.freeze({
+      add(item) {   // { y: number | () => number, draw(ctx, t, api) }: drawn among the desks and characters, sorted by y
+        if (!item || typeof item.draw !== 'function' || !(typeof item.y === 'function' || isFinite(item.y))) throw new TypeError('scene.add: { y, draw } is needed');
+        const rec = { mod, item };
+        sceneItems.push(rec);
+        return () => { const i = sceneItems.indexOf(rec); if (i >= 0) sceneItems.splice(i, 1); };
+      },
+    }),
+    css(text) {
+      if (typeof text !== 'string' || text.length > 50000) throw new TypeError('css: a string of at most 50000 characters');
+      if (/@import/i.test(text)) throw new Error('css: @import is not allowed');
+      const st = document.createElement('style');
+      st.nonce = SCRIPT_NONCE;   // the page's style-src allows this nonce and nothing inline
+      st.textContent = text; document.head.appendChild(st);
+      (mod.styles = mod.styles || []).push(st);
+      return st;
+    },
+    jobs: () => jobsCopy(),
+    job: id => clone(jobsById.get(id)) || null,
+    session: () => clone(sessionInfo),
+    now: () => Date.now(),
+    developer: () => developer,
+    reduced: () => REDUCED,
+    refresh() { forceFresh = true; pollJobs(); },
+    openJob(id) { if (jobsById.has(id)) select(id); },
+    flag: name => hashFlags.get(String(name)) || '',
+    desks: () => SLOTS.filter(s => s.desk).map(s => ({ pool: s.pool, x: s.x, y: s.y, w: s.w, job: s.occ || null })),   // read-only: the desks and the job id at each
+    debug: topic => DEBUG_TOPICS.has(String(topic).toLowerCase()),
+    rect: (x, y, w, h, c) => R(x, y, w, h, c),   // a rectangle snapped to device pixels, like the office draws its own
+    text: (str, x, y, c, size, align) => T(String(str), x, y, c, size, align),
+  });
+}
+function runInit(mod) {
+  if (mod.state !== 'new') return;
+  if (OFF_MODULES.has(mod.name) || (mod.name !== 'ambience' && prefs.get('module-' + mod.name, true) === false)) { mod.state = 'off'; return; }   // the Office extras panel sets module-NAME
+  mod.state = 'ok';
+  mod.api = makeApi(mod);
+  guard(mod, 'init', () => { if (typeof mod.def.init === 'function') mod.def.init(mod.api); });
+}
+window.krOffice = Object.freeze({
+  version: 1,
+  register(def) {
+    if (!def || typeof def.name !== 'string' || !MODULE_NAME.test(def.name)) { console.error('kr office: register needs a name like "my-module"'); return false; }
+    if (modules.some(m => m.name === def.name)) { console.error('kr office: the module "' + def.name + '" is already registered'); return false; }
+    const mod = { name: def.name, def, state: 'new', error: null, styles: [] };
+    modules.push(mod);
+    if (modulesBooted) runInit(mod);   // a script that loads after the first poll started
+    return true;
+  },
+  modules() { return modules.map(m => ({ name: m.name, state: m.state, error: m.error })); },
+  api(name) { const m = modules.find(x => x.name === name); return m && m.state === 'ok' ? m.api : null; },   // for tests and debugging
+});
+function initModules() { modulesBooted = true; modules.slice().forEach(runInit); }
+function runLayer(kind, t) {
+  modules.forEach(m => {
+    if (m.state !== 'ok' || typeof m.def[kind] !== 'function') return;
+    ctx.save();
+    try { guard(m, kind, () => m.def[kind](ctx, t, m.api)); } finally { ctx.restore(); }
+  });
+}
+function drawSceneItem(rec, t) {
+  ctx.save();
+  try { guard(rec.mod, 'a scene item', () => rec.item.draw(ctx, t, rec.mod.api)); } finally { ctx.restore(); }
+}
+
 /* ------------------------------------------------------------ main loop */
 let lastT = performance.now(), lastDraw = 0;
 const FRAME_MS = 33;        // 30 frames a second is plenty for this pixel art, and halves the work of a 60 Hz screen
@@ -1371,12 +1856,16 @@ function start() {
   setInterval(updateHeader, 1000);
   requestAnimationFrame(frame);
 }
-if (DEMO) {   // the demo data is a separate file that only ?demo=1 loads; the page's script nonce lets it run
-  const demo = document.createElement('script');
-  demo.src = '/static/demo.js'; demo.nonce = SCRIPT_NONCE;
-  demo.onload = start;
-  demo.onerror = () => { apiError = 'demo data failed to load'; start(); };
-  document.head.appendChild(demo);
-} else start();
+function boot() {   // after every script of the page has run, so every module is registered before the loop and the first poll start
+  const go = () => { initModules(); start(); };
+  if (DEMO) {   // the demo data is a separate file that only ?demo=1 loads; the page's script nonce lets it run
+    const demo = document.createElement('script');
+    demo.src = '/static/demo.js'; demo.nonce = SCRIPT_NONCE;
+    demo.onload = go;
+    demo.onerror = () => { apiError = 'demo data failed to load'; go(); };
+    document.head.appendChild(demo);
+  } else go();
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else Promise.resolve().then(boot);
 if (window.__krTest) window.__krTest({ api, copy, jobMatches, filters, notifyChanges, setNotify, say });   // test hook: a no-op in the browser
 })();

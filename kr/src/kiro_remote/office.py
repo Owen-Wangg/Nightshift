@@ -54,6 +54,8 @@ FAILURE_CACHE_SECONDS = 3.0  # a failed listing is not retried by every request 
 FINISHED_CACHE_SECONDS = 60.0
 STALE_CACHE_AFTER_SECONDS = 600  # a job with no heartbeat for this long is not read again on every poll
 LOG_SETTLE_SECONDS = 10.0  # the synced log can lag the exit_code object by a few seconds
+FLOW_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")  # a spec's "flow" and "task" (kr flow); the same limits as its manifest
+FLOW_STEPS = ("plan", "work", "fix", "test", "review", "integrate", "final-test")
 JOB_ID = re.compile(r"^j\d{8}-\d{6}-[0-9a-f]{4,6}$")  # 6 hex digits since the client change; older ids have 4
 STATIC_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
@@ -542,7 +544,18 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
             "elapsed": elapsed, "elapsed_approx": elapsed_approx, "beat_age": beat_age, "live_log": live_log,
             "batch": batch if isinstance(batch, str) and BATCH_PATTERN.fullmatch(batch) else None,
             "model": model if isinstance(model, str) and MODEL_PATTERN.fullmatch(model) else None, "base": _branch_name(base),
-            "resume_of": resumed if isinstance(resumed, str) and JOB_ID.fullmatch(resumed) else None}
+            "resume_of": resumed if isinstance(resumed, str) and JOB_ID.fullmatch(resumed) else None,
+            **_flow_fields(spec)}
+
+
+def _flow_fields(spec: dict) -> dict:
+    """The optional flow structure kr flow writes into a spec; anything that does not fit is dropped (old jobs have none)."""
+    flow, step, task, rnd, deps = (spec.get(k) for k in ("flow", "step", "task", "round", "depends_on"))
+    ok = isinstance(flow, str) and FLOW_NAME.fullmatch(flow) and step in FLOW_STEPS
+    return {"flow": flow if ok else None, "step": step if ok else None,
+            "task": task if ok and isinstance(task, str) and FLOW_NAME.fullmatch(task) else None,
+            "round": rnd if ok and isinstance(rnd, int) and not isinstance(rnd, bool) and 0 <= rnd <= 99 else 0,
+            "depends_on": [d for d in deps[:20] if isinstance(d, str) and JOB_ID.fullmatch(d)] if ok and isinstance(deps, list) else []}
 
 
 def _head_text(s3, bucket: str, prefix: str, tail_start: int, meta: dict) -> str:

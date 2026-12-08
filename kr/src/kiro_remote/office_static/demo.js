@@ -4,21 +4,21 @@
 /* ------------------------------------------------------------ demo data */
 const demoStart = Date.now() / 1000;
 const GH = ['https:', '', 'github.com'].join('/');   // keeps the page free of literal URLs
+// J(n, short, role, mode, repo, summary, state, exit, activity, tools, subagents, blocked, lines, extra)
+// extra: { inferred: true, branch: 'agent/x', compare: true, pr: 12, batch: 'fan 4a1b2c', result: {...}, live: true }
+const J = (n, h, role, mode, repo, summary, state, exit, activity, tools, subs, blocked, lines, extra) => {
+  const x = extra || {}, slug = repo || 'acme/shop';
+  const links = { compare: null, pr: null };
+  if (x.branch && x.compare) links.compare = GH + '/' + slug + '/compare/' + x.branch;
+  if (x.branch && x.pr) links.pr = GH + '/' + slug + '/pull/' + x.pr;
+  return { id: x.id || 'j20261203-2' + String(10 + n).padStart(2, '0') + '00-' + h, short: h, role, role_source: x.inferred ? 'inferred' : 'set',
+    mode, repo, summary, state, exit_code: exit, started_at: '2026-12-03T22:' + String(10 + n) + ':00Z', activity, tools, subagents: subs,
+    blocked, lines, branch: x.branch || null, branch_source: x.branch ? 'log' : null, links, result: x.result || null,
+    elapsed: state === 'finished' ? 240 + n * 37 : 90 + n * 61, elapsed_approx: false, beat_age: state === 'finished' ? null : 8 + n % 40,
+    live_log: !!x.live, batch: x.batch || null, blocked_last: x.block || null, subagent_names: x.names || [], error_line: x.err || null,
+    tests: x.tests || null, model: x.model || null, base: null, resume_of: x.resume || null };
+};
 const DEMO_JOBS = (function () {
-  // J(n, short, role, mode, repo, summary, state, exit, activity, tools, subagents, blocked, lines, extra)
-  // extra: { inferred: true, branch: 'agent/x', compare: true, pr: 12, batch: 'fan 4a1b2c', result: {...}, live: true }
-  const J = (n, h, role, mode, repo, summary, state, exit, activity, tools, subs, blocked, lines, extra) => {
-    const x = extra || {}, slug = repo || 'acme/shop';
-    const links = { compare: null, pr: null };
-    if (x.branch && x.compare) links.compare = GH + '/' + slug + '/compare/' + x.branch;
-    if (x.branch && x.pr) links.pr = GH + '/' + slug + '/pull/' + x.pr;
-    return { id: 'j20261203-2' + String(10 + n).padStart(2, '0') + '00-' + h, short: h, role, role_source: x.inferred ? 'inferred' : 'set',
-      mode, repo, summary, state, exit_code: exit, started_at: '2026-12-03T22:' + String(10 + n) + ':00Z', activity, tools, subagents: subs,
-      blocked, lines, branch: x.branch || null, branch_source: x.branch ? 'log' : null, links, result: x.result || null,
-      elapsed: state === 'finished' ? 240 + n * 37 : 90 + n * 61, elapsed_approx: false, beat_age: state === 'finished' ? null : 8 + n % 40,
-      live_log: !!x.live, batch: x.batch || null, blocked_last: x.block || null, subagent_names: x.names || [], error_line: x.err || null,
-      tests: x.tests || null, model: x.model || null, base: null, resume_of: x.resume || null };
-  };
   return [
     J(1, '7fcd', 'dev', 'run', 'acme/shop', 'Fix the flaky checkout test and open a branch', 'running', null, 'tool', 14, 1, 0, 30, { branch: 'agent/fix-checkout-test', batch: 'fan 4a1b2c' }),
     J(2, 'a3e1', 'dev', 'run', 'acme/shop', 'Add pagination to the orders API', 'running', null, 'subagent', 22, 3, 0, 40, { branch: 'agent/orders-pagination', compare: 1, batch: 'fan 4a1b2c', names: ['explore the pagination helpers', 'write the tests'], model: 'claude-sonnet-4-5' }),
@@ -48,6 +48,60 @@ const DEMO_JOBS = (function () {
     J(21, 'ff66', 'dev', 'run', 'acme/web', 'Remove the unused feature flags', 'running', null, 'tool', 5, 0, 0, 14, { branch: 'agent/remove-flags', pr: 52 }),
   ];
 })();
+/* ------------------------------------------------------------ extra fixtures, on request (api.demo.want(name) from a module, or krDemo.want(name))
+   The plain ?demo=1 page keeps its 21 jobs. A module that needs more asks for a fixture:
+     'jobs'     a finished and a failed job, a blocked one, a stale one, a batch that is nearly done and a resumed job
+     'session'  one session that is probably still up
+   krDemo.step() then applies the next change of a script (a job finishes, one fails, one is blocked, one goes stale,
+   a job is resumed, a batch starts, a session ends and another starts), so every event of the page can be seen
+   without AWS: the page sees each change at its next poll (krOffice api.refresh() reads at once). krDemo.play(ms) runs
+   the steps on a timer and krDemo.stop() ends it. */
+const FIXTURE_NAMES = ['jobs', 'session'];
+const wanted = new Set();
+const EXTRA_JOBS = [
+  J(0, 'e1a1', 'dev', 'run', 'acme/shop', 'Add the invoice totals endpoint', 'finished', 0, 'done', 11, 0, 0, 16, { id: 'j20261203-231000-e1a1', batch: 'fan 9d8e7f', branch: 'agent/invoice-totals', pr: 60, compare: 1, tests: { passed: 52, failed: 0 } }),
+  J(0, 'e2b2', 'dev', 'run', 'acme/shop', 'Add the invoice totals tests', 'finished', 0, 'done', 9, 0, 0, 14, { id: 'j20261203-231100-e2b2', batch: 'fan 9d8e7f', branch: 'agent/invoice-totals-tests' }),
+  J(0, 'e3c3', 'dev', 'run', 'acme/shop', 'Document the invoice totals endpoint', 'running', null, 'tool', 5, 0, 0, 12, { id: 'j20261203-231200-e3c3', batch: 'fan 9d8e7f', branch: 'agent/invoice-totals-docs' }),
+  J(0, 'e4d4', 'qa', 'run', 'acme/web', 'Run the end to end suite on the settings page', 'finished', 1, 'failed', 14, 0, 0, 22, { id: 'j20261203-231300-e4d4', err: 'error: 3 end to end tests failed' }),
+  J(0, 'e5e5', 'dev', 'run', 'acme/infra', 'Open the production security group', 'running', null, 'blocked', 6, 0, 1, 18, { id: 'j20261203-231400-e5e5', block: 'aws ec2 authorize-security-group-ingress is not allowed' }),
+  J(0, 'e6f6', 'ops', 'exec', null, 'tail -f /var/log/queue.log', 'stale', null, 'tool', 2, 0, 0, 8, { id: 'j20261203-231500-e6f6', inferred: true }),
+  J(0, 'e7a7', 'dev', 'resume', 'acme/web', 'Continue: fix the three failing end to end tests', 'running', null, 'thinking', 3, 0, 0, 9, { id: 'j20261203-231600-e7a7', resume: 'j20261203-231300-e4d4' }),
+];
+EXTRA_JOBS.forEach((j, i) => { j.started_at = '2026-12-03T23:' + String(10 + i) + ':00Z'; if (j.state === 'stale') j.beat_age = 5400; });
+const addedJobs = [];   // jobs a script step adds
+const SESSIONS = [{ id: 's1'.padEnd(40, 'a'), probably_alive: true, idle_seconds: 120, current: true }];
+const addedSessions = [];
+function liveJobs() { return DEMO_JOBS.concat(wanted.has('jobs') ? EXTRA_JOBS : [], addedJobs); }
+function byShort(h) { return liveJobs().find(j => j.short === h); }
+function setJob(h, patch) { const j = byShort(h); if (j) Object.assign(j, patch); }
+const STEPS = [
+  () => setJob('e3c3', { state: 'finished', exit_code: 0, activity: 'done', beat_age: null }),   // job:finished, and batch:done
+  () => setJob('7fcd', { state: 'finished', exit_code: 1, activity: 'failed', beat_age: null, error_line: 'error: the checkout test still fails' }),   // job:failed
+  () => setJob('22f0', { activity: 'blocked', blocked: 1, blocked_last: 'git push to main is not allowed' }),   // job:blocked
+  () => setJob('33a9', { state: 'stale', beat_age: 5400 }),   // job:stale
+  () => addedJobs.push(J(0, 'e8b8', 'dev', 'resume', 'acme/shop', 'Continue: fix the checkout test', 'running', null, 'tool', 2, 0, 0, 6, { id: 'j20261203-232000-e8b8', resume: byShort('7fcd').id })),   // job:new, job:running, job:resumed
+  () => { ['e9c9', 'eaa0'].forEach((h, i) => addedJobs.push(J(0, h, 'qa', 'run', 'acme/web', 'Check the new theme, part ' + (i + 1), 'running', null, 'tool', 1, 0, 0, 5, { id: 'j20261203-23210' + i + '-' + h, batch: 'fan 77aa11' }))); },   // batch:new
+  () => { if (wanted.has('session')) SESSIONS[0].probably_alive = false; },   // session:down
+  () => { if (wanted.has('session')) addedSessions.push({ id: 's2'.padEnd(40, 'b'), probably_alive: true, idle_seconds: 5, current: false }); },   // session:up
+];
+let stepAt = 0, timer = 0;
+function want(name) {
+  if (FIXTURE_NAMES.indexOf(name) < 0) return false;
+  wanted.add(name); return true;
+}
+function step() {
+  if (stepAt >= STEPS.length) return false;
+  want('jobs');
+  STEPS[stepAt++]();
+  return true;
+}
+function play(ms) {
+  clearInterval(timer);
+  timer = setInterval(() => { if (!step()) clearInterval(timer); }, Math.max(500, Number(ms) || 6000));
+  return true;
+}
+function stop() { clearInterval(timer); }
+function liveSessions() { return wanted.has('session') ? SESSIONS.concat(addedSessions).map(x => Object.assign({}, x)) : []; }
 const FAKE_MSGS = ['Reading the task and the repository layout.', '[tool] Read src/app/orders.py', 'The handler loads every row. I will add a limit.',
   '[tool] Edit src/app/orders.py', '[tool] Running: uv run pytest -q', '2 failed, 41 passed in 3.2s', 'The failing test expects the old page size.',
   '[tool] Edit tests/test_orders.py', '[tool] Sub-agent: explore the pagination helpers', '[tool] Running: uvx ruff check .', 'All checks passed!',
@@ -72,9 +126,9 @@ function demoCount(j) {
 function demoApi(path) {
   return new Promise(resolve => {
     const now = Date.now() / 1000;
-    if (path === '/api/session') return resolve({ sessions: [], idle_timeout: 3600 });
+    if (path === '/api/session') return resolve({ sessions: liveSessions(), idle_timeout: 3600 });
     if (path.startsWith('/api/jobs?') || path === '/api/jobs') {
-      const jobs = DEMO_JOBS.slice().reverse().map(j => {
+      const jobs = liveJobs().reverse().map(j => {
         const lines = demoLines(j, demoCount(j));
         const o = Object.assign({}, j); delete o.lines;
         o.last_line = lines[lines.length - 1].slice(0, 160);
@@ -83,7 +137,7 @@ function demoApi(path) {
       return resolve({ generated_at: now, developer: 'demo-dev', jobs });
     }
     const m = path.match(/^\/api\/jobs\/([^/]+)\/log\?offset=(-?\d+)/);
-    const j = m && DEMO_JOBS.find(x => x.id === m[1]);
+    const j = m && liveJobs().find(x => x.id === m[1]);
     if (!j) throw new Error('HTTP 404');
     const text = demoLines(j, demoCount(j)).join('\n') + '\n';
     let off = Number(m[2]);
@@ -91,5 +145,5 @@ function demoApi(path) {
     resolve({ text: text.slice(off), offset: text.length, done: j.state === 'finished' });
   });
 }
-window.krDemo = { jobs: DEMO_JOBS, api: demoApi };
+window.krDemo = { jobs: DEMO_JOBS, api: demoApi, fixtures: () => FIXTURE_NAMES.slice(), want, step, play, stop };
 })();

@@ -152,6 +152,53 @@ Run tests. Commit and push to branch agent/fastify-migration.
 | Multiple steering files | Multi-project agent | Yes |
 | Inline prompt context | One-off instructions, experiment | No |
 
+## Adding an office module
+
+The `kr office` page (`kr/src/kiro_remote/office_static/`) is extended by modules: plain scripts named `m-NAME.js` that each add one feature without touching `office.js` or `index.html`. `index.html` already lists the twelve stubs (`m-boards`, `m-warroom`, `m-blueprint`, `m-events`, `m-servers`, `m-ambience`, `m-lounge`, `m-mailroom`, `m-accountant`, `m-replay`, `m-guardwall`, `m-share`; `m-wall` was added later for the wall room), each with an empty test file `kr/tests/test_office_m_NAME.py`. To implement one, replace the body of its file. A new module needs one more `<script nonce="__KR_NONCE__" src="/static/m-NAME.js"></script>` line in `index.html` after the others (a test checks that the listed files and the `m-*.js` files are the same set).
+
+`office.js` sets up `window.krOffice` first. The frame loop and the first poll start after every script of the page has run. A module calls `krOffice.register({ name, init(api), drawBehind(ctx, t, api), drawFront(ctx, t, api) })`; the name matches `[a-z][a-z0-9-]{0,31}`. Every call into a module is wrapped: when one throws, the console gets one `kr office: module "name" is switched off ...` error, and only that module is switched off (its regions, scene items, listeners, styles and panel are removed). `#off=name1,name2` in the address switches modules off for debugging (the pref `module-NAME` set to false does the same, except for `ambience`, whose Office extras panel sets it), and `#debug=rooms` lets a stub outline its room. `krOffice.modules()` lists `{name, state: ok | off | error, error}`.
+
+Minimal module:
+
+```js
+'use strict';
+(function () {
+  krOffice.register({
+    name: 'hello',
+    init(api) {
+      const r = api.rooms.get('lounge');
+      api.regions.add({ id: 'sign', x: r.x + 8, y: r.y + 8, w: 60, h: 20, label: 'Say hello', cursor: 'pointer',
+        onClick() { api.panel.open({ title: 'Hello', build(el) { el.appendChild(api.el('p', { text: 'Jobs: ' + api.jobs().length })); } }); } });
+      api.on('job:failed', e => console.log('failed', e.job.short));
+    },
+    drawFront(ctx, t, api) { api.text('hi', 830, 300, api.theme.ink, 6, 'left'); },
+  });
+})();
+```
+
+The `api` object (one per module):
+
+| Member | What it does |
+| --- | --- |
+| `drawBehind(ctx, t, api)`, `drawFront(ctx, t, api)` | Hooks of the module object. `drawBehind` runs after the background, `drawFront` after the characters and their overlays. `ctx` is the main canvas with logical coordinates; state is saved and restored around each call. The loop draws at most 30 frames a second, 10 while nothing runs. |
+| `scene.add({ y, draw(ctx, t, api) })` | An item sorted by `y` (a number or a function) among desks and characters. Returns a function that removes it. |
+| `regions.add({ id, x, y, w, h, cursor, label, z, onClick, onHover })` | A clickable area in logical coordinates, hit-tested before the characters. It also gets a visually hidden button (keyboard, `aria-label` from `label`); `onClick({id, via})` gets `via` `mouse` or `keyboard`, `onHover(on, region)` also fires on keyboard focus. Returns `{remove(), update(patch)}`. Also `regions.remove(id)`, `regions.list()`. |
+| `camera.zoomTo(rect, ms)`, `camera.reset(ms)`, `camera.zoomed()`, `camera.state()` | A smooth zoom of the whole world (canvas and boards) by a CSS transform; instant with `prefers-reduced-motion`. `Esc` resets (a module panel closes first). `zoomTo` returns a promise. Hit-testing stays correct while zoomed. |
+| `on(name, fn)` | Events from a diff of each poll: `job:new`, `job:running`, `job:finished`, `job:failed`, `job:blocked`, `job:stale`, `job:resumed` (a job with `resume_of`), `batch:new`, `batch:done`, `session:up`, `session:down`, `tick` (every poll, also an unchanged one) and `pref`. The handler gets a copy of `{name, job, initial, ...}` (`prev` for state events, `batch`, `parent`, `session`, and for `tick` `jobs`, `developer`, `session`, `now`, `changed`). `job` is null for session events. On the first poll, and for old jobs loaded by "load older jobs", only `job:new`, `job:resumed`, `batch:new` and `session:up` fire, with `initial: true`; state events do not. Returns an unsubscribe function. |
+| `jobs()`, `job(id)`, `session()`, `now()`, `developer()` | Read-only copies of the page's data (`now()` is milliseconds). Also `reduced()` (reduced motion), `refresh()` (poll now), `openJob(id)`. |
+| `panel.open({ title, build(el), onClose })` | A modal dialog (`role="dialog"`, `aria-modal`), focus trapped, Esc closes, focus returns to the opener. Returns `{close(), el}`. One is open at a time. |
+| `el(tag, props, children)` | Builds DOM with `textContent` only. Allowed props: `text`, `className`, `style` (object), `on` (object of listeners), `aria-*`, `data-*` and a short list of plain attributes. `innerHTML`, `script` and the like throw. Job text is untrusted: never put it in HTML. |
+| `css(text)` | Adds a `<style>` carrying the page's nonce (the CSP is unchanged: no inline styles, no `@import`). |
+| `prefs.get(key, fallback)`, `prefs.set(key, value)`, `prefs.remove(key)` | A boolean, a number or a string of at most 200 characters in `localStorage` under `kr-office-pref-KEY`. Never store job data, tokens or prompts. A blocked storage fails silently and the value lasts for the page. |
+| `theme` | Named colour tokens (`ink`, `accent`, `good`, `bad`, `warn`, `blocked`, `stale`, `paper`, `roles.dev`, ...). Use them instead of hard-coded colours. |
+| `rooms.get(name)`, `rooms.list()`, `rooms.names()` | The reserved rectangles of the annex (x 800 to 1200 of a 1200 by 480 world; `world.office` is the old 800 by 480 office): `wall` (808,8,384,92), `warroom` (808,108,232,116), `serverroom` (1048,108,144,116), `lounge` (808,232,232,116), `mailroom` (1048,232,144,116), `ledger` (808,356,188,116), `gallery` (1004,356,188,116). Draw inside your room. |
+| `desks()` | Read-only list of the office desks: `{pool, x, y, w, job}`, `job` being the id of the job seated there or null. |
+| `flag(name)`, `debug(topic)` | A value of the address hash, and whether `#debug=` names the topic. |
+| `rect(x, y, w, h, color)`, `text(str, x, y, color, size, align)` | The office's own pixel-snapped drawing helpers. |
+| `demo` | In `?demo=1` only (`demo.active`): `demo.want('jobs' \| 'session')` asks `demo.js` for extra fixtures (finished, failed, blocked, stale and resumed jobs, a batch, a session), `demo.step()` applies the next scripted change (a job finishes, fails, is blocked, goes stale, is resumed, a batch starts, a session ends and another starts), `demo.play(ms)` runs the steps on a timer, `demo.stop()`. The changes show at the next poll; `refresh()` reads at once. The plain `?demo=1` page keeps its 21 jobs. |
+
+Rules: no `innerHTML`, no network access beyond `/api/*` (the CSP allows nothing else), no colours outside `theme`, draw only in your room, and keep your tests in your own `kr/tests/test_office_m_NAME.py`. The Chromium tests in `test_office_browser.py` show how to load `?demo=1` and drive a module from a test.
+
 ## Running the office tests
 
 The `kr office` page has three kinds of test, all in `kr/tests`:

@@ -193,7 +193,8 @@ def test_jobs_fields_order_and_limit(server, s3):
                        "tools": 1, "subagents": 0, "blocked": 0,
                        "branch": None, "branch_source": None, "links": {"compare": None, "pr": None}, "result": None,
                        "elapsed_approx": False, "live_log": False, "batch": None, "blocked_last": None, "subagent_names": [],
-                       "error_line": None, "tests": None, "model": None, "base": None, "resume_of": None}
+                       "error_line": None, "tests": None, "model": None, "base": None, "resume_of": None,
+                       "flow": None, "step": None, "task": None, "round": 0, "depends_on": []}
     assert done["state"] == "finished" and done["exit_code"] == 0 and done["activity"] == "done"
     assert done["role"] == "dev" and done["repo"] == "o/r" and (done["tools"], done["subagents"]) == (1, 1)
 
@@ -1769,5 +1770,5 @@ def test_local_repo_slugs_come_from_the_remotes_of_the_current_repository(monkey
 
 def test_the_page_marks_links_to_other_repositories_as_unverified():
     js = resources.files("kiro_remote").joinpath("office_static/office.js").read_text(encoding="utf-8")
-    assert "trusted_repos" in js and "unverified link to" in js and "'Open ' + repoName" in js
+    assert "trusted_repos" in js and "unverified link to" in js and "'Open ' + lk.repo" in js
 

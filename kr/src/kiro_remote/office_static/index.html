@@ -127,6 +127,18 @@
   .pin .diff { font-size: calc(var(--u) * 4.2); color: #4a3a2a; }
   #copyInfo { color: #b8f0b0; font-size: 11px; min-height: 1.3em; }
   #termInfo { color: #9d8fb0; font-size: 11px; min-height: 1.3em; }
+  /* modules (window.krOffice): the camera, the clickable regions and the modal panel */
+  #world { transform-origin: 0 0; }
+  #stage.zoomed { overflow: hidden; }
+  .sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden;
+    clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+  #regions button { position: absolute; left: 0; top: 0; }
+  .kro-overlay { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; background: #000a; }
+  .kro-dialog { display: flex; flex-direction: column; gap: 8px; width: min(640px, 92vw); max-height: 86vh; padding: 10px;
+    background: #231c29; border: 2px solid #3d3247; color: #e8e0d0; }
+  .kro-dialog:focus-visible { outline: 2px solid #ffd58a; }
+  .kro-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #ffd58a; }
+  .kro-body { overflow: auto; min-height: 0; }
   @media (max-width: 800px) { #panel { width: 100%; max-width: none; position: absolute; inset: 0; z-index: 5; } }
 </style>
 </head>
@@ -159,6 +171,7 @@
   <div id="stage"><div id="world">
     <div id="emptyMsg" role="status" hidden></div>
     <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job. Press 1 to 9 to open a job, j and k for the next or previous job, / to search, t for the timeline."></canvas>
+    <div id="regions" class="sr" role="group" aria-label="Clickable areas of the office"></div>
     <div id="boards">
       <section class="board" id="wb" aria-label="Task whiteboard"><h2>TASKS</h2><div id="cols"></div></section>
       <section class="board" id="pr" aria-label="Pull request board"><h2>PULL REQUESTS</h2><div class="cards" id="prCards"></div></section>
@@ -187,5 +200,18 @@
   </aside>
 </main>
 <script nonce="__KR_NONCE__" src="/static/office.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-boards.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-warroom.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-blueprint.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-events.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-servers.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-ambience.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-lounge.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-mailroom.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-accountant.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-replay.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-guardwall.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-share.js"></script>
+<script nonce="__KR_NONCE__" src="/static/m-wall.js"></script>
 </body>
 </html>

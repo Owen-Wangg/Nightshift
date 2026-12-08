@@ -1276,12 +1276,56 @@ def format_summary(state: FlowState) -> str:
 # ------------------------------------------------------------------ command
 
 
+def request_round(request: JobRequest) -> int:
+    """The fix round in a request key such as "fix:api:2" or "test:api:1r1" (0 when there is none)."""
+    parts = request.key.split(":")
+    digits = re.match(r"\d+", parts[2]) if len(parts) > 2 else None
+    return min(int(digits.group()), 99) if digits else 0
+
+
+def step_dependencies(kind: str, task: str | None, latest: Mapping[tuple[str, str | None], str]) -> list[str]:
+    """Job IDs a step builds on, from the jobs started so far: the plan for work, a task's own earlier job for its
+    test or fix, every task's last test for the review, the review for the integration and so on (at most 20)."""
+    def last(step: str, key: str | None) -> list[str]:
+        return [latest[(step, key)]] if (step, key) in latest else []
+
+    if kind == "work":
+        found = last("plan", None)
+    elif kind == "test":
+        found = last("fix", task) or last("work", task)
+    elif kind == "fix":
+        found = last("test", task) + last("review", None) or last("work", task)
+    elif kind == "review":
+        found = [job for (step, _), job in latest.items() if step == "test"]
+    elif kind == "integrate":
+        found = last("review", None)
+    elif kind == "final-test":
+        found = last("integrate", None)
+    else:
+        found = []
+    return list(dict.fromkeys(found))[:20]
+
+
 class RuntimeStarter:
     """Starts jobs through the same helpers as kr fan (agent jobs) and kr exec (command jobs)."""
 
-    def __init__(self, ctx, remote, repo, root, exec_repo, batch: str | None = None):
+    def __init__(self, ctx, remote, repo, root, exec_repo, batch: str | None = None, flow: str | None = None):
         self.ctx, self.remote, self.repo, self.root, self.exec_repo = ctx, remote, repo, root, exec_repo
         self.batch = batch  # label put in every job spec so kr office can group the jobs of one flow
+        self.flow = flow  # the flow name; with step, task, round and depends_on it lets kr office draw the blueprint
+        self._latest: dict[tuple[str, str | None], str] = {}  # (step, task) -> the job ID started last for it
+
+    def _structure(self, request: JobRequest) -> dict:
+        """Optional spec fields for kr office (old readers and kr-remote ignore keys they do not know)."""
+        if not self.flow:
+            return {}
+        deps = step_dependencies(request.kind, request.task, self._latest)
+        return {"flow": self.flow, "step": request.kind, "task": request.task, "round": request_round(request),
+                "depends_on": deps}
+
+    def _remember(self, request: JobRequest, job_id: str | None) -> None:
+        if job_id:
+            self._latest[(request.kind, request.task)] = job_id
 
     def start(self, requests: Sequence[JobRequest]) -> Mapping[str, Started]:
         from . import commands as c
@@ -1296,9 +1340,12 @@ class RuntimeStarter:
                 spec["role"] = request.role
             if self.batch:
                 spec["batch"] = self.batch
+            spec.update(self._structure(request))
             jobs.append((c.new_job_id(), spec))
         if jobs:
             self._start_agents(c, agents, jobs, out)
+            for request, started in zip(agents, (out.get(r.key) for r in agents)):
+                self._remember(request, started.job_id if started else None)
         for request in requests:
             if request.command is None:
                 continue
@@ -1308,9 +1355,11 @@ class RuntimeStarter:
                 spec = {"mode": "exec", "command": request.command, "repo": self.exec_repo, "subdir": None}
                 if self.batch:
                     spec["batch"] = self.batch
+                spec.update(self._structure(request))
                 c._start_recorded(self.ctx, self.remote, job_id, "exec", self.exec_repo["slug"],
                                   request.command, spec)
                 out[request.key] = Started(job_id)
+                self._remember(request, job_id)
             except KrError as error:
                 out[request.key] = Started(None, str(error).splitlines()[0])
         return out
@@ -1408,7 +1457,8 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
     reader = S3Reader(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer)  # before the session: a failure here leaks none
     reused = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
     remote = ctx.work_session()
-    starter = RuntimeStarter(ctx, remote, repo, root, exec_repo, batch=f"flow {manifest.name}"[:60])
+    starter = RuntimeStarter(ctx, remote, repo, root, exec_repo, batch=f"flow {manifest.name}"[:60],
+                             flow=manifest.name)
     reader.session_states = lambda: c.session_job_states(remote)
     seen: list[FlowState] = []
     in_flight: list[str] = []   # job IDs of the batch that was started and has no result yet
