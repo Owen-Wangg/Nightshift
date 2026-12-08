@@ -553,9 +553,9 @@ class FakeStarter:
                 "plan": PLAN_LOG, "review": REVIEW_OK, "integrate": INTEGRATE_OK,
                 "test": "KR_CHANGED_DONE"}.get(r.kind, ""))
             # The flow puts a random nonce on its markers; a real agent copies it from the prompt.
-            nonce = re.search(r"KR_[A-Z_]+?_([0-9a-f]{16})\b", (r.prompt or "") + (r.command or ""))
+            nonce = re.search(r"KR_[A-Z_]+?_([0-9a-f]{16})\b|--nonce ([0-9a-f]{16})\b", (r.prompt or "") + (r.command or ""))
             if nonce:
-                word = nonce.group(1)
+                word = nonce.group(1) or nonce.group(2)
                 log = re.sub(r"\bKR_(PLAN_BEGIN|PLAN_END|FINDING|REVIEW_DONE|INTEGRATE_DONE|INTEGRATE_CONFLICT"
                              r"|CHANGED_DONE|CHANGED)\b", lambda m, w=word: f"KR_{m.group(1)}_{w}", log)
             self.store.finished[job_id] = (code, log)
@@ -571,7 +571,8 @@ def test_run_flow_happy_path_with_fakes_and_state_callback():
                        sleep=lambda s: None)
     assert state.outcome == "integrated" and seen[-1] == "done"
     assert [len(b) for b in starter.batches] == [1, 2, 2, 1, 1, 1]
-    assert {r.kind for r in starter.started if r.command} == {"test", "final-test"}
+    assert {r.kind for r in starter.started if r.command} == {"test", "integrate", "final-test"}
+    assert [r.kind for r in starter.started if r.prompt].count("integrate") == 0  # no agent integrates by default
     assert sum(len(b) for b in starter.batches) == state.started == 8
     assert all(row.job_id == "-" or len(row.job_id) <= 4 for row in state.rows)
 
@@ -989,7 +990,9 @@ def test_command_runs_the_flow_prints_the_summary_and_stops_its_own_session(ctx,
     assert "STEP" in captured.out and "Result: integrated" in captured.out
     assert remote.stopped and "Stopped session" in captured.err and ctx.state.session is None
     assert len(starter.started) == 8
-    assert all("'https://github.com/jane/r.git'" in r.command for r in starter.started if r.command)
+    assert all("'https://github.com/jane/r.git'" in r.command for r in starter.started if r.command and r.kind != "integrate")
+    (integrate,) = [r for r in starter.started if r.kind == "integrate"]
+    assert "--remote https://github.com/jane/r.git" in integrate.command and integrate.prompt is None
 
 def test_command_leaves_a_session_that_was_already_running(ctx, manifest_file, monkeypatch, capsys):
     remote, _ = prepare_command(ctx, monkeypatch, reused=True)

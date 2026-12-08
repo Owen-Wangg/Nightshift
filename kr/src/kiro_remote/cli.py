@@ -74,6 +74,7 @@ everyday:
   kr exec "npm ci && npm run build" --fetch dist
   kr run "Fix the flaky login test"  give Kiro a task; it pushes an agent/* branch to your fork
   kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
+  kr merge 'agent/office-*' --test "npm test"   merge many branches deterministically, test, push one branch
   kr flow flow.yaml --dry-run        check a plan-work-test-review-integrate manifest and print its plan
   kr resume "Also add a test"        follow up on the last task
   kr status                          list your jobs (--running, --failed to narrow)
@@ -155,6 +156,17 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--max-jobs", type=int, default=None, metavar="N",
                    help="Refuse a flow that needs more than N jobs, and stop it at N (default: 8; raise it on purpose)")
     p.add_argument("--dry-run", action="store_true", help="Check the manifest and print the plan; start nothing")
+    p.add_argument("--resolve", action="store_true",
+                   help="Integrate with an agent job that may resolve conflicts (default: the deterministic kr merge script)")
+
+    p = sub.add_parser("merge", parents=[common], help="Merge many agent/* branches into one tested integration branch")
+    p.add_argument("branches", nargs="+", metavar="BRANCH_OR_GLOB", help="Branches of your fork; globs like 'agent/office-*' work")
+    p.add_argument("--base", default="main", help="Branch to start the integration branch from (default: main)")
+    p.add_argument("--into", help="Integration branch: agent/integration-NAME or integration/NAME (default: a timestamped name)")
+    p.add_argument("--test", metavar="CMD", help="Command to run on the merged branch; the push happens only if it passes")
+    p.add_argument("--resolve", action="store_true", help="If conflicts remain, start one kr run agent to resolve them")
+    p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
+    p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
@@ -336,7 +348,8 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "flow":
         from .flow import cmd_flow
 
-        return cmd_flow(args.profile, args.region, args.manifest, args.repo, args.max_jobs, args.dry_run)
+        return cmd_flow(args.profile, args.region, args.manifest, args.repo, args.max_jobs, args.dry_run,
+                        **({"resolve": True} if args.resolve else {}))
 
     if args.command == "completion":
         from .extras import completion_script
@@ -380,6 +393,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args))
     if args.command == "exec":
         return c.cmd_exec(ctx, args.shell_command, args.bg, args.full, args.fetch, args.new_session)
+    if args.command == "merge":
+        from .merge import cmd_merge
+
+        return cmd_merge(ctx, args.branches, args.base, args.into, args.test, args.resolve, args.repo, args.new_session)
     if args.command == "logs":
         return c.cmd_logs(ctx, args.job, not args.no_follow)
     if args.command == "status":

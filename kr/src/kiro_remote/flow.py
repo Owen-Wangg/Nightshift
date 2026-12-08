@@ -566,7 +566,8 @@ def format_plan(manifest: Manifest, max_jobs: int, repo: str | None) -> str:
               f"  {step + 2}. review    1 job, read-only (only when every test passes)",
               (f"  {step + 3}. fix       failed tasks again, at most {min(manifest.max_fix_rounds, HARD_MAX_FIX_ROUNDS)} "
               "round(s), then stop and report"),
-              f"  {step + 4}. integrate 1 job merges the branches into {manifest.integration_branch}",
+              (f"  {step + 4}. integrate 1 kr exec job (the script of kr merge, no AI) merges the branches into "
+              f"{manifest.integration_branch}"),
               f"  {step + 5}. test      1 kr exec job on {manifest.integration_branch}", "",
               f"Jobs: {minimum} without fix rounds, at most {worst}; limit {max_jobs}."]
     if worst > max_jobs:
@@ -636,6 +637,7 @@ class FlowState:
     warnings: tuple[str, ...] = ()
     nonce: str = ""                              # suffix of the KR_ markers; "" for a state made before nonces
     start_retries: int = 0                       # test batches restarted because a test job never started
+    resolve: bool = False                        # integrate with an agent job (it may resolve conflicts), not the script
 
 
 OUTCOMES = {
@@ -905,6 +907,21 @@ def integrate_prompt(manifest: Manifest, nonce: str = "") -> str:
         f"{manifest.integration_branch}`, and print a line that contains only {mark('KR_INTEGRATE_DONE', nonce)}.")])
 
 
+def integrate_request(manifest: Manifest, fetch_from: str = "origin", nonce: str = "",
+                      resolve: bool = False) -> JobRequest:
+    """The integrate job. By default the deterministic merge script of `kr merge` as a kr exec job (no LLM; it
+    prints the same KR_INTEGRATE_DONE / KR_INTEGRATE_CONFLICT lines the agent used to). With resolve, the old
+    agent job, because only an agent can settle a conflict."""
+    if resolve:
+        return JobRequest(key="integrate:-:0", kind="integrate", role="ceo",
+                          prompt=integrate_prompt(manifest, nonce), base=manifest.base)
+    from .merge import integrate_command
+
+    command = integrate_command([t.branch for t in manifest.tasks], manifest.base, manifest.integration_branch,
+                                fetch_from, nonce)
+    return JobRequest(key="integrate:-:0", kind="integrate", role="ops", command=command)
+
+
 def planner_prompt(manifest: Manifest, nonce: str = "") -> str:
     return (f"Goal: {manifest.goal}\n\n{manifest.planner_prompt}\n\nThis is read-only: do not edit files, "
             "create branches or push. The workers will own these tasks: "
@@ -954,11 +971,11 @@ def _test_batch(state: FlowState, task_ids: Sequence[str], retry: int = 0) -> Fl
 
 
 def new_state(manifest: Manifest, max_jobs: int = DEFAULT_MAX_JOBS, fetch_from: str = "origin",
-              nonce: str = "") -> FlowState:
+              nonce: str = "", resolve: bool = False) -> FlowState:
     """The state before anything has started, with the first batch ready in `pending`."""
     check_job_cap(manifest, max_jobs)
     base = FlowState(manifest=manifest, max_jobs=max_jobs, phase="start", fetch_from=fetch_from, nonce=nonce,
-                     tasks=tuple(TaskState(t.id) for t in manifest.tasks))
+                     resolve=resolve, tasks=tuple(TaskState(t.id) for t in manifest.tasks))
     if manifest.planner_prompt:
         request = JobRequest(key="plan:-:0", kind="plan", role="ceo", prompt=planner_prompt(manifest, nonce),
                              base=manifest.base)
@@ -1078,9 +1095,8 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
                                                         f"{result.error or 'no KR_REVIEW_DONE line'}")])
         malformed = malformed_findings(result.log, state.nonce)
         if not findings and not malformed:
-            return _reserve(state, [JobRequest(key="integrate:-:0", kind="integrate", role="ceo",
-                                               prompt=integrate_prompt(state.manifest, state.nonce),
-                                               base=state.manifest.base)], "integrate")
+            return _reserve(state, [integrate_request(state.manifest, state.fetch_from, state.nonce, state.resolve)],
+                            "integrate")
         known = {t.id for t in state.tasks}
         stray = [f"[{tid}] {text}" for tid, text in findings if tid not in known]
         for tid in known:
@@ -1177,8 +1193,9 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
 def run_flow(manifest: Manifest, max_jobs: int, starter: Starter, reader: Reader,
              on_state: Callable[[FlowState], None] | None = None, poll: float = POLL_SECONDS,
              timeout: float = BATCH_TIMEOUT_SECONDS, sleep: Callable[[float], None] = time.sleep,
-             monotonic: Callable[[], float] = time.monotonic, fetch_from: str = "origin") -> FlowState:
-    state = new_state(manifest, max_jobs, fetch_from, nonce=secrets.token_hex(8))
+             monotonic: Callable[[], float] = time.monotonic, fetch_from: str = "origin",
+             resolve: bool = False) -> FlowState:
+    state = new_state(manifest, max_jobs, fetch_from, nonce=secrets.token_hex(8), resolve=resolve)
     while state.outcome is None:
         if on_state:
             on_state(state)
@@ -1425,7 +1442,7 @@ def existing_branches(manifest: Manifest, fetch_from: str) -> list[str] | None:
 
 
 def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_arg: str | None,
-             max_jobs: int | None, dry_run: bool) -> int:
+             max_jobs: int | None, dry_run: bool, resolve: bool = False) -> int:
     from . import commands as c
     from .gitlocal import repo_root
 
@@ -1477,7 +1494,7 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
 
     try:
         final = run_flow(manifest, limit, _Tracking(), reader, on_state=show,
-                         fetch_from=fetch_from)
+                         fetch_from=fetch_from, **({"resolve": True} if resolve else {}))
     finally:
         live = [r.job_id for r in (seen[-1].rows if seen else ()) if r.exit_code == "-" and r.job_id != "-"]
         live += [j[-4:] for j in in_flight if j[-4:] not in live]  # Ctrl-C while a batch was running

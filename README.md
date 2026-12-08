@@ -50,7 +50,7 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. (If you install from a fork, replace `UBC-CIC` with the fork's owner, or you get the upstream code.) `kr status --json` and `kr sessions --json` print a JSON array on stdout for scripts. `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. The guide also lists what works on AgentCore and its limits.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. (If you install from a fork, replace `UBC-CIC` with the fork's owner, or you get the upstream code.) `kr status --json` and `kr sessions --json` print a JSON array on stdout for scripts. `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. `kr merge` merges many `agent/*` branches into one tested integration branch with a script, no AI ([docs/merge.md](docs/merge.md)). The guide also lists what works on AgentCore and its limits.
 
 ## Directories
 
@@ -72,7 +72,7 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 │   ├── guard/                    # kr-guard agent, hook (guard.py, run-guard.sh) and test-guard.sh
 │   ├── steering/                 # agent.md, agent-tools.md and project.example.md (plus organization standards)
 └── kr/                           # The kr CLI (Python 3.10+, uv)
-    ├── src/kiro_remote/          # cli, commands, remote (runtime shell), sessions, aws, gitlocal, config, provisioning, doctor, console, extras, output, flow, office
+    ├── src/kiro_remote/          # cli, commands, remote (runtime shell), sessions, aws, gitlocal, config, provisioning, doctor, console, extras, output, flow, merge, merge_remote, office
     │   └── templates/            # base.yaml (shared stack) and developer.yaml (per-developer stack)
     └── tests/                    # pytest: client, provisioning and templates, runtime scripts
 ```
