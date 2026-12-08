@@ -20,3 +20,6 @@ kiro/steering/ubc-cic-*.md
 
 # Local Kiro workspace context (per-machine, not shared)
 .kiro/steering/session-context.md
+
+# playwright-cli console logs from browser test runs
+.playwright-cli/

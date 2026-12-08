@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 import test_office_browser as tob
-from test_office_browser import click_logical, console_errors, keep_shot, module_api, open_demo
+from test_office_browser import click_logical, console_errors, keep_shot, module_api, open_demo, until_dialog
 
 pytestmark = tob.pytestmark
 # the fixtures of test_office_browser, under the names the tests ask for (an import would shadow the arguments)
@@ -49,8 +49,7 @@ def test_demo_shows_three_tables_then_a_fourth_batch_becomes_plus_one_more(brows
 def test_click_zooms_opens_the_panel_and_escape_resets_the_camera(browser, base):
     open_demo(browser, base, "#warroom=demo")
     wait_tables(browser, 3)
-    click_logical(browser, ROOM_X + 40, ROOM_Y + 50)
-    browser.wait("document.querySelector('.kro-dialog') !== null")
+    until_dialog(browser, lambda: click_logical(browser, ROOM_X + 40, ROOM_Y + 50))
     assert browser.js("document.querySelector('.kro-head').textContent").startswith("Batch ")
     assert browser.js("document.querySelectorAll('.kr-wr-job').length") >= 2
     assert browser.wait("document.getElementById('stage').classList.contains('zoomed')")
@@ -64,9 +63,8 @@ def test_click_zooms_opens_the_panel_and_escape_resets_the_camera(browser, base)
 def test_keyboard_opens_a_table_and_open_job_opens_the_job_panel(browser, base):
     open_demo(browser, base, "#warroom=demo")
     wait_tables(browser, 3)
-    browser.js("(() => { Array.from(document.querySelectorAll('#regions button')).find(b => /^Batch /.test(b.getAttribute('aria-label'))).focus(); return 1; })()")
-    browser.run("press", "Enter")
-    browser.wait("document.querySelector('.kro-dialog') !== null")
+    until_dialog(browser, lambda: (browser.js("(() => { Array.from(document.querySelectorAll('#regions button')).find(b => /^Batch /.test(b.getAttribute('aria-label'))).focus(); return 1; })()"),
+                                   browser.run("press", "Enter")))
     browser.js("(() => { document.querySelector('.kr-wr-job button').click(); return 1; })()")
     assert browser.wait("document.querySelector('.kro-dialog') === null")
     assert browser.wait("document.getElementById('panel').classList.contains('open')")

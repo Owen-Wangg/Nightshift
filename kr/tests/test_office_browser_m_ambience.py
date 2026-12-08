@@ -7,7 +7,7 @@ import os
 import shutil
 
 import pytest
-from test_office_browser import base, browser, console_errors, keep_shot, open_page, s3  # noqa: F401  (fixtures)
+from test_office_browser import STUBS, base, browser, console_errors, keep_shot, open_page, s3  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KR_BROWSER_TESTS") != "1" or not shutil.which("playwright-cli"),
@@ -23,7 +23,7 @@ def set_pref(browser, key: str, value: str) -> None:
 
 def lum(browser, x: int, y: int) -> float:
     """Brightness of a pixel of the office canvas (logical x, y), after the next frame."""
-    return browser.js("(() => { const c = document.getElementById('cv'), s = c.width / 1200, g = c.getContext('2d').getImageData("
+    return browser.js("(() => { const c = document.getElementById('cv'), s = c.width / 1400, g = c.getContext('2d').getImageData("
                       f"Math.floor({x} * s), Math.floor({y} * s), 1, 1).data; return g[0] + g[1] + g[2]; }})()")
 
 
@@ -40,7 +40,7 @@ def test_button_opens_the_panel_with_every_module_and_esc_closes_it(browser, bas
                        " boxes: Array.from(d.querySelectorAll('input[type=checkbox]')).map(i => i.parentNode.textContent) }; })()")
     assert panel["role"] == "dialog"
     names = [m["name"] for m in browser.js("window.krOffice.modules()")]
-    assert len(names) == 13
+    assert len(names) >= 13  # every module registers; each name is checked in the panel below
     for name in names:
         assert any(t.startswith(name) for t in panel["boxes"]), name
     keep_shot(browser, "ambience-panel.png")

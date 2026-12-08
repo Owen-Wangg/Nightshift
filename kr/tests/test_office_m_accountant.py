@@ -99,3 +99,26 @@ def test_the_module_reads_no_html_and_no_network():
     for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "fetch(", "XMLHttpRequest", "WebSocket", "eval("):
         assert banned not in SOURCE, banned
     assert "api.prefs.get(NAME, true)" in SOURCE  # a pref toggle, on by default
+
+
+def test_budget_level_is_none_ok_near_over_and_never_alarms_without_a_budget():
+    out = run_node("""
+      const f = (t, b, basis) => mod.budgetLevel(t, b, basis || 'jobs');
+      return [f(1, 0), f(1, undefined), f(1, -5), f(1, NaN), f(1, 10, 'none'), f(7.9, 10), f(8, 10), f(9.99, 10), f(10, 10), f(25, 10), f(0, 10)];""")
+    levels = [x["level"] for x in out]
+    assert levels == ["none", "none", "none", "none", "none", "ok", "near", "near", "over", "over", "ok"]
+    assert out[6]["pct"] == 80 and out[9]["pct"] == 250
+
+
+def test_parse_budget_accepts_only_a_small_positive_number():
+    out = run_node("""
+      return ['5', ' 12,5 ', '0.01', '1000000', '0', '-1', '1e3', '', 'abc', '1.234', '1000001', null, '5 USD'].map(x => mod.parseBudget(x));""")
+    assert out == [5, 12.5, 0.01, 1000000, None, None, None, None, None, None, None, None, None]
+
+
+def test_cost_alarm_reads_the_page_switch_read_only_and_says_estimate():
+    assert "krOfficeNotify" in SOURCE and "setItem('krOfficeNotify'" not in SOURCE
+    assert "Notification.permission === 'granted'" in SOURCE
+    assert "not your AWS bill" in SOURCE and "(est.)" in SOURCE
+    assert "accountant-budget" in SOURCE
+    assert "budgetShare" in STATIC.joinpath("demo.js").read_text(encoding="utf-8")

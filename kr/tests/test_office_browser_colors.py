@@ -22,7 +22,7 @@ API = "window.krOffice.api('ambience')"
 URL = "{base}/?token=tok&demo=1#still=1"
 
 # Mean HSV saturation (0..1) and standard deviation of the luma (0..255) of the pixels in a logical rectangle.
-STATS = """(() => { const c = document.getElementById('cv'), s = c.width / 1200, R = %s;
+STATS = """(() => { const c = document.getElementById('cv'), s = c.width / 1400, R = %s;
   const d = c.getContext('2d').getImageData(Math.floor(R[0] * s), Math.floor(R[1] * s), Math.floor(R[2] * s), Math.floor(R[3] * s)).data;
   let n = 0, sat = 0, sum = 0, sq = 0;
   for (let i = 0; i < d.length; i += 4) { const mx = Math.max(d[i], d[i + 1], d[i + 2]), mn = Math.min(d[i], d[i + 1], d[i + 2]);
@@ -97,7 +97,7 @@ def test_room_labels_have_a_plate_with_wcag_contrast(browser, base):
     # the labels in the picture: the plate colour must surround the text, and the text colour must be inside it
     boxes = {"DEV OPEN SPACE": (160, 191), "HOT DESKS": (28, 341), "BOARDROOM": (200, 51), "QA LAB": (762, 78), "CEO CORNER OFFICE": (88, 78)}
     for name, (x, y) in boxes.items():
-        found = browser.js("(() => { const c = document.getElementById('cv'), s = c.width / 1200;"
+        found = browser.js("(() => { const c = document.getElementById('cv'), s = c.width / 1400;"
                            f" const d = c.getContext('2d').getImageData(Math.floor(({x} - 36) * s), Math.floor(({y} - 4) * s), Math.floor(72 * s), Math.floor(8 * s)).data;"
                            f" const P = {list(rgb(plate))}, I = {list(rgb(ink))}; let p = 0, i = 0;"
                            " for (let k = 0; k < d.length; k += 4) { if (Math.abs(d[k] - P[0]) + Math.abs(d[k + 1] - P[1]) + Math.abs(d[k + 2] - P[2]) < 90) p++;"

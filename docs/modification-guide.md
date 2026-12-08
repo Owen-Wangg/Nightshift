@@ -192,6 +192,7 @@ The `api` object (one per module):
 | `prefs.get(key, fallback)`, `prefs.set(key, value)`, `prefs.remove(key)` | A boolean, a number or a string of at most 200 characters in `localStorage` under `kr-office-pref-KEY`. Never store job data, tokens or prompts. A blocked storage fails silently and the value lasts for the page. |
 | `theme` | Named colour tokens (`ink`, `accent`, `good`, `bad`, `warn`, `blocked`, `stale`, `paper`, `roles.dev`, ...). Use them instead of hard-coded colours. |
 | `rooms.get(name)`, `rooms.list()`, `rooms.names()` | The reserved rectangles (a 1200 by 390 world; `world.office` is the 800 by 390 office, whose first 40 px are the back wall): `wall` (294,2,212,36, a strip of the office's back wall), and in the annex (x 800 to 1200) `warroom` (808,8,232,116), `serverroom` (1048,8,144,116), `lounge` (808,134,232,116), `mailroom` (1048,134,144,116), `ledger` (808,260,188,116), `gallery` (1004,260,188,116). The task and pull request boards (`m-boards.js`) are small props on the QA lab wall at (632,44,90,46) and (528,44,90,46) and have no room. Draw inside your room. |
+| `characters()` | Read-only list of `{id, x, y}`: where each character stands now (used by `m-hover.js`). |
 | `desks()` | Read-only list of the office desks: `{pool, x, y, w, job}`, `job` being the id of the job seated there or null. |
 | `flag(name)`, `debug(topic)` | A value of the address hash, and whether `#debug=` names the topic. |
 | `rect(x, y, w, h, color)`, `text(str, x, y, color, size, align)` | The office's own pixel-snapped drawing helpers. |
@@ -211,3 +212,17 @@ The `kr office` page has three kinds of test, all in `kr/tests`:
   ```
 
   The first Chromium launch can take up to 240 s. The CI definition is protected from agents, so a person has to add the step.
+
+### Running the Chromium tests fast
+
+The Chromium suite (`tests/test_office_browser*.py`, 89 tests) took 20 min 45 s when every test launched its own Chromium and every wait polled from Python. Where the time goes: each `playwright-cli` call is a new Node process and costs 0.5 to 1 s, and a test makes 15 to 25 calls; launching Chromium is about 1 s; the fixed sleeps add up to less than 15 s in all.
+
+- One Chromium per pytest process. The `browser` fixture in `test_office_browser.py` keeps one `playwright-cli` session for the whole run, and `open_page` navigates it with `goto`. Each test has its own server on its own port, so it has its own origin and its own `localStorage`. A test that calls `set-reduced-motion` is reset before the next one starts. Keep using `browser`, `base`, `s3`, `open_page`, `keep_shot`, `pin_day`, `console_errors`, `wait_frame` and `pytestmark` from `test_office_browser`; their names and arguments do not change.
+- `browser.wait(expr)` polls inside the page every 50 ms and costs one call. Use it, and `wait_frame(browser, n)` (n animation frames), instead of `time.sleep`.
+- Run the files in parallel with pytest-xdist. It is not a project dependency, so add it for the run (each worker gets its own Chromium, named by its process id):
+
+  ```
+  cd kr && KR_BROWSER_TESTS=1 uv run --with pytest-xdist pytest -q --no-cov -p no:cacheprovider -n 8 tests/test_office_browser*.py
+  ```
+
+  Measured on AgentCore (8 cores): one process 20 min 45 s before and 17 min 7 s after the shared browser and in-page waits; with `-n 4` 4 min 34 s; with `-n 8` 3 min 16 s. Use `-n 4` on a smaller machine: a loaded machine slows every call, which is what timing-sensitive tests feel first. Without `-n` the tests run one after another, as before. `KR_BROWSER_SHOTS=DIR` works with `-n`.

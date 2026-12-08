@@ -48,8 +48,15 @@ class DelayS3(StubS3):
 class Browser:
     def __init__(self, session: str, tmp_path):
         self.session, self.tmp = session, tmp_path
+        self.opened = False  # a Chromium is running for this session: open_page then navigates it instead of launching another
+        self.dirty = False  # a test changed the emulation (reduced motion): the next test starts from the defaults
+        self.resized = False  # a test resized the window (the phone layout): the next test starts from the default size
 
     def run(self, *args: str, timeout: int = 90) -> str:
+        if args and args[0] == "set-reduced-motion":
+            self.dirty = True
+        if args and args[0] == "resize":
+            self.resized = True
         # the browser daemon inherits the output pipes of the first command, so write to a file, not a pipe
         out_file = self.tmp / "pw-out.txt"
         with open(out_file, "w+", encoding="utf-8") as out:
@@ -64,14 +71,16 @@ class Browser:
         return json.loads(json.loads(text))
 
     def wait(self, body: str, seconds: float = 20):
-        end = time.time() + seconds
-        value = None
-        while time.time() < end:
-            value = self.js(body)
-            if value:
-                return value
-            time.sleep(0.5)
-        raise AssertionError(f"timed out waiting for: {body} (last value {value!r})")
+        """Wait until the expression is truthy and return its value. The polling runs inside the page (every 50 ms),
+        so a wait costs one playwright-cli call, not one per poll. An exception in the expression counts as not yet."""
+        script = (f"() => new Promise(done => {{ const end = Date.now() + {int(seconds * 1000)}; let last = null;"
+                  f" const poll = () => {{ let v = null; try {{ v = ({body}); }} catch (e) {{ v = null; }} last = v;"
+                  " if (v) done(JSON.stringify({ok: true, v})); else if (Date.now() > end) done(JSON.stringify({ok: false, v: last === undefined ? null : last}));"
+                  " else setTimeout(poll, 50); }; poll(); })")
+        out = json.loads(json.loads(self.run("--raw", "eval", script, timeout=int(seconds) + 60)))
+        if not out["ok"]:
+            raise AssertionError(f"timed out waiting for: {body} (last value {out['v']!r})")
+        return out["v"]
 
 
 @pytest.fixture
@@ -95,25 +104,51 @@ def base(s3):
     assert not thread.is_alive(), "the server thread did not stop"
 
 
+_SHARED: list[Browser] = []  # the one Chromium of this process; a plain module value, so a test file that imports only `browser` still gets it
+
+
 @pytest.fixture
-def browser(tmp_path):
-    session = f"krt{os.getpid()}"
-    shot = Browser(session, tmp_path)
-    shot.run("close")  # only this session: kill-all would end a developer's other playwright-cli sessions
-    yield shot
-    shot.run("close")
+def browser(request, tmp_path_factory, tmp_path):
+    """The shared Chromium, handed over blank (one per pytest-xdist worker: the session name has the process id).
+    Every test has its own server, so its own origin, so its own localStorage."""
+    if not _SHARED:
+        shot = Browser(f"krt{os.getpid()}", tmp_path_factory.mktemp("pw"))
+        shot.run("close")  # only this session: kill-all would end a developer's other playwright-cli sessions
+        request.session.config.add_cleanup(lambda: shot.run("close"))
+        _SHARED.append(shot)
+    shot = _SHARED[0]
+    shot.tmp = tmp_path
+    if shot.opened:
+        if shot.dirty:
+            shot.run("set-reduced-motion", "no-preference")
+            shot.dirty = False  # after the run, which sets it
+        if shot.resized:
+            shot.run("resize", "1280", "720")  # the size of a fresh playwright-cli window: a phone test must not leave the next test a narrow page
+            shot.resized = False
+        shot.run("goto", "about:blank")  # drops the page of the last test, and its console messages
+    return shot
 
 
 def open_page(browser, url):
-    out = browser.run("open", "--browser=chromium", url, timeout=240)  # the first launch of Chromium on a fresh machine is slow
-    assert "opened with pid" in out, out
+    if browser.opened:
+        out = browser.run("goto", url)
+        assert "Error" not in out.split("### Snapshot")[0], out
+    else:
+        out = browser.run("open", "--browser=chromium", url, timeout=240)  # the first launch of Chromium on a fresh machine is slow
+        assert "opened with pid" in out, out
+        browser.opened = True
     browser.wait("document.querySelectorAll('.note').length > 0")
+
+
+def wait_frame(browser, frames: int = 2) -> None:
+    """Wait for the page to draw this many animation frames: a condition on the page, not a sleep on the test."""
+    browser.js(f"new Promise(done => {{ let n = {int(frames)}; const f = () => (--n > 0 ? requestAnimationFrame(f) : done(1)); requestAnimationFrame(f); }})")
 
 
 def pin_day(browser) -> None:
     """Fix the ambience module on daytime. Without it the night lighting follows the clock of the machine and tints every pixel of the office."""
     browser.js("(() => { krOffice.api('ambience').prefs.set('ambience-time', 'day'); return 1; })()")
-    time.sleep(0.5)  # a frame or two with the daylight
+    wait_frame(browser, 30)  # a few frames with the daylight
 
 
 def keep_shot(browser, name: str) -> None:
@@ -237,8 +272,9 @@ def test_switching_jobs_mid_request_never_shows_the_old_jobs_log(browser, runnin
     open_page(browser, f"{url}/?token=tok")
     count_requests(browser)
     store.delays[f"{J1}/output.log"] = 1.5
-    click_note(browser, J1[-4:])
-    click_note(browser, J2[-4:])
+    browser.wait(f"['{J1[-4:]}', '{J2[-4:]}'].every(k => Array.from(document.querySelectorAll('.note')).some(n => n.textContent.includes(k)))")
+    # both clicks in one call: on a loaded machine two calls can be further apart than the slow read, and the first job would poll again
+    browser.js(f"(() => {{ for (const k of ['{J1[-4:]}', '{J2[-4:]}']) Array.from(document.querySelectorAll('.note')).find(n => n.textContent.includes(k)).click(); return 1; }})()")
     browser.wait("document.getElementById('term').textContent.includes('beta-line')")
     end = time.time() + 20
     while not store.answered and time.time() < end:
@@ -376,7 +412,7 @@ def test_an_expired_login_shows_the_fix_in_the_banner(browser, expired_base):
     assert "aws sso login --profile dev" in banner
 
 # ------------------------------------------------------------------ the module system (window.krOffice)
-STUBS = ["boards", "warroom", "blueprint", "events", "servers", "ambience", "lounge", "mailroom", "accountant", "replay", "guardwall", "share", "wall"]
+STUBS = ["boards", "warroom", "blueprint", "events", "servers", "ambience", "lounge", "mailroom", "accountant", "replay", "guardwall", "share", "wall", "hover", "bubble", "tour", "walk", "clutter", "celebrate", "weather", "fame", "helpdesk", "elevator", "report", "triage", "compare", "terminal", "phone", "archive"]
 
 
 def open_demo(browser, base, tail: str = ""):
@@ -394,13 +430,25 @@ def module_api(browser, name: str = "t1") -> None:
 def logical_to_client(browser, x: float, y: float):
     """Client coordinates of a logical point of the canvas (right under a camera transform too)."""
     return browser.js(f"(() => {{ const r = document.getElementById('cv').getBoundingClientRect();"
-                      f" return [r.left + {x} / 1200 * r.width, r.top + {y} / 390 * r.height]; }})()")
+                      f" return [r.left + {x} / 1400 * r.width, r.top + {y} / 390 * r.height]; }})()")
+
+
+def until_dialog(browser, action, tries: int = 3) -> None:
+    """Run `action` (a click or a key press) until a panel is open. A page that is still busy right after its load can miss the first input."""
+    for attempt in range(tries):
+        action()
+        try:
+            browser.wait("document.querySelector('.kro-dialog') !== null", 8 if attempt < tries - 1 else 20)
+            return
+        except AssertionError:
+            if attempt == tries - 1:
+                raise
 
 
 def click_logical(browser, x: float, y: float) -> None:
     browser.js(f"(() => {{ const r = document.getElementById('cv').getBoundingClientRect();"
                f" document.getElementById('cv').dispatchEvent(new MouseEvent('click', {{ bubbles: true,"
-               f" clientX: r.left + {x} / 1200 * r.width, clientY: r.top + {y} / 390 * r.height }})); return 1; }})()")
+               f" clientX: r.left + {x} / 1400 * r.width, clientY: r.top + {y} / 390 * r.height }})); return 1; }})()")
 
 
 def test_every_stub_module_registers_and_the_page_stays_quiet(browser, base, tmp_path):
@@ -425,7 +473,7 @@ def test_a_module_that_throws_is_switched_off_alone_and_reported_once(browser, b
     states = {m["name"]: m["state"] for m in browser.js("krOffice.modules()")}
     assert states["boom-init"] == states["boom-draw"] == states["boom-on"] == "error" and states["fine"] == "ok"
     assert all(states[n] == "ok" for n in STUBS)
-    time.sleep(1.0)  # more frames: the failing draw hook must not log again
+    wait_frame(browser, 60)  # more frames: the failing draw hook must not log again
     logged = browser.js("window.__logged")
     assert sum('"boom-draw"' in m for m in logged) == 1 and sum('"boom-init"' in m for m in logged) == 1 and sum('"boom-on"' in m for m in logged) == 1
     assert browser.js("document.querySelectorAll('.note').length") == 21  # the page itself went on
@@ -444,19 +492,21 @@ def test_rooms_are_inside_the_world_outside_the_office_and_never_overlap(browser
     open_demo(browser, base)
     module_api(browser)
     rooms = browser.js("window.__api.t1.rooms.list()")
-    assert [r["name"] for r in rooms] == ["wall", "warroom", "serverroom", "lounge", "mailroom", "ledger", "gallery"]
+    names = [r["name"] for r in rooms]
+    assert names[:7] == ["wall", "warroom", "serverroom", "lounge", "mailroom", "ledger", "gallery"]
+    assert {"fame", "archive", "elevator"} <= set(names)  # office5: the second annex column (x 1200..1400)
     for a in rooms:
         if a["name"] == "wall":   # a strip of the office's back wall (the first 40 px of the office)
             assert a["x"] >= 0 and a["x"] + a["w"] <= 800 and a["y"] >= 0 and a["y"] + a["h"] <= 40, a
             continue
-        assert a["x"] >= 800 and a["y"] >= 0 and a["x"] + a["w"] <= 1200 and a["y"] + a["h"] <= 390, a  # the annex, inside the world
+        assert a["x"] >= 800 and a["y"] >= 0 and a["x"] + a["w"] <= 1400 and a["y"] + a["h"] <= 390, a  # the annex, inside the world
         for b in rooms:
             if a is not b:
                 assert a["x"] + a["w"] <= b["x"] or b["x"] + b["w"] <= a["x"] or a["y"] + a["h"] <= b["y"] or b["y"] + b["h"] <= a["y"], (a, b)
     # the world fits the stage: the canvas is as wide as the stage allows and is not taller than it
     fit = browser.js("(() => { const c = document.getElementById('cv').getBoundingClientRect(), s = document.getElementById('stage').getBoundingClientRect();"
                      " return { w: c.width, h: c.height, sw: s.width, sh: s.height, ratio: c.width / c.height }; })()")
-    assert abs(fit["ratio"] - 1200 / 390) < 0.02 and fit["w"] <= fit["sw"] + 1
+    assert abs(fit["ratio"] - 1400 / 390) < 0.02 and fit["w"] <= max(fit["sw"], 1400) + 1  # at most 1 CSS px per logical px: a narrow stage scrolls
 
 
 def test_regions_are_hit_before_characters_and_work_from_the_keyboard(browser, base):
@@ -578,7 +628,7 @@ def test_css_works_under_the_page_csp_and_prefs_keep_to_one_prefix(browser, base
 
 def test_debug_rooms_draws_outlines_and_the_annex_is_free_of_overlap(browser, base, tmp_path):
     open_demo(browser, base, "#debug=rooms")
-    time.sleep(0.6)
+    wait_frame(browser, 36)
     shots = pathlib.Path(os.environ.get("KR_BROWSER_SHOTS") or tmp_path)
     shots.mkdir(parents=True, exist_ok=True)
     browser.run("screenshot", f"--filename={shots / 'office-debug-rooms.png'}")

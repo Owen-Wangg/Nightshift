@@ -189,7 +189,7 @@ def test_jobs_fields_order_and_limit(server, s3):
     assert running == {"id": J2, "short": "0a1b", "role": "ops", "role_source": "inferred",
                        "mode": "exec", "repo": None,
                        "summary": "npm test " + "x" * 111, "prompt": "npm test " + "x" * 200, "state": "running", "exit_code": None,
-                       "started_at": "2026-12-03T23:00:00Z", "activity": "tool", "last_line": "[tool] Read a",
+                       "started_at": "2026-12-03T23:00:00Z", "activity": "tool", "last_line": "[tool] Read a", "last_tool": "Read a",
                        "tools": 1, "subagents": 0, "blocked": 0,
                        "branch": None, "branch_source": None, "links": {"compare": None, "pr": None}, "result": None,
                        "elapsed_approx": False, "live_log": False, "batch": None, "blocked_last": None, "subagent_names": [],

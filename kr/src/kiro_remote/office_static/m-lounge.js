@@ -171,7 +171,7 @@
       list.appendChild(mk('li', {}, kids));
     });
     el.appendChild(list);
-    el.appendChild(mk('p', { className: 'krl-note', text: 'Records come from the ' + state.loaded + ' jobs loaded in this window only. Older jobs ("load older jobs") count once loaded. A record needs a clean finish (exit code 0), except the biggest diff.' }));
+    el.appendChild(mk('p', { className: 'krl-note', text: 'Records come from the ' + state.loaded + ' jobs loaded in this window only. Older jobs ("load older jobs") count once loaded. A record needs a clean finish (exit code 0), except the biggest diff. The hall of fame (top right of the annex) keeps the longer list.' }));
   }
 
   /* ---- regions and pref */

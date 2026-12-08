@@ -3,12 +3,15 @@
 //   job:finished  confetti and a "Yay!" bubble          job:failed   a flashing red lamp, a coworker brings coffee
 //   job:blocked   a stop sign at the desk               job:resumed  a small wave and "Hi!"
 //   late heartbeat (a running job 60 to 90 s without one): a sweat drop      stale job: hood up, closed eyes, floating z
+//   faces: a small smile after the tests pass, a frown and brows after repeated test failures, a sweat drop on the temple
+//   when a running job has used 90 % of its time limit (a guess: KR_JOB_TIMEOUT is not sent to the page, see JOB_TIMEOUT)
 // Effects are timed and capped; under reduced motion they are static markers. Nothing is drawn while none is active,
 // and nothing while the tab is hidden. Job text is never drawn: only fixed words. A small switch (pref "events") turns it off.
 // The office keeps its characters inside office.js, so this module mirrors the desk assignment (slots, role pools, the
 // finished-job time to live) to find a job's desk. A job it cannot place gets no effect.
 (function () {
   const NAME = 'events', MAX_FX = 8, MAX_MARKS = 24, LATE_FROM = 60, STALE_AT = 90;
+  const JOB_TIMEOUT = 27000, NEAR_TIMEOUT = 0.9;   // seconds: the developer.yaml default of KR_JOB_TIMEOUT (kr-remote itself defaults to 8 h)
   const DUR = { ok: 4000, bad: 8000, block: 6000, wave: 3000 };
   const ROLES = ['ceo', 'board', 'dev', 'qa', 'research', 'ops'];
   const SLOTS = [];
@@ -22,7 +25,7 @@
   addSlot('ops', 650, 362); addSlot('ops', 744, 362);
   const fx = [], PAL = ['good', 'accent', 'info', 'bad', 'warn', 'paper'];
   for (let i = 0; i < MAX_FX; i++) fx.push({ live: false, kind: '', id: '', x: 0, y: 0, t0: 0, dur: 0, reg: null });
-  let late = [], sleepy = [], ensureSwitch = () => {}, lamp = false;
+  let late = [], sleepy = [], happy = [], grumpy = [], hurried = [], ensureSwitch = () => {}, lamp = false;
   const role = r => (r === 'judge' ? 'board' : (ROLES.indexOf(r) >= 0 ? r : 'dev'));
 
   krOffice.register({
@@ -73,16 +76,33 @@
       api.on('job:resumed', e => start('wave', e.job, e.initial));
 
       /* moods that last while they are true: late heartbeat and stale */
+      const fails = new Map();   // job id -> signature of the last failing test summary, and how many different ones were seen
+      function failCount(j) {
+        const t = j.tests, n = t && typeof t.failed === 'number' ? t.failed : 0;
+        if (n <= 0) { fails.delete(j.id); return 0; }
+        const sig = n + '/' + t.passed, was = fails.get(j.id);
+        if (!was) fails.set(j.id, { sig, n: 1 + (j.resume_of ? 1 : 0) });   // a resumed job is already a second try
+        else if (was.sig !== sig) { was.sig = sig; was.n++; }
+        return fails.get(j.id).n;
+      }
       api.on('tick', e => {
         syncSeats(e.jobs);
-        const l = [], z = [];
+        const l = [], z = [], h = [], g = [], w = [], ids = new Set();
         e.jobs.forEach(j => {
-          const s = seat(j.id);
+          ids.add(j.id);
+          const fc = j.state === 'stale' ? 0 : failCount(j), s = seat(j.id);
           if (!s) return;
+          if (j.state === 'running' && typeof j.elapsed === 'number' && j.elapsed >= JOB_TIMEOUT * NEAR_TIMEOUT && j.elapsed < JOB_TIMEOUT * 1.2 && w.length < MAX_MARKS) w.push(s);
+          if (j.state !== 'stale') {
+            const t = j.tests;
+            if (fc >= 2 && g.length < MAX_MARKS) g.push(s);
+            else if (t && t.passed > 0 && t.failed === 0 && (j.exit_code === null || j.exit_code === 0) && h.length < MAX_MARKS) h.push(s);
+          }
           if (j.state === 'stale' && z.length < MAX_MARKS) z.push(s);
           else if (j.state === 'running' && j.activity !== 'blocked' && typeof j.beat_age === 'number' && j.beat_age >= LATE_FROM && j.beat_age < STALE_AT && l.length < MAX_MARKS) l.push(s);
         });
-        late = l; sleepy = z;
+        fails.forEach((v, id) => { if (!ids.has(id)) fails.delete(id); });
+        late = l; sleepy = z; happy = h; grumpy = g; hurried = w;
       });
       api.on('pref', e => { if (e.key === NAME && e.value === false) fx.forEach(f => { if (f.live) endFx(f); }); });
 
@@ -98,7 +118,7 @@
         label();
       };
       api.on('pref', e => { if (e.key === NAME) label(); });
-      api.on('tick', () => { if (!on() || late.length || sleepy.length) ensureSwitch(); });
+      api.on('tick', () => { if (!on() || late.length || sleepy.length || happy.length || grumpy.length || hurried.length) ensureSwitch(); });
     },
 
     drawFront(ctx, t, api) {
@@ -108,6 +128,9 @@
       const red = api.reduced(), now = performance.now(), sec = now / 1000;
       for (let i = 0; i < sleepy.length; i++) drawSleeper(api, sleepy[i], sec, red);
       for (let i = 0; i < late.length; i++) drawSweat(api, late[i], sec, red);
+      for (let i = 0; i < happy.length; i++) drawSmile(api, happy[i]);
+      for (let i = 0; i < grumpy.length; i++) drawFrown(api, grumpy[i]);
+      for (let i = 0; i < hurried.length; i++) drawTempleDrop(api, hurried[i], sec, red);
       for (let i = 0; i < fx.length; i++) {
         const f = fx[i];
         if (!f.live) continue;
@@ -169,6 +192,23 @@
     const th = api.theme, up = red || Math.floor(age * 4) % 2 === 0, x = f.x + 6 + (up ? 0 : 2);
     api.rect(f.x + 5, f.y - 22, 2, 9, th.paper); api.rect(x, f.y - 27, 3, 3, th.accent);
     if (age < 2.4) bubble(api, f.x - 3, f.y - 36, 'Hi!');
+  }
+  /* faces: the head is 8 x 8 px at (x-4, y-20), eyes at y-17, the mouth 2 px wide at (x-1, y-13). These add pixels around
+     them (the office breathes the body by 1 px, so a feature may sit a pixel off, which does not show). */
+  function drawSmile(api, s) {
+    const x = s.x, y = s.y;
+    api.rect(x - 2, y - 14, 1, 1, '#a0524a'); api.rect(x + 1, y - 14, 1, 1, '#a0524a');   // the corners of the mouth turn up
+    api.rect(x - 4, y - 14, 1, 1, '#e58f86'); api.rect(x + 3, y - 14, 1, 1, '#e58f86');   // a little colour in the cheeks
+  }
+  function drawFrown(api, s) {
+    const x = s.x, y = s.y, th = api.theme;
+    api.rect(x - 4, y - 18, 3, 1, '#111'); api.rect(x + 1, y - 18, 3, 1, '#111');   // brows right above the eyes
+    api.rect(x - 2, y - 12, 1, 1, '#a0524a'); api.rect(x + 1, y - 12, 1, 1, '#a0524a');   // the corners of the mouth turn down
+    api.rect(x - 4, y - 15, 1, 1, th.bad); api.rect(x + 3, y - 15, 1, 1, th.bad);   // flushed
+  }
+  function drawTempleDrop(api, s, sec, red) {
+    const th = api.theme, d = red ? 0 : Math.floor(sec * 1.5) % 3;
+    api.rect(s.x + 3, s.y - 17 + d, 1, 2, th.info); api.rect(s.x + 3, s.y - 17 + d, 1, 1, th.paper);
   }
   function drawSweat(api, s, sec, red) {
     const th = api.theme, y = s.y - 24 + (red ? 0 : Math.floor(sec * 2) % 3);

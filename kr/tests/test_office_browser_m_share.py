@@ -36,7 +36,7 @@ def press_code(browser, keys=("ArrowUp", "ArrowUp", "ArrowDown", "ArrowDown", "A
 
 def strip_sum(browser) -> int:
     """A checksum of the dance floor strip of the canvas, to see whether something was drawn there."""
-    return browser.js("(() => { const c = document.getElementById('cv'), k = c.width / 1200, x = c.getContext('2d');"
+    return browser.js("(() => { const c = document.getElementById('cv'), k = c.width / 1400, x = c.getContext('2d');"
                       " const d = x.getImageData(Math.round(44 * k), Math.round(350 * k), Math.round(560 * k), Math.round(36 * k)).data;"
                       " let s = 0; for (let i = 0; i < d.length; i += 4) s = (s * 31 + d[i] + d[i + 1] * 3 + d[i + 2] * 7) % 1000000007; return s; })()")
 
@@ -115,7 +115,7 @@ def test_december_lights_show_and_the_pref_hides_them(browser, base):
     open_demo(browser, base, "#season=december")
     browser.wait("krOffice.modules().find(m => m.name === 'share').state === 'ok'")
     pin_day(browser)  # the night lighting would change the colours of the top edge
-    top = "(() => { const c = document.getElementById('cv'), k = c.width / 1200; const d = c.getContext('2d').getImageData(0, 0, c.width, Math.round(8 * k)).data;" \
+    top = "(() => { const c = document.getElementById('cv'), k = c.width / 1400; const d = c.getContext('2d').getImageData(0, 0, c.width, Math.round(8 * k)).data;" \
           " const seen = new Set(); for (let i = 0; i < d.length; i += 4) seen.add(d[i] + ',' + d[i + 1] + ',' + d[i + 2]); return seen.size; })()"
     lit = browser.js(top)
     keep_shot(browser, "share-lights.png")

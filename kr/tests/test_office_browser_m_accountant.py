@@ -62,3 +62,36 @@ def test_accountant_follows_the_off_flag(browser, base):  # noqa: F811
 def test_accountant_room_in_the_whole_office(browser, base):  # noqa: F811
     open_demo(browser, base)
     keep_shot(browser, "accountant-office.png")
+
+
+def test_accountant_budget_alarm_in_the_demo_and_with_a_set_budget(browser, base):  # noqa: F811
+    open_demo(browser, base)
+    module_api(browser)
+    # the demo budget puts the estimate at 85 %: the near state
+    browser.wait("document.querySelector('#regions button[aria-label^=\"Accountant desk\"]') !== null")
+    browser.js("(() => { const a = window.__api.t1; a.camera.zoomTo(a.rooms.get('ledger'), 0); return 1; })()")
+    browser.js("(() => { document.querySelector('#regions button[aria-label^=\"Accountant desk\"]').click(); return 1; })()")
+    browser.wait("!!document.querySelector('.kro-dialog .kro-acct [data-level]')")
+    assert browser.js("document.querySelector('.kro-acct [data-level]').getAttribute('data-level')") == "near"
+    text = browser.js("document.querySelector('.kro-acct [data-level]').textContent")
+    assert "estimate" in text and "not your AWS bill" in text and "demo budget" in text
+    # set a tiny budget: over
+    browser.js("(() => { const i = document.querySelector('.kro-acct input[type=number]'); i.value = '0.01';"
+               " Array.from(document.querySelectorAll('.kro-acct button')).find(b => b.textContent === 'set budget').click(); return 1; })()")
+    assert browser.js("document.querySelector('.kro-acct [data-level]').getAttribute('data-level')") == "over"
+    assert browser.js("window.__api.t1.prefs.get('accountant-budget', 0)") == 0.01
+    # a bad value is refused and the pref stays
+    browser.js("(() => { const i = document.querySelector('.kro-acct input[type=number]'); i.value = 'x';"
+               " Array.from(document.querySelectorAll('.kro-acct button')).find(b => b.textContent === 'set budget').click(); return 1; })()")
+    assert browser.js("window.__api.t1.prefs.get('accountant-budget', 0)") == 0.01
+    keep_shot(browser, "accountant-alarm-panel.png")
+    # a large budget: ok; clearing it goes back to the demo budget
+    browser.js("(() => { const i = document.querySelector('.kro-acct input[type=number]'); i.value = '100000';"
+               " Array.from(document.querySelectorAll('.kro-acct button')).find(b => b.textContent === 'set budget').click(); return 1; })()")
+    assert browser.js("document.querySelector('.kro-acct [data-level]').getAttribute('data-level')") == "ok"
+    browser.js("(() => { document.querySelector('.kro-dialog button[aria-label=Close]').click(); return 1; })()")
+    browser.js("(() => { window.__api.t1.prefs.set('accountant-budget', 0.01); return 1; })()")
+    browser.js("(() => { const a = window.__api.t1; a.camera.zoomTo(a.rooms.get('ledger'), 0); return 1; })()")
+    keep_shot(browser, "accountant-alarm-over.png")
+    browser.js("(() => { window.__api.t1.prefs.remove('accountant-budget'); return 1; })()")
+    assert console_errors(browser) == 0

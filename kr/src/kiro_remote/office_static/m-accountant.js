@@ -81,15 +81,17 @@
       rows.push({ id: j.id, short: j.short, role: j.role, mode: j.mode, batch: j.batch || null, summary: j.summary || '', seconds: sp.b - sp.a, cost: (sp.b - sp.a) * rate });
     });
     const merged = mergeSpans(spans);
+    // in the demo the jobs are dated in the past but the session fixtures are relative to the real clock: anchor them to the newest job
+    const clock = demo && merged.length ? merged[merged.length - 1].b : nowSec;
     const idle = info && typeof info.idle_timeout === 'number' ? info.idle_timeout : 3600;
     let sessions = [];
     if (info && Array.isArray(info.sessions)) {
       sessions = info.sessions.filter(s => s && typeof s.id === 'string').map(s => {
-        let a = typeof s.started === 'number' ? s.started : (typeof s.age_seconds === 'number' ? nowSec - s.age_seconds : null);
+        let a = typeof s.started === 'number' ? s.started : (typeof s.age_seconds === 'number' ? clock - s.age_seconds : null);
         const last = typeof s.last_used === 'number' ? s.last_used : null;
-        if (a === null && demo && s.probably_alive) a = nowSec - 7800;   // the demo fixture has no clock: an invented age, marked in the panel
+        if (a === null && demo && s.probably_alive) a = clock - 7800;   // the demo fixture has no clock: an invented age, marked in the panel
         if (a === null) return { id: s.id, alive: !!s.probably_alive, known: false, seconds: 0, cost: 0, a: 0, b: 0, demo: false };
-        let b = s.probably_alive ? nowSec : Math.min(last !== null ? last + idle : nowSec, nowSec);   // an ended session was billed until the idle timeout
+        let b = s.probably_alive ? clock : Math.min(last !== null ? last + idle : clock, clock);   // an ended session was billed until the idle timeout
         b = Math.max(a, Math.min(b, a + SESSION_MAX_SECONDS));
         return { id: s.id, alive: !!s.probably_alive, known: true, seconds: b - a, cost: (b - a) * rate, a, b, demo: typeof s.started !== 'number' && typeof s.age_seconds !== 'number' };
       });
@@ -101,7 +103,7 @@
       b.jobs++; b.seconds += r.seconds; b.cost += r.cost; batches.set(r.batch, b);
     });
     // today: the local day of now (in the demo, of the newest job, because the demo jobs are dated in the past)
-    const ref = demo && merged.length ? merged[merged.length - 1].b : nowSec;
+    const ref = clock;
     const d0 = dayStart(ref * 1000), d1 = Math.min(d0 + 86400, Math.max(ref, d0));
     const known = sessions.filter(s => s.known);
     const todayJobs = overlap(merged, d0, d1) * rate;
@@ -113,10 +115,24 @@
       today: basis === 'sessions' ? todaySessions : (basis === 'jobs' ? todayJobs : 0), bars, busy: spans.length ? merged.length : 0 };
   }
 
+  // ---- cost alarm: a daily budget the user sets (a local pref); the estimate is compared with it
+  const BUDGET_PREF = 'accountant-budget', ALARM_PREF = 'accountant-alarm', BUDGET_MAX = 1000000, NEAR = 0.8;
+  function budgetLevel(today, budget, basis) {   // pure: { level: none | ok | near | over, pct }
+    if (!(typeof budget === 'number' && isFinite(budget) && budget > 0) || basis === 'none' || !(typeof today === 'number' && isFinite(today))) return { level: 'none', pct: 0 };
+    const f = today / budget;
+    return { level: f >= 1 ? 'over' : f >= NEAR ? 'near' : 'ok', pct: Math.round(f * 100) };
+  }
+  function parseBudget(text) {   // a positive number up to BUDGET_MAX with at most 2 decimals, else null
+    const s = String(text === null || text === undefined ? '' : text).trim().replace(',', '.');
+    if (!/^\d{1,7}(\.\d{1,2})?$/.test(s)) return null;
+    const v = Number(s);
+    return v > 0 && v <= BUDGET_MAX ? v : null;
+  }
+
   let behind = null;
   krOffice.register({
     name: NAME,
-    estimate, pickRates,   // exported for the tests: pure functions
+    estimate, pickRates, budgetLevel, parseBudget,   // exported for the tests: pure functions
     init(api) {
       const T = api.theme, room = api.rooms.get(ROOM), reduced = api.reduced();
       const rates = pickRates(window.krOfficeRates);
@@ -126,6 +142,7 @@
       let est = null, running = 0, rects = [], lastView = 0, visible = true;
       // text kept ready, so a frame builds no strings
       let valueText = '--', basisText = 'no data yet', barMax = 0;
+      let alarm = { level: 'none', pct: 0 }, budget = 0, alarmText = '', budgetIsDemo = false;
       const barH = new Array(BARS).fill(0);
 
       api.css('.kro-acct { color: ' + T.ink + '; font-size: 12px; line-height: 1.4; }'
@@ -146,11 +163,39 @@
         est = estimate(api.jobs(), api.session(), nowSec(), rates, { demo: DEMO });
         running = 0;
         api.jobs().forEach(j => { if (j.state === 'running' || j.state === 'blocked') running++; });
+        updateAlarm();
         valueText = est.basis === 'none' ? '--' : money(est.today, rates.currency);
         basisText = est.basis === 'sessions' ? 'estimate from sessions' : est.basis === 'jobs' ? 'estimate from job time' : 'no data yet';
         barMax = 0;
         est.bars.forEach(v => { if (v > barMax) barMax = v; });
         for (let i = 0; i < BARS; i++) barH[i] = barMax > 0 ? Math.max(est.bars[i] > 0 ? 1 : 0, Math.round(est.bars[i] / barMax * 20)) : 0;
+      }
+      // ---------------------------------------------------------------- cost alarm
+      function readBudget() { const v = api.prefs.get(BUDGET_PREF, 0); return typeof v === 'number' && v > 0 && v <= BUDGET_MAX ? v : 0; }
+      function pageNotifyOn() {   // the page's own notification switch ("notify: on"); read only, never changed here
+        try { return localStorage.getItem('krOfficeNotify') === '1' && 'Notification' in window && Notification.permission === 'granted'; } catch (e) { return false; }
+      }
+      function alarmDay() { return new Date(api.now()).toDateString(); }
+      function maybeNotify() {   // once per day and level, only while the tab is in the background (as the page's job notifications)
+        if (alarm.level !== 'near' && alarm.level !== 'over') return;
+        if (!pageNotifyOn() || !(document.hidden || !document.hasFocus())) return;
+        const mark = alarmDay() + ':' + alarm.level;
+        if (api.prefs.get(ALARM_PREF, '') === mark || (alarm.level === 'near' && api.prefs.get(ALARM_PREF, '') === alarmDay() + ':over')) return;
+        api.prefs.set(ALARM_PREF, mark);
+        try { new Notification('kr: estimated cost ' + (alarm.level === 'over' ? 'over' : 'near') + ' the daily budget', { body: 'About ' + alarm.pct + '% of the budget. This is an estimate, not your AWS bill.', tag: 'kr-cost-alarm' }); } catch (e) { /* not allowed here */ }
+      }
+      function updateAlarm() {
+        budget = readBudget(); budgetIsDemo = false;
+        if (!budget && DEMO && est && est.basis !== 'none' && est.today > 0) { budget = est.today / ((window.krDemo && window.krDemo.budgetShare) || 0.85); budgetIsDemo = true; }   // the demo shows the near state
+        alarm = budgetLevel(est ? est.today : 0, budget, est ? est.basis : 'none');
+        alarmText = alarm.level === 'none' ? '' : alarm.level === 'over' ? 'OVER BUDGET ' + alarm.pct + '% (est.)' : alarm.level === 'near' ? 'NEAR BUDGET ' + alarm.pct + '% (est.)' : 'est. ' + alarm.pct + '% of budget';
+        maybeNotify();
+      }
+      function alarmSentence() {
+        if (alarm.level === 'none') return budget ? 'No estimate yet to compare with the budget.' : 'No daily budget is set, so there is no alarm.';
+        const b = money(budget, rates.currency);
+        return (alarm.level === 'over' ? 'Over the daily budget: ' : alarm.level === 'near' ? 'Near the daily budget (80% or more): ' : 'Within the daily budget: ')
+          + 'the estimate is about ' + alarm.pct + '% of ' + b + (budgetIsDemo ? ' (a demo budget)' : '') + '. This is an estimate, not your AWS bill.';
       }
       function onTick() { if (!document.hidden && on) recompute(); }
       api.on('tick', onTick);
@@ -170,6 +215,20 @@
           ];
           if (snap.basis === 'sessions') todayRows.push(el('p', { className: 'dim', text: 'From the merged job time alone the estimate is ' + money2(snap.todayJobs) + '. A session is billed while it is up, also when no job runs.' }));
           body.appendChild(el('div', {}, todayRows));
+
+          body.appendChild(el('h3', { text: 'Daily budget alarm (estimate)' }));
+          const status = el('p', { className: 'kro-acct-note', 'data-level': alarm.level, text: alarmSentence() });
+          const input = el('input', { type: 'number', min: '0', step: '0.01', value: budget && !budgetIsDemo ? String(budget) : '', 'aria-label': 'Daily budget in ' + cur + ', estimated', placeholder: 'e.g. 5' });
+          const msg = el('span', { className: 'dim', 'aria-live': 'polite', text: '' });
+          const refresh = () => { updateAlarm(); status.textContent = alarmSentence(); status.setAttribute('data-level', alarm.level); };
+          body.appendChild(status);
+          body.appendChild(el('p', {}, [el('label', { text: 'Budget per day (' + cur + '): ' }), input, ' ',
+            el('button', { type: 'button', text: 'set budget', on: { click: () => {
+              const v = parseBudget(input.value);
+              if (v === null) { msg.textContent = 'Enter a number above 0 (at most 2 decimals).'; return; }
+              api.prefs.set(BUDGET_PREF, v); msg.textContent = 'Saved in this browser.'; refresh(); } } }), ' ',
+            el('button', { type: 'button', text: 'clear', on: { click: () => { api.prefs.remove(BUDGET_PREF); input.value = ''; msg.textContent = 'Budget cleared.'; refresh(); } } }), ' ', msg]));
+          body.appendChild(el('p', { className: 'dim', text: 'The light turns amber at 80% of the budget and red at 100%. With "notify: on" in the page header and the tab in the background, a notification says so once a day per level. The budget is compared with the estimate above, so it can be wrong in both directions.' }));
 
           body.appendChild(el('h3', { text: 'Per session (estimated)' }));
           if (!snap.sessions.length) body.appendChild(el('p', { className: 'dim', text: 'kr has no session recorded on this machine (or this runtime is too old to say).' }));
@@ -231,6 +290,7 @@
       }
       syncRegions();
       api.on('pref', e => {
+        if (e.key === BUDGET_PREF) { if (on) recompute(); return; }
         if (e.key !== NAME) return;
         on = api.prefs.get(NAME, true) !== false; syncRegions();
         if (on) recompute();
@@ -265,8 +325,9 @@
         rect(x0 + 6, y0 + 4, 176, 42, T.metal); rect(x0 + 8, y0 + 6, 172, 38, T.panelEdge);
         rect(x0 + 9, y0 + 7, 170, 36, '#0b1a14');   // a dark screen, as the other monitors of the office have
         text('EST. SPEND TODAY', x0 + 14, y0 + 13, T.good, 4.5, 'left');
-        text(valueText, x0 + 14, y0 + 28, T.accent, 13, 'left');
-        text(basisText, x0 + 14, y0 + 39, T.muted, 4.5, 'left');
+        text(valueText, x0 + 14, y0 + 28, alarm.level === 'over' ? T.bad : alarm.level === 'near' ? T.warn : T.accent, 13, 'left');
+        if (alarmText) text(alarmText, x0 + 14, y0 + 39, alarm.level === 'over' ? T.bad : alarm.level === 'near' ? T.warn : T.muted, 4.5, 'left');
+        else text(basisText, x0 + 14, y0 + 39, T.muted, 4.5, 'left');
         // the last 12 hours by job time
         text('last 12 h', x0 + 170, y0 + 13, T.muted, 4.5, 'right');
         for (let i = 0; i < BARS; i++) {
@@ -275,6 +336,14 @@
           if (h > 0) rect(x0 + 112 + i * 5, y0 + 41 - h * 0.85, 4, h * 0.85, i === BARS - 1 ? T.accent : T.good);
         }
         rect(x0 + 174, y0 + 8, 3, 3, lit ? T.good : T.stale);   // the lamp blinks while a job runs
+      }
+      function drawBeacon(t) {   // the warning light on top of the filing cabinet (steady with reduced motion)
+        const rect = api.rect, hot = alarm.level === 'near' || alarm.level === 'over';
+        const col = alarm.level === 'over' ? T.bad : alarm.level === 'near' ? T.warn : T.panelEdge;
+        const lit = hot && (reduced || Math.floor(t * 2) % 2 === 0);
+        rect(x0 + 12, y0 + 53, 18, 3, T.metal);
+        rect(x0 + 15, y0 + 47, 12, 6, lit ? col : T.stale); rect(x0 + 16, y0 + 46, 10, 1, lit ? col : T.stale);
+        if (lit) rect(x0 + 17, y0 + 48, 3, 2, T.paper);
       }
       function drawAccountant(t) {
         const rect = api.rect, text = api.text, typing = !reduced && running > 0;
@@ -309,7 +378,7 @@
 
       behind = t => {
         if (document.hidden || !isVisible()) return;
-        if (on) { drawFloor(); drawDisplay(t); }
+        if (on) { drawFloor(); drawBeacon(t); drawDisplay(t); }
         else api.text('accountant hidden: click to show', x0 + room.w / 2, y0 + 58, T.muted, 4.5, 'center');
       };
     },

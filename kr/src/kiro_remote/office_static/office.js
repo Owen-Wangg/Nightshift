@@ -2,7 +2,7 @@
 (function () {
 const SCRIPT_NONCE = (document.currentScript && document.currentScript.nonce) || '';
 const OW = 800, H = 390;   // the office: 800 x 390 logical pixels (a 40 px back wall, then the rooms)
-const W = 1200;   // the whole world: the office (x 0..800) and the annex of rooms for the modules (x 800..1200). SC: device pixels per logical pixel
+const W = 1400;   // the whole world: the office (x 0..800) and the annex of rooms for the modules (x 800..1400). SC: device pixels per logical pixel
 let SC = 2, DPR = 1;
 const params = new URLSearchParams(location.search);
 // The server writes the token into this meta tag when it serves "/", so a cookie-only reload works too.
@@ -187,7 +187,7 @@ function sync(jobs) {
 let order = [];
 function leave(c) {
   if (c.leaving) return;
-  c.leaving = true;
+  c.leaving = true; c.away = false; c.spd = 0;
   if (c.slot) { c.slot.occ = null; c.slot = null; }
   c.tx = DOOR.x; c.ty = DOOR.y + 6;
   if (REDUCED) { chars.delete(c.id); left.add(c.id); }
@@ -198,9 +198,9 @@ function updateChars(dt) {
     if (!c.leaving && c.fin && now - c.fin > TTL * 1000) leave(c);
     const dx = c.tx - c.x, dy = c.ty - c.y, d = Math.hypot(dx, dy);
     if (d > 1) {
-      const st = Math.min(d, 55 * dt);
+      const st = Math.min(d, (c.spd || 55) * dt);
       c.x += dx / d * st; c.y += dy / d * st; c.walking = true;
-    } else { c.x = c.tx; c.y = c.ty; c.walking = false; if (c.leaving) { chars.delete(c.id); left.add(c.id); } }
+    } else { c.x = c.tx; c.y = c.ty; c.walking = false; if (c.away && c.slot && c.tx === c.slot.x && c.ty === c.slot.y) { c.away = false; c.spd = 0; } if (c.leaving) { chars.delete(c.id); left.add(c.id); } }
   });
 }
 
@@ -435,7 +435,7 @@ function drawIndicators(c, t, dx, atTop) {   // dx and atTop move the icons besi
 }
 
 function drawChar(c, t) {
-  const seated = !!(c.slot && c.slot.desk && !c.walking);
+  const seated = !!(c.slot && c.slot.desk && !c.walking && !c.away);
   const fin = c.job.state === 'finished';
   if (seated) drawChair(c.slot.x, c.slot.y);
   ctx.save();
@@ -514,7 +514,7 @@ function render(t) {
     add(s.y - 3, 0, s, null);
     add(s.y + 2, 1, s, s.occ && chars.get(s.occ));
   });
-  chars.forEach(c => add((c.slot && c.slot.desk && !c.walking) ? c.slot.y - 1 : c.y, 2, null, c));
+  chars.forEach(c => add((c.slot && c.slot.desk && !c.walking && !c.away) ? c.slot.y - 1 : c.y, 2, null, c));
   sceneItems.forEach(r => { if (r.mod.state === 'ok') add(typeof r.item.y === 'function' ? Number(guardY(r)) : r.item.y, 3, r, null); });
   items.sort((a, b) => a.y - b.y);
   items.forEach(i => {
@@ -1317,17 +1317,36 @@ function layoutCanvas() {
   const k = Math.floor(fit);
   // keep an integer factor when it uses most of the room, else fill the window with a fractional one
   let s = k >= 1 && (k / fit) * (k / fit) >= 0.8 ? k : fit;
-  const pw = Math.max(1, Math.floor(W * s));
+  const pw0 = Math.max(1, Math.floor(W * s));
+  s = pw0 / W;
+  const ph0 = Math.max(1, Math.round(H * s));
+  // sharp zoom: while the camera looks at a rect, the bitmap gets QZ times the pixels (the CSS size is unchanged), so the CSS zoom
+  // lands 1:1 on device pixels and the world is redrawn at that scale instead of stretching a small bitmap
+  const q = zoomQuality(QZ, pw0, ph0);
+  const pw = Math.max(1, Math.floor(pw0 * q)), ph = Math.max(1, Math.round(ph0 * q));
   s = pw / W;
-  const ph = Math.max(1, Math.round(H * s));
-  if (cv.width === pw && cv.height === ph && SC === s) return;
+  const cssW = pw0 / DPR + 'px', cssH = ph0 / DPR + 'px';
+  const w = $('world');
+  if (cv.width === pw && cv.height === ph && SC === s && w.style.width === cssW) return;
   SC = s; cv.width = pw; cv.height = ph; bg.width = pw; bg.height = ph;
   ctx.imageSmoothingEnabled = false; bg.getContext('2d').imageSmoothingEnabled = false;   // a resize resets the state; nothing here is ever resampled
-  cv.style.width = pw / DPR + 'px'; cv.style.height = ph / DPR + 'px';
-  const w = $('world'); w.style.width = pw / DPR + 'px'; w.style.height = ph / DPR + 'px';
-  w.style.setProperty('--u', (s / DPR) + 'px');
+  cv.style.width = cssW; cv.style.height = cssH;
+  w.style.width = cssW; w.style.height = cssH;
+  w.style.setProperty('--u', (pw0 / W / DPR) + 'px');
   grayCache.clear(); fontCtx = null;   // resizing a canvas resets its state, font included
   bgReady = false;
+}
+const ZOOM_MAX_SIDE = 8192, ZOOM_MAX_PIXELS = 16e6;   // the bitmap stays within what a browser keeps (two canvases, 4 bytes a pixel)
+let QZ = 1;
+function zoomQuality(z, pw0, ph0) {
+  if (!(z > 1)) return 1;
+  return Math.max(1, Math.min(z, ZOOM_MAX_SIDE / pw0, Math.sqrt(ZOOM_MAX_PIXELS / (pw0 * ph0))));
+}
+function setZoomQuality(z) {   // redraw the world at the zoomed scale at once, so the resized canvas is never seen empty
+  z = z > 1 ? Math.round(z * 100) / 100 : 1;
+  if (z === QZ) return;
+  QZ = z; layoutCanvas();
+  if (typeof render === 'function' && !timelineOn) render(REDUCED ? 0 : performance.now() / 1000);
 }
 window.addEventListener('resize', layout);
 if (window.ResizeObserver) new ResizeObserver(layout).observe($('stage'));
@@ -1399,6 +1418,10 @@ const ROOM_DEFS = [
   { name: 'mailroom', label: 'Mail room', x: 1048, y: 134, w: 144, h: 116, tint: '#40342a' },
   { name: 'ledger', label: 'Ledger: accountant desk and cost display', x: 808, y: 260, w: 188, h: 116, tint: '#2c3b3a' },
   { name: 'gallery', label: 'Gallery: guard wall and replay', x: 1004, y: 260, w: 188, h: 116, tint: '#2a2f45' },
+  { name: 'fame', label: 'Hall of fame: trophies for records', x: 1208, y: 8, w: 184, h: 116, tint: '#3a3322' },
+  // second annex column (x 1200..1400): hall of fame y 0..130, archive y 130..260, elevator y 260..390
+  { name: 'elevator', label: 'Elevator: one floor per AgentCore session', x: 1208, y: 260, w: 184, h: 116, tint: '#2b3340' },
+  { name: 'archive', label: 'Archive basement: old jobs filed as boxes by day', x: 1208, y: 138, w: 184, h: 114, tint: '#2b2a33' },   // annex column x 1200..1400, band y 130..260
 ];
 const ROOMS = {};
 ROOM_DEFS.forEach(r => { ROOMS[r.name] = Object.freeze(r); });
@@ -1619,7 +1642,7 @@ function camApply() {
 function camTarget(rect) {
   const st = $('stage'), cs = getComputedStyle(st), box = cv.getBoundingClientRect(), sr = st.getBoundingClientRect();
   const baseLeft = box.left - cam.tx, baseTop = box.top - cam.ty;   // where the world sits with no transform
-  const s = (cv.width / DPR) / W;   // CSS pixels per logical pixel
+  const s = (parseFloat(cv.style.width) || cv.width / DPR) / W;   // CSS pixels per logical pixel (the bitmap may hold more pixels while zoomed)
   const padL = parseFloat(cs.paddingLeft) || 0, padT = parseFloat(cs.paddingTop) || 0;
   const vw = st.clientWidth - padL - (parseFloat(cs.paddingRight) || 0), vh = st.clientHeight - padT - (parseFloat(cs.paddingBottom) || 0);
   const x0 = Math.max(0, Math.min(W - 1, rect.x)), y0 = Math.max(0, Math.min(H - 1, rect.y));
@@ -1630,16 +1653,18 @@ function camTarget(rect) {
 }
 function camGo(target, ms) {   // target: { z, tx, ty, rect | null }; resolves true when it arrived, false when another move took over
   const id = ++cam.run, from = { z: cam.z, tx: cam.tx, ty: cam.ty }, t0 = performance.now();
+  const tq = target.rect ? target.z : 1;   // the sharpness the view settles at
+  if (tq > QZ) setZoomQuality(tq);   // zooming in: sharp from the first frame (one redraw); zooming out: after the move
   return new Promise(resolve => {
     cam.rect = target.rect;
-    if (REDUCED || !(ms > 0)) { cam.z = target.z; cam.tx = target.tx; cam.ty = target.ty; if (!target.rect) cam.z = 1; camApply(); resolve(true); return; }
+    if (REDUCED || !(ms > 0)) { cam.z = target.z; cam.tx = target.tx; cam.ty = target.ty; if (!target.rect) cam.z = 1; camApply(); setZoomQuality(tq); resolve(true); return; }
     const step = now => {
       if (id !== cam.run) { resolve(false); return; }
       const k = Math.min(1, (now - t0) / ms), e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
       cam.z = from.z + (target.z - from.z) * e; cam.tx = from.tx + (target.tx - from.tx) * e; cam.ty = from.ty + (target.ty - from.ty) * e;
       if (k >= 1) { cam.z = target.z; cam.tx = target.tx; cam.ty = target.ty; }
       camApply();
-      if (k < 1) requestAnimationFrame(step); else resolve(true);
+      if (k < 1) requestAnimationFrame(step); else { setZoomQuality(tq); resolve(true); }
     };
     requestAnimationFrame(step);
   });
@@ -1654,11 +1679,11 @@ const camera = {
     return camGo({ z: 1, tx: 0, ty: 0, rect: null }, ms === undefined ? 350 : ms);
   },
   zoomed() { return !!cam.rect; },
-  state() { return { zoomed: !!cam.rect, z: cam.z, tx: cam.tx, ty: cam.ty, rect: cam.rect ? Object.assign({}, cam.rect) : null }; },
+  state() { return { zoomed: !!cam.rect, z: cam.z, sharp: QZ, sc: SC, tx: cam.tx, ty: cam.ty, rect: cam.rect ? Object.assign({}, cam.rect) : null }; },
 };
 function camReapply() {   // the stage changed size (window, side panel): keep looking at the same rect
   if (!cam.rect) return;
-  const t = camTarget(cam.rect); cam.z = t.z; cam.tx = t.tx; cam.ty = t.ty; cam.run++; camApply();
+  const t = camTarget(cam.rect); cam.z = t.z; cam.tx = t.tx; cam.ty = t.ty; cam.run++; camApply(); setZoomQuality(t.z);
 }
 
 /* panel: a modal dialog with a focus trap, built with DOM calls only */
@@ -1770,6 +1795,21 @@ function makeApi(mod) {
     name: mod.name,
     world: Object.freeze({ w: W, h: H, office: Object.freeze({ x: 0, y: 0, w: OW, h: H }) }),
     rooms, demo, theme: THEME, prefs, camera,
+    chars: Object.freeze({   // m-walk.js: send a seated character on an errand (it stands up, walks to x,y and waits there) and bring it back
+      list: () => Array.from(chars.values()).map(c => ({ id: c.id, x: c.x, y: c.y, walking: c.walking, away: !!c.away, leaving: c.leaving, seatX: c.slot ? c.slot.x : null, seatY: c.slot ? c.slot.y : null })),
+      move(id, x, y, speed) {   // false when the character is leaving, has no seat or the target is not a number inside the world
+        const c = chars.get(id);
+        if (!c || c.leaving || !c.slot || !isFinite(x) || !isFinite(y) || x < 0 || y < 0 || x > W || y > H) return false;
+        c.away = true; c.spd = Math.min(120, Math.max(20, Number(speed) || 55)); c.tx = x; c.ty = y; return true;
+      },
+      home(id) {   // walk back to the seat; the character sits down on arrival
+        const c = chars.get(id);
+        if (!c || !c.away) return false;
+        if (c.slot) { c.tx = c.slot.x; c.ty = c.slot.y; c.walking = true; } else c.spd = 0;
+        return true;
+      },
+    }),
+    archive: Object.freeze({ total: () => jobTotal }),   // jobs on the server, for m-archive.js: the page loads only a limited number
     boards: Object.freeze({   // the page's task and pull request data, for the wall boards (m-boards.js); the functions only read the job they get
       version: () => boardsVer, selected: () => selected, filters: () => Object.assign({}, filters), active: filterActive, clear: clearFilters,
       matches: j => jobMatches(j), bucket, pin: j => pinState(j), link: boardLink, diff: j => diffText(j.result && j.result.diff), tests: j => testsText(j.tests),
@@ -1810,6 +1850,7 @@ function makeApi(mod) {
     refresh() { forceFresh = true; pollJobs(); },
     openJob(id) { if (jobsById.has(id)) select(id); },
     flag: name => hashFlags.get(String(name)) || '',
+    characters: () => Array.from(chars.values()).map(c => ({ id: c.id, x: c.x, y: c.y })),   // read-only: where each character stands now (for m-hover)
     desks: () => SLOTS.filter(s => s.desk).map(s => ({ pool: s.pool, x: s.x, y: s.y, w: s.w, job: s.occ || null })),   // read-only: the desks and the job id at each
     debug: topic => DEBUG_TOPICS.has(String(topic).toLowerCase()),
     rect: (x, y, w, h, c) => R(x, y, w, h, c),   // a rectangle snapped to device pixels, like the office draws its own

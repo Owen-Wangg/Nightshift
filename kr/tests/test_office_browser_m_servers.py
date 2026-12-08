@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from test_office_browser import base, browser, console_errors, keep_shot, open_demo, pytestmark, s3
+from test_office_browser import base, browser, console_errors, keep_shot, open_demo, pytestmark, s3, until_dialog
 
 __all__ = ["base", "browser", "pytestmark", "s3"]  # pytest fixtures and the opt-in mark, shared
 
@@ -24,9 +24,7 @@ def test_clicking_a_rack_zooms_and_the_panel_copies_commands_only(browser, base)
     open_demo(browser, base)
     browser.wait(f"{RACK}.length === 4")
     browser.js("(() => { window.__copied = []; navigator.clipboard.writeText = t => { window.__copied.push(t); return Promise.resolve(); }; return 1; })()")
-    browser.js(f"(() => {{ {RACK}[0].focus(); return 1; }})()")
-    browser.run("press", "Enter")  # the keyboard works like the mouse
-    browser.wait("!!document.querySelector('.kro-dialog')")
+    until_dialog(browser, lambda: (browser.js(f"(() => {{ {RACK}[0].focus(); return 1; }})()"), browser.run("press", "Enter")))  # the keyboard works like the mouse
     assert browser.js("krOffice.api('servers') === null") is False  # a module api exists while ok
     assert browser.js("document.querySelector('.kro-head strong').textContent").startswith("Session ")
     text = browser.js("document.querySelector('.kro-body').textContent")

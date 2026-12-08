@@ -46,6 +46,8 @@ BATCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,59}$")  # a spec's 
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,59}$")
 JOBS_CACHE_SECONDS = 5.0
+HEALTH_CACHE_SECONDS = 60.0  # /api/health (the help desk)
+PROFILE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 IDLE_CACHE_SECONDS = 20.0  # the same cache while no job runs: only a job started elsewhere can change the list
 LIST_WINDOW_DAYS = 7  # between full listings only folders newer than this are listed (see OfficeData._list_ids)
 FULL_LIST_SECONDS = 3600.0  # the whole history is listed again this often (it also catches an odd or deleted folder)
@@ -64,6 +66,7 @@ SUMMARY_CHARS = 120
 PROMPT_CHARS = 4000  # full text for the details panel; the list view uses the first line
 LAST_LINE_CHARS = 160
 BLOCKED_MARK = "kr-guard BLOCKED"
+TOOL_CHARS = 80  # the last tool call, for the hover card
 DETAIL_CHARS = 200  # a blocked or error line kept for the panel
 SUBAGENT_NAMES = 5
 ERROR_LINE = re.compile(r"^(?:kr[\w-]*: )?(?:error|fatal)\b", re.IGNORECASE)
@@ -316,6 +319,7 @@ def classify(lines: list[str]) -> dict:
     error_line = clean_text(error_line) if error_line else error_line
     return {"activity": activity, "last_line": clean_text(lines[-1][:LAST_LINE_CHARS]) if lines else "",
             "tools": tools, "subagents": subagents, "blocked": blocked, "blocked_last": blocked_last,
+            "last_tool": clean_text(last_tool[len("[tool]"):].strip()[:TOOL_CHARS]) or None if last_tool else None,
             "subagent_names": names[-SUBAGENT_NAMES:], "error_line": error_line, "tests": _test_summary(lines)}
 
 # Role inference for jobs without a valid role in spec.json. First matching row wins; exec jobs are ops first.
@@ -774,7 +778,7 @@ def _stub_job(job_id: str) -> dict:
     """A placeholder for a job that could not be read and has no earlier good read."""
     return {"id": job_id, "short": job_id[-4:], "role": "dev", "role_source": "inferred", "mode": "run", "repo": None,
             "summary": "", "state": "stale", "exit_code": None, "started_at": "", "activity": "thinking",
-            "last_line": "", "tools": 0, "subagents": 0, "blocked": 0, "blocked_last": None, "subagent_names": [],
+            "last_line": "", "last_tool": None, "tools": 0, "subagents": 0, "blocked": 0, "blocked_last": None, "subagent_names": [],
             "error_line": None, "tests": None, "branch": None, "branch_source": None,
             "links": {"compare": None, "pr": None}, "result": None, "elapsed": None, "elapsed_approx": False,
             "beat_age": None, "live_log": False, "batch": None, "model": None, "base": None, "resume_of": None}
@@ -931,6 +935,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._jobs(data)
             if path == "/api/session":
                 return self._json(HTTPStatus.OK, self.server.session_info())
+            if path == "/api/health":
+                return self._json(HTTPStatus.OK, self.server.health())
             match = re.fullmatch(r"/api/jobs/([^/]+)/log", path)
             if match:
                 return self._log(match.group(1), query)
@@ -985,6 +991,66 @@ class Handler(BaseHTTPRequestHandler):
 TICKET_TTL_SECONDS = 600  # a /open/ ticket that nobody used in this time stops working
 
 
+def _profile_name(profile: str | None) -> str:
+    name = os.environ.get("AWS_PROFILE") or profile or "default"
+    return name if PROFILE_NAME.fullmatch(name) else "NAME"
+
+
+def _age_text(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "min")):
+        if seconds >= size:
+            return f"{seconds // size} {unit}"
+    return f"{seconds} s"
+
+
+def health_report(data: OfficeData, sessions: dict, now: float | None = None) -> dict:
+    """Each check is {id, label, status ok|warn|bad, detail, fix}; fix is a command to copy (never run), or null.
+    Details are fixed sentences: no error text from AWS and no job text goes into them."""
+    now = time.time() if now is None else now
+    checks: list[dict] = []
+    profile = _profile_name(data.profile)
+    jobs: list[dict] | None = None
+    try:
+        jobs = data.jobs()["jobs"]
+        checks.append({"id": "aws", "label": "AWS login", "status": "ok", "detail": "S3 reads work.", "fix": None})
+    except Exception as error:  # noqa: BLE001 - any failure is a finding, not a failed request
+        hint = (login_hint(error, data.profile) or "").lower()
+        if any(word in hint for word in ("expired", "rejected", "missing", "not found")):
+            checks.append({"id": "aws", "label": "AWS login", "status": "bad",
+                           "detail": "The AWS login is expired or missing.", "fix": f"aws sso login --profile {profile}"})
+        else:
+            checks.append({"id": "aws", "label": "AWS login", "status": "warn",
+                           "detail": "S3 could not be read. Run kr doctor.", "fix": "kr doctor"})
+    rows = [row for row in (sessions.get("sessions") or []) if isinstance(row, dict) and row.get("probably_alive")]
+    if rows:
+        checks.append({"id": "session", "label": "Session", "status": "warn",
+                       "detail": f"{len(rows)} session(s) probably still running. A running session costs money.",
+                       "fix": "kr stop"})
+    else:
+        checks.append({"id": "session", "label": "Session", "status": "ok", "detail": "No session is running.", "fix": None})
+    if jobs is None:
+        checks.append({"id": "jobs", "label": "Job data", "status": "warn", "detail": "Not known: S3 could not be read.",
+                       "fix": None})
+    else:
+        beats = [job.get("beat_age") for job in jobs if job.get("state") == "running" and isinstance(job.get("beat_age"), (int, float))]
+        newest = max((_started_epoch(str(job.get("started_at") or "")) or 0 for job in jobs), default=0)
+        if beats and max(beats) > HEARTBEAT_STALE_SECONDS:
+            checks.append({"id": "jobs", "label": "Job data", "status": "warn",
+                           "detail": f"A running job has sent no heartbeat for {_age_text(max(beats))}.", "fix": "kr doctor"})
+        elif newest:
+            checks.append({"id": "jobs", "label": "Job data", "status": "ok",
+                           "detail": f"The newest job started {_age_text(now - newest)} ago.", "fix": None})
+        else:
+            checks.append({"id": "jobs", "label": "Job data", "status": "ok", "detail": "No jobs yet.", "fix": None})
+    from . import __version__
+    checks.append({"id": "version", "label": "kr version", "status": "ok", "detail": f"kr {__version__}. Update when a new release is out.",
+                   "fix": "kr upgrade"})
+    order = {"ok": 0, "warn": 1, "bad": 2}
+    overall = max((c["status"] for c in checks), key=order.__getitem__)
+    return {"overall": overall, "checks": checks, "generated_at": now, "ttl": HEALTH_CACHE_SECONDS}
+
+
 class OfficeServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = os.name != "nt"  # on Windows SO_REUSEADDR lets another process share the port
@@ -998,6 +1064,8 @@ class OfficeServer(ThreadingHTTPServer):
         self._tickets: dict[str, float] = {}
         self.ticket_clock = time.monotonic
         self._ticket_lock = threading.Lock()
+        self._health: tuple[float, dict] | None = None
+        self._health_lock = threading.Lock()
 
     def session_info(self) -> dict:
         """The sessions kr recorded in state.json, for the idle-session hint. Never an error: no data is {}."""
@@ -1008,6 +1076,17 @@ class OfficeServer(ThreadingHTTPServer):
         except Exception:  # noqa: BLE001 - a hint is not worth a failed request
             return {"sessions": []}
         return info if isinstance(info, dict) else {"sessions": []}
+
+    def health(self) -> dict:
+        """Cheap kr doctor style checks for the help desk (m-helpdesk.js), cached HEALTH_CACHE_SECONDS. It reuses
+        the jobs cache and the local session list; it asks AWS for nothing new and returns no secret."""
+        with self._health_lock:
+            now = self.ticket_clock()
+            if self._health and now - self._health[0] < HEALTH_CACHE_SECONDS:
+                return self._health[1]
+            result = health_report(self.data, self.session_info())
+            self._health = (now, result)
+            return result
 
     def new_ticket(self) -> str:
         ticket = secrets.token_urlsafe(24)
