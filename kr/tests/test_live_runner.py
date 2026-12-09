@@ -284,9 +284,11 @@ def test_resume_of_a_finished_job_and_prune_with_a_shared_workdir(live):
     os.utime(live.jobs / first, (old, old))
     assert live.cli("status").returncode == 0
     third_spec = live.run_spec("x")
-    third = live.start(third_spec)  # `start` prunes
+    # `start` prunes in a detached process, at most once per interval: clear the marker the earlier starts left.
+    (live.work / ".kr-housekeeping").unlink()
+    third = live.start(third_spec)
     live.wait_finished(third)
-    assert not (live.jobs / first).exists(), "the old job folder was not pruned"
+    assert live.wait_for(lambda: not (live.jobs / first).exists(), 15), "the old job folder was not pruned"
     assert (live.work / first).is_dir(), "prune removed a worktree that a running resume job uses"
     assert "KR_CANCELLED" in cancel(live, second)
     assert live.wait_finished(second, 15) == 143

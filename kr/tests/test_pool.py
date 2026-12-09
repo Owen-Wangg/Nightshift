@@ -97,6 +97,33 @@ def test_work_session_new_takes_pool(monkeypatch):
     assert State.load().session == SID
 
 
+def test_work_session_without_new_takes_pool_and_reuses_current(monkeypatch):
+    ctx = Ctx()
+    pooled(ctx, SID)
+    monkeypatch.setattr(pool, "is_busy", lambda *_: False)
+    ctx.boto, ctx.cfg.runtime_arn = None, "arn"
+    assert c.Context.work_session(ctx, False, "exec").session_id == SID
+    assert c.Context.work_session(ctx, False, "exec").session_id == SID  # the current session, no second claim
+
+
+def test_work_session_without_pool_starts_cold():
+    ctx = Ctx()
+    ctx.boto, ctx.cfg.runtime_arn = None, "arn"
+    assert c.Context.work_session(ctx, False, "exec").session_id.startswith("kr-dev-")
+
+
+def test_pool_start_prunes_stale_entries_and_caps_total(monkeypatch, tmp_path):
+    ctx = start_ctx(monkeypatch, tmp_path, lambda *_: None)
+    pooled(ctx, *[f"kr-dev-{i:032d}" for i in range(15)])
+    pool.add("kr-dev-" + "9" * 32)  # no session record: stale
+    with pytest.raises(KrError, match="limit is 16"):
+        pool.cmd_pool_start(ctx, 2)
+    assert "kr-dev-" + "9" * 32 not in pool.pool_ids()
+    assert len(pool.pool_ids()) == 15
+    assert pool.cmd_pool_start(ctx, 1) == 0
+    assert len(pool.pool_ids()) == 16
+
+
 def test_describe_marks_pool():
     ctx = Ctx()
     pooled(ctx, SID)

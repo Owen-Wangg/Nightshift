@@ -16,6 +16,7 @@ import shlex
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 import zlib
@@ -24,7 +25,16 @@ from pathlib import Path
 from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError, ReadTimeoutError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
-from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, make_session, read_beat, read_exit_code
+from .aws import (
+    HEARTBEAT_STALE_SECONDS,
+    job_prefix,
+    login_hint,
+    make_session,
+    parallel_map,
+    poll_delay,
+    read_beat,
+    read_exit_code,
+)
 from .config import SESSION_MAX_SECONDS, Config, JobRecord, KrError, State
 from .flow import files_overlap, normalize_entry
 from .gitlocal import (
@@ -73,7 +83,7 @@ class Context:
     def work_session(self, new: bool = False, mode: str = "run") -> Remote:
         """The current session for new jobs (one microVM shared by your jobs). mode is what starts it."""
         session = self.state.session if self.state.session and not new else None
-        if session is None and new:
+        if session is None:
             from .pool import claim  # an idle warm pool session first, a cold one only when none is free
 
             session = claim(self, mode)
@@ -720,7 +730,7 @@ def _record_started_after_interrupt(ctx: Context, remote: Remote, slug: str, job
 
 
 FAN_TIMEOUT_MINUTES = 7 * 60 + 30  # the default job time limit (JobTimeoutSeconds, 27000 s)
-FAN_POLL_SECONDS = 30
+FAN_POLL_SECONDS = 15  # longest wait between polls; the first ones are shorter (poll_delay)
 FAN_GRACE_SECONDS = 20  # used when S3 gives no exit_code time; else the wait runs to LOG_SETTLE_WINDOW after it
 FAN_DEAD_SECONDS = 10 * HEARTBEAT_STALE_SECONDS  # no exit_code and no heartbeat for this long: the job is dead
 FAN_MAX_READ_ERRORS = 5  # consecutive polls that fail to read S3 before kr stops waiting
@@ -819,7 +829,8 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     suspects: set[str] = set()  # looked dead on the last pass; dead only when the next pass agrees
     deadline = time.monotonic() + timeout_minutes * 60
     errors = 0
-    say(f"Waiting for {len(pending)} job(s); checking S3 every {FAN_POLL_SECONDS} s, for up to "
+    polls = 0
+    say(f"Waiting for {len(pending)} job(s); checking S3 every 3 to {FAN_POLL_SECONDS} s, for up to "
         f"{timeout_minutes:g} min.")
     try:
         while pending:
@@ -827,11 +838,13 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
                 # Merge into failed/dead only after the whole pass: a failed read re-runs the pass.
                 alive, new_failed, new_dead = [], [], []
                 states = SessionStates(remote)  # asks the session once per pass, and only if a job looks stale
-                for job_id in pending:
+                codes = parallel_map(lambda j: _exit_code(ctx, j), pending)  # one read per job, in parallel
+                for job_id, code in zip(pending, codes):
                     if time.monotonic() >= deadline:
                         alive.append(job_id)
                         continue
-                    code = _exit_code(ctx, job_id)
+                    if isinstance(code, Exception):
+                        raise code
                     if code is not None:
                         if exit_status(code) != 0:
                             new_failed.append(f"{job_id[-4:]} (exit {code})")
@@ -863,7 +876,8 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
             if remaining <= 0:
                 _leave_running(sid, f"Timed out after {timeout_minutes:g} min with {len(pending)} job(s) not finished.")
                 return 1
-            time.sleep(min(FAN_POLL_SECONDS, remaining))
+            time.sleep(min(poll_delay(polls, FAN_POLL_SECONDS), remaining))
+            polls += 1
         if len(dead) < len(job_ids):
             time.sleep(_grace_seconds(ctx, [j for j in job_ids if j not in dead]))
         # Other jobs on this session (an earlier kr run, kr exec ...) must not be killed with it.
@@ -993,7 +1007,27 @@ def _upload_snapshot(ctx: Context, root: Path, key: str, kind: str):
     return snap
 
 
-def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo: dict, history: bool) -> None:
+class SharedSnapshots:
+    """One snapshot of the working tree per kind, built, scanned and uploaded once for many imports (kr shard).
+
+    The key lives under the developer's exchange prefix, so every runtime may import it. Thread safe."""
+
+    def __init__(self, ctx: Context, root: Path, name: str):
+        self.ctx, self.root, self.name = ctx, root, name
+        self._lock = threading.Lock()
+        self._done: dict[str, tuple[str, str, str]] = {}  # requested kind -> (key, ref, actual kind)
+
+    def get(self, kind: str) -> tuple[str, str, str]:
+        with self._lock:
+            if kind not in self._done:  # a failure is not cached: the next caller tries again
+                key = f"exchange/{self.ctx.cfg.developer}/{self.name}/changes-{kind}.bundle"
+                snap = _upload_snapshot(self.ctx, self.root, key, kind)
+                self._done[kind] = (key, snap.ref, snap.kind)
+            return self._done[kind]
+
+
+def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo: dict, history: bool,
+                    shared: SharedSnapshots | None = None) -> None:
     """Get the working tree onto the runtime, falling back to bigger, self-contained bundles.
 
     1. Just your changes; the runtime fetches the rest from GitHub (fails for repos it can't read).
@@ -1007,9 +1041,13 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
     for kind in order:
         if kind in tried:  # snapshot_bundle may already have upgraded to a later kind
             continue
-        snap = _upload_snapshot(ctx, root, key, kind)
-        tried.add(snap.kind)
-        spec = json.dumps({"repo": repo, "bundle": {"key": key, "ref": snap.ref}}).encode()
+        if shared is not None:
+            use_key, ref, snap_kind = shared.get(kind)
+        else:
+            snap = _upload_snapshot(ctx, root, key, kind)
+            use_key, ref, snap_kind = key, snap.ref, snap.kind
+        tried.add(snap_kind)
+        spec = json.dumps({"repo": repo, "bundle": {"key": use_key, "ref": ref}}).encode()
         # Not run_json: it raises on ok:false, and the reason is what picks the next bundle.
         rc, out = remote.run(f"{KR_REMOTE} import-bundle {job_id}", stdin=spec)
         result = parse_json_output(out.strip())
@@ -1017,7 +1055,7 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
             raise KrError(f"Unexpected output from the runtime (exit {rc}):\n{out.strip()[-2000:]}")
         if result.get("ok"):
             return
-        if snap.kind == "files" or result.get("reason") not in ("missing-prerequisites", "invalid-bundle"):
+        if snap_kind == "files" or result.get("reason") not in ("missing-prerequisites", "invalid-bundle"):
             break  # a bigger bundle can't help (and costs another upload)
         reason = ("couldn't fetch the commits your changes build on"
                   if result.get("reason") == "missing-prerequisites" else "couldn't use that bundle")

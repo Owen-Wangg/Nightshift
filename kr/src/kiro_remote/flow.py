@@ -29,6 +29,7 @@ from typing import Protocol
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from .aws import parallel_map, poll_delay
 from .config import KrError
 
 DEFAULT_MAX_JOBS = 8
@@ -1182,16 +1183,18 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
             waiting[request.key] = info.job_id
     deadline = monotonic() + timeout
     read_errors = 0
+    polls = 0
     while waiting:
-        for key, job_id in list(waiting.items()):
-            try:
-                found = reader.read(job_id)
-            except KrError:
+        items = list(waiting.items())
+        for (key, job_id), found in zip(items, parallel_map(lambda item: reader.read(item[1]), items)):
+            if isinstance(found, KrError):
                 # One throttled or dropped S3 read must not abort a multi-hour flow; give up after repeats.
                 read_errors += 1
                 if read_errors >= MAX_READ_ERRORS:
-                    raise
+                    raise found
                 continue
+            if isinstance(found, Exception):
+                raise found
             read_errors = 0
             if found is not None:
                 results[key] = dataclasses.replace(found, job_id=job_id)
@@ -1202,7 +1205,8 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
             for key, job_id in waiting.items():
                 results[key] = JobResult(job_id, None, "", f"no exit code after {timeout / 60:g} minutes")
             break
-        sleep(poll)
+        sleep(min(poll, poll_delay(polls, poll)))
+        polls += 1
     return results
 
 
@@ -1303,17 +1307,17 @@ class _Pipeline:
 
     def _read_all(self) -> list[str]:
         done = []
-        for key, (_, info) in list(self.jobs.items()):
-            if key in self.results or info.job_id is None:
-                continue
-            try:
-                found = self.reader.read(info.job_id)
-            except KrError:
+        open_jobs = [(key, info) for key, (_, info) in list(self.jobs.items())
+                     if key not in self.results and info.job_id is not None]
+        for (key, info), found in zip(open_jobs, parallel_map(lambda item: self.reader.read(item[1].job_id), open_jobs)):
+            if isinstance(found, KrError):
                 # One throttled or dropped S3 read must not abort a multi-hour flow; give up after repeats.
                 self.read_errors += 1
                 if self.read_errors >= MAX_READ_ERRORS:
-                    raise
+                    raise found
                 continue
+            if isinstance(found, Exception):
+                raise found
             self.read_errors = 0
             if found is not None:
                 self.results[key] = dataclasses.replace(found, job_id=info.job_id)
@@ -1339,6 +1343,7 @@ class _Pipeline:
             self._digest(self._start(fresh))
         keys = [r.key for r in state.pending]
         deadline = self.monotonic() + self.timeout
+        polls = 0
         while any(key not in self.results for key in keys):
             self._digest(self._read_all())
             if all(key in self.results for key in keys):
@@ -1349,7 +1354,8 @@ class _Pipeline:
                         self.results[key] = JobResult(self.jobs[key][1].job_id, None, "",
                                                       f"no exit code after {self.timeout / 60:g} minutes")
                 break
-            self.sleep(self.poll)
+            self.sleep(min(self.poll, poll_delay(polls, self.poll)))
+            polls += 1
         return {key: self.results[key] for key in keys}
 
     def with_leftovers(self, state: FlowState) -> FlowState:

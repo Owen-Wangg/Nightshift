@@ -387,6 +387,7 @@ class Run:
         self.ctx, self.root, self.repo, self.subdir, self.history = ctx, root, repo, subdir, history
         self.timeout, self.sessions, self.poll = timeout, sessions, poll
         self.cancel = threading.Event()
+        self.snapshots = None  # commands.SharedSnapshots: one snapshot for all shards (set by cmd_shard)
 
 
 def _start_shard(run: Run, result: ShardResult, command: str) -> None:
@@ -401,7 +402,8 @@ def _start_shard(run: Run, result: ShardResult, command: str) -> None:
         result.session, result.job_id = session, c.new_job_id()
         try:
             remote = run.ctx.remote(session)
-            c._import_changes(run.ctx, remote, run.root, result.job_id, run.repo, run.history)
+            c._import_changes(run.ctx, remote, run.root, result.job_id, run.repo, run.history,
+                             shared=run.snapshots)
             spec = {"mode": "exec", "command": command, "repo": run.repo, "subdir": run.subdir}
             c._start_recorded(run.ctx, remote, result.job_id, "exec", run.repo["slug"], command, spec)
             run.sessions.recorded(session)
@@ -562,6 +564,7 @@ def cmd_shard(ctx, jobs: int, command: str, history: bool = False, weights_file:
     commands = [shard_command(located, rest, group, durations) for group in groups]
     sessions = SessionRegistry(ctx, keep_sessions, repo.get("slug"))
     run = Run(ctx, root, repo, c._subdir(root), history, timeout_minutes, sessions)
+    run.snapshots = c.SharedSnapshots(ctx, root, f"shard-{c.new_job_id()}")
     ctx.s3()  # create the client before the threads share the AWS session
     say(f"Starting {len(groups)} shard(s), each in its own microVM (a cold start takes about 25 s).")
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(groups))

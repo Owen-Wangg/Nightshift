@@ -13,3 +13,34 @@ def progress_goes_to_stderr(monkeypatch):
     removes KR_PROGRESS itself when it checks the per-platform default.
     """
     monkeypatch.setenv("KR_PROGRESS", "stderr")
+
+
+BROWSER_FILE_PREFIX = "test_office_browser"
+MAX_BROWSER_FILES = 3  # more selected browser files than this looks like an all-file run
+
+
+def browser_guard_message(paths, env) -> str:
+    """Return the refusal text when a kr job selected many Chromium test files, else "".
+
+    Only kr jobs set KR_JOB_ID, so CI and developer machines are never affected. Browser tests must
+    also be switched on (KR_BROWSER_TESTS), otherwise they skip and cost nothing.
+    """
+    if not env.get("KR_JOB_ID") or not env.get("KR_BROWSER_TESTS") or env.get("KR_ALLOW_ALL_BROWSER") == "1":
+        return ""
+    files = {p for p in paths if p.rsplit("/", 1)[-1].startswith(BROWSER_FILE_PREFIX)}
+    if len(files) <= MAX_BROWSER_FILES:
+        return ""
+    return (
+        f"{len(files)} Chromium test files selected in a kr job; an all-file run takes about 18 min serially. "
+        "Run only the files you touched (pytest tests/test_office_browser_x.py -n 6) or split the work with "
+        "`kr shard`. To run them all on purpose, set KR_ALLOW_ALL_BROWSER=1."
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    import os
+
+    message = browser_guard_message([str(i.path) for i in items], os.environ)
+    if message:
+        raise pytest.UsageError(message)

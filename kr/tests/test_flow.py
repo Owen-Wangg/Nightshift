@@ -610,7 +610,7 @@ def test_wait_for_batch_polls_until_done_and_times_out_on_a_stuck_job():
     assert results["x"].exit_code == 0 and results["x"].job_id == "job-x"
     assert results["y"].exit_code is None and "no exit code after 0.75 minutes" in results["y"].error
     assert results["z"].error == "the job was not started"
-    assert sleeps == [10, 10, 10, 10, 10]
+    assert sleeps[:4] == [3.0, 3.0, 6.0, 10] and max(sleeps) == 10  # short first, then the poll interval
 
 
 def test_state_machine_survives_a_timeout_result():

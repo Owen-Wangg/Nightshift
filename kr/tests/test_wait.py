@@ -86,7 +86,7 @@ def test_waits_until_job_ends():
         s3.objects[key(J1, "exit_code-live")] = "0"
 
     assert wait.cmd_wait(ctx_for(s3), ["aa11"], sleep=sleep, clock=clock) == 0
-    assert calls == [wait.POLL_SECONDS] and 10 <= wait.POLL_SECONDS <= 15
+    assert calls == [3.0] and wait.POLL_SECONDS <= 15
 
 
 def test_any_returns_on_first_end(capsys):
@@ -207,3 +207,40 @@ def test_all_running_waits_for_running(monkeypatch):
 def test_parser_accepts_wait():
     args = cli._parser().parse_args(["wait", "aa11", "--any", "--timeout", "5"])
     assert args.jobs == ["aa11"] and args.any and args.timeout == 5
+
+
+def test_poll_delay_starts_short_and_backs_off_to_the_cap():
+    from kiro_remote.aws import poll_delay
+
+    assert [poll_delay(n, 12) for n in range(6)] == [3.0, 3.0, 6.0, 12, 12, 12]
+    assert poll_delay(0, 1) == 1
+
+
+def test_parallel_map_keeps_order_and_returns_errors():
+    from kiro_remote.aws import parallel_map
+
+    def fn(x):
+        if x == 2:
+            raise ValueError("two")
+        return x * 10
+
+    out = parallel_map(fn, [1, 2, 3])
+    assert out[0] == 10 and out[2] == 30 and isinstance(out[1], ValueError)
+    assert parallel_map(fn, []) == []
+
+
+def test_wait_reads_jobs_in_parallel():
+    import threading
+
+    clock = Clock()
+    s3 = FakeS3({key(J1, "exit_code-live"): "0", key(J2, "exit_code-live"): "0"})
+    seen = set()
+    real = s3.get_object
+
+    def get_object(**kw):
+        seen.add(threading.current_thread().name)
+        return real(**kw)
+
+    s3.get_object = get_object
+    assert wait.cmd_wait(ctx_for(s3), ["aa11", "bb22"], sleep=clock.sleep, clock=clock) == 0
+    assert seen and "MainThread" not in seen  # the reads ran on the pool, not the caller

@@ -31,6 +31,9 @@ def kr_remote(tmp_path, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     module.MARKER_DIR = tmp_path / "markers"
+    module.HOUSEKEEPING_MARKER = tmp_path / "work" / ".kr-housekeeping"
+    module.HOUSEKEEPING_MARKER.parent.mkdir(exist_ok=True)
+    module.HOUSEKEEPING_MARKER.touch()  # a fresh marker: tests start no detached prune process
     monkeypatch.setattr(module, "load_runtime_env", lambda: None)  # it rewrites HOME and git identity
     monkeypatch.setattr(module.signal, "SIGHUP", 1, raising=False)  # missing on Windows
     (tmp_path / "jobs").mkdir()
@@ -542,7 +545,7 @@ def test_pruning_only_removes_job_folders_older_than_the_limit(kr_remote, tmp_pa
     assert not (jobs / "just-under").exists() and (jobs / "bad name").exists()
 
 
-def test_pruning_survives_a_missing_jobs_folder_and_runs_on_start(kr_remote, tmp_path, monkeypatch):
+def test_pruning_survives_a_missing_jobs_folder_and_runs_after_start(kr_remote, tmp_path, monkeypatch):
     kr_remote.JOBS_DIR = tmp_path / "does-not-exist"
     kr_remote.prune_old_jobs()  # must not raise
     kr_remote.JOBS_DIR = tmp_path / "jobs"
@@ -551,6 +554,8 @@ def test_pruning_survives_a_missing_jobs_folder_and_runs_on_start(kr_remote, tmp
     (old / "exit_code").write_text("0")
     _age(old, 60)
     _start_job(kr_remote, monkeypatch, "job-m")
+    assert old.exists() and (tmp_path / "jobs" / "job-m").exists()  # start no longer waits for the prune
+    kr_remote.housekeeping()  # what the detached `_prune` process runs
     assert not old.exists() and (tmp_path / "jobs" / "job-m").exists()
 
 
@@ -1137,7 +1142,7 @@ def test_a_sigterm_during_the_push_check_is_not_swallowed(kr_remote, tmp_path, m
     assert not issubclass(kr_remote.Terminated, Exception)
 
 
-def test_finishing_writes_the_exit_code_first_and_ignores_signals(kr_remote, tmp_path, monkeypatch):
+def test_finishing_logs_the_last_line_then_writes_the_exit_code_and_ignores_signals(kr_remote, tmp_path, monkeypatch):
     import signal
 
     events = []
@@ -1153,7 +1158,7 @@ def test_finishing_writes_the_exit_code_first_and_ignores_signals(kr_remote, tmp
     monkeypatch.setattr(kr_remote.signal, "signal", lambda n, h: events.append(("signal", n, h)))
     kr_remote.MARKER_DIR.mkdir(exist_ok=True)
     kr_remote.cmd_run("job-fin")
-    exit_write = events.index(("write", "exit_code", False))  # the log line was not written yet
+    exit_write = events.index(("write", "exit_code", True))  # the final log line goes before the exit code
     for number in (signal.SIGTERM, signal.SIGINT):
         assert events.index(("signal", number, signal.SIG_IGN)) < exit_write
     assert (job / "exit_code").read_text() == "0"

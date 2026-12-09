@@ -53,6 +53,7 @@ SELF = "/app/kr-remote"
 HEARTBEAT_SECONDS = 30
 HEARTBEAT_STALE_SECONDS = 90
 HEARTBEAT_LIVE_SECONDS = 60  # how often the heartbeat-live object is put straight to S3 (see heartbeat_live)
+OUTPUT_FINAL_MAX_BYTES = 8 * 1024 * 1024  # largest output-final.log put through the S3 API (else the tail)
 LOG_TAIL_LIVE_BYTES = 64 * 1024  # the last bytes of output.log that log-tail-live holds (see heartbeat_live)
 SWEEP_GRACE_SECONDS = 2  # escaped job processes get this long after SIGTERM, then SIGKILL
 STATUS_LIMIT = 50  # `status` reads at most this many of the newest job folders
@@ -516,12 +517,42 @@ def _remove_worktree(workdir: Path, folder: Path) -> None:
         git("worktree", "prune", cwd=cache, check=False)
 
 
+HOUSEKEEPING_MARKER = WORK_ROOT / ".kr-housekeeping"
+HOUSEKEEPING_INTERVAL_SECONDS = 600
+
+
+def housekeeping() -> None:
+    """Both prune passes, in one place so the detached `_prune` command and tests share them."""
+    prune_old_jobs()
+    prune_finished_worktrees()
+
+
+def spawn_housekeeping() -> None:
+    """Run the prune passes in a detached process, at most once per HOUSEKEEPING_INTERVAL_SECONDS.
+
+    Both passes walk every job folder on the shared mount, so the start response must not wait for them.
+    Best effort: any failure here leaves the folders for the next start. Never raises.
+    """
+    try:
+        if time.time() - HOUSEKEEPING_MARKER.stat().st_mtime < HOUSEKEEPING_INTERVAL_SECONDS:
+            return
+    except OSError:
+        pass
+    try:
+        HOUSEKEEPING_MARKER.parent.mkdir(parents=True, exist_ok=True)
+        HOUSEKEEPING_MARKER.touch()  # claimed before the spawn, so a burst of starts spawns one pass
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_prune"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                         close_fds=True)
+    except Exception:
+        pass
+
+
 def cmd_start(job_id: str) -> int:
     load_runtime_env()
     spec = json.load(sys.stdin)
     start_job(job_id, spec)
-    prune_old_jobs()  # after the job is placed: a slow shared disk must not delay the start
-    prune_finished_worktrees()
+    spawn_housekeeping()  # after the job is placed, and off the response path
     print(json.dumps({"ok": True, "job": job_id}))
     return 0
 
@@ -546,8 +577,7 @@ def cmd_start_many() -> int:
         except Exception as error:  # one broken job must not hide the results of the others
             results.append({"job": item["job"], "ok": False, "reason": "internal",
                             "error": f"{type(error).__name__}: {error}"})
-    prune_old_jobs()
-    prune_finished_worktrees()
+    spawn_housekeeping()
     print(json.dumps({"ok": True, "results": results}))
     return 0
 
@@ -1352,6 +1382,32 @@ def exit_code_live_key(job_id: str) -> str:
     return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/exit_code-live"
 
 
+def output_final_live_key(job_id: str) -> str:
+    """Where the complete final log goes: beside exit_code-live, under a name the mount never writes."""
+    return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/output-final.log"
+
+
+def put_output_final_live(job_id: str, log=None) -> bool:
+    """Put the finished output.log (the last OUTPUT_FINAL_MAX_BYTES if larger) to S3 as output-final.log, so
+    readers need not wait about a minute for the mount to export it. Best effort: never raises."""
+    try:
+        data = read_log_tail(job_id, OUTPUT_FINAL_MAX_BYTES)
+        if data is None:
+            return False
+        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=output_final_live_key(job_id), Body=data[0],
+                               Metadata={"log-size": str(data[1])})
+        return True
+    except BaseException as error:  # noqa: BLE001 - nothing here may keep the job from finishing
+        if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+            raise
+        if log is not None:
+            try:
+                log(f"live final log put failed ({error!r})")
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
 def put_exit_code_live(job_id: str, code: int, log=None) -> bool:
     """Put the exit code to S3 as exit_code-live, so readers need not wait for the mount to export exit_code
     (about a minute). Also covers a job whose shared exit_code write failed. Best effort: a failed put is
@@ -1928,17 +1984,19 @@ def cmd_run(job_id: str) -> int:
                     log(f"couldn't save the job's results: {error!r}")
                 except OSError:
                     pass
+            # The last log line goes in before the final tail put (stop.set) and before the exit code.
+            try:
+                log(f"finished with exit code {code}")
+            except OSError:
+                pass
             stop.set()
             # Atomic: a reader that saw "1" of "124" would report the job as finished with the wrong code.
             # Written first: nothing after it may keep the job from being recorded as finished.
             try:
                 write_exit_code(d, job_id, code, log)
+                put_output_final_live(job_id, log)
                 put_exit_code_live(job_id, code, log)
             finally:
-                try:
-                    log(f"finished with exit code {code}")
-                except OSError:
-                    pass
                 if lock is not None:
                     lock.close()
                 try:
@@ -2202,6 +2260,7 @@ def main() -> int:
     logs.add_argument("--from", dest="offset", type=int, default=0)
     logs.add_argument("--framed", action="store_true")
     sub.add_parser("start-many")
+    sub.add_parser("_prune")
     sub.add_parser("status")
     sub.add_parser("doctor")
     fetch_parser = sub.add_parser("fetch")
@@ -2214,6 +2273,9 @@ def main() -> int:
             return cmd_start(args.job)
         if args.command == "start-many":
             return cmd_start_many()
+        if args.command == "_prune":
+            housekeeping()
+            return 0
         if args.command == "import-bundle":
             return cmd_import_bundle(args.job)
         if args.command == "_run":

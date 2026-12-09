@@ -131,15 +131,53 @@ def test_prune_removes_the_exit_fallback_of_a_pruned_job(kr_remote, tmp_path):
     assert not old.exists() and not fallback.exists()
 
 
-def test_start_prunes_after_the_job_is_placed(kr_remote, monkeypatch):
+def test_start_spawns_housekeeping_after_the_job_is_placed(kr_remote, monkeypatch):
     order = []
     monkeypatch.setattr(kr_remote, "start_job", lambda job, spec: order.append("start"))
-    monkeypatch.setattr(kr_remote, "prune_old_jobs", lambda *a: order.append("prune"))
+    monkeypatch.setattr(kr_remote, "spawn_housekeeping", lambda: order.append("housekeeping"))
+    monkeypatch.setattr(kr_remote, "prune_old_jobs", lambda *a: order.append("inline-prune"))
     monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO("{}"))
     kr_remote.cmd_start("job-a")
     monkeypatch.setattr(kr_remote.sys, "stdin", io.StringIO("[]"))
     kr_remote.cmd_start_many()
-    assert order == ["start", "prune", "prune"]
+    assert order == ["start", "housekeeping", "housekeeping"]  # the response never waits for a prune pass
+
+
+def test_housekeeping_runs_detached_and_at_most_once_per_interval(kr_remote, tmp_path, monkeypatch):
+    marker = tmp_path / "other" / ".kr-housekeeping"
+    monkeypatch.setattr(kr_remote, "HOUSEKEEPING_MARKER", marker)
+    marker.parent.mkdir(exist_ok=True)
+    spawned = []
+    monkeypatch.setattr(kr_remote.subprocess, "Popen", lambda cmd, **kw: spawned.append((cmd, kw)))
+    kr_remote.spawn_housekeeping()
+    kr_remote.spawn_housekeeping()  # inside the interval: skipped
+    assert len(spawned) == 1
+    cmd, kw = spawned[0]
+    assert cmd[-1] == "_prune" and kw["start_new_session"] is True
+    old = time.time() - kr_remote.HOUSEKEEPING_INTERVAL_SECONDS - 5
+    import os
+    os.utime(marker, (old, old))
+    kr_remote.spawn_housekeeping()
+    assert len(spawned) == 2
+
+
+def test_housekeeping_spawn_failure_never_raises(kr_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(kr_remote, "HOUSEKEEPING_MARKER", tmp_path / ".kr-housekeeping")
+
+    def broken(*args, **kwargs):
+        raise OSError("no fork")
+
+    monkeypatch.setattr(kr_remote.subprocess, "Popen", broken)
+    kr_remote.spawn_housekeeping()
+
+
+def test_the_prune_command_runs_both_passes(kr_remote, monkeypatch):
+    calls = []
+    monkeypatch.setattr(kr_remote, "prune_old_jobs", lambda *a: calls.append("jobs"))
+    monkeypatch.setattr(kr_remote, "prune_finished_worktrees", lambda *a: calls.append("worktrees"))
+    monkeypatch.setattr(kr_remote.sys, "argv", ["kr-remote", "_prune"])
+    assert kr_remote.main() == 0
+    assert calls == ["jobs", "worktrees"]
 
 
 def test_framed_logs_do_not_echo_an_offset_past_the_end(kr_remote, tmp_path, monkeypatch):

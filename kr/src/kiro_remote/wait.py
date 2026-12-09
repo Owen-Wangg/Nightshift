@@ -6,12 +6,12 @@ import time
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, read_beat, read_exit_code
+from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, parallel_map, poll_delay, read_beat, read_exit_code
 from .config import KrError
 from .output import say
 from .sessions import probably_alive
 
-POLL_SECONDS = 12  # between checks; the task asks for 10 to 15
+POLL_SECONDS = 12  # longest wait between checks; the first ones are shorter (poll_delay)
 STALE_GRACE_FACTOR = 3  # a job stale for this many stale thresholds counts as ended
 TIMEOUT_EXIT = 124  # like timeout(1), so a script can tell "still running" from "failed"
 MAX_READ_FAILURES = 5  # S3 reads that fail in a row before kr gives up
@@ -90,21 +90,27 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
     ids = list(dict.fromkeys(ids))
     deadline = None if timeout_min is None else clock() + timeout_min * 60
     states = dict.fromkeys(ids, "running")
-    say(f"Waiting for {len(ids)} job(s); checking every {POLL_SECONDS} s. Ctrl+C stops waiting, not the jobs.")
+    say(f"Waiting for {len(ids)} job(s); checking every 3 to {POLL_SECONDS} s. Ctrl+C stops waiting, not the jobs.")
     failures = 0
+    polls = 0
     try:
         while True:
             try:
                 now = clock()
-                for job_id in ids:
-                    if not is_done(states[job_id]):
-                        state = job_state(s3, bucket, job_prefix(ctx.cfg.developer, job_id), now)
-                        # A running job keeps its session up past kr's idle time, so only a stale heartbeat
-                        # plus an ended session proves the job is gone; a stopped session always does.
-                        if (state == "stale" or (state == "running" and job_id in known_stopped(ctx))) \
-                                and session_ended(ctx, job_id, now):
-                            state = "stopped"
-                        states[job_id] = state
+                open_ids = [j for j in ids if not is_done(states[j])]
+                found = parallel_map(
+                    lambda j, now=now: job_state(s3, bucket, job_prefix(ctx.cfg.developer, j), now),
+                    open_ids,
+                )
+                for job_id, state in zip(open_ids, found):
+                    if isinstance(state, Exception):
+                        raise state
+                    # A running job keeps its session up past kr's idle time, so only a stale heartbeat
+                    # plus an ended session proves the job is gone; a stopped session always does.
+                    if (state == "stale" or (state == "running" and job_id in known_stopped(ctx))) \
+                            and session_ended(ctx, job_id, now):
+                        state = "stopped"
+                    states[job_id] = state
                 failures = 0
             except (BotoCoreError, ClientError) as error:
                 failures += 1
@@ -119,7 +125,8 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                 _print(ids, states)
                 say(f"Timed out after {timeout_min:g} min. The jobs keep running.")
                 return TIMEOUT_EXIT
-            sleep(POLL_SECONDS)
+            sleep(poll_delay(polls, POLL_SECONDS))
+            polls += 1
     except KeyboardInterrupt:
         say("\nStopped waiting. The jobs keep running.")
         return 130

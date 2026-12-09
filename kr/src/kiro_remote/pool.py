@@ -1,7 +1,7 @@
 """Warm session pool: `kr pool start N`, `kr pool status`, `kr pool stop`.
 
 A pool session is a microVM that already booted and holds the exec workspace of this repository with its
-kr/.venv synced. kr shard and --new-session take an idle one before starting a cold one.
+kr/.venv synced. kr shard and every new work session (kr exec, run, merge) take an idle one before starting a cold one.
 
 Pool membership lives in pool.json next to state.json (the ids only; ages and idle times come from the
 session records in state.json). A session is busy while it runs a job kr started (a recorded job without an
@@ -185,12 +185,27 @@ def _warm(ctx: Context, session_id: str, root, repo: dict, subdir) -> None:
         raise KrError(f"the warm-up job ended with {state}; see: kr logs {job_id[-4:]}")
 
 
+def _live_members(ctx: Context) -> list[str]:
+    """Pool sessions that are still running. Entries for stopped or ended sessions are dropped from pool.json."""
+    state = State.load()
+    records = {r.id: r for r in state.sessions if r.id not in state.stopped}
+    now = time.time()
+    members = pool_ids()
+    live = [i for i in members if i in records and probably_alive(records[i], ctx.cfg.idle_timeout, now)]
+    forget(members - set(live))
+    return live
+
+
 def cmd_pool_start(ctx: Context, count: int) -> int:
     from . import commands as c
     from .gitlocal import repo_root
 
     if not 1 <= count <= MAX_POOL:
         raise KrError(f"N must be between 1 and {MAX_POOL}.")
+    live = _live_members(ctx)
+    if len(live) + count > MAX_POOL:
+        raise KrError(f"The pool has {len(live)} session(s) and the limit is {MAX_POOL}; "
+                      f"start at most {max(MAX_POOL - len(live), 0)} more or run: kr pool stop")
     root = repo_root()
     repo = c._exec_repo(ctx, root)
     ids = [new_session_id(ctx.cfg.developer) for _ in range(count)]
