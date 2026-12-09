@@ -520,6 +520,26 @@ def test_timeout_message_names_the_limit_in_hours(kr_remote, tmp_path, monkeypat
     assert not (kr_remote.MARKER_DIR / "job-l").exists()
 
 
+def test_a_failed_live_put_after_the_last_line_stays_out_of_the_log(kr_remote, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("KR_BUCKET", "b")
+
+    class Broken:
+        def put_object(self, **kwargs):
+            raise RuntimeError("no network")
+
+    monkeypatch.setattr(kr_remote, "s3_client", lambda: Broken())
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-p", lambda *a, **k: types.SimpleNamespace(returncode=0))
+    assert (job / "output.log").read_text().endswith("[kr] finished with exit code 0\n")
+    assert "live exit code put failed" in capsys.readouterr().err
+
+
+def test_live_puts_are_skipped_without_a_bucket(kr_remote, monkeypatch):
+    monkeypatch.delenv("KR_BUCKET", raising=False)
+    monkeypatch.setattr(kr_remote, "s3_client", lambda: pytest.fail("no S3 call without a bucket"))
+    assert kr_remote.put_exit_code_live("job-q", 0, pytest.fail) is False
+    assert kr_remote.put_output_final_live("job-q", pytest.fail) is False
+
+
 def _age(path, days):
     then = time.time() - days * 86400
     os.utime(path, (then, then))

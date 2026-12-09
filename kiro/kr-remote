@@ -1387,9 +1387,20 @@ def output_final_live_key(job_id: str) -> str:
     return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/output-final.log"
 
 
+def late_log(message: str) -> None:
+    """Report a problem after the job's log is complete, without adding to output.log."""
+    try:
+        print(f"[kr] {message}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def put_output_final_live(job_id: str, log=None) -> bool:
     """Put the finished output.log (the last OUTPUT_FINAL_MAX_BYTES if larger) to S3 as output-final.log, so
-    readers need not wait about a minute for the mount to export it. Best effort: never raises."""
+    readers need not wait about a minute for the mount to export it. Best effort: never raises. Skipped
+    quietly without KR_BUCKET (not on a runtime)."""
+    if not os.environ.get("KR_BUCKET"):
+        return False
     try:
         data = read_log_tail(job_id, OUTPUT_FINAL_MAX_BYTES)
         if data is None:
@@ -1411,7 +1422,10 @@ def put_output_final_live(job_id: str, log=None) -> bool:
 def put_exit_code_live(job_id: str, code: int, log=None) -> bool:
     """Put the exit code to S3 as exit_code-live, so readers need not wait for the mount to export exit_code
     (about a minute). Also covers a job whose shared exit_code write failed. Best effort: a failed put is
-    logged and never raises. Readers prefer this object and fall back to the mounted file."""
+    logged and never raises. Readers prefer this object and fall back to the mounted file. Skipped quietly
+    without KR_BUCKET (not on a runtime)."""
+    if not os.environ.get("KR_BUCKET"):
+        return False
     try:
         s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=exit_code_live_key(job_id),
                                Body=str(code).encode())
@@ -1994,8 +2008,9 @@ def cmd_run(job_id: str) -> int:
             # Written first: nothing after it may keep the job from being recorded as finished.
             try:
                 write_exit_code(d, job_id, code, log)
-                put_output_final_live(job_id, log)
-                put_exit_code_live(job_id, code, log)
+                # The log is complete: later problems go to stderr so its last line stays the exit code.
+                put_output_final_live(job_id, late_log)
+                put_exit_code_live(job_id, code, late_log)
             finally:
                 if lock is not None:
                     lock.close()

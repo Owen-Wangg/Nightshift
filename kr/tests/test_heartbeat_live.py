@@ -304,7 +304,7 @@ def test_exit_code_live_is_put_after_the_mount_write_and_never_by_the_heartbeat(
     text = SCRIPT.read_text()
     assert text.count('"/exit_code-live"') == 1
     assert "exit_code-live" not in text.split("def heartbeat(")[1].split("def heartbeat_live_key")[0]
-    assert text.index("write_exit_code(d, job_id, code, log)\n") < text.index("put_exit_code_live(job_id, code, log)")
+    assert text.index("write_exit_code(d, job_id, code, log)\n") < text.index("put_exit_code_live(job_id, code, late_log)")
 
 
 def test_read_exit_code_prefers_live_and_falls_back():
@@ -366,4 +366,4 @@ def test_finished_line_is_logged_before_the_final_tail_and_exit_code():
     run = text.split("def cmd_run(")[1]
     finished = run.index('log(f"finished with exit code {code}")')
     assert finished < run.index("stop.set()") < run.index("write_exit_code(d, job_id, code, log)")
-    assert run.index("write_exit_code(d, job_id, code, log)") < run.index("put_output_final_live(job_id, log)") < run.index("put_exit_code_live(job_id, code, log)")
+    assert run.index("write_exit_code(d, job_id, code, log)") < run.index("put_output_final_live(job_id, late_log)") < run.index("put_exit_code_live(job_id, code, late_log)")
