@@ -97,7 +97,10 @@ RUN uv python install 3.12 3.10 && uv cache clean \
     && rm -rf "$site"/pip "$site"/pip-*.dist-info "$(dirname "$py310")"/pip "$(dirname "$py310")"/pip3*
 # Warm uv's cache with kr's locked dependencies (dev group included: pytest, pytest-xdist, ruff) for both
 # Python versions, so `uv sync` / `uv run` in a fresh clone links packages from the cache instead of
-# downloading them. UV_CACHE_DIR is set in the runtime environment below, so the agent user finds it.
+# downloading them. The sync also installs an empty stand-in for the kiro_remote package, so uv builds it
+# once per Python version and caches kr's build-system.requires (hatchling and its editable-install
+# requirements); without them `uv sync --offline` in a fresh clone fails resolving the build backend.
+# UV_CACHE_DIR is set in the runtime environment below, so the agent user finds it.
 # kr/pyproject.toml and kr/uv.lock lie outside this build context (kiro/), so they must be in kiro/kr-lock/
 # (kr admin build-image adds them to the zip; CI copies them there before docker build). Nothing is fetched
 # from the network, so the cache matches the lock of the commit being built. A missing file fails the build,
@@ -108,7 +111,8 @@ COPY --chown=agent:agent pip-constraints.txt kr-lock/pyproject.tom[l] kr-lock/uv
 RUN set -eu; \
     cd /tmp/kr-lock; \
     if [ -s pyproject.toml ] && [ -s uv.lock ]; then \
-      for py in 3.12 3.10; do uv sync --locked --no-install-project --python "$py"; done; \
+      mkdir -p src/kiro_remote; touch src/kiro_remote/__init__.py; \
+      for py in 3.12 3.10; do uv sync --locked --python "$py"; done; \
     elif [ "$KR_LOCK_REQUIRED" = "0" ]; then \
       echo "WARNING: kiro/kr-lock/ has no pyproject.toml and uv.lock, uv cache not warmed" >&2; \
     else \

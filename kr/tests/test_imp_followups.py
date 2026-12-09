@@ -153,5 +153,5 @@ def test_lock_files_of_this_commit_go_into_the_zip_and_the_build_fails_without_t
     assert "!kr-lock" in (KIRO / ".dockerignore").read_text().splitlines()
     assert "kiro/kr-lock/" in (KIRO.parent / ".gitignore").read_text().splitlines()
     warm = DOCKERFILE.split("ARG KR_LOCK_REQUIRED=1")[1].split("playwright-cli --version")[0]
-    assert "exit 1" in warm and "uv sync --locked --no-install-project" in warm
+    assert "exit 1" in warm and "uv sync --locked --python" in warm and "src/kiro_remote/__init__.py" in warm
     assert "raw.githubusercontent.com" not in DOCKERFILE and "KR_LOCK_REF" not in DOCKERFILE
