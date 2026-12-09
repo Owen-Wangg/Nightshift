@@ -815,25 +815,65 @@ def git_safe(*args: str, cwd: Path, env: Optional[dict] = None, timeout: int = 6
 
 
 SAFETY_MAX_FILE_BYTES = 5 * 1024 * 1024  # an untracked file bigger than this is not put on the safety branch
-SAFETY_SKIP_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_dsa*", "id_ecdsa*",
-                     "id_ed25519*", "credentials*", ".netrc")
-SAFETY_KEEP_NAMES = (".env.example", ".env.sample", ".env.template")  # not secrets, though they match .env.*
+# The name and token lists below mirror the kr exec snapshot filter in kr/src/kiro_remote/gitlocal.py.
+# kr/tests/test_secret_filter_drift.py fails when they differ.
+SAFETY_SKIP_NAMES = (
+    ".env", ".env.*", "*.env", ".envrc", ".pgpass", ".boto", ".s3cfg",
+    "*.pem", "*.key", "*.p8", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.gpg", "*.asc", "*.ppk", "*.kdbx",
+    "*.tfvars", "*.tfvars.json", "*.tfstate", "*.tfstate.*", "terraform.tfstate*",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "id_xmss*",
+    "credentials", "credentials.json", "credentials.csv", "credentials.ini", "credentials.txt", "credentials.yaml",
+    "credentials.yml", "credentials.tfrc.json", "application_default_credentials.json",
+    "secret.json", "secret.yaml", "secret.yml", "secret.toml", "secret.ini", "secret.txt", "secret.env",
+    "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml", "secrets.ini", "secrets.txt", "secrets.env",
+    "service-account*.json", "service_account*.json", "kubeconfig", "kubeconfig.*", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+    ".htpasswd", ".dockercfg", ".my.cnf", ".dev.vars", ".vault-token",
+    "token.txt", "token.json", "token.yaml", "token.yml", "tokens.txt", "tokens.json", "tokens.yaml", "tokens.yml",
+    "*-key.json", "firebase-adminsdk-*.json",
+)
+SAFETY_SECRET_DIRS = (".aws", ".ssh", ".gnupg", ".kube", ".azure")  # any file inside, whatever its name
+SAFETY_TOKEN_PATTERNS = (
+    # PEM and OpenSSH private keys, a PGP private key block
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+    # AWS access key ids
+    rb"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])",
+    # GitHub tokens
+    rb"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})(?![A-Za-z0-9_])",
+    # Slack, Stripe live, Google API and GitLab personal access tokens
+    rb"(?<![A-Za-z0-9])xox[abprs]-[0-9A-Za-z-]{10,}",
+    rb"(?<![A-Za-z0-9])sk_live_[0-9A-Za-z]{16,}",
+    rb"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])",
+    rb"(?<![A-Za-z0-9_-])glpat-[0-9A-Za-z_-]{20,}",
+)
+SAFETY_TOKEN_RE = re.compile(b"|".join(SAFETY_TOKEN_PATTERNS))
+# Not secrets, though they match .env.* or id_*:
+SAFETY_KEEP_NAMES = (".env.example", ".env.sample", ".env.template", ".env.dist", "id_*.pub")
 SAFETY_SKIP_DIRS = KEEP_ON_CLEAN + ("__pycache__", ".tox", ".mypy_cache", ".ruff_cache", ".pytest_cache")
 SAFETY_SKIPPED_LIMIT = 100  # result.json lists at most this many skipped paths
 
 
 def safety_skip_reason(path: str, workdir: Path) -> str:
     """Why an untracked file stays off the safety branch (it is pushed to the fork): "" when it may go."""
+    if path.endswith("/") or (workdir / path / ".git").exists():
+        return "nested git repository"  # git add would store an empty gitlink, not the files
     parts = path.split("/")
     for part in parts[:-1]:
         if part in SAFETY_SKIP_DIRS:
             return f"inside {part}/"
+    if any(part.lower() in SAFETY_SECRET_DIRS for part in parts[:-1]):
+        return "looks like a secret"
     name = parts[-1].lower()
-    if name not in SAFETY_KEEP_NAMES and any(fnmatch.fnmatchcase(name, pat) for pat in SAFETY_SKIP_NAMES):
+    kept = any(fnmatch.fnmatchcase(name, keep) for keep in SAFETY_KEEP_NAMES)
+    if not kept and any(fnmatch.fnmatchcase(name, pat) for pat in SAFETY_SKIP_NAMES):
         return "looks like a secret"
     try:
-        if (workdir / path).lstat().st_size > SAFETY_MAX_FILE_BYTES:
+        info = (workdir / path).lstat()
+        if info.st_size > SAFETY_MAX_FILE_BYTES:
             return f"over {SAFETY_MAX_FILE_BYTES // (1024 * 1024)} MB"
+        if stat.S_ISREG(info.st_mode):
+            with (workdir / path).open("rb") as handle:
+                if SAFETY_TOKEN_RE.search(handle.read(SAFETY_MAX_FILE_BYTES)):
+                    return "looks like a secret"
     except OSError:
         return "unreadable"
     return ""
@@ -948,10 +988,13 @@ def preserve_work(workdir: Path, job_id: str, problems: List[str], log) -> dict:
     reasons: List[str] = []
     targets: List[tuple] = []  # (sha, branch name)
     skipped: List[dict] = []
-    try:
-        primary = ""
-        if dirty:
+    primary = ""
+    if dirty:
+        try:  # its own try: a failed snapshot must not stop the push of commits that are already made
             primary = safety_commit(workdir, job_id, head, skipped)
+        except JobError as error:
+            reasons.append(str(error))
+    try:
         if primary == head and not (head_branch in problems or "HEAD (detached)" in problems):
             primary = ""  # nothing but skipped files changed: HEAD itself is not unsaved work
         if not primary and (head_branch in problems or "HEAD (detached)" in problems):
@@ -961,13 +1004,18 @@ def preserve_work(workdir: Path, job_id: str, problems: List[str], log) -> dict:
         for name in problems:
             if name in (head_branch, "HEAD (detached)"):
                 continue
-            tip = git_safe("rev-parse", f"refs/heads/{name}", cwd=workdir).stdout.strip()
+            ref = name[len(ORPHAN_PREFIX):] if name.startswith(ORPHAN_PREFIX) else f"refs/heads/{name}"
+            tip = git_safe("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", cwd=workdir).stdout.strip()
             if not tip or (primary and git_safe("merge-base", "--is-ancestor", tip, primary,
                                                 cwd=workdir).returncode == 0):
                 continue  # already inside the primary snapshot
             targets.append((tip, f"agent/safety-{job_id}-{len(targets) + 1}"))
     except JobError as error:
         reasons.append(str(error))
+    for item in skipped:
+        if item["reason"] == "nested git repository":
+            log(f"warning: {item['path']} is a nested git repository and was not saved; "
+                "commit and push it from inside that repository")
     if skipped:
         record["skipped"] = skipped[:SAFETY_SKIPPED_LIMIT]
         record["skipped_total"] = len(skipped)
@@ -1721,6 +1769,29 @@ def run_job_process(cmd: List[str], timeout: float, job_id: Optional[str] = None
         sweep_job_processes(job_id, proc.pid)
     return code
 
+ORPHAN_PREFIX = "detached "  # unpushed_work entries for reflog-only commits: saved, but no exit 5
+REFLOG_LIMIT = 200  # HEAD reflog entries read when looking for commits made on a detached HEAD
+
+
+def reflog_commits(workdir: Path) -> List[str]:
+    """Commits the agent made in this worktree (HEAD reflog), minus ones it replaced or threw away on purpose:
+    the old commit of an amend, commits a reset moved away from, and commits before a finished rebase."""
+    out = git_read("reflog", "show", "-n", str(REFLOG_LIMIT), "--format=%H%x09%gs", "HEAD", cwd=workdir).stdout
+    entries = [line.partition("\t") for line in out.splitlines()]
+    kept: List[str] = []
+    for sha, _, subject in reversed(entries):  # oldest first
+        sha = sha.strip()
+        if subject.startswith("commit (amend)"):
+            if kept:
+                kept.pop()  # the commit it replaced
+            kept.append(sha)
+        elif subject.startswith(("commit:", "commit (initial)", "commit (merge)")):
+            kept.append(sha)
+        elif subject.startswith("reset:") or "(finish)" in subject:
+            kept = [c for c in kept if git_read("merge-base", "--is-ancestor", c, sha, cwd=workdir).returncode == 0]
+    return list(dict.fromkeys(kept))
+
+
 def unpushed_work(workdir: Path, start: str, log) -> List[str]:
     """Describe work that exists only in this workspace; an empty list means everything is on origin.
 
@@ -1754,6 +1825,20 @@ def unpushed_work(workdir: Path, start: str, log) -> List[str]:
         head = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
         if head:
             tips["HEAD (detached)"] = head
+    # Commits made on a detached HEAD stay in the HEAD reflog after the agent switched to a branch; they are
+    # on no branch, so they are tips of their own (the newest of a chain only). The "detached " entries are
+    # saved to safety branches but do not fail the job (see ORPHAN_PREFIX).
+    orphans = []
+    for sha in reflog_commits(workdir):
+        if sha in tips.values():
+            continue
+        left = git_read("rev-list", "--count", sha, "--not", start, "--branches", "--remotes", cwd=workdir)
+        if left.stdout.strip().isdigit() and int(left.stdout) > 0:
+            orphans.append(sha)
+    for sha in orphans:
+        if not any(other != sha and git_read("merge-base", "--is-ancestor", sha, other,
+                                             cwd=workdir).returncode == 0 for other in orphans):
+            tips[ORPHAN_PREFIX + sha[:12]] = sha
     ahead = {}
     for name, sha in tips.items():
         count = git_read("rev-list", "--count", f"{start}..{sha}", cwd=workdir).stdout.strip()
@@ -1965,8 +2050,8 @@ def cmd_run(job_id: str) -> int:
             if start_commit and code != 124:
                 try:
                     problems = unpushed_work(workdir, start_commit, log)
-                    if problems and code == 0:
-                        code = EXIT_NOT_PUSHED
+                    if code == 0 and any(not p.startswith(ORPHAN_PREFIX) for p in problems):
+                        code = EXIT_NOT_PUSHED  # reflog-only commits are saved to safety branches, not failed
                 except Exception as error:  # the check must never hide the agent's own result
                     log(f"couldn't check for a push: {error!r}")
         except Terminated as error:

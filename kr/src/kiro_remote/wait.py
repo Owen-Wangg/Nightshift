@@ -9,18 +9,16 @@ from botocore.exceptions import BotoCoreError, ClientError
 from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, parallel_map, poll_delay, read_beat, read_exit_code
 from .config import KrError
 from .output import say
-from .sessions import probably_alive
 
 POLL_SECONDS = 12  # longest wait between checks; the first ones are shorter (poll_delay)
-STALE_GRACE_FACTOR = 3  # a job stale for this many stale thresholds counts as ended
 TIMEOUT_EXIT = 124  # like timeout(1), so a script can tell "still running" from "failed"
 MAX_READ_FAILURES = 5  # S3 reads that fail in a row before kr gives up
 
 
 def job_state(s3, bucket: str, prefix: str, now: float) -> str:
     """"finished:N", "running", "stale" (no exit code, old heartbeat: stopped, or the S3 copy is behind) or
-    "stopped" (no exit code, and the last heartbeat is older than 3x the stale threshold). Same rules as `kr status`."""
-    from .commands import _s3_get, _s3_text
+    "stopped" (no exit code, and the last heartbeat is older than FAN_DEAD_SECONDS, the limit `kr fan` uses)."""
+    from .commands import FAN_DEAD_SECONDS, _s3_get, _s3_text
 
     code = read_exit_code(lambda key: _s3_get(s3, bucket, key), prefix)[0]
     if code:
@@ -33,11 +31,12 @@ def job_state(s3, bucket: str, prefix: str, now: float) -> str:
         return "running"  # nothing synced yet: a job that just started
     if now - beat < HEARTBEAT_STALE_SECONDS:
         return "running"
-    return "stopped" if now - beat > STALE_GRACE_FACTOR * HEARTBEAT_STALE_SECONDS else "stale"
+    return "stopped" if now - beat > FAN_DEAD_SECONDS else "stale"
 
 
-def session_ended(ctx, job_id: str, now: float) -> bool:
-    """True if kr knows the job's session is stopped, or (with the heartbeat stale) is no longer probably alive."""
+def session_ended(ctx, job_id: str, states: dict[str, dict[str, str]]) -> bool:
+    """True if kr knows the job's session is stopped, or the live session itself reports the job "stopped".
+    A session that can't be reached, or doesn't list the job, proves nothing: the heartbeat limit decides."""
     state = ctx.state
     job = next((j for j in getattr(state, "jobs", []) if j.id == job_id), None)
     session = getattr(job, "session", None)
@@ -45,8 +44,14 @@ def session_ended(ctx, job_id: str, now: float) -> bool:
         return False
     if session in getattr(state, "stopped", []):
         return True
-    record = next((r for r in getattr(state, "sessions", []) if r.id == session), None)
-    return record is not None and not probably_alive(record, ctx.cfg.idle_timeout, now)
+    if session not in states:
+        from .commands import session_job_states
+
+        try:
+            states[session] = session_job_states(ctx.remote(session))
+        except Exception:  # noqa: BLE001 - no way to ask: keep waiting
+            states[session] = {}
+    return states[session].get(job_id) == "stopped"
 
 
 def known_stopped(ctx) -> set[str]:
@@ -97,6 +102,7 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
         while True:
             try:
                 now = clock()
+                asked: dict[str, dict[str, str]] = {}  # session -> its job states, asked once per poll
                 open_ids = [j for j in ids if not is_done(states[j])]
                 found = parallel_map(
                     lambda j, now=now: job_state(s3, bucket, job_prefix(ctx.cfg.developer, j), now),
@@ -105,10 +111,10 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                 for job_id, state in zip(open_ids, found):
                     if isinstance(state, Exception):
                         raise state
-                    # A running job keeps its session up past kr's idle time, so only a stale heartbeat
-                    # plus an ended session proves the job is gone; a stopped session always does.
+                    # A stale heartbeat alone proves nothing (the S3 copy lags): only a session that is gone,
+                    # or a heartbeat older than FAN_DEAD_SECONDS (job_state), ends the wait.
                     if (state == "stale" or (state == "running" and job_id in known_stopped(ctx))) \
-                            and session_ended(ctx, job_id, now):
+                            and session_ended(ctx, job_id, asked):
                         state = "stopped"
                     states[job_id] = state
                 failures = 0

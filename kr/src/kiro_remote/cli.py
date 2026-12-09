@@ -221,7 +221,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("jobs", nargs="*", metavar="JOB", help="Job IDs or their last 4 characters")
     p.add_argument("--all-running", action="store_true", help="Also wait for every job that is running now")
     p.add_argument("--any", action="store_true", help="Return as soon as one job has ended")
-    p.add_argument("--timeout", type=_minutes, metavar="MIN", help="Stop waiting after this many minutes (exit 1)")
+    p.add_argument("--timeout", type=_minutes, metavar="MIN", help="Stop waiting after this many minutes (exit 124)")
 
     p = sub.add_parser("cancel", parents=[common], help="Stop one job (default: the latest); other jobs keep running")
     p.add_argument("job", nargs="?", help="Job ID or its last 4 characters")

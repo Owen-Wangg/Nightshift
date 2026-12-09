@@ -731,3 +731,106 @@ def test_result_json_carries_whole_log_counts(kr_remote, tmp_path, monkeypatch):
     _fork, work = _repo(tmp_path)
     _, _code, _log, result = _job(kr_remote, tmp_path, monkeypatch, "job-counts-w9", work, lambda w: None)
     assert result["counts"] == {"tools": 0, "subagents": 0, "blocked": 0, "truncated": False, "guard": []}
+
+
+# --- r10-remote: snapshot failure, detached commits, nested repositories ---
+
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="kr-remote imports fcntl")
+
+
+@linux_only
+def test_a_failed_snapshot_still_pushes_the_committed_branch(kr_remote, tmp_path, monkeypatch):
+    fork, work = _repo(tmp_path)
+
+    def broken(*_a, **_k):
+        raise kr_remote.JobError("git add failed: simulated")
+
+    monkeypatch.setattr(kr_remote, "safety_commit", broken)
+
+    def agent(w):
+        _git(w, "switch", "-q", "-c", "agent/r10a")
+        (w / "b.txt").write_text("committed\n")
+        _git(w, "add", "b.txt")
+        _git(w, "commit", "-q", "-m", "work")
+        (w / "new.txt").write_text("untracked\n")
+
+    _, _code, _log, result = _job(kr_remote, tmp_path, monkeypatch, "job-r10a", work, agent)
+    heads = _remote_heads(fork)
+    assert heads["agent/r10a-wip"] == _git(work, "rev-parse", "agent/r10a").strip()
+    assert result["status"] == "failed" and "git add failed" in result["reason"]
+
+
+@linux_only
+def test_commits_made_on_a_detached_head_are_pushed_after_switching_branch(kr_remote, tmp_path, monkeypatch):
+    fork, work = _repo(tmp_path)
+
+    def agent(w):
+        _git(w, "switch", "-q", "--detach")
+        (w / "d.txt").write_text("detached\n")
+        _git(w, "add", "d.txt")
+        _git(w, "commit", "-q", "-m", "detached work")
+        _git(w, "switch", "-q", "-c", "agent/r10b", "main")
+
+    _, _code, _log, result = _job(kr_remote, tmp_path, monkeypatch, "job-r10b", work, agent)
+    heads = _remote_heads(fork)
+    assert result["status"] == "preserved"
+    assert heads["agent/safety-job-r10b-1"] == result["sha"]
+    assert _git(work, "show", f"{result['sha']}:d.txt") == "detached\n"
+    assert set(heads) <= {"main", "agent/safety-job-r10b-1"}
+    assert _code == "0"  # saved, but a reflog-only commit does not fail the job
+
+
+@linux_only
+def test_an_amended_and_pushed_branch_leaves_no_safety_branch(kr_remote, tmp_path, monkeypatch):
+    fork, work = _repo(tmp_path)
+
+    def agent(w):
+        _git(w, "switch", "-q", "-c", "agent/r10d")
+        (w / "b.txt").write_text("first\n")
+        _git(w, "add", "b.txt")
+        _git(w, "commit", "-q", "-m", "work")
+        (w / "b.txt").write_text("second\n")
+        _git(w, "commit", "-q", "-a", "--amend", "-m", "work, amended")
+        _git(w, "push", "-q", "origin", "agent/r10d")
+
+    _, code, _log, _result = _job(kr_remote, tmp_path, monkeypatch, "job-r10d", work, agent)
+    assert code == "0"
+    assert set(_remote_heads(fork)) == {"main", "agent/r10d"}
+
+
+@linux_only
+def test_a_commit_thrown_away_by_reset_is_not_unpushed_work(kr_remote, tmp_path, monkeypatch):
+    fork, work = _repo(tmp_path)
+
+    def agent(w):
+        _git(w, "switch", "-q", "-c", "agent/r10e")
+        (w / "b.txt").write_text("keep\n")
+        _git(w, "add", "b.txt")
+        _git(w, "commit", "-q", "-m", "keep")
+        (w / "c.txt").write_text("drop\n")
+        _git(w, "add", "c.txt")
+        _git(w, "commit", "-q", "-m", "drop")
+        _git(w, "reset", "-q", "--hard", "HEAD~1")
+        _git(w, "push", "-q", "origin", "agent/r10e")
+
+    _, code, _log, _result = _job(kr_remote, tmp_path, monkeypatch, "job-r10e", work, agent)
+    assert code == "0"
+    assert set(_remote_heads(fork)) == {"main", "agent/r10e"}
+
+
+@linux_only
+def test_an_untracked_nested_repository_is_skipped_and_reported(kr_remote, tmp_path, monkeypatch):
+    _fork, work = _repo(tmp_path)
+
+    def agent(w):
+        (w / "a.txt").write_text("edited\n")
+        sub = w / "sub"
+        sub.mkdir()
+        _git(sub, "init", "-q")
+        (sub / "f.txt").write_text("x")
+
+    _, _code, log, result = _job(kr_remote, tmp_path, monkeypatch, "job-r10c", work, agent)
+    assert result["status"] == "preserved"
+    assert {"path": "sub/", "reason": "nested git repository"} in result["skipped"]
+    assert "sub/ is a nested git repository" in log
+    assert "160000" not in _git(work, "ls-tree", "-r", result["sha"])

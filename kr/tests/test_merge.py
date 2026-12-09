@@ -647,3 +647,13 @@ def test_cmd_merge_rejects_bad_input_before_starting_anything(monkeypatch):
         with pytest.raises(KrError):
             m.cmd_merge(ctx, args[0], args[1], args[2], None, False, None)
     assert started == {}
+
+
+@posix_only
+def test_test_command_that_commits_is_not_pushed(fork):
+    fork.branch("agent/a", {"a.txt": b"a\n"})
+    code, _out, result = fork.run(
+        "agent/a", test="git -c user.name=x -c user.email=x@x commit --allow-empty -qm sneaky")
+    assert code == 2 and result["status"] == "error" and result["pushed"] is False
+    assert result["test_head"] != result["head"] and "moved HEAD" in result["error"]
+    assert "agent/integration-t" not in fork.heads()

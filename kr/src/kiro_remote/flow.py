@@ -21,6 +21,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -82,6 +83,9 @@ class Manifest:
     @property
     def integration_branch(self) -> str:
         return f"agent/integration-{self.name}"
+
+
+_COMMENT_KEYS = ("prompt", "goal", "command")
 
 
 class _YamlError(KrError):
@@ -160,9 +164,10 @@ class _Parser:
 
     _KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$")
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, warnings: list | None = None):
         self.lines = text.replace("\r\n", "\n").split("\n")
         self.i = 0
+        self.warnings = warnings if warnings is not None else []
 
     def _peek(self):
         while self.i < len(self.lines):
@@ -207,6 +212,12 @@ class _Parser:
             key, value = match.group(1), match.group(2)
             if key in result:
                 raise _YamlError(f"line {no}: duplicate key {key!r}")
+            if key in _COMMENT_KEYS and value and value[0] not in "\"'|":
+                raw = self.lines[self.i].strip()
+                if _strip_comment(raw) != raw:
+                    self.warnings.append(
+                        f"line {no}: the text after ' #' in {key!r} is a YAML comment and was dropped. "
+                        "Quote the value or use a | block if the # belongs to it.")
             self.i += 1
             if value is None or value == "":
                 nxt = self._peek()
@@ -276,8 +287,9 @@ def _no_duplicates(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def parse_manifest_text(text: str):
-    """The manifest as plain data. JSON objects are accepted too."""
+def parse_manifest_text(text: str, warnings: list | None = None):
+    """The manifest as plain data. JSON objects are accepted too. Warnings (a # comment cut from a prompt,
+    goal or command value) are appended to the `warnings` list when one is given."""
     text = text.lstrip("\ufeff")
     if text.lstrip().startswith("{"):
         try:
@@ -285,7 +297,7 @@ def parse_manifest_text(text: str):
         except ValueError as error:
             raise KrError(f"The manifest is not valid JSON: {error}") from None
     try:
-        return _Parser(text).parse()
+        return _Parser(text, warnings).parse()
     except _YamlError as error:
         raise KrError(f"The manifest is not valid: {error}") from None
 
@@ -524,7 +536,11 @@ def load_manifest(path: str) -> Manifest:
         text = Path(path).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as error:
         raise KrError(f"Can't read {path}: {error}") from error
-    return validate_manifest(parse_manifest_text(text))
+    warnings: list = []
+    data = parse_manifest_text(text, warnings)
+    for warning in warnings:
+        print(f"kr: warning: {path}: {warning}", file=sys.stderr)
+    return validate_manifest(data)
 
 
 # ------------------------------------------------------------------ job counts
@@ -797,7 +813,7 @@ def exec_test_command(branch: str, command: str, fetch_from: str = "origin", che
                  f"echo {mark('KR_CHANGED_DONE', nonce)}; fi; true; }} "
                  "&& ")
     return (f"git fetch --quiet {remote} {quoted} && git checkout --quiet --force --detach FETCH_HEAD && "
-            f"{check}( {command}\n)")
+            f"{check}( set -o pipefail; {command}\n)")  # so `pytest | tail` fails when pytest fails
 
 
 _GIT_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, '"': 34, "\\": 92}
@@ -932,6 +948,21 @@ def planner_prompt(manifest: Manifest, nonce: str = "") -> str:
             + f". Write a short plan of the decisions every worker must share (interfaces, names), at most "
             f"{MAX_PLAN_CHARS} characters. Print a line that contains only {mark('KR_PLAN_BEGIN', nonce)}, then the plan, "
             f"then a line that contains only {mark('KR_PLAN_END', nonce)}.")
+
+
+def _not_integrated(state: FlowState, log: str) -> list[str]:
+    """Task branches the merge script did not merge (for example no commits ahead of the base). Empty when
+    the log has no KR_MERGE_RESULT line (an agent integrated) or every branch is merged or already contained."""
+    from .merge_remote import parse_result
+
+    result = parse_result(clean_log(log))
+    if result is None:
+        return []
+    merged = set(result.get("merged") or [])
+    contained = {item.get("branch") for item in result.get("skipped") or []
+                 if isinstance(item, dict) and str(item.get("reason", "")).startswith("already contained")}
+    missing = [t.branch for t in state.manifest.tasks if t.branch not in merged | contained]
+    return missing
 
 
 def _finish(state: FlowState, outcome: str, unresolved: Sequence[str] = ()) -> FlowState:
@@ -1133,6 +1164,10 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
         if result.exit_code != 0 or conflict or not _marker(result.log, "KR_INTEGRATE_DONE", state.nonce):
             return _finish(state, "integrate-failed", [
                 f"integration job exit {result.exit_code}: {conflict or result.error or 'no KR_INTEGRATE_DONE line'}"])
+        missing = _not_integrated(state, result.log)
+        if missing:
+            return _finish(state, "integrate-failed", [
+                "not integrated (the merge script skipped it): " + ", ".join(missing)])
         command = exec_test_command(state.manifest.integration_branch, state.manifest.test_command,
                                     state.fetch_from)
         return _reserve(state, [JobRequest(key="final-test:-:0", kind="final-test", role="ops", command=command)],

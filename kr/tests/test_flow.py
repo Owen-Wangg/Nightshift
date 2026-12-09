@@ -320,7 +320,7 @@ def test_test_jobs_check_out_the_pushed_branch_and_final_test_uses_the_integrati
     assert [r.kind for r in state.pending] == ["test", "test"]
     command = state.pending[0].command
     assert command.startswith("git fetch --quiet 'origin' 'agent/a' && git checkout --quiet --force --detach FETCH_HEAD")
-    assert command.endswith("( make test\n)") and state.pending[0].prompt is None
+    assert command.endswith("( set -o pipefail; make test\n)") and state.pending[0].prompt is None
     assert "'agent/integration-demo'" in f.exec_test_command("agent/integration-demo", "x")
     assert f.exec_test_command("it's", "x").startswith("git fetch --quiet 'origin' 'it'\"'\"'s'")
 
@@ -727,7 +727,7 @@ def test_test_jobs_list_changed_files_and_a_violation_blocks_integration():
     state = f.advance(state, results_for(state))
     command = state.pending[0].command
     assert "KR_CHANGED_DONE" in command and "kr_base='main'" in command
-    assert command.endswith("( make test\n)")
+    assert command.endswith("( set -o pipefail; make test\n)")
     clean = "KR_CHANGED src/a/x.py\nKR_CHANGED_DONE\n"
     dirty = "KR_CHANGED src/a/x.py\nKR_CHANGED src/b/y.py\nKR_CHANGED_DONE\n"
     state = f.advance(state, {"test:a:0": f.JobResult("t1", 0, dirty), "test:b:0": f.JobResult("t2", 0, "KR_CHANGED src/b/z\nKR_CHANGED_DONE")})
@@ -1135,3 +1135,30 @@ def test_s3_reader_turns_botocore_errors_into_kr_errors():
 def test_owns_double_star_matches_zero_directories():
     assert f.owns("src/**/*.py", "src/a.py") and f.owns("**/*.py", "a.py")
     assert not f.owns("src/**/*.py", "lib/a.py")
+
+
+def test_integrate_skipped_task_branch_is_not_integrated():
+    state = f.new_state(manifest(), 30)
+    state = run_to(state, [good(), good(), good(REVIEW_OK)])
+    names = [t.branch for t in state.manifest.tasks]
+    skipped = {"status": "ok", "merged": names[1:], "skipped": [{"branch": names[0], "reason": "already in main"}]}
+    log = INTEGRATE_OK + "\nKR_MERGE_RESULT " + json.dumps(skipped)
+    done = f.advance(state, {"integrate:-:0": f.JobResult("i", 0, log)})
+    assert done.outcome == "integrate-failed" and names[0] in done.unresolved[0]
+    contained = {"status": "ok", "merged": names[1:], "skipped": [{"branch": names[0], "reason": "already contained in x"}]}
+    ok = f.advance(state, {"integrate:-:0": f.JobResult("i", 0, INTEGRATE_OK + "\nKR_MERGE_RESULT " + json.dumps(contained))})
+    assert ok.phase == "final-test"
+
+
+def test_test_command_runs_with_pipefail(tmp_path):
+    import subprocess
+    command = f.exec_test_command("agent/a", "false | tail -1")
+    assert "set -o pipefail" in command
+    assert subprocess.run(["bash", "-c", "( set -o pipefail; false | tail -1\n)"], check=False).returncode == 1
+
+
+def test_manifest_warns_when_a_comment_is_cut_from_a_value():
+    warnings = []
+    data = f.parse_manifest_text("prompt: Fix issue #12 now\ngoal: 'a # b'\ncommand: ok  # why\nname: x # y\n", warnings)
+    assert data["prompt"] == "Fix issue"
+    assert len(warnings) == 2 and "'prompt'" in warnings[0] and "'command'" in warnings[1]

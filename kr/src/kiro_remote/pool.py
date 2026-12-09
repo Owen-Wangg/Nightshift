@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from .config import KrError, State, atomic_write, config_dir, file_lock
 from .output import say
 from .remote import new_session_id
-from .sessions import duration, probably_alive, rejected_session_id
+from .sessions import _refuse_unreadable, duration, probably_alive, rejected_session_id
 
 if TYPE_CHECKING:
     from .commands import Context
@@ -117,12 +117,16 @@ def is_busy(ctx: Context, session_id: str, jobs=None) -> bool:
 
     if jobs is None:
         jobs = State.load().jobs
+    states = None
     for job in jobs:
         if job.session != session_id:
             continue
         try:
-            if c._exit_code(ctx, job.id) is None and not c._heartbeat_stale(ctx, job.id, job.started):
-                return True
+            if c._exit_code(ctx, job.id) is None:
+                if states is None:  # ask the live session at most once, and only when S3 is silent
+                    states = c.SessionStates(ctx.remote(session_id))
+                if not c.looks_dead(ctx, states, job.id, job.started):
+                    return True
         except Exception:  # noqa: BLE001
             return True
     return False
@@ -188,6 +192,7 @@ def _warm(ctx: Context, session_id: str, root, repo: dict, subdir) -> None:
 def _live_members(ctx: Context) -> list[str]:
     """Pool sessions that are still running. Entries for stopped or ended sessions are dropped from pool.json."""
     state = State.load()
+    _refuse_unreadable(state)
     records = {r.id: r for r in state.sessions if r.id not in state.stopped}
     now = time.time()
     members = pool_ids()
@@ -283,6 +288,7 @@ def _stop_unlisted(ctx: Context, session_id: str) -> None:
 
 def _members(ctx: Context) -> list:
     state = State.load()
+    _refuse_unreadable(state)
     ids = pool_ids()
     return [r for r in sorted(state.sessions, key=lambda r: r.started) if r.id in ids and r.id not in state.stopped]
 
@@ -305,23 +311,32 @@ def cmd_pool_status(ctx: Context) -> int:
 
 
 def cmd_pool_stop(ctx: Context) -> int:
-    """Stop every pool session, busy ones included (a running job ends with its session)."""
-    records = _members(ctx)
-    if not records:
+    """Stop every session listed in pool.json, busy ones included (a running job ends with its session).
+    The list is pool.json, not state.json: a damaged or trimmed state file must not leave sessions billing.
+    An id is forgotten only after it was stopped, was rejected as malformed, or state.json says it ended."""
+    ids = sorted(pool_ids())
+    if not ids:
         say("The pool is empty.")
-        forget(pool_ids())
         return 0
+    state = State.load()
+    readable = not state._unreadable
     failed = 0
-    for record in records:
-        label = f"...{record.id[-6:]}"
-        try:
-            ctx.remote(record.id).stop()
-        except Exception as error:  # noqa: BLE001 - report it and go on
-            failed += 1
-            say(f"{label}: FAILED to stop: {error}")
-            continue
-        say(f"{label}: stopped")
-        ctx.state.forget_session(record.id)
-        forget([record.id])
-    ctx.state.save()
+    for session_id in ids:
+        label = f"...{session_id[-6:]}"
+        if readable and session_id in state.stopped:
+            say(f"{label}: already stopped")
+        else:
+            try:
+                ctx.remote(session_id).stop()
+            except Exception as error:  # noqa: BLE001 - report it and go on
+                if not rejected_session_id(error, session_id):
+                    failed += 1
+                    say(f"{label}: FAILED to stop: {error}\nRun: kr stop --session {session_id}")
+                    continue
+            say(f"{label}: stopped")
+        if readable:
+            ctx.state.forget_session(session_id)
+        forget([session_id])
+    if readable:
+        ctx.state.save()
     return 1 if failed else 0

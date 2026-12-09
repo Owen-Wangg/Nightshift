@@ -104,7 +104,7 @@ def test_timeout_exit_124(capsys):
     assert "Timed out" in capsys.readouterr().err
 
 
-def test_stale_job_is_stale_and_very_old_one_is_stopped():
+def test_stale_job_is_stale_and_dead_one_is_stopped():
     clock = Clock()
     s3 = FakeS3({key(J1, "heartbeat-live"): str(int(clock.t) - 100)})
     assert wait.job_state(s3, "b", f"agents/users/ann/jobs/{J1}/", clock.t) == "stale"
@@ -113,13 +113,17 @@ def test_stale_job_is_stale_and_very_old_one_is_stopped():
     assert run(ctx_for(s3), ["aa11"], clock) == 1
 
 
-def test_stale_for_3x_threshold_is_ended():
+def test_stale_beyond_270_s_keeps_waiting_until_fan_dead_limit():
+    from kiro_remote.commands import FAN_DEAD_SECONDS
+
     clock = Clock()
     prefix = f"agents/users/ann/jobs/{J1}/"
-    limit = wait.STALE_GRACE_FACTOR * wait.HEARTBEAT_STALE_SECONDS
-    s3 = FakeS3({key(J1, "heartbeat-live"): str(int(clock.t) - limit + 5)})
+    s3 = FakeS3({key(J1, "heartbeat-live"): str(int(clock.t) - 300)})
     assert wait.job_state(s3, "b", prefix, clock.t) == "stale"
-    s3.objects[key(J1, "heartbeat-live")] = str(int(clock.t) - limit - 5)
+    assert run(ctx_for(s3), ["aa11"], clock, timeout_min=1) == 124
+    s3.objects[key(J1, "heartbeat-live")] = str(int(clock.t) - FAN_DEAD_SECONDS + 5)
+    assert wait.job_state(s3, "b", prefix, clock.t) == "stale"
+    s3.objects[key(J1, "heartbeat-live")] = str(int(clock.t) - FAN_DEAD_SECONDS - 5)
     assert wait.job_state(s3, "b", prefix, clock.t) == "stopped"
     assert run(ctx_for(s3), ["aa11"], clock) == 1
 
@@ -141,12 +145,25 @@ def test_stale_job_in_stopped_session_is_ended(capsys):
     assert "stopped" in capsys.readouterr().out
 
 
-def test_stale_job_in_session_no_longer_alive_is_ended(capsys):
+def _live(ctx, answer):
+    ctx.remote = lambda session: SimpleNamespace(run_json=lambda cmd: answer)
+
+
+def test_stale_job_the_live_session_reports_stopped_is_ended(capsys):
     clock = Clock()
     s3 = FakeS3({key(J1, "heartbeat-live"): str(int(clock.t) - 100)})
-    ctx = _ctx_with_session(s3, clock, last_used=clock.t - 5000)
+    ctx = _ctx_with_session(s3, clock)
+    _live(ctx, [{"id": J1, "state": "stopped"}])
     assert run(ctx, ["aa11"], clock) == 1
     assert "stopped" in capsys.readouterr().out
+
+
+def test_stale_job_the_live_session_runs_keeps_waiting():
+    clock = Clock()
+    s3 = FakeS3({key(J1, "heartbeat-live"): str(int(clock.t) - 600)})
+    ctx = _ctx_with_session(s3, clock, last_used=clock.t - 5000)
+    _live(ctx, [{"id": J1, "state": "running"}])
+    assert run(ctx, ["aa11"], clock, timeout_min=1) == 124
 
 
 def test_stale_job_in_live_session_keeps_waiting():

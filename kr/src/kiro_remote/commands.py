@@ -1129,6 +1129,22 @@ def _s3_text(s3, bucket: str, key: str) -> str | None:
     return _s3_get(s3, bucket, key)[0]
 
 
+def _final_log(s3, bucket: str, prefix: str) -> tuple[str, int | None] | None:
+    """(text, full size in bytes from the log-size metadata or None) of output-final.log, or None when missing."""
+    try:
+        response = s3.get_object(Bucket=bucket, Key=prefix + "output-final.log")
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
+            return None
+        raise
+    data = response["Body"].read()
+    try:
+        size = int((response.get("Metadata") or {}).get("log-size", ""))
+    except (TypeError, ValueError):
+        size = None
+    return data.decode("utf-8", errors="replace"), (size if size is not None and size > len(data) else None)
+
+
 LOG_SETTLE_WINDOW = 60  # seconds after the exit code within which the synced log may still be growing
 LOG_SETTLE_SECONDS = 3
 LOG_SETTLE_ROUNDS = 3
@@ -1147,8 +1163,9 @@ def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
         code, finished = read_exit_code(lambda key: _s3_get(s3, bucket, key), prefix)
         if not code:
             return None  # no exit code yet: the job is running (or its copy isn't synced); follow it live
-        log = _s3_text(s3, bucket, prefix + "output.log")
-        if log is not None and finished is not None and time.time() - finished < LOG_SETTLE_WINDOW:
+        final = _final_log(s3, bucket, prefix)  # put by the runtime when the job ends; the mounted copy lags
+        log = final[0] if final else _s3_text(s3, bucket, prefix + "output.log")
+        if final is None and log is not None and finished is not None and time.time() - finished < LOG_SETTLE_WINDOW:
             for _ in range(LOG_SETTLE_ROUNDS):
                 time.sleep(LOG_SETTLE_SECONDS)
                 again = _s3_text(s3, bucket, prefix + "output.log")
@@ -1168,6 +1185,8 @@ def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
         return None
     sys.stdout.write(log)
     sys.stdout.flush()
+    if final and final[1]:
+        say(f"\nThe log is capped: only the last {len(log.encode()) // 1024} KB of {final[1] // 1024} KB are shown.")
     if not settled:
         say(f"\nThe job just ended and its log was still being copied to S3, so the end may be missing. "
             f"Run kr logs {job_id[-4:]} again in a minute.")
@@ -1419,12 +1438,19 @@ def _through_archived_link(member: tarfile.TarInfo, links: set[str]) -> bool:
 _WINDOWS_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$", re.IGNORECASE)
 
 
+def _has_git(path: str) -> bool:
+    """True when a path has a .git component (any case: the laptop file system may ignore case)."""
+    return any(part.rstrip(" .").lower() == ".git" for part in re.split(r"[/\\]", path))
+
+
 def _check_member(root: Path, member: tarfile.TarInfo, links: set[str]) -> None:
-    """Raise KrError unless extracting this member is as safe as the Python 3.12 "data" filter."""
+    """Raise KrError unless extracting this member is as safe as the Python 3.12 "data" filter, and it is
+    not inside .git (a runtime-written hook or config would run on the laptop)."""
     name = member.name
     parts = [part for part in name.split("/") if part not in ("", ".")]
     bad = (
-        name.startswith("/") or "\\" in name or "\0" in name or re.match(r"^[A-Za-z]:", name) is not None
+        _has_git(name) or ((member.issym() or member.islnk()) and _has_git(member.linkname))
+        or name.startswith("/") or "\\" in name or "\0" in name or re.match(r"^[A-Za-z]:", name) is not None
         or ".." in parts
         or any(_WINDOWS_RESERVED.match(part.rstrip(" .")) for part in parts)
         or member.isdev()  # character/block devices and FIFOs
@@ -1461,6 +1487,9 @@ def _extract(archive: Path, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive) as tar:
         if hasattr(tarfile, "data_filter"):
+            root, links = dest.resolve(), set()
+            for member in tar.getmembers():
+                _check_member(root, member, links)
             tar.extractall(dest, filter="data")
         else:
             _safe_extract(tar, dest)

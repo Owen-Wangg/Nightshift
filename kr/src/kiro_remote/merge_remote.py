@@ -464,6 +464,11 @@ class Merger:
             code = subprocess.call([shutil.which("bash") or "bash", "-o", "pipefail", "-c", args.test], cwd=wt)
             result["test_exit"] = code
             self.timed("test", started)
+            moved = git.run("rev-parse", "HEAD", cwd=wt, check=False).stdout.strip()
+            if moved != result["head"]:
+                result["test_head"] = moved
+                raise Failure("the --test command moved HEAD from {} to {}; nothing was pushed".format(
+                    result["head"], moved or "an unknown commit"))
             result["status"] = "ok" if code == 0 else "tests-failed"
             if code != 0:
                 say(f"[merge] tests exited {code}; nothing was pushed")
@@ -475,7 +480,8 @@ class Merger:
         if publish:
             started = time.time()
             say(f"[merge] pushing {args.into}")
-            git.run("push", "--quiet", args.remote, "HEAD:refs/heads/" + args.into, cwd=wt, timeout=600)
+            git.run("push", "--quiet", args.remote, result["head"] + ":refs/heads/" + args.into,
+                    cwd=wt, timeout=600)
             seen = git.out("ls-remote", "--heads", args.remote, "refs/heads/" + args.into)
             say(seen)
             result["pushed"] = result["head"] in seen

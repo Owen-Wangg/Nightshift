@@ -210,9 +210,29 @@ def is_github_dir(p):
 KIRO_PROJECT_DIRS = {"settings", "hooks", "steering", "agents"}
 
 
+PY_PACKAGE_DIRS = ("site-packages", "dist-packages")
+PY_STARTUP_NAMES = ("usercustomize", "sitecustomize")
+
+
+def is_python_startup_hook(n):
+    """A file python runs at start-up from a package directory: usercustomize/sitecustomize
+    (.py, .pyc, or a package directory) and .pth files. The hook starts with `python3 -I -S`,
+    so this rule is defence in depth: it also stops the agent rigging its own python tools."""
+    parts = n.split("/")
+    idx = [i for i, d in enumerate(parts) if d in PY_PACKAGE_DIRS]
+    if not idx:
+        return False
+    below = parts[idx[0] + 1:]
+    if not below:
+        return False
+    return below[-1].endswith(".pth") or below[0].split(".")[0] in PY_STARTUP_NAMES
+
+
 def is_self_path(p):
-    """kr's own files: ~/.kiro (except runtime state), /app, /opt/kr, git config files."""
+    """kr's own files: ~/.kiro (except runtime state), /app, /opt/kr, git config files, python start-up hooks."""
     n = os.path.normpath(p)
+    if is_python_startup_hook(n):
+        return True
     if n in SELF_FILES:
         return True
     for root in SELF_ROOTS:
@@ -472,6 +492,8 @@ def check_push(args, gcwd, indirect=False):
     # With --repo every positional is treated as a refspec: the repository argument would
     # win in git, but the guard takes the stricter reading.
     remote = repo if repo is not None else (positional[0] if positional else None)
+    if remote == "upstream":
+        block("git push to the upstream remote is not allowed (upstream is fetch-only; push your branch to origin)")
     refspecs = positional if repo is not None else positional[1:]
     current = git_out(["rev-parse", "--abbrev-ref", "HEAD"], gcwd)
     if not refspecs:
@@ -601,6 +623,9 @@ def check_external_git_command(sub, cwd):
 
 def check_git(tokens, cwd, indirect=False):
     sub, args, gcwd = git_subcommand(tokens, cwd)
+    if indirect and not COMMAND["lenient"] and not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", sub):
+        block("git run through xargs or find -exec has no subcommand the guard can read (the arguments come "
+              "from stdin or the file list); name the subcommand")
     if not sub:
         return
     if re.search(r"[$`]", sub) and not COMMAND["lenient"]:
@@ -614,6 +639,18 @@ def check_git(tokens, cwd, indirect=False):
         block("git -C into .github: git %s could stage or change the workflows (CI config is read-only for agents)" % sub)
     if sub in ("init", "clone") and any(_long_opt_in(a, ("--template",)) for a in args):
         block("git %s --template copies hooks into the new repository and is not allowed" % sub)
+    if sub in ("clone", "init", "submodule", "worktree") and "foreach" not in args:
+        for k, a in enumerate(args):
+            if a == "--":
+                break
+            if a in ("-c", "--config") and k + 1 < len(args):
+                val = args[k + 1]
+            elif a.startswith("--config="):
+                val = a.split("=", 1)[1]
+            else:
+                continue
+            kv = val.split("=", 1)
+            check_config_key(kv[0], "on the command line (git %s -c)" % sub, kv[1] if len(kv) > 1 else None)
     if sub in ("push", "config"):
         for t in tokens[:len(tokens) - len(args) - 1]:
             if t.split("=", 1)[0] in ("--git-dir", "--work-tree"):
@@ -734,22 +771,54 @@ OPS = [";;", "&&", "||", "|&", ";", "&", "|", "(", ")"]
 REDIRECTS = ["&>>", "<<<", "<<-", ">>", ">|", "&>", "<<", ">&", "<&", "<>", ">", "<"]
 
 
+def in_arithmetic(cmd, i):
+    """True when position i of cmd sits inside an unclosed `((` or `$[` on its line."""
+    prefix = cmd[cmd.rfind("\n", 0, i) + 1:i]
+    return prefix.count("((") > prefix.count("))") or prefix.count("$[") > prefix.count("]")
+
+
+def heredoc_substitutions(body):
+    """The $(..) and `..` texts of an unquoted heredoc body (bash runs them)."""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        try:
+            if c == "\\":
+                i += 2
+                continue
+            if c == "$" and body[i + 1:i + 2] == "(":
+                j = _match_paren(body, i + 2)
+                out.append(body[i + 2:j])
+                i = j + 1
+                continue
+            if c == "`":
+                j = _match_backtick(body, i + 1)
+                out.append(body[i + 1:j])
+                i = j + 1
+                continue
+        except ValueError:
+            break
+        i += 1
+    return out
+
+
 def tokenize(cmd, subs, heredocs):
     """Split shell text into words and Op tokens. Command substitutions go to `subs`, heredoc
     bodies to `heredocs`. Raises ValueError on unbalanced quotes or substitutions."""
     toks, cur, has, i, n = [], [], False, 0, len(cmd)
     pending = []     # (delimiter, strip_tabs) waiting for the next newline
     expect = [None]  # set after << so the next word becomes the delimiter
+    quoted = False   # the current word has a quote or backslash (a quoted heredoc delimiter: no expansion)
 
     def flush():
-        nonlocal cur, has
+        nonlocal cur, has, quoted
         if has:
             word = "".join(cur)
             if expect[0] is not None:
-                pending.append((word, expect[0] == "<<-"))
+                pending.append((word, expect[0] == "<<-", quoted))
                 expect[0] = None
             toks.append(word)
-        cur, has = [], False
+        cur, has, quoted = [], False, False
 
     while i < n:
         c = cmd[i]
@@ -759,9 +828,10 @@ def tokenize(cmd, subs, heredocs):
                 i += 2
                 continue
             cur.append(nxt)
-            has = True
+            has = quoted = True
             i += 2
         elif c == "'":
+            quoted = True
             j = cmd.find("'", i + 1)
             if j < 0:
                 raise ValueError("No closing quotation")
@@ -770,7 +840,7 @@ def tokenize(cmd, subs, heredocs):
             i = j + 1
         elif c == '"':
             i += 1
-            has = True
+            has = quoted = True
             while True:
                 if i >= n:
                     raise ValueError("No closing quotation")
@@ -824,16 +894,21 @@ def tokenize(cmd, subs, heredocs):
             flush()
             toks.append(Op("\n"))
             i += 1
-            for delim, strip in pending:
-                body = []
+            for delim, strip, was_quoted in pending:
+                body, found = [], False
                 while i < n:
                     j = cmd.find("\n", i)
                     line = cmd[i:] if j < 0 else cmd[i:j]
                     i = n if j < 0 else j + 1
                     if (line.lstrip("\t") if strip else line) == delim:
+                        found = True
                         break
                     body.append(line)
+                if not found and not COMMAND["lenient"]:
+                    block("heredoc delimiter %r is never found, so the lines after it cannot be analysed" % delim)
                 heredocs.append("\n".join(body))
+                if not was_quoted:  # an unquoted body expands $(..) and `..`, which runs commands
+                    subs.extend(heredoc_substitutions("\n".join(body)))
             pending = []
         elif c in " \t\r":
             flush()
@@ -852,6 +927,11 @@ def tokenize(cmd, subs, heredocs):
                 cur.append(c)
                 has = True
                 i += 1
+                continue
+            if op in ("<<", "<<-") and in_arithmetic(cmd, i):
+                cur.append(op)  # `(( 1<<2 ))` and `$[1<<2]` shift bits, they do not open a heredoc
+                has = True
+                i += len(op)
                 continue
             fd = ""
             if op in REDIRECTS and has and "".join(cur).isdigit():
@@ -1248,10 +1328,16 @@ def check_segment(seg, cwd, depth, indirect=False):
         if args:
             check_script_file(args[0], cwd, depth)
     elif INTERPRETER_RE.fullmatch(cmd) and any(
-            a in ("-c", "-e", "-E", "-p", "--eval", "-r") or re.fullmatch(r"-[a-zA-Z]*[ce]", a) for a in args):
+            a in ("-c", "-e", "-E", "-p", "--eval", "-r") or (a == "eval" and cmd.startswith("deno")) or re.fullmatch(r"-[a-zA-Z]*[ce]", a) for a in args):
         code = " ".join(args)
         dynamic = re.search(r"[$`]|\bglob|rglob|walk|listdir|os\.system|subprocess|\bexec\b|__import__|importlib"
-                            r"|\b(shutil|pathlib|os)\b", code)
+                            r"|\b(shutil|pathlib|os)\b|" + SPAWN_API, code)
+        if "git" in code and re.search(SPAWN_API, code):
+            # perl -e system("git push ..."), node -e execSync(...), ruby, php: judge the command strings
+            for lit in re.findall(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'", code):
+                text = lit[0] or lit[1]
+                if re.search(r"\bgit\b", text):
+                    check_command(text, cwd, depth + 1, indirect)
         # With --protect-tests any dynamic one-liner may reach a test file, so keep the strict rule.
         # Otherwise only workflows, kr's own files and pushes are protected: block dynamic code that hints at them.
         # Code that starts a program and builds its text at run time can spell "git push" in pieces.
@@ -1412,7 +1498,8 @@ EXTRA_WRAPPERS = {"fakeroot", "fakeroot-sysv", "fakeroot-tcp", "strace", "ltrace
                   "proxychains", "proxychains4", "numactl", "nsjail", "firejail", "bwrap", "gosu",
                   "su-exec", "setarch", "linux64", "linux32", "eatmydata", "catchsegv", "valgrind",
                   "tsocks", "torsocks", "dumb-init", "tini", "sg", "newgrp", "pkexec", "ssh-agent",
-                  "capsh", "prlimit", "daemonize", "start-stop-daemon", "time-limit", "cpulimit"}
+                  "capsh", "prlimit", "daemonize", "start-stop-daemon", "time-limit", "cpulimit",
+                  "tmux", "screen"}
 
 
 def check_extra_wrapper(name, args, cwd, depth, indirect):
@@ -1522,6 +1609,10 @@ def check_find_patterns(args, cwd):
                       % (pat, wf))
 
 
+SPAWN_API = (r"\bsystem\b|subprocess|\bPopen|\bexec\w*|spawn\w*|popen|child_process|\bqx\b|Deno\.Command|Bun\.(spawn|\$)"
+             r"|proc_open|shell_exec|passthru")
+
+
 def check_awk(args, cwd):
     """awk can write with print > "file" or print | "cmd", and run commands with system()."""
     progs, i, have_prog = [], 0, False
@@ -1555,6 +1646,11 @@ def check_awk(args, cwd):
                 progs.append(a)
             break
     for prog in progs:
+        if re.search(r"system\s*\(|\|", prog):
+            lits = re.findall(r'"((?:[^"\\]|\\.)*)"', prog)
+            for text in lits + ["".join(lits)]:
+                if re.search(r"\bgit\b", text):
+                    check_command(text.replace('\\"', '"'), cwd, 1)
         for m in AWK_OUT.finditer(prog):
             target = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(2)))
             if m.group(1).startswith(">"):
@@ -1664,6 +1760,23 @@ def walk_paths(tool, v, cwd, key_ok=False, depth=0):
             walk_paths(tool, x, cwd, bool(PATH_KEY_RE.search(str(k))), depth + 1)
 
 
+def walk_secret_paths(v, cwd, key_ok=False, depth=0):
+    """File-read tools: the credential and environment files the shell rules already protect."""
+    if depth > 6:
+        return
+    if isinstance(v, str):
+        if key_ok:
+            for cand in secret_candidates(v, cwd) + physical_candidates(v, cwd) + [resolve(expand_home(v), cwd)]:
+                if CREDENTIAL_FILE.search(cand) or ENVIRON_FILE.search(cand):
+                    block("credential files (~/.git-credentials, ~/.aws/credentials) and /proc/*/environ cannot be read")
+    elif isinstance(v, list):
+        for x in v:
+            walk_secret_paths(x, cwd, key_ok, depth + 1)
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            walk_secret_paths(x, cwd, bool(PATH_KEY_RE.search(str(k))), depth + 1)
+
+
 def check_tool(tool, ti, cwd, depth):
     """Non-shell tools. tool_call carries the real tool name and its arguments one level down."""
     if tool == "tool_call":
@@ -1685,6 +1798,7 @@ def check_tool(tool, ti, cwd, depth):
         check_tool(name, args, cwd, depth + 1)
         return
     if tool.lower() in READ_ONLY_TOOLS:
+        walk_secret_paths(ti, cwd)
         return
     if tool == "code" and ti.get("operation") not in CODE_WRITE_OPS:
         return

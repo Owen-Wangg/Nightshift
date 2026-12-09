@@ -288,3 +288,74 @@ def test_pool_start_ctrl_c_stops_sessions_not_added(monkeypatch, tmp_path, capsy
     assert pool.pool_ids() <= {SID}
     assert SID2 in State.load().stopped
     assert "Interrupted" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ r10 pool
+
+
+def break_state(monkeypatch):
+    from pathlib import Path
+
+    orig = Path.read_text
+
+    def read_text(self, *a, **k):
+        if self.name == "state.json":
+            raise PermissionError("locked")
+        return orig(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+def test_pool_stop_stops_ids_when_state_is_unreadable(monkeypatch):
+    ctx = Ctx()
+    pooled(ctx, SID)
+    break_state(monkeypatch)
+    assert pool.cmd_pool_stop(ctx) == 0
+    assert ctx.stopped == [SID]
+    assert pool.pool_ids() == set()
+
+
+def test_pool_stop_stops_ids_with_no_state_record():
+    ctx = Ctx()
+    pool.add(SID)
+    assert pool.cmd_pool_stop(ctx) == 0
+    assert ctx.stopped == [SID]
+    assert pool.pool_ids() == set()
+
+
+def test_pool_stop_keeps_an_id_whose_stop_failed(capsys):
+    ctx = Ctx()
+    pool.add(SID)
+    pool.add(SID2)
+
+    def remote(session_id):
+        def stop():
+            if session_id == SID:
+                raise RuntimeError("network down")
+        return types.SimpleNamespace(stop=stop)
+    ctx.remote = remote
+    assert pool.cmd_pool_stop(ctx) == 1
+    assert pool.pool_ids() == {SID}
+
+
+def test_pool_start_and_status_refuse_unreadable_state(monkeypatch):
+    ctx = Ctx()
+    pooled(ctx, SID)
+    break_state(monkeypatch)
+    with pytest.raises(KrError):
+        pool.cmd_pool_start(ctx, 1)
+    with pytest.raises(KrError):
+        pool.cmd_pool_status(ctx)
+    assert pool.pool_ids() == {SID}
+
+
+def test_is_busy_asks_the_live_session_when_s3_is_silent(monkeypatch):
+    ctx = Ctx()
+    ctx.state.add_job(JobRecord(id="j1", session=SID, mode="exec", repo=None, summary="x", started=1.0))
+    ctx.state.save()
+    monkeypatch.setattr(c, "_exit_code", lambda _c, _j: None)
+    monkeypatch.setattr(c, "_heartbeat_stale", lambda *_: True)
+    listing = [{"id": "j1", "state": "running"}]
+    ctx.remote = lambda sid: types.SimpleNamespace(run_json=lambda _cmd: listing)
+    assert pool.is_busy(ctx, SID)
+    listing[0]["state"] = "stopped"
+    assert not pool.is_busy(ctx, SID)

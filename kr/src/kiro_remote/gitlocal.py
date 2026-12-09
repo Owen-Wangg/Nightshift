@@ -160,23 +160,37 @@ class Snapshot:
 # or on a directory in the path (.aws/, .ssh/, ...).
 _SECRET_NAME = re.compile(
     r"^(\.env(\..*)?|.*\.env|\.envrc|\.(pgpass|boto|s3cfg)|.*\.(pem|key|p8|p12|pfx|jks|keystore|gpg|asc|tfvars|auto\.tfvars|tfvars\.json)"
-    r"|id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub\Z).*"
+    r"|id_(rsa|dsa|ecdsa|ed25519|xmss)(?!.*\.pub\Z).*"
     r"|credentials(\.(json|csv|ini|txt|yaml|yml))?|secrets?\.(json|ya?ml|toml|ini|txt|env)"
     r"|service[-_]account.*\.json|kubeconfig(\..*)?"
-    r"|\.(npmrc|pypirc|netrc|git-credentials|htpasswd|dockercfg)|terraform\.tfstate.*"
+    r"|\.(npmrc|pypirc|netrc|git-credentials|htpasswd|dockercfg|my\.cnf|dev\.vars)|terraform\.tfstate.*"
+    r"|.*\.(tfstate(\..*)?|kdbx)"
     r"|tokens?\.(txt|json|ya?ml)|.+-key\.json|firebase-adminsdk-.*\.json"
     r"|\.vault-token|application_default_credentials\.json|credentials\.tfrc\.json|.*\.ppk)\Z",
     re.IGNORECASE | re.DOTALL)  # DOTALL: a newline inside the name must not stop `.*` before `.pem`
 _SECRET_OK = re.compile(r"^\.env\.(example|sample|template|dist)\Z", re.IGNORECASE)
 _SECRET_DIRS = frozenset({".aws", ".ssh", ".gnupg", ".kube", ".azure"})
-_SECRET_CONTENT = re.compile(
-    # PEM and OpenSSH private keys, a PGP private key block, AWS access key ids, GitHub tokens
-    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"
-    rb"|(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})(?![A-Za-z0-9_])")
+# Token patterns and their literals. kiro/kr-remote (safety branch filter) keeps the same tuples;
+# kr/tests/test_secret_filter_drift.py fails when the two differ.
+SECRET_TOKEN_PATTERNS = (
+    # PEM and OpenSSH private keys, a PGP private key block
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+    # AWS access key ids
+    rb"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])",
+    # GitHub tokens
+    rb"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})(?![A-Za-z0-9_])",
+    # Slack, Stripe live, Google API and GitLab personal access tokens
+    rb"(?<![A-Za-z0-9])xox[abprs]-[0-9A-Za-z-]{10,}",
+    rb"(?<![A-Za-z0-9])sk_live_[0-9A-Za-z]{16,}",
+    rb"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])",
+    rb"(?<![A-Za-z0-9_-])glpat-[0-9A-Za-z_-]{20,}",
+)
+_SECRET_CONTENT = re.compile(b"|".join(SECRET_TOKEN_PATTERNS))
 MAX_UNTRACKED_BYTES = 10 * 1024 * 1024
 # Every match of _SECRET_CONTENT contains one of these. bytearray.find is far faster than the regex, so the
 # regex only runs on a chunk that holds a literal.
-_SECRET_LITERALS = (b"-----BEGIN ", b"AKIA", b"ASIA", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_")
+_SECRET_LITERALS = (b"-----BEGIN ", b"AKIA", b"ASIA", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_",
+                    b"xox", b"sk_live_", b"AIza", b"glpat-")
 SCAN_CHUNK_BYTES = 1024 * 1024  # content scan reads this much at a time
 SCAN_OVERLAP_BYTES = 512  # kept from the previous chunk; longer than any pattern (UTF-16 key header is 62)
 MAX_UNTRACKED_TOTAL_BYTES = 100 * 1024 * 1024  # all new files together
@@ -252,7 +266,10 @@ def _has_secret_content(path: Path) -> bool:
 
 
 def _warn_modified_secrets(root: Path, env: dict) -> None:
-    """Modified tracked files with secret-looking names are still sent; say so."""
+    """Modified tracked files with secret-looking names or contents are still sent; say so.
+
+    Only a warning: dropping a tracked file from the snapshot would turn into a deletion on the runtime.
+    """
     out = _git("diff", "--cached", "--name-only", "--diff-filter=M", "--no-renames", "-z", cwd=root, env=env,
                check=False, strip=False)
     for rel in filter(None, out.split("\0")):
@@ -261,6 +278,8 @@ def _warn_modified_secrets(root: Path, env: dict) -> None:
         named = _SECRET_NAME.match(name) and not _SECRET_OK.match(name)
         if named or _SECRET_DIRS.intersection(p.lower() for p in parts[:-1]):
             say(f"kr: warning: tracked file {rel} looks like a secret and its changes are being sent")
+        elif _has_secret_content(root / rel):
+            say(f"kr: warning: tracked file {rel} contains what looks like a key or token and its changes are being sent")
 
 
 def _file_size(root: Path, rel: str) -> int:
