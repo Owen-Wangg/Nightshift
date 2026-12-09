@@ -89,7 +89,12 @@ RUN playwright-cli install-browser chromium
 # Python 3.12 (the version the UBC CIC standards use) and 3.10 (the oldest version kr supports, which CI
 # tests), in uv's default per-user folder, so the first `uv run` doesn't download them. Other versions
 # still download on demand. The cache clean drops what the installs left behind before the warm-up below.
-RUN uv python install 3.12 3.10 && uv cache clean
+# The 3.10 build bundles an older pip whose vendored certifi Trivy flags as CRITICAL. uv venvs never use the
+# interpreter's pip, so it is removed there (3.12's bundled pip is current and stays).
+RUN uv python install 3.12 3.10 && uv cache clean \
+    && py310="$(uv python find 3.10)" \
+    && site="$("$py310" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" \
+    && rm -rf "$site"/pip "$site"/pip-*.dist-info "$(dirname "$py310")"/pip "$(dirname "$py310")"/pip3*
 # Warm uv's cache with kr's locked dependencies (dev group included: pytest, pytest-xdist, ruff) for both
 # Python versions, so `uv sync` / `uv run` in a fresh clone links packages from the cache instead of
 # downloading them. UV_CACHE_DIR is set in the runtime environment below, so the agent user finds it.
