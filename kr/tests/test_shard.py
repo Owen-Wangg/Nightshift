@@ -211,6 +211,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(shard, "POLL_SECONDS", 0.0)
     w = type("World", (), {})()
     w.ctx, w.started, w.fail_starts, w.logs, w.codes = FakeCtx(), [], [], {}, {}
+    w.fail_for = {}  # test file -> starts of its shard that still fail (independent of thread order)
     w.tmp = tmp_path
     lock = threading.Lock()
 
@@ -218,6 +219,10 @@ def world(tmp_path, monkeypatch):
         with lock:
             w.started.append((remote.session, job_id, spec["command"]))
             if w.fail_starts and w.fail_starts.pop():
+                raise KrError("start failed")
+            failing = next((f for f, n in w.fail_for.items() if n and f in spec["command"]), None)
+            if failing:
+                w.fail_for[failing] -= 1
                 raise KrError("start failed")
 
     monkeypatch.setattr(c, "_import_changes", lambda *a, **k: None)
@@ -272,7 +277,7 @@ def test_start_failure_is_retried_once_in_a_new_session(world, capsys):
 
 
 def test_shard_that_fails_twice_is_reported_and_others_still_run(world, capsys):
-    world.fail_starts = [True, True]
+    world.fail_for = {"test_b": 2}  # the same shard twice: its start and its retry
     world.codes = {}
     code = shard.cmd_shard(world.ctx, 3, "pytest tests")
     out = capsys.readouterr().out
