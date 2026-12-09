@@ -404,9 +404,20 @@ def _wait_exit(run: Run, result: ShardResult) -> str | None:
     return None
 
 
-def _read_log(run: Run, job_id: str) -> str:
-    """output.log from S3. The log is synced after exit_code, so read until it shows pytest's last line or stops growing."""
+def _read_log(run: Run, job_id: str, session: str | None = None) -> str:
+    """output.log of a finished job. The session is still up, so read the file there first: the S3 copy of a file
+    that changed recently can lag by a minute or more (the mount exports it late), which left the durations and
+    the pytest summary out. Fall back to S3, read until it shows pytest's last line or stops growing."""
     from . import commands as c
+    from .extras import JOB_ID, JOBS_DIR
+
+    if session and JOB_ID.match(job_id):
+        try:
+            _, out = run.ctx.remote(session).run(f"tail -c 4000000 {JOBS_DIR}/{job_id}/output.log")
+            if isinstance(out, str) and parse_summary(out):
+                return out
+        except Exception as error:  # noqa: BLE001 - the S3 copy below is the fallback
+            say(f"Reading the log from the session failed ({error}); using the S3 copy.")
 
     s3, bucket = run.ctx.s3(), run.ctx.cfg.bucket
     key = c.job_prefix(run.ctx.cfg.developer, job_id) + "output.log"
@@ -451,7 +462,7 @@ def run_shard(run: Run, result: ShardResult, command: str, durations: bool) -> S
             from . import commands as c
 
             result.code = c.exit_status(code)
-            log = _read_log(run, result.job_id)
+            log = _read_log(run, result.job_id, result.session)
             result.summary, result.failed_ids = parse_summary(log), parse_failed_ids(log)
             result.durations = parse_durations(log) if durations else {}
             result.state = "passed" if result.code == 0 else "failed"

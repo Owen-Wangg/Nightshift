@@ -235,6 +235,14 @@ The Chromium suite (`tests/test_office_browser*.py`, 89 tests) took 20 min 45 s 
 
   Earlier numbers: one process 20 min 45 s before and 17 min 7 s after the shared browser and in-page waits. `-n 6` is fastest: with 8 workers the machine is fully loaded and every `playwright-cli` call slows down, which costs as much as the extra workers gain. No port or profile collisions showed up at `-n 8`: session names carry the process id, each session has its own profile, and servers bind port 0. Use `-n 4` on a smaller machine. `-n0` runs the tests one after another. `KR_BROWSER_SHOTS=DIR` works with `-n`.
 
+- Fastest: split the files across microVMs with [kr shard](shard.md). `kr shard` does not expand globs, so list the files (PowerShell: `(Get-ChildItem kr\tests -Filter 'test_office_browser*.py' | % { 'tests/' + $_.Name }) -join ' '`). `kr/.kr-shard-weights.json` holds measured seconds per file so the split is balanced; refresh it with `--write-weights` after adding Chromium files.
+
+  ```
+  kr shard --jobs 8 "$CMD"   # CMD: the pytest command above with -n 4 and the file list
+  ```
+
+  Measured with the weights file: 4 microVMs 3 min 30 s, 6 microVMs 3 min 40 s, 8 microVMs 3 min, against 5 min 35 s on one VM with `-n 6`. The floor is `test_office_browser.py`, one file of about 6 min summed test time that kr shard cannot split (it splits by file), at about 1 min 40 s on its VM.
+
 ## Running the unit suite fast
 
 The whole suite is parallel by default (`addopts = "-n auto"` in `kr/pyproject.toml`; `pytest-xdist` is in the dev group, so `uv sync --locked` installs it). On the 8-core AgentCore VM it takes about 40 s of test time and 45 s in all, against about 200 s serial. Opt out with `-n0` (one process, for a debugger, `-s` or `--pdb`); `-n 4` sets the count. `-p no:xdist` does not work, because `addopts` would then fail on `-n`. After changing shared fixtures, run the suite several times with `-n auto` and once with `-n 8`; all such runs passed on Python 3.12 and 3.10. A new test must not use a fixed path or port, a job id shared with other tests, or global state it does not restore: use `tmp_path`, port 0 and `monkeypatch`.

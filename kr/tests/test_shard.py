@@ -379,3 +379,46 @@ def test_cli_requires_jobs_and_a_command(monkeypatch, capsys):
         with pytest.raises(SystemExit) as info:
             cli.main(argv)
         assert info.value.code == 2
+
+
+def test_read_log_prefers_the_live_session_over_a_stale_s3_copy(monkeypatch):
+    from kiro_remote import commands as c
+
+    calls = []
+
+    class Remote:
+        def run(self, command):
+            calls.append(command)
+            return 0, "1.50s call tests/test_a.py::t\n3 passed in 2.0s\n"
+
+    class Ctx:
+        def remote(self, session):
+            return Remote()
+
+    class FakeRun:
+        ctx, poll = Ctx(), 0
+
+    monkeypatch.setattr(c, "_s3_text", lambda *a: pytest.fail("S3 read although the session had the log"))
+    log = shard._read_log(FakeRun(), "j20261208-000000-abcdef", "sess-1")
+    assert shard.parse_durations(log) == {"tests/test_a.py": 1.5}
+    assert calls and "/j20261208-000000-abcdef/output.log" in calls[0]
+
+
+def test_read_log_falls_back_to_s3_when_the_session_fails(monkeypatch):
+    from kiro_remote import commands as c
+
+    class Ctx:
+        def remote(self, session):
+            raise RuntimeError("session gone")
+
+        def s3(self):
+            return None
+
+        class cfg:
+            bucket, developer = "b", "dev"
+
+    class FakeRun:
+        ctx, poll = Ctx(), 0
+
+    monkeypatch.setattr(c, "_s3_text", lambda *a: "3 passed in 1s\n")
+    assert "3 passed" in shard._read_log(FakeRun(), "j20261208-000000-abcdef", "sess-1")
