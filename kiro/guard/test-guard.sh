@@ -779,6 +779,8 @@ STRICT=1; startup_cases
 STRICT=0
 
 SKIPPED=0
+# The e2e_case conditions are single-quoted on purpose: e2e_case evals them after each run (uses $base).
+# shellcheck disable=SC2016,SC2034
 if [ "${1:-}" = e2e ] && ! command -v kiro-cli >/dev/null 2>&1; then
   echo "SKIP  e2e (kiro-cli not found on PATH): no end-to-end case was run"
   SKIPPED=1
