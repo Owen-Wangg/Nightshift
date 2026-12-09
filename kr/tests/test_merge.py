@@ -493,6 +493,7 @@ def test_flow_integrate_falls_back_to_the_agent_job_only_with_resolve():
     assert state.resolve is True and f.new_state(_flow_manifest(), 8).resolve is False
 
 
+@posix_only
 def test_flow_integrate_contract_markers_come_from_the_script(fork):
     """The script prints exactly what flow.advance reads: DONE with the nonce, or CONFLICT with branch names."""
     from kiro_remote import flow as f
