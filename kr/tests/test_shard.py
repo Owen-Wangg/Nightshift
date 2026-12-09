@@ -422,3 +422,71 @@ def test_read_log_falls_back_to_s3_when_the_session_fails(monkeypatch):
 
     monkeypatch.setattr(c, "_s3_text", lambda *a: "3 passed in 1s\n")
     assert "3 passed" in shard._read_log(FakeRun(), "j20261208-000000-abcdef", "sess-1")
+
+# ------------------------------------------------------------------ pooled sessions
+
+
+POOLED = "kr-dev-" + "p" * 32
+
+
+@pytest.fixture
+def pooled_world(world, monkeypatch):
+    world.released, world.forgotten, world.refreshed = [], [], []
+    registry_ids = iter([POOLED])
+    monkeypatch.setattr(shard, "pool_ids", lambda: {POOLED})
+    monkeypatch.setattr(shard, "claim", lambda ctx, mode="exec", repo=None: next(registry_ids, None))
+    monkeypatch.setattr(shard.warm_pool, "release", world.released.append)
+    monkeypatch.setattr(shard.warm_pool, "forget", lambda ids: world.forgotten.extend(ids))
+    monkeypatch.setattr(shard.warm_pool, "refresh", world.refreshed.append)
+    return world
+
+
+def test_healthy_pooled_session_is_released_not_stopped(pooled_world, capsys):
+    assert shard.cmd_shard(pooled_world.ctx, 1, "pytest tests") == 0
+    assert pooled_world.released == [POOLED] and pooled_world.refreshed == [POOLED]
+    assert POOLED not in pooled_world.ctx.stopped and pooled_world.forgotten == []
+    assert not any("KR_CANCELLED" in cmd or "kill" in cmd for _, cmd in pooled_world.ctx.ran)  # no cancel
+
+
+def test_failed_shard_still_releases_pooled_session(pooled_world, capsys):
+    pooled_world.codes["test_a"] = "1"
+    assert shard.cmd_shard(pooled_world.ctx, 1, "pytest tests/test_a.py") == 1
+    assert pooled_world.released == [POOLED] and POOLED not in pooled_world.ctx.stopped
+
+
+def test_dead_job_on_pooled_session_is_cancelled_then_forgotten_and_stopped(pooled_world, monkeypatch, capsys):
+    monkeypatch.setattr(c, "_exit_code", lambda ctx, job_id: None)
+    monkeypatch.setattr(c, "looks_dead", lambda *a: True)
+    assert shard.cmd_shard(pooled_world.ctx, 1, "pytest tests/test_a.py") == 1
+    assert [s for s, _ in pooled_world.ctx.ran] == [POOLED]  # the cancel script ran on the pooled session
+    assert pooled_world.ctx.stopped == [POOLED]
+    assert pooled_world.forgotten == [POOLED] and pooled_world.released == []
+    assert pooled_world.ctx.state.forgotten == [POOLED]
+
+
+def test_start_failure_on_pooled_session_cancels_and_stops_it(pooled_world, capsys):
+    pooled_world.fail_starts = [True]
+    assert shard.cmd_shard(pooled_world.ctx, 1, "pytest tests/test_a.py") == 0
+    assert POOLED in pooled_world.ctx.stopped and pooled_world.forgotten == [POOLED]
+    assert any(s == POOLED for s, _ in pooled_world.ctx.ran)
+    assert pooled_world.released == []
+
+
+def test_failed_stop_of_unhealthy_pooled_session_says_the_kr_stop_command(pooled_world, monkeypatch, capsys):
+    monkeypatch.setattr(c, "_exit_code", lambda ctx, job_id: None)
+    monkeypatch.setattr(c, "looks_dead", lambda *a: True)
+
+    def boom(self):
+        raise RuntimeError("net down")
+    monkeypatch.setattr(FakeRemote, "stop", boom)
+    shard.cmd_shard(pooled_world.ctx, 1, "pytest tests/test_a.py")
+    assert f"kr stop --session {POOLED}" in capsys.readouterr().err
+    assert pooled_world.ctx.state.forgotten == []  # the record stays
+
+
+def test_registry_passes_the_repo_slug_to_claim(world, monkeypatch):
+    seen = []
+    monkeypatch.setattr(shard, "pool_ids", lambda: {POOLED})
+    monkeypatch.setattr(shard, "claim", lambda ctx, mode="exec", repo=None: seen.append(repo))
+    shard.cmd_shard(world.ctx, 1, "pytest tests/test_a.py")
+    assert seen == ["local/x"]

@@ -87,7 +87,7 @@ def test_every_subcommand_has_a_route():
     assert names == routed
 
 
-EXTRAS_ROUTED = {"whoami", "cancel", "completion", "merge", "shard"}  # merge: test_merge.py; shard: test_shard.py
+EXTRAS_ROUTED = {"whoami", "cancel", "completion", "merge", "shard", "pool", "ship", "wait"}  # merge: test_merge.py; shard: test_shard.py; pool: test_pool.py; ship: test_ship.py; wait: test_wait.py
 
 
 def test_extras_commands_are_routed(capsys):

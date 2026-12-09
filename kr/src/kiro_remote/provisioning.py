@@ -46,7 +46,10 @@ _IMAGE_EXCLUDE = {"project.md", "project.example.md", "__pycache__"}
 # node_modules next to it never reaches the registry). Dotfiles are always left out. Keep in step with
 # kiro/Dockerfile and kiro/.dockerignore.
 _IMAGE_INCLUDE = {"Dockerfile", "healthcheck.py", "pip-constraints.txt", "run.sh", "kr-remote",
-                  "git-credential-tokenvault", "guard", "steering"}
+                  "git-credential-tokenvault", "guard", "steering", "kr-lock"}
+# kr's own lock files sit outside the build context (kiro/), so the zip carries them from <repo>/kr/ as
+# kr-lock/<name>, the folder the Dockerfile copies the uv warm-up inputs from.
+_LOCK_FILES = ("pyproject.toml", "uv.lock")
 # A developer called `base` gets the stack <prefix>-dev-base, which is the shared base stack's name
 # when the prefix is `<prefix>-dev`. Reserved so the two can never collide.
 RESERVED_NAMES = {"base"}
@@ -456,6 +459,13 @@ def _image_files(source: Path) -> list[tuple[Path, str]]:
         if any(part in _IMAGE_EXCLUDE or part.startswith(".") for part in rel.parts):
             continue
         files.append((path, rel.as_posix()))
+    # The lock files of the commit being built win over any stale kiro/kr-lock/ copy.
+    repo_kr = source.resolve().parent / "kr"
+    fresh = {name: repo_kr / name for name in _LOCK_FILES if (repo_kr / name).is_file()}
+    if fresh:
+        files = [(p, n) for p, n in files if not n.startswith("kr-lock/")]
+        files += [(path, f"kr-lock/{name}") for name, path in sorted(fresh.items())]
+        files.sort(key=lambda item: item[1])
     return files
 
 

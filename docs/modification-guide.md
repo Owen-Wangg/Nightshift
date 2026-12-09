@@ -205,13 +205,13 @@ Rules: no `innerHTML`, no network access beyond `/api/*` (the CSP allows nothing
 The `kr office` page has three kinds of test, all in `kr/tests`:
 
 - `test_office*.py` and `test_office_static.py` run everywhere. `test_office_static.py` also runs `office.js` in Node (`office_js_harness.js`). Without `node` those tests skip; with `KR_REQUIRE_NODE=1` they fail instead, so set it on a machine or CI job where Node must exist.
-- `test_office_browser.py` drives Chromium through `playwright-cli` and runs only with `KR_BROWSER_TESTS=1` (and `playwright-cli` on the PATH). No CI job runs it today. A step for the Ubuntu job that already checks `playwright-cli` and Chrome would run this, from the repository root:
+- `test_office_browser.py` drives Chromium through `playwright-cli` and runs only with `KR_BROWSER_TESTS=1` (and `playwright-cli` on the PATH). The CI `image` job runs them inside the built image (step "kr office Chromium tests inside the image"), which has `playwright-cli` and Chrome. The equivalent command, from the repository root:
 
   ```
   cd kr && KR_REQUIRE_NODE=1 KR_BROWSER_TESTS=1 uv run pytest -q -rs -p no:cacheprovider --no-cov -n 6 tests/test_office_browser*.py
   ```
 
-  The first Chromium launch can take up to 240 s. The CI definition is protected from agents, so a person has to add the step.
+  The first Chromium launch can take up to 240 s. The CI definition is protected from agents, so a person has to change the step.
 
 ### Running the Chromium tests fast
 
@@ -225,15 +225,15 @@ The Chromium suite (`tests/test_office_browser*.py`, 89 tests) took 20 min 45 s 
   cd kr && KR_BROWSER_TESTS=1 uv run pytest -q --no-cov -p no:cacheprovider -n 6 tests/test_office_browser*.py
   ```
 
-  Measured on AgentCore (8 cores, all 156 tests of `test_office_browser*.py` passing every time):
+  Measured on AgentCore (8 cores; `test_office_browser.py` is now only the helper module, its 22 tests live in `test_office_browser_{log,page,session,modules,input}.py` of 42 to 53 s each; all 156 tests of `test_office_browser*.py` passing every time):
 
   | `-n` | wall time |
   |------|-----------|
   | 4 | 7 min 28 s |
-  | 6 | 5 min 35 s |
+  | 6 | 5 min 18 s |
   | 8 | 5 min 52 s |
 
-  Earlier numbers: one process 20 min 45 s before and 17 min 7 s after the shared browser and in-page waits. `-n 6` is fastest: with 8 workers the machine is fully loaded and every `playwright-cli` call slows down, which costs as much as the extra workers gain. No port or profile collisions showed up at `-n 8`: session names carry the process id, each session has its own profile, and servers bind port 0. Use `-n 4` on a smaller machine. `-n0` runs the tests one after another. `KR_BROWSER_SHOTS=DIR` works with `-n`.
+  Earlier numbers (`-n 4` and `-n 8` rows from before the split): one process 20 min 45 s before and 17 min 7 s after the shared browser and in-page waits. `-n 6` is fastest: with 8 workers the machine is fully loaded and every `playwright-cli` call slows down, which costs as much as the extra workers gain. No port or profile collisions showed up at `-n 8`: session names carry the process id, each session has its own profile, and servers bind port 0. Use `-n 4` on a smaller machine. `-n0` runs the tests one after another. `KR_BROWSER_SHOTS=DIR` works with `-n`.
 
 - Fastest: split the files across microVMs with [kr shard](shard.md). `kr shard` does not expand globs, so list the files (PowerShell: `(Get-ChildItem kr\tests -Filter 'test_office_browser*.py' | % { 'tests/' + $_.Name }) -join ' '`). `kr/.kr-shard-weights.json` holds measured seconds per file so the split is balanced; refresh it with `--write-weights` after adding Chromium files.
 
@@ -250,3 +250,15 @@ The whole suite is parallel by default (`addopts = "-n auto"` in `kr/pyproject.t
 ## Adding a changelog entry
 
 Do not edit `docs/changelog.md`. Add one file `docs/changes/<slug>.md` with a `### Heading` and a bullet list. The format is in [docs/changes/README.md](changes/README.md); `python tools/build_changelog.py` folds the fragments into a dated section of the changelog.
+
+## Fast agent loop
+
+An in-VM agent finishes sooner when it follows the speed rules in `kiro/steering/agent.md`:
+
+- Read only the files the task names and what they import.
+- Iterate with targeted tests (`uv run pytest path::test -n0` or `-k expr`).
+- Run the full unit suite (`cd kr && uv run pytest -q`, about 40 s with the default `-n auto`) once, before pushing.
+- Run the Python 3.10 check once at the end, only when the change touches code.
+- Push as soon as the checks pass.
+
+The steering file reaches agents only after `kr admin build-image` and `kr upgrade`.

@@ -172,6 +172,15 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
 
+    p = sub.add_parser("ship", parents=[common], help="kr merge, then PR, merge, update main and delete merged branches")
+    p.add_argument("branches", nargs="+", metavar="BRANCH_OR_GLOB", help="Branches of your fork; globs like 'agent/office-*' work")
+    p.add_argument("--into", required=True, metavar="integration/NAME", help="Integration branch: agent/integration-NAME or integration/NAME")
+    p.add_argument("--test", metavar="CMD", help="Command to run on the merged branch; nothing ships if it fails")
+    p.add_argument("--title", metavar="T", help="Title of the pull request (default: Merge <integration branch>)")
+    p.add_argument("--upstream", metavar="OWNER/NAME", help="Upstream repository (default: the parent of the fork, from gh)")
+    p.add_argument("--dry-run", action="store_true", help="Print the steps; change nothing")
+    p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
+
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
     p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
@@ -208,6 +217,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--failed", action="store_true", help="Only jobs that failed or were stopped")
     p.add_argument("--json", action="store_true", help="Print a JSON array on stdout")
 
+    p = sub.add_parser("wait", parents=[common], help="Wait until jobs end; exit 0 only if all exited 0")
+    p.add_argument("jobs", nargs="*", metavar="JOB", help="Job IDs or their last 4 characters")
+    p.add_argument("--all-running", action="store_true", help="Also wait for every job that is running now")
+    p.add_argument("--any", action="store_true", help="Return as soon as one job has ended")
+    p.add_argument("--timeout", type=_minutes, metavar="MIN", help="Stop waiting after this many minutes (exit 1)")
+
     p = sub.add_parser("cancel", parents=[common], help="Stop one job (default: the latest); other jobs keep running")
     p.add_argument("job", nargs="?", help="Job ID or its last 4 characters")
 
@@ -237,6 +252,10 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("sessions", parents=[common], help="List the sessions kr started and which are probably alive")
     p.add_argument("--json", action="store_true", help="Print a JSON array on stdout")
+
+    p = sub.add_parser("pool", parents=[common], help="Keep warm sessions ready (start N, status, stop)")
+    p.add_argument("action", choices=["start", "status", "stop"])
+    p.add_argument("count", nargs="?", type=int, help="start: how many sessions to warm")
 
     p = sub.add_parser("sh", parents=[common], help="Run a raw shell command on the microVM (debugging)")
     p.add_argument("shell_command", metavar="COMMAND")
@@ -419,12 +438,20 @@ def _dispatch(args: argparse.Namespace) -> int:
         from .merge import cmd_merge
 
         return cmd_merge(ctx, args.branches, args.base, args.into, args.test, args.resolve, args.repo, args.new_session)
+    if args.command == "ship":
+        from .ship import cmd_ship
+
+        return cmd_ship(ctx, args.branches, args.into, args.test, args.title, args.upstream, args.dry_run, args.new_session)
     if args.command == "logs":
         return c.cmd_logs(ctx, args.job, not args.no_follow)
     if args.command == "status":
         from .extras import cmd_status
 
         return cmd_status(ctx, args.running, args.failed, **({"as_json": True} if args.json else {}))
+    if args.command == "wait":
+        from .wait import cmd_wait
+
+        return cmd_wait(ctx, args.jobs, args.timeout, args.any, args.all_running)
     if args.command == "office":
         return c.cmd_office(ctx, args.port, not args.no_browser, args.limit)
     if args.command == "fetch":
@@ -437,6 +464,16 @@ def _dispatch(args: argparse.Namespace) -> int:
         from .sessions import cmd_sessions
 
         return cmd_sessions(ctx, **({"as_json": True} if args.json else {}))
+    if args.command == "pool":
+        from . import pool
+
+        if args.action == "start":
+            if args.count is None:
+                raise KrError("Usage: kr pool start N")
+            return pool.cmd_pool_start(ctx, args.count)
+        if args.count is not None:
+            raise KrError(f"kr pool {args.action} takes no number.")
+        return pool.cmd_pool_status(ctx) if args.action == "status" else pool.cmd_pool_stop(ctx)
     return c.cmd_sh(ctx, args.shell_command)
 
 

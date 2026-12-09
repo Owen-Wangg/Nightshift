@@ -72,7 +72,7 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 │   ├── guard/                    # kr-guard agent, hook (guard.py, run-guard.sh) and test-guard.sh
 │   ├── steering/                 # agent.md, agent-tools.md and project.example.md (plus organization standards)
 └── kr/                           # The kr CLI (Python 3.10+, uv)
-    ├── src/kiro_remote/          # cli, commands, remote (runtime shell), sessions, aws, gitlocal, config, provisioning, doctor, console, extras, output, flow, merge, merge_remote, shard, office
+    ├── src/kiro_remote/          # cli, commands, remote (runtime shell), sessions, aws, gitlocal, config, provisioning, doctor, console, extras, output, flow, merge, merge_remote, ship, wait, shard, pool, office
     │   └── templates/            # base.yaml (shared stack) and developer.yaml (per-developer stack)
     └── tests/                    # pytest: client, provisioning and templates, runtime scripts
 ```

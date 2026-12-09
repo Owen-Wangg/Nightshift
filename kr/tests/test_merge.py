@@ -591,6 +591,20 @@ def test_cmd_merge_prints_the_report_and_returns_the_job_exit_code(monkeypatch, 
     assert "--push-partial" not in spec["command"] and "--test 'make t'" in spec["command"]
 
 
+def test_cmd_merge_exposes_the_result_dict_and_keeps_the_exit_code(monkeypatch, capsys):
+    ctx, _ = _fake_job(monkeypatch, "KR_MERGE_RESULT " + json.dumps(RESULT) + "\n")
+    out: dict = {}
+    assert m.cmd_merge(ctx, ["agent/*"], "main", "agent/integration-x", "make t", False, None, False, out) == 7
+    assert out["merged"] == ["agent/a"] and out["head"] == "f" * 40
+
+
+def test_cmd_merge_leaves_result_out_empty_without_a_result_line(monkeypatch, capsys):
+    ctx, _ = _fake_job(monkeypatch, "no result\n")
+    out: dict = {}
+    assert m.cmd_merge(ctx, ["agent/a"], "main", "agent/integration-x", None, False, None, False, out) == 7
+    assert out == {}
+
+
 def test_cmd_merge_with_resolve_starts_one_agent_on_the_integration_branch(monkeypatch, capsys):
     calls = []
     ctx, started = _fake_job(monkeypatch, "KR_MERGE_RESULT " + json.dumps(RESULT) + "\n", resolve_calls=calls)

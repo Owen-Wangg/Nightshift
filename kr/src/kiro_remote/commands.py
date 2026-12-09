@@ -72,7 +72,12 @@ class Context:
 
     def work_session(self, new: bool = False, mode: str = "run") -> Remote:
         """The current session for new jobs (one microVM shared by your jobs). mode is what starts it."""
-        session = new_session_id(self.cfg.developer) if new or not self.state.session else self.state.session
+        session = self.state.session if self.state.session and not new else None
+        if session is None and new:
+            from .pool import claim  # an idle warm pool session first, a cold one only when none is free
+
+            session = claim(self, mode)
+        session = session or new_session_id(self.cfg.developer)
         self.state.touch_session(session, mode)
         self.state.save()
         return self.remote(session)

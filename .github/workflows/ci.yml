@@ -148,7 +148,7 @@ jobs:
     name: agent image (lint, build, scan)
     # The image is arm64 only (AgentCore Runtime), so build it natively instead of under QEMU.
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -160,8 +160,11 @@ jobs:
           docker run --rm -v "$PWD/kiro:/work" -w /work
           ghcr.io/hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
           hadolint --failure-threshold warning Dockerfile
+      # The image pre-warms the uv cache from the lock files of this commit (kiro/kr-lock, as kr admin build-image does).
       - name: Build image
-        run: docker build -t kr-agent:ci kiro && docker image ls kr-agent:ci
+        run: |
+          mkdir -p kiro/kr-lock && cp kr/pyproject.toml kr/uv.lock kiro/kr-lock/
+          docker build -t kr-agent:ci kiro && docker image ls kr-agent:ci
       # Fails on CRITICAL findings that have a fix available (the same bar as the standards' ECR rule).
       - name: Trivy
         run: >
@@ -194,3 +197,10 @@ jobs:
           "$chrome" --headless --no-sandbox --disable-gpu --dump-dom "data:text/html,<p>kr-ok</p>" 2>/dev/null | grep -q kr-ok
           echo "chromium ok"
           EOF
+      # The kr office Chromium tests need playwright-cli and Chrome, which this image has. Run them in the
+      # image on a copy of the checkout, so a browser-only break (a ReferenceError after a merge) fails CI.
+      - name: kr office Chromium tests inside the image
+        run: |
+          docker run --rm --shm-size=1g -v "$PWD:/src:ro" --entrypoint bash kr-agent:ci -euo pipefail -c '
+            mkdir /tmp/repo && tar -C /src --exclude=./.git -cf - . | tar -C /tmp/repo -xf - && cd /tmp/repo/kr && uv sync --locked
+            KR_REQUIRE_NODE=1 KR_BROWSER_TESTS=1 uv run pytest -q -rs -p no:cacheprovider --no-cov -n 4 tests/test_office_browser*.py'

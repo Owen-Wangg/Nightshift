@@ -8,6 +8,7 @@ them, prints one table and ends every session it started.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import json
 import re
 import shlex
@@ -16,8 +17,10 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import pool as warm_pool
 from .config import KrError
 from .output import say
+from .pool import claim, pool_ids
 from .remote import new_session_id
 
 WEIGHTS_NAME = ".kr-shard-weights.json"
@@ -299,25 +302,60 @@ def format_report(results: list[ShardResult], interrupted: bool = False) -> str:
 class SessionRegistry:
     """The sessions this run started. Only these are ever stopped."""
 
-    def __init__(self, ctx, keep: bool):
+    def __init__(self, ctx, keep: bool, repo: str | None = None):
         self.ctx = ctx
         self.keep = keep
+        self.repo = repo  # slug of the repository being tested: pool sessions warmed for it come first
         self.lock = threading.Lock()
         self.live: set[str] = set()
+        self.pooled: set[str] = set()  # warm pool sessions this run took: released, never stopped
+        self.use_pool = bool(pool_ids())  # read once: no pool, no per-shard lookups
 
     def new(self) -> str:
-        session = new_session_id(self.ctx.cfg.developer)
+        session = claim(self.ctx, repo=self.repo) if self.use_pool else None  # an idle warm pool session first
         with self.lock:
+            if session:
+                self.pooled.add(session)
+                self.ctx.state.save()
+                return session
+            session = new_session_id(self.ctx.cfg.developer)
             self.live.add(session)
             self.ctx.state.track_session(session, "exec")
             self.ctx.state.save()
         return session
 
-    def stop(self, session: str) -> None:
+    def is_pooled(self, session: str) -> bool:
         with self.lock:
-            if session not in self.live:
+            return session in self.pooled
+
+    def recorded(self, session: str) -> None:
+        """The job is recorded on the session: restart the claim window so no other run takes it meanwhile."""
+        if self.is_pooled(session):
+            with contextlib.suppress(Exception):  # only a shorter claim window is lost
+                warm_pool.refresh(session)
+
+    def stop(self, session: str, healthy: bool = True) -> None:
+        """Release or stop a session this run used. A pooled session whose shard passed or failed goes back to
+        the pool, free to claim at once. Any other pooled session is dropped from the pool and stopped: it may
+        be dead or still run a job, and refreshing its idle time would make it look alive."""
+        with self.lock:
+            if session in self.pooled:
+                self.pooled.discard(session)
+                if healthy:
+                    self.ctx.state.track_session(session)  # back to the pool, idle time restarts
+                    self.ctx.state.save()
+                    with contextlib.suppress(Exception):  # the claim window then ends by itself
+                        warm_pool.release(session)
+                    return
+                unhealthy = True
+            else:
+                unhealthy = False
+            if not unhealthy and session not in self.live:
                 return
             self.live.discard(session)
+        if unhealthy:
+            with contextlib.suppress(Exception):  # pool.json is only a hint; the stop below matters
+                warm_pool.forget([session])
         try:
             self.ctx.remote(session).stop()
         except Exception as error:  # noqa: BLE001 - report, keep going: the other sessions must still be stopped
@@ -366,10 +404,13 @@ def _start_shard(run: Run, result: ShardResult, command: str) -> None:
             c._import_changes(run.ctx, remote, run.root, result.job_id, run.repo, run.history)
             spec = {"mode": "exec", "command": command, "repo": run.repo, "subdir": run.subdir}
             c._start_recorded(run.ctx, remote, result.job_id, "exec", run.repo["slug"], command, spec)
+            run.sessions.recorded(session)
             return
         except Exception as error:  # noqa: BLE001 - any failure to start is retried, then reported
             last = error
-            run.sessions.stop(session)
+            if run.sessions.is_pooled(session):
+                _cancel_job(run, result)  # the job may have started before the error
+            run.sessions.stop(session, healthy=False)
             if attempt + 1 < START_ATTEMPTS and not run.cancel.is_set():
                 say(f"Shard {result.index + 1} didn't start ({error}); trying once more in a new session.")
     raise KrError(str(last))
@@ -474,7 +515,10 @@ def run_shard(run: Run, result: ShardResult, command: str, durations: bool) -> S
     finally:
         result.seconds = time.monotonic() - began
         if result.session and not run.sessions.keep:
-            run.sessions.stop(result.session)
+            healthy = result.state in ("passed", "failed")
+            if not healthy and result.state != "timeout" and run.sessions.is_pooled(result.session):
+                _cancel_job(run, result)  # a pooled session outlives this run: no stray job may stay on it
+            run.sessions.stop(result.session, healthy)
     return result
 
 
@@ -516,7 +560,7 @@ def cmd_shard(ctx, jobs: int, command: str, history: bool = False, weights_file:
     repo = c._exec_repo(ctx, root)
     results = [ShardResult(i, group) for i, group in enumerate(groups)]
     commands = [shard_command(located, rest, group, durations) for group in groups]
-    sessions = SessionRegistry(ctx, keep_sessions)
+    sessions = SessionRegistry(ctx, keep_sessions, repo.get("slug"))
     run = Run(ctx, root, repo, c._subdir(root), history, timeout_minutes, sessions)
     ctx.s3()  # create the client before the threads share the AWS session
     say(f"Starting {len(groups)} shard(s), each in its own microVM (a cold start takes about 25 s).")

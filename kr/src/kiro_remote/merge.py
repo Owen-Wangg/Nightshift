@@ -184,7 +184,11 @@ class _Tee:
 
 
 def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str | None, resolve: bool,
-              repo_arg: str | None, new_session: bool = False) -> int:
+              repo_arg: str | None, new_session: bool = False, result_out: dict | None = None) -> int:
+    """Run the merge job and return the CLI exit code.
+
+    When `result_out` is a dict it is filled with the parsed KR_MERGE_RESULT (left empty when the log had none).
+    """
     from . import commands as c
     from .gitlocal import repo_root
 
@@ -215,6 +219,8 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
     if result is None:
         say(f"\nNo {mr.RESULT_MARKER} line in the log (exit {code}). Check it with: kr logs {job_id[-4:]}")
         return code or 1
+    if result_out is not None:
+        result_out.update(result)
     print("\n" + format_report(result), flush=True)
     if result.get("pushed"):
         link = compare_link(fork_url, into)

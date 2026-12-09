@@ -133,3 +133,25 @@ def test_rejected_session_id_needs_both_a_validation_error_and_a_malformed_id():
 
 def test_commands_and_provisioning_use_the_shared_say():
     assert commands.say is output.say and provisioning.say is output.say
+
+
+def test_lock_files_of_this_commit_go_into_the_zip_and_the_build_fails_without_them(tmp_path):
+    import zipfile
+
+    repo = tmp_path / "repo"
+    (repo / "kiro" / "kr-lock").mkdir(parents=True)
+    (repo / "kr").mkdir()
+    (repo / "kiro" / "Dockerfile").write_text("x")
+    (repo / "kiro" / "kr-lock" / "uv.lock").write_text("stale")
+    (repo / "kr" / "pyproject.toml").write_text("[project]\n")
+    (repo / "kr" / "uv.lock").write_text("fresh")
+    out = tmp_path / "o.zip"
+    provisioning._zip_image_source(repo / "kiro", out)
+    archive = zipfile.ZipFile(out)
+    assert sorted(archive.namelist()) == ["Dockerfile", "kr-lock/pyproject.toml", "kr-lock/uv.lock"]
+    assert archive.read("kr-lock/uv.lock") == b"fresh"
+    assert "!kr-lock" in (KIRO / ".dockerignore").read_text().splitlines()
+    assert "kiro/kr-lock/" in (KIRO.parent / ".gitignore").read_text().splitlines()
+    warm = DOCKERFILE.split("ARG KR_LOCK_REQUIRED=1")[1].split("playwright-cli --version")[0]
+    assert "exit 1" in warm and "uv sync --locked --no-install-project" in warm
+    assert "raw.githubusercontent.com" not in DOCKERFILE and "KR_LOCK_REF" not in DOCKERFILE

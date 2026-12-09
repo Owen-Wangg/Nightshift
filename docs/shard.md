@@ -65,6 +65,8 @@ This adds `--durations=0 --durations-min=0` to every shard, adds up the setup, c
 4. Waits for each job's `exit_code` in S3 (checked every 5 seconds), reads its log, and stops that shard's session.
 5. Prints one table (shard, files, time, result, pytest summary line), the failed test ids from all shards (`FAILED` and `ERROR` lines), and shards that did not finish. This goes to stdout; progress goes to stderr.
 
+If you started a warm pool with `kr pool start N`, each shard takes an idle pool session first and opens a cold one only when none is free, so the 25 s cold start disappears and the repository's `kr/.venv` is already synced. Pool sessions whose shard passed or failed are released, not stopped, when the run ends, and are free to claim at once; they bill until the idle timeout or `kr pool stop`. A pooled session whose shard did not finish cleanly (not started, error, dead, timeout, cancelled) gets its job cancelled, is removed from the pool and is stopped; if the stop fails, kr keeps the session record and prints `kr stop --session <id>`. Sessions warmed for this repository are taken first.
+
 ## Exit code
 
 | Code | Meaning |

@@ -86,9 +86,32 @@ RUN curl -fsSL -o /tmp/kiro-install.sh https://cli.kiro.dev/install \
     && test -x /home/agent/.local/bin/kiro-cli
 # Chromium for playwright-cli (Google Chrome has no Linux arm64 build), cached in ~/.cache/ms-playwright.
 RUN playwright-cli install-browser chromium
-# Python 3.12 (the version the UBC CIC standards use), in uv's default per-user folder, so the
-# first `uv run` doesn't download it. Other versions still download on demand.
-RUN uv python install 3.12 && uv cache clean
+# Python 3.12 (the version the UBC CIC standards use) and 3.10 (the oldest version kr supports, which CI
+# tests), in uv's default per-user folder, so the first `uv run` doesn't download them. Other versions
+# still download on demand. The cache clean drops what the installs left behind before the warm-up below.
+RUN uv python install 3.12 3.10 && uv cache clean
+# Warm uv's cache with kr's locked dependencies (dev group included: pytest, pytest-xdist, ruff) for both
+# Python versions, so `uv sync` / `uv run` in a fresh clone links packages from the cache instead of
+# downloading them. UV_CACHE_DIR is set in the runtime environment below, so the agent user finds it.
+# kr/pyproject.toml and kr/uv.lock lie outside this build context (kiro/), so they must be in kiro/kr-lock/
+# (kr admin build-image adds them to the zip; CI copies them there before docker build). Nothing is fetched
+# from the network, so the cache matches the lock of the commit being built. A missing file fails the build,
+# unless the build runs with --build-arg KR_LOCK_REQUIRED=0, which skips the warm-up with a warning.
+ARG KR_LOCK_REQUIRED=1
+ENV UV_CACHE_DIR=/home/agent/.cache/uv
+COPY --chown=agent:agent pip-constraints.txt kr-lock/pyproject.tom[l] kr-lock/uv.loc[k] /tmp/kr-lock/
+RUN set -eu; \
+    cd /tmp/kr-lock; \
+    if [ -s pyproject.toml ] && [ -s uv.lock ]; then \
+      for py in 3.12 3.10; do uv sync --locked --no-install-project --python "$py"; done; \
+    elif [ "$KR_LOCK_REQUIRED" = "0" ]; then \
+      echo "WARNING: kiro/kr-lock/ has no pyproject.toml and uv.lock, uv cache not warmed" >&2; \
+    else \
+      echo "ERROR: kiro/kr-lock/pyproject.toml and kiro/kr-lock/uv.lock are missing. Copy kr/pyproject.toml and kr/uv.lock into kiro/kr-lock/ before docker build (kr admin build-image does it), or build with --build-arg KR_LOCK_REQUIRED=0 to skip the uv cache warm-up." >&2; \
+      exit 1; \
+    fi; \
+    cd /; rm -rf /tmp/kr-lock; \
+    du -sh "$UV_CACHE_DIR" || true
 # Fail the build if the agent user cannot run the browser CLI the steering tells it to use.
 RUN playwright-cli --version
 USER root
