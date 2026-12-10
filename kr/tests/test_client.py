@@ -23,7 +23,7 @@ def test_aws_clients_fail_fast_on_a_bad_network():
     from kiro_remote.aws import make_session
 
     client = make_session(None, "ca-central-1").client("s3")
-    assert client.meta.config.connect_timeout == 10
+    assert client.meta.config.connect_timeout == 5
     assert client.meta.config.read_timeout == 60
     assert client.meta.config.retries["total_max_attempts"] == 3
 
@@ -91,7 +91,7 @@ def test_exit_filter_extracts_marker(capsys):
 
 def test_exit_status():
     assert exit_status("0") == 0 and exit_status("7") == 7
-    assert exit_status("stopped") == 1 and exit_status("running") == 1
+    assert exit_status("stopped") == 125 and exit_status("running") == 1
 
 
 # ------------------------------------------------------------------ names and repos
@@ -330,7 +330,7 @@ def test_exit_filter_marker_split_and_mid_line_text():
 def test_exit_status_maps_signals():
     assert exit_status("-15") == 143
     assert exit_status("0") == 0 and exit_status("7") == 7
-    assert exit_status("stopped") == 1
+    assert exit_status("stopped") == 125  # not 1: a script tells a lost job from a failed one
 
 
 # ------------------------------------------------------------------ state file
@@ -774,3 +774,13 @@ def test_login_hint_covers_rejected_credentials():
     rejected = be.ClientError({"Error": {"Code": "UnrecognizedClientException", "Message": "bad"}}, "Op")
     assert "rejected your credentials" in login_hint(rejected, "p")
     assert "rejected your credentials" in login_hint(be.PartialCredentialsError(provider="env", cred_var="x"), "p")
+
+
+@pytest.mark.parametrize("code", ["InvalidAccessKeyId", "SignatureDoesNotMatch", "InvalidSignatureException", "AuthFailure"])
+def test_login_hint_recognises_bad_access_keys_from_s3(code):
+    from botocore.exceptions import ClientError
+
+    from kiro_remote.aws import login_hint
+
+    hint = login_hint(ClientError({"Error": {"Code": code, "Message": "m"}}, "GetObject"), "dev")
+    assert hint and "rejected your credentials" in hint

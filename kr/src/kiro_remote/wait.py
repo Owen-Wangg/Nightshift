@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import time
 
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError, ReadTimeoutError
+from botocore.exceptions import ConnectionError as BotoConnectionError
 
-from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, parallel_map, poll_delay, read_beat, read_exit_code
-from .config import KrError
+from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, parallel_map, poll_delay, read_beat, read_exit_code
+from .config import STOPPED_EXIT, KrError, strip_urls
 from .output import say
 
 POLL_SECONDS = 12  # longest wait between checks; the first ones are shorter (poll_delay)
@@ -73,8 +74,9 @@ def _row(job_id: str, state: str) -> str:
 
 def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bool = False,
              all_running: bool = False, *, sleep=time.sleep, clock=time.time) -> int:
-    """Wait for the jobs. 0 when every job that ended exited 0 (with --any: the first to end did), 1 otherwise
-    (a failed or stopped job), 124 on timeout, 130 on Ctrl+C. Jobs are never cancelled."""
+    """Wait for the jobs. Exit codes: 0 when every job that ended exited 0 (with --any: the first to end did),
+    1 when a job failed, 125 when none failed but a job was stopped (its session ended before it finished),
+    124 on timeout, 130 on Ctrl+C, 2 on an error (expired login, S3 unreadable). Jobs are never cancelled."""
     if timeout_min is not None and timeout_min <= 0:
         raise KrError("--timeout must be more than 0 minutes.")
     if not refs and not all_running:
@@ -119,11 +121,15 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                     states[job_id] = state
                 failures = 0
             except (BotoCoreError, ClientError) as error:
+                hint = login_hint(error, getattr(ctx.cfg, "profile", None))
+                if hint and not isinstance(error, (BotoConnectionError, HTTPClientError, ReadTimeoutError)):
+                    # An expired login or a missing profile cannot succeed on a retry: say so once, at once.
+                    raise KrError(strip_urls(hint) + " The jobs keep running.") from error
                 failures += 1
                 if failures >= MAX_READ_FAILURES:
                     _print(ids, states)
-                    raise KrError(f"Couldn't read job state from S3 {failures} times in a row ({error}). "
-                                  "The jobs keep running; try again.") from error
+                    raise KrError(f"Couldn't read job state from S3 {failures} times in a row "
+                                  f"({strip_urls(str(error))}). The jobs keep running; try again.") from error
             finished = [is_done(states[j]) for j in ids]
             if (any(finished) if any_job else all(finished)):
                 break
@@ -137,10 +143,24 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
         say("\nStopped waiting. The jobs keep running.")
         return 130
     _print(ids, states)
+    _print_hints(ctx, ids, states)
     ended = [states[j] for j in ids if is_done(states[j])]
-    return 0 if all(succeeded(s) for s in ended) else 1
+    if all(succeeded(s) for s in ended):
+        return 0
+    return STOPPED_EXIT if all(s == "stopped" or succeeded(s) for s in ended) else 1
 
 
 def _print(ids: list[str], states: dict[str, str]) -> None:
     for job_id in ids:
         print(_row(job_id, states[job_id]))
+
+
+def _print_hints(ctx, ids: list[str], states: dict[str, str]) -> None:
+    """For each waited job that ended with an error, one line when its engine stopped it: how to continue on the other."""
+    from .commands import engine_unavailable, print_handoff_hint
+
+    for job_id in ids:
+        if states[job_id].startswith("finished:") and not succeeded(states[job_id]):
+            record = engine_unavailable(ctx, job_id)
+            if record:
+                print_handoff_hint(job_id, record, ctx.cfg)

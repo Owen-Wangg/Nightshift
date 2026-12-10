@@ -134,6 +134,7 @@ def plan_steps(det: dict, patterns: list[str], into: str, test: str | None, titl
          f"fast-forward {fr}/{MAIN} to {ur}/{MAIN} (no force) when it is behind"),
         f"kr merge {' '.join(patterns)} --into {into}" + (f" --test {test!r}" if test else "") + f" (fork {det['fork']})",
         f"only if the merge exited 0: gh pr create --repo {det['upstream']} --head {into} --base {MAIN} --title {title!r}",
+        "refuse if the PR (new or reused) does not target main or its head is not the tested sha",
         "gh pr merge <PR> --merge --match-head-commit <tested head sha> (an open PR for the same head is reused)",
         f"update local {MAIN} from {ur}/{MAIN} (fast-forward only)",
         f"git push {fr} {MAIN}:{MAIN} (no force)",
@@ -154,20 +155,49 @@ def tested_head(root: Path, det: dict, into: str, result: dict) -> str:
     return head
 
 
-def find_open_pr(root: Path, det: dict, into: str) -> str:
+def open_prs(root: Path, det: dict, into: str) -> list[dict]:
+    """Open PRs of the upstream whose head is the fork's integration branch."""
     owner = det["fork"].split("/")[0]
     out = run(["gh", "pr", "list", "--repo", det["upstream"], "--head", into, "--state", "open",
-               "--json", "url,headRepositoryOwner"], cwd=root).stdout or "[]"
-    for pr in json.loads(out):
-        if ((pr.get("headRepositoryOwner") or {}).get("login") or "").lower() == owner.lower() and pr.get("url"):
-            return pr["url"]
-    return ""
+               "--json", "url,headRepositoryOwner,baseRefName"], cwd=root).stdout or "[]"
+    return [pr for pr in json.loads(out) if pr.get("url")
+            and ((pr.get("headRepositoryOwner") or {}).get("login") or "").lower() == owner.lower()]
 
 
-def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str) -> str:
+def check_base(root: Path, det: dict) -> None:
+    """Refuse unless the upstream's default branch is the base kr ship targets (MAIN)."""
+    out = run(["gh", "repo", "view", det["upstream"], "--json", "defaultBranchRef"], cwd=root).stdout or "{}"
+    default = ((json.loads(out).get("defaultBranchRef") or {}).get("name") or "")
+    if default != MAIN:
+        raise KrError(f"The default branch of {det['upstream']} is {default or 'unknown'}, not {MAIN}. "
+                      f"kr ship only targets {MAIN}; nothing was shipped.")
+
+
+def check_pr(root: Path, det: dict, url: str) -> str:
+    """The PR's head sha, after checking that it targets MAIN."""
+    out = run(["gh", "pr", "view", url, "--repo", det["upstream"], "--json", "baseRefName,headRefOid"],
+              cwd=root).stdout or "{}"
+    info = json.loads(out)
+    if info.get("baseRefName") != MAIN:
+        raise KrError(f"The PR {url} targets {info.get('baseRefName') or 'an unknown base'}, not {MAIN}. "
+                      "Not merging it.")
+    return str(info.get("headRefOid") or "")
+
+
+def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str, test_exit: int | None = 0,
+                      no_test: bool = False) -> str:
     owner = det["fork"].split("/")[0]
-    body = f"Integration branch {into} from {det['fork']}, merged and tested by kr ship."
-    url = find_open_pr(root, det, into)
+    if not no_test and test_exit != 0:
+        raise KrError(f"The tests did not pass (exit {test_exit}); not opening or merging a PR.")
+    body = (f"Integration branch {into} from {det['fork']}, merged by kr ship. WARNING: shipped with --no-test; "
+            "the tests were NOT run." if no_test else
+            f"Integration branch {into} from {det['fork']}, merged and tested by kr ship.")
+    existing = open_prs(root, det, into)
+    wrong = [pr for pr in existing if pr.get("baseRefName") != MAIN]
+    if wrong:
+        raise KrError(f"An open PR for {owner}:{into} already targets {wrong[0].get('baseRefName') or 'another base'}, "
+                      f"not {MAIN}: {wrong[0]['url']}. Close it or change its base, then run kr ship again.")
+    url = existing[0]["url"] if existing else ""
     if url:
         say(f"Reusing the open PR {url}")
     else:
@@ -176,6 +206,9 @@ def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str) -
         url = out.splitlines()[-1].strip() if out else ""
         if not url:
             raise KrError("gh pr create printed no PR URL.")
+    pr_head = check_pr(root, det, url)
+    if pr_head and pr_head != head:
+        raise KrError(f"The PR {url} has head {pr_head}, but the tested head is {head}. Not merging it.")
     try:
         run(["gh", "pr", "merge", url, "--merge", "--match-head-commit", head], cwd=root)
     except KrError:
@@ -194,12 +227,23 @@ def fast_forward_main(root: Path, det: dict) -> None:
     git(root, "push", fr, f"{MAIN}:{MAIN}")
 
 
-def delete_merged(root: Path, remote: str, branches: list[str]) -> tuple[list[str], list[str]]:
-    """(deleted, kept). A branch goes only when the fork's copy is an ancestor of local main."""
+def fork_default(root: Path, remote: str) -> str:
+    """The fork's default branch (HEAD of the remote), or "" when it cannot be told."""
+    out = run(["git", "ls-remote", "--symref", remote, "HEAD"], cwd=root, check=False).stdout or ""
+    for line in out.splitlines():
+        if line.startswith("ref: refs/heads/"):
+            return line.split()[1][len("refs/heads/"):]
+    return ""
+
+
+def delete_merged(root: Path, remote: str, branches: list[str], into: str = "") -> tuple[list[str], list[str]]:
+    """(deleted, kept). A branch goes only when it is an agent/* branch or the integration branch, is not the
+    fork's default branch, and the fork's copy is an ancestor of local main."""
     git(root, "fetch", remote)
     deleted, kept = [], []
+    default = fork_default(root, remote)
     for name in branches:
-        if name in mr.PROTECTED:
+        if name in mr.PROTECTED or name == default or not (name.startswith("agent/") or name == into):
             continue
         ref = f"refs/remotes/{remote}/{name}"
         if run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=root, check=False).returncode != 0:
@@ -213,9 +257,13 @@ def delete_merged(root: Path, remote: str, branches: list[str]) -> tuple[list[st
 
 
 def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str | None, upstream: str | None,
-             dry_run: bool = False, new_session: bool = False) -> int:
+             dry_run: bool = False, new_session: bool = False, no_test: bool = False) -> int:
     mg.check_patterns(patterns)
     into = mg.check_into(into)
+    if bool(test) == bool(no_test):
+        raise KrError("kr ship needs --test CMD, or --no-test to ship without running tests (not both).")
+    if no_test:
+        say("WARNING: --no-test: nothing is tested before this ships; the PR body will say so.")
     if upstream:
         check_slug(upstream)
     root = repo_root()
@@ -228,18 +276,22 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
         return 0
     check_clean(root)
     check_main(root, det)
+    check_base(root, det)
     result: dict = {}
     code = mg.cmd_merge(ctx, patterns, MAIN, into, test, False, det["fork"], new_session, result)
     if code != 0:
         say(f"kr merge exited {code}; nothing was shipped.")
         return code
     head = tested_head(root, det, into, result)
-    url = open_and_merge_pr(root, det, into, title, head)
+    url = open_and_merge_pr(root, det, into, title, head, result.get("test_exit"), no_test)
+    # Tests count as passed only if they ran, exited 0, and ran on the head that was merged (checked above).
+    tested_sha = str(result.get("head") or "")
+    passed = bool(test) and result.get("test_exit") == 0 and tested_sha == head
     say(f"Merged {url}")
     fr, ur = det["fork_remote"], det["upstream_remote"]
     try:
         fast_forward_main(root, det)
-        deleted, kept = delete_merged(root, fr, [*result.get("merged", []), into])
+        deleted, kept = delete_merged(root, fr, [*result.get("merged", []), into], into)
     except KrError as err:
         say(f"The PR {url} is already merged; only the local clean-up failed: {err}")
         say("Recover with:")
@@ -249,6 +301,8 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
         raise
     say("\nkr ship summary")
     say(f"  PR: {url}")
+    say("  Tests: " + ("passed" if passed else "not run" if not test else "not verified on the merged sha"))
+    say(f"  tested sha: {tested_sha if passed else '(none)'}; merged sha: {head}")
     say(f"  {MAIN}: fast-forwarded from {det['upstream_remote']} and pushed to {det['fork_remote']}")
     say(f"  deleted on {det['fork_remote']}: {', '.join(deleted) or '(none)'}")
     if kept:

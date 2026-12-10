@@ -14,7 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from . import __version__
 from .aws import login_hint
-from .config import IDLE_TIMEOUT_RANGE, Config, KrError
+from .config import ENGINES, IDLE_TIMEOUT_RANGE, Config, KrError, default_engine, save_engine, strip_urls
 
 ROLE_CHOICES = ("ceo", "board", "dev", "qa", "research", "ops", "judge")  # same as commands.ROLE_CHOICES
 
@@ -59,6 +59,16 @@ def _budget(text: str) -> float:
     return value
 
 
+def _positive_usd(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid amount: {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a number above 0, got {text!r}")
+    return value
+
+
 def _positive_int(text: str) -> int:
     try:
         value = int(text)
@@ -71,9 +81,9 @@ def _positive_int(text: str) -> int:
 
 EXAMPLES = """\
 everyday:
-  kr exec "npm test"                 run a command on your current changes (no AI, no Kiro credits)
+  kr exec "npm test"                 run a command on your current changes (no AI, so no agent cost)
   kr exec "npm ci && npm run build" --fetch dist
-  kr run "Fix the flaky login test"  give Kiro a task; it pushes an agent/* branch to your fork
+  kr run "Fix the flaky login test"  give the agent a task; it pushes an agent/* branch to your fork
   kr shard --jobs 4 -- pytest -q tests   split a pytest run by file across 4 microVMs, one table, one exit code
   kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
   kr merge 'agent/office-*' --test "npm test"   merge many branches deterministically, test, push one branch
@@ -83,7 +93,7 @@ everyday:
   kr cancel [JOB]                    stop one job and leave the session and other jobs running
   kr office                          watch your jobs as characters in a local pixel-art office
   kr logs [JOB]                      follow a job's output
-  kr attach                          live Kiro session (Ctrl+B then D to detach)
+  kr attach                          live agent session (Ctrl+B then D to detach)
   kr fan prompts.txt --stop-when-done   ... and stop the session once every job has finished
   kr sessions                        list the sessions kr started and which are probably alive
   kr stop                            end the session so it stops billing (--all: every tracked session)
@@ -93,6 +103,7 @@ setup:
   kr doctor                          check everything and say what to fix
   kr whoami                          show the profile, region, stack and session kr will use
   kr keys | kr upgrade | kr offboard
+  kr engine [kiro|claude]            show or save the default agent engine (--engine on run, fan, resume overrides)
   kr completion bash                 tab completion: kr completion bash >> ~/.bashrc  (zsh works too)
   kr admin deploy-base | kr admin build-image   (once per account, by a lead)
 """
@@ -116,29 +127,34 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--profile", help="AWS profile (default: the one saved by kr onboard; $AWS_PROFILE overrides both)")
     common.add_argument("--region", help="AWS Region (default: the one saved by kr onboard)")
 
-    parser = _KrParser(prog="kr", description="Run Kiro tasks and ordinary commands on Amazon "
+    parser = _KrParser(prog="kr", description="Run AI agent tasks (Claude Code or Kiro) and ordinary commands on Amazon "
                                      "Bedrock AgentCore instead of your laptop.", epilog=EXAMPLES,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"kr {__version__}")
     sub = parser.add_subparsers(dest="command", required=True, metavar="<command>")
 
-    p = sub.add_parser("run", parents=[common], help="Give Kiro a task in a fresh copy of the repository")
+    p = sub.add_parser("run", parents=[common], help="Give the agent a task in a fresh copy of the repository")
     p.add_argument("prompt")
     p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
     p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
-    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--model", help="claude: sonnet, haiku or opus; kiro: a Kiro model id such as claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: $KR_ENGINE, else the one saved by kr engine, else claude)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
     p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research, ops or judge "
                    "(judge is stored as board). Shown by kr office")
+    p.add_argument("--max-usd", type=_positive_usd, metavar="N",
+                   help="claude only: stop the job when its estimated model spend reaches N US dollars "
+                   "(default: the stack's JobMaxUsd, 20)")
 
     p = sub.add_parser("fan", parents=[common], help="Start one background kr run per line of a prompt file")
     p.add_argument("prompt_file", metavar="PROMPT_FILE", help="One prompt per line ('-' reads standard input)")
     p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
     p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
-    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--model", help="claude: sonnet, haiku or opus; kiro: a Kiro model id such as claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: $KR_ENGINE, else the one saved by kr engine, else claude)")
     p.add_argument("--max-jobs", type=_positive_int, default=8, metavar="N",
                    help="Refuse more than N prompts (default: 8; raise it on purpose)")
     p.add_argument("--stop-when-done", action="store_true",
@@ -148,6 +164,9 @@ def _parser() -> argparse.ArgumentParser:
                    "(default: 480, a little over the 7 h 30 min job limit)")
     p.add_argument("--allow-overlap", action="store_true",
                    help="Start even when lines declare overlapping [files: ...] (default: refuse)")
+    p.add_argument("--max-usd", type=_positive_usd, metavar="N",
+                   help="claude only: stop the job when its estimated model spend reaches N US dollars "
+                   "(default: the stack's JobMaxUsd, 20)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
@@ -162,6 +181,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="Check the manifest and print the plan; start nothing")
     p.add_argument("--resolve", action="store_true",
                    help="Integrate with an agent job that may resolve conflicts (default: the deterministic kr merge script)")
+    p.add_argument("--engine", choices=ENGINES, help="Engine of every agent job; replaces the manifest's top-level "
+                   "engine (an engine on a task, planner or reviewer still wins)")
+    p.add_argument("--model", help="Model of every agent job (claude: sonnet, haiku or opus)")
+    p.add_argument("--protect-tests", action="store_true",
+                   help="Also block edits to existing test files in every agent job")
 
     p = sub.add_parser("merge", parents=[common], help="Merge many agent/* branches into one tested integration branch")
     p.add_argument("branches", nargs="+", metavar="BRANCH_OR_GLOB", help="Branches of your fork; globs like 'agent/office-*' work")
@@ -175,7 +199,8 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ship", parents=[common], help="kr merge, then PR, merge, update main and delete merged branches")
     p.add_argument("branches", nargs="+", metavar="BRANCH_OR_GLOB", help="Branches of your fork; globs like 'agent/office-*' work")
     p.add_argument("--into", required=True, metavar="integration/NAME", help="Integration branch: agent/integration-NAME or integration/NAME")
-    p.add_argument("--test", metavar="CMD", help="Command to run on the merged branch; nothing ships if it fails")
+    p.add_argument("--test", metavar="CMD", help="Command to run on the merged branch; nothing ships if it fails (required unless --no-test)")
+    p.add_argument("--no-test", action="store_true", help="Ship without running tests (warns; the PR body says so). Excludes --test")
     p.add_argument("--title", metavar="T", help="Title of the pull request (default: Merge <integration branch>)")
     p.add_argument("--upstream", metavar="OWNER/NAME", help="Upstream repository (default: the parent of the fork, from gh)")
     p.add_argument("--dry-run", action="store_true", help="Print the steps; change nothing")
@@ -183,7 +208,13 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
-    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--model", help="claude: sonnet, haiku or opus; kiro: a Kiro model id such as claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: the engine of the job being resumed; "
+                   "the other engine hands the task over: kr resume JOB --engine OTHER [PROMPT], fresh conversation, same branch; "
+                   "the handoff keeps the old job's --protect-tests and --role)")
+    p.add_argument("--max-usd", type=_positive_usd, metavar="N",
+                   help="claude only: stop the job when its estimated model spend reaches N US dollars "
+                   "(default: the stack's JobMaxUsd, 20)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
@@ -208,7 +239,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-sessions", action="store_true", help="Don't stop the sessions afterwards (they keep billing)")
     p.add_argument("shard_command", nargs="+", metavar="COMMAND", help="After --: the pytest command (or one quoted string)")
 
-    p = sub.add_parser("logs", parents=[common], help="Follow a job's output (default: the latest job)")
+    p = sub.add_parser("logs", parents=[common], help="Follow a job's output (default: the latest job)",
+                       description="Follow a job's output (default: the latest job). Exit code: the job's own "
+                       "(128+n for a signal), 125 when the job was stopped before it finished (its session ended), "
+                       "2 on a kr error.")
     p.add_argument("job", nargs="?")
     p.add_argument("--no-follow", action="store_true", help="Print what's there and return")
 
@@ -217,7 +251,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--failed", action="store_true", help="Only jobs that failed or were stopped")
     p.add_argument("--json", action="store_true", help="Print a JSON array on stdout")
 
-    p = sub.add_parser("wait", parents=[common], help="Wait until jobs end; exit 0 only if all exited 0")
+    p = sub.add_parser("wait", parents=[common], help="Wait until jobs end; exit 0 only if all exited 0",
+                       description="Wait until jobs end. Exit code: 0 all ended jobs exited 0, 1 a job failed, "
+                       "125 no job failed but one was stopped (its session ended), 124 timeout, 130 Ctrl+C, "
+                       "2 kr error (for example an expired AWS login).")
     p.add_argument("jobs", nargs="*", metavar="JOB", help="Job IDs or their last 4 characters")
     p.add_argument("--all-running", action="store_true", help="Also wait for every job that is running now")
     p.add_argument("--any", action="store_true", help="Return as soon as one job has ended")
@@ -225,6 +262,10 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("cancel", parents=[common], help="Stop one job (default: the latest); other jobs keep running")
     p.add_argument("job", nargs="?", help="Job ID or its last 4 characters")
+
+    p = sub.add_parser("engine", help="Show or save the default agent engine (kiro or claude)")
+    p.add_argument("engine", nargs="?", choices=ENGINES, help="Save this engine as the default "
+                   "(without it: show the current default and where it comes from)")
 
     sub.add_parser("whoami", parents=[common], help="Show the profile, region, stack and session kr uses")
 
@@ -242,8 +283,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--job", help="Job ID or its last 4 characters (default: the latest job)")
     p.add_argument("--to", default=".", help="Local folder to extract into (default: current folder)")
 
-    p = sub.add_parser("attach", parents=[common], help="Live Kiro session in tmux")
-    p.add_argument("--job", help="Open Kiro in that job's workspace")
+    p = sub.add_parser("attach", parents=[common], help="Live agent session in tmux")
+    p.add_argument("--job", help="Open the agent in that job's workspace")
     p.add_argument("--new-session", action="store_true")
 
     p = sub.add_parser("stop", parents=[common], help="End the current session now")
@@ -279,7 +320,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--takeover", action="store_true",
                    help="Use a name even though another login created it (for example after your login name changed)")
 
-    sub.add_parser("keys", parents=[common], help="Replace your Kiro key and GitHub token")
+    sub.add_parser("keys", parents=[common], help="Replace your GitHub token (and the optional Kiro key)")
     p = sub.add_parser("upgrade", parents=[common], help="Move your runtime to the latest agent image")
     p.add_argument("--aws-access", choices=["none", "view"], default=None,
                    help="Change the AWS permissions inside the session (default: keep the current setting)")
@@ -304,6 +345,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--source", help="Image source folder (default: kiro/ in this repository)")
     p.add_argument("--allow-dirty", action="store_true",
                    help="Build even though the image source has uncommitted changes")
+    p.add_argument("--team-steering", metavar="DIR",
+                   help="Folder of team steering *.md files to put in the image (saved in config.json; "
+                        "KR_TEAM_STEERING overrides)")
     parser.commands = sub.choices  # name -> subparser, for kr completion
     return parser
 
@@ -340,6 +384,20 @@ def _role(args: argparse.Namespace) -> dict:
     return {"role": args.role} if args.role else {}
 
 
+def _is_job_ref(ctx, text: str) -> bool:
+    """True when `text` is one word that names a job started from this machine (its id or its last characters)."""
+    word = text.strip()
+    return bool(word) and " " not in word and any(job.id == word or job.id.endswith(word) for job in ctx.state.jobs)
+
+
+def _engine(args: argparse.Namespace) -> dict:
+    """--engine and --max-usd as keyword arguments, left out when not given."""
+    options: dict = {"engine": args.engine} if args.engine else {}
+    if getattr(args, "max_usd", None) is not None:
+        options["max_usd"] = args.max_usd
+    return options
+
+
 def _wait_options(args: argparse.Namespace) -> dict:
     """--stop-when-done, --timeout and --allow-overlap as keyword arguments, left out when not given."""
     options: dict = {}
@@ -374,7 +432,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "admin":
         if args.admin_command == "deploy-base":
             return p.admin_deploy_base(args.profile, args.region, args.prefix)
-        return p.admin_build_image(args.profile, args.region, args.prefix, args.source, args.allow_dirty)
+        return p.admin_build_image(args.profile, args.region, args.prefix, args.source, args.allow_dirty, args.team_steering)
     if args.command == "doctor":
         from .doctor import run_doctor
 
@@ -384,7 +442,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         from .flow import cmd_flow
 
         return cmd_flow(args.profile, args.region, args.manifest, args.repo, args.max_jobs, args.dry_run,
-                        **({"resolve": True} if args.resolve else {}))
+                        **({"resolve": True} if args.resolve else {}),
+                        **{k: v for k, v in (("engine", args.engine), ("model", args.model),
+                                             ("protect_tests", args.protect_tests)) if v})
 
     if args.command == "completion":
         from .extras import completion_script
@@ -395,6 +455,14 @@ def _dispatch(args: argparse.Namespace) -> int:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(newline="\n")
         print(completion_script(args.shell, words, values), end="")
+        return 0
+    if args.command == "engine":
+        if args.engine:
+            print(f"Default engine saved: {args.engine} ({save_engine(args.engine)}). "
+                  "$KR_ENGINE and --engine still override it.")
+        else:
+            engine, source = default_engine()
+            print(f"{engine} ({source})")
         return 0
     if args.command == "fan" and args.timeout is not None:
         if not args.stop_when_done:
@@ -417,15 +485,19 @@ def _dispatch(args: argparse.Namespace) -> int:
         return cmd_cancel(ctx, args.job)
     if args.command == "run":
         return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session,
-                         args.protect_tests, **_role(args))
+                         args.protect_tests, **_role(args), **_engine(args))
     if args.command == "fan":
         return c.cmd_fan(ctx, args.prompt_file, args.repo, args.base, args.model, args.new_session, args.max_jobs,
-                         args.protect_tests, **_role(args), **_wait_options(args))
+                         args.protect_tests, **_role(args), **_wait_options(args), **_engine(args))
     if args.command == "resume":
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')
-        job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
-        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args))
+        if len(args.args) == 1 and args.engine and _is_job_ref(ctx, args.args[0]):
+            job, prompt = args.args[0], ""  # `kr resume JOB --engine OTHER`: a handoff needs no prompt
+        else:
+            job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
+        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args),
+                           **_engine(args))
     if args.command == "exec":
         return c.cmd_exec(ctx, args.shell_command, args.bg, args.full, args.fetch, args.new_session)
     if args.command == "shard":
@@ -441,7 +513,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "ship":
         from .ship import cmd_ship
 
-        return cmd_ship(ctx, args.branches, args.into, args.test, args.title, args.upstream, args.dry_run, args.new_session)
+        return cmd_ship(ctx, args.branches, args.into, args.test, args.title, args.upstream, args.dry_run, args.new_session, args.no_test)
     if args.command == "logs":
         return c.cmd_logs(ctx, args.job, not args.no_follow)
     if args.command == "status":
@@ -546,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
             print("kr: if this looks like a bug, report it at https://github.com/UBC-CIC/Kiro-AgentCore/issues "
                   "with the KR_DEBUG=1 output.", file=sys.stderr)
             return 2
-        print(f"kr: {hint}", file=sys.stderr)
+        print(f"kr: {strip_urls(hint)}", file=sys.stderr)
         return 2
 
 

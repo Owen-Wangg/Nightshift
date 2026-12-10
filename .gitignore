@@ -13,9 +13,10 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Personal steering: project settings and copied org standards (still baked into the image)
+# Personal steering: project settings, old copied team standards and the team bundle (kr admin build-image --team-steering)
 kiro/steering/project.md
 kiro/steering/ubc-cic-*.md
+kiro/team-steering/
 .coverage
 
 # Local Kiro workspace context (per-machine, not shared)

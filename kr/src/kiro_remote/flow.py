@@ -31,7 +31,7 @@ from typing import Protocol
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .aws import parallel_map, poll_delay
-from .config import KrError
+from .config import ENGINES, KrError
 
 DEFAULT_MAX_JOBS = 8
 DEFAULT_FIX_ROUNDS = 2
@@ -54,8 +54,9 @@ _BASE_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _GLOB_CHARS = "*?["
 
-TOP_KEYS = {"name", "goal", "base", "max_fix_rounds", "planner", "tasks", "test", "reviewer"}
+TOP_KEYS = {"name", "goal", "base", "max_fix_rounds", "planner", "tasks", "test", "reviewer", "engine"}
 TASK_KEYS = {"id", "branch", "files", "prompt"}
+TASK_OPTIONAL = {"engine"}
 
 
 # ------------------------------------------------------------------ manifest
@@ -67,6 +68,7 @@ class Task:
     branch: str
     files: tuple[str, ...]
     prompt: str
+    engine: str | None = None    # overrides the manifest engine for this task's worker and fix jobs
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,9 @@ class Manifest:
     base: str | None = None
     max_fix_rounds: int = DEFAULT_FIX_ROUNDS
     planner_prompt: str | None = None
+    engine: str | None = None            # all agent jobs; None = KR_ENGINE, else the saved kr engine, else claude
+    planner_engine: str | None = None
+    reviewer_engine: str | None = None
 
     @property
     def integration_branch(self) -> str:
@@ -390,7 +395,18 @@ def _text(value, errors: list[str], where: str, required: bool = True) -> str | 
     return value.strip()
 
 
-def _section(data: dict, key: str, errors: list[str], required: bool, field_name: str) -> str | None:
+def _engine(value, errors: list[str], where: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value.strip().lower() not in ENGINES:
+        errors.append(f"{where}: {value!r} must be one of: {', '.join(ENGINES)}")
+        return None
+    return value.strip().lower()
+
+
+def _section(data: dict, key: str, errors: list[str], required: bool, field_name: str,
+             engine: list | None = None) -> str | None:
+    """The text of a section map. With `engine` (a list), the section's optional engine is appended to it."""
     section = data.get(key)
     if section is None:
         if required:
@@ -399,8 +415,11 @@ def _section(data: dict, key: str, errors: list[str], required: bool, field_name
     if not isinstance(section, dict):
         errors.append(f"{key}: must be a map with '{field_name}'")
         return None
-    for unknown in sorted(set(section) - {field_name}):
-        errors.append(f"{key}.{unknown}: unknown key (allowed: {field_name})")
+    allowed = {field_name} | ({"engine"} if engine is not None else set())
+    for unknown in sorted(set(section) - allowed, key=str):
+        errors.append(f"{key}.{unknown}: unknown key (allowed: {', '.join(sorted(allowed))})")
+    if engine is not None:
+        engine.append(_engine(section.get("engine"), errors, f"{key}.engine"))
     return _text(section.get(field_name), errors, f"{key}.{field_name}")
 
 
@@ -467,9 +486,12 @@ def validate_manifest(data) -> Manifest:
     elif rounds > HARD_MAX_FIX_ROUNDS:
         errors.append(f"max_fix_rounds: {rounds} is over the hard maximum of {HARD_MAX_FIX_ROUNDS}")
         rounds = DEFAULT_FIX_ROUNDS
-    planner = _section(data, "planner", errors, False, "prompt")
+    engine = _engine(data.get("engine"), errors, "engine")
+    planner_engine: list = []
+    reviewer_engine: list = []
+    planner = _section(data, "planner", errors, False, "prompt", planner_engine)
     test_command = _section(data, "test", errors, True, "command")
-    reviewer = _section(data, "reviewer", errors, True, "prompt")
+    reviewer = _section(data, "reviewer", errors, True, "prompt", reviewer_engine)
 
     tasks: list[Task] = []
     raw_tasks = data.get("tasks")
@@ -485,8 +507,10 @@ def validate_manifest(data) -> Manifest:
             if not isinstance(item, dict):
                 errors.append(f"{where}: must be a map with id, branch, files, prompt")
                 continue
-            for unknown in sorted(set(item) - TASK_KEYS, key=str):
-                errors.append(f"{where}.{unknown}: unknown key (allowed: {', '.join(sorted(TASK_KEYS))})")
+            for unknown in sorted(set(item) - TASK_KEYS - TASK_OPTIONAL, key=str):
+                errors.append(f"{where}.{unknown}: unknown key "
+                              f"(allowed: {', '.join(sorted(TASK_KEYS | TASK_OPTIONAL))})")
+            task_engine = _engine(item.get("engine"), errors, f"{where}.engine")
             for key in sorted(TASK_KEYS - set(item)):
                 errors.append(f"{where}.{key}: missing")
             task_id = item.get("id")
@@ -503,7 +527,7 @@ def validate_manifest(data) -> Manifest:
             files = _files(item["files"], errors, f"{where}.files") if "files" in item else ()
             prompt = _text(item.get("prompt"), errors, f"{where}.prompt") if "prompt" in item else None
             if task_id and branch and files and prompt:
-                tasks.append(Task(task_id, branch, files, prompt))
+                tasks.append(Task(task_id, branch, files, prompt, task_engine))
         for label, values in (("id", [t.id for t in tasks]), ("branch", [t.branch for t in tasks])):
             for value in sorted({v for v in values if values.count(v) > 1}):
                 errors.append(f"tasks: {label} {value!r} is used more than once")
@@ -528,7 +552,9 @@ def validate_manifest(data) -> Manifest:
     if errors:
         raise KrError("Invalid manifest:\n  - " + "\n  - ".join(errors))
     return Manifest(name=name, goal=goal, tasks=tuple(tasks), test_command=test_command,
-                    reviewer_prompt=reviewer, base=base, max_fix_rounds=rounds, planner_prompt=planner)
+                    reviewer_prompt=reviewer, base=base, max_fix_rounds=rounds, planner_prompt=planner,
+                    engine=engine, planner_engine=(planner_engine or [None])[0],
+                    reviewer_engine=(reviewer_engine or [None])[0])
 
 
 def load_manifest(path: str) -> Manifest:
@@ -561,11 +587,18 @@ def check_job_cap(manifest: Manifest, max_jobs: int) -> None:
     minimum, _ = job_counts(manifest)
     if minimum > max_jobs:
         raise KrError(f"This flow needs at least {minimum} jobs (without any fix round) but the limit is "
-                      f"{max_jobs}. Each job uses the shared session's CPU and Kiro credits. Raise it "
+                      f"{max_jobs}. Each job uses the shared session's CPU and AI usage (Kiro credits, or Bedrock usage billed to the AWS account). Raise it "
                       "with --max-jobs N, or remove tasks or the planner.")
 
 
+def _engine_note(engine: str | None, default: str) -> str:
+    return f"engine {engine}" if engine else f"engine {default} (default)"
+
+
 def format_plan(manifest: Manifest, max_jobs: int, repo: str | None) -> str:
+    from .config import default_engine
+
+    default = default_engine()[0]
     minimum, worst = job_counts(manifest)
     lines = [f"Flow {manifest.name}: {manifest.goal.splitlines()[0]}",
              f"Repository:         {repo or '(the repository you are in)'}",
@@ -576,15 +609,18 @@ def format_plan(manifest: Manifest, max_jobs: int, repo: str | None) -> str:
              f"(hard maximum {HARD_MAX_FIX_ROUNDS}, counted by kr)"), "", "Steps:"]
     step = 1
     if manifest.planner_prompt:
-        lines.append(f"  {step}. plan      1 job, read-only")
+        lines.append(f"  {step}. plan      1 job, read-only, "
+                     f"{_engine_note(manifest.planner_engine or manifest.engine, default)}")
         step += 1
     lines.append(f"  {step}. work      {len(manifest.tasks)} jobs in parallel:")
     for task in manifest.tasks:
-        lines.append(f"       {task.id}: branch {task.branch}, files {', '.join(task.files)}")
+        lines.append(f"       {task.id}: branch {task.branch}, files {', '.join(task.files)}, "
+                     f"{_engine_note(task.engine or manifest.engine, default)}")
     lines += [f"  {step + 1}. test      {len(manifest.tasks)} kr exec jobs, one per branch",
-              f"  {step + 2}. review    1 job, read-only (only when every test passes)",
+              (f"  {step + 2}. review    1 job, read-only, "
+              f"{_engine_note(manifest.reviewer_engine or manifest.engine, default)} (only when every test passes)"),
               (f"  {step + 3}. fix       failed tasks again, at most {min(manifest.max_fix_rounds, HARD_MAX_FIX_ROUNDS)} "
-              "round(s), then stop and report"),
+              "round(s), then stop and report; each uses the engine of its task"),
               (f"  {step + 4}. integrate 1 kr exec job (the script of kr merge, no AI) merges the branches into "
               f"{manifest.integration_branch}"),
               f"  {step + 5}. test      1 kr exec job on {manifest.integration_branch}", "",
@@ -606,6 +642,7 @@ class JobRequest:
     prompt: str | None = None    # agent jobs (kr run)
     command: str | None = None   # command jobs (kr exec)
     base: str | None = None      # agent jobs: branch to start from; None = the repository default
+    engine: str | None = None    # agent jobs: set by the manifest; None = the default engine of kr run
 
 
 @dataclass(frozen=True)
@@ -933,7 +970,8 @@ def integrate_request(manifest: Manifest, fetch_from: str = "origin", nonce: str
     agent job, because only an agent can settle a conflict."""
     if resolve:
         return JobRequest(key="integrate:-:0", kind="integrate", role="ceo",
-                          prompt=integrate_prompt(manifest, nonce), base=manifest.base)
+                          prompt=integrate_prompt(manifest, nonce), base=manifest.base,
+                          engine=manifest.engine)
     from .merge import integrate_command
 
     command = integrate_command([t.branch for t in manifest.tasks], manifest.base, manifest.integration_branch,
@@ -988,7 +1026,7 @@ def _work_request(state: FlowState, kind: str, task_id: str) -> JobRequest:
     continues = fixing and current.worker_exit == 0
     return JobRequest(key=f"{kind}:{task_id}:{state.fix_rounds}", kind=kind, task=task_id, role="dev",
                       prompt=worker_prompt(manifest, task, state.plan, current if fixing else None, continues),
-                      base=task.branch if continues else manifest.base)
+                      base=task.branch if continues else manifest.base, engine=task.engine or manifest.engine)
 
 
 def _work_batch(state: FlowState, kind: str, task_ids: Sequence[str]) -> FlowState:
@@ -1016,7 +1054,7 @@ def new_state(manifest: Manifest, max_jobs: int = DEFAULT_MAX_JOBS, fetch_from: 
                      resolve=resolve, tasks=tuple(TaskState(t.id) for t in manifest.tasks))
     if manifest.planner_prompt:
         request = JobRequest(key="plan:-:0", kind="plan", role="ceo", prompt=planner_prompt(manifest, nonce),
-                             base=manifest.base)
+                             base=manifest.base, engine=manifest.planner_engine or manifest.engine)
         return _reserve(base, [request], "plan")
     return _work_batch(base, "work", [t.id for t in manifest.tasks])
 
@@ -1047,6 +1085,14 @@ def _fix_or_stop(state: FlowState, task_ids: Sequence[str]) -> FlowState:
     """The only place a fix round is counted. Stops with the unresolved list once the limit is used."""
     if state.fix_rounds >= _fix_limit(state):
         return _finish(state, "unresolved", _unfixed(state))
+    # A round is worth starting only when it can end in an integrated branch: its fix jobs, their tests, then
+    # review, integrate and final test must all fit. Otherwise it would spend jobs and stop anyway.
+    needed = state.started + 2 * len(task_ids) + TAIL_JOBS
+    if needed > state.max_jobs:
+        return _finish(state, "unresolved", _unfixed(state) + [(
+            f"No fix round was started: it needs {needed - state.started} more job(s) (fix, its test, review, "
+            f"integrate, final test) and only {state.max_jobs - state.started} fit under the limit of "
+            f"{state.max_jobs}. Raise it with --max-jobs N.")])
     nxt = _work_batch(dataclasses.replace(state, fix_rounds=state.fix_rounds + 1), "fix", task_ids)
     # A round the job cap refused never started: don't report it as used.
     return dataclasses.replace(nxt, fix_rounds=state.fix_rounds) if nxt.outcome == "job-cap" else nxt
@@ -1133,7 +1179,9 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
                 "so file ownership was not checked; check the job log and run the flow again" for tid in unchecked])
         return _reserve(state, [JobRequest(key=f"review:-:{state.fix_rounds}", kind="review", role="board",
                                            prompt=review_prompt(state.manifest, state.plan, state.nonce),
-                                           base=state.manifest.base)], "review")
+                                           base=state.manifest.base,
+                                           engine=state.manifest.reviewer_engine or state.manifest.engine)],
+                        "review")
 
     if phase == "review":
         result = got[requests[0].key]
@@ -1305,6 +1353,8 @@ class _Pipeline:
         if request.kind not in ("work", "fix", "test") or request.task is None:
             return None
         rnd = request_round(request)
+        waiting = sum(1 for r in state.pending if r.kind in ("work", "fix")  # tests still to come in this batch
+                      and r.key not in self.digested and r.key != request.key)
         if request.kind == "test":
             if result.job_id is None and state.start_retries < MAX_START_RETRIES:
                 return None  # advance starts it again without a fix round
@@ -1316,12 +1366,11 @@ class _Pipeline:
             scratch = self.scratch = _apply_worker(scratch, request, result)
             failing = result.exit_code != 0
             if not failing:
-                waiting = sum(1 for r in state.pending if r.kind in ("work", "fix")
-                              and r.key not in self.digested and r.key != request.key)
                 if not self._room(1 + waiting + TAIL_JOBS):  # this test, the tests still to come, the last steps
                     return None
                 return _test_request(dataclasses.replace(scratch, fix_rounds=rnd), request.task)
-        if failing and rnd < _fix_limit(state) and self._room(2 + TAIL_JOBS):  # the fix, its test, the last steps
+        if failing and rnd < _fix_limit(state) and self._room(2 + waiting + TAIL_JOBS):
+            # the fix, its test, the tests still to come, the last steps (the rule of _fix_or_stop)
             return _work_request(dataclasses.replace(scratch, fix_rounds=rnd + 1), "fix", request.task)
         return None
 
@@ -1470,7 +1519,15 @@ class S3Reader:
             exit_code = int(code)
         except ValueError:
             return JobResult(job_id, None, "", f"unreadable exit code {code!r}", dead=True)
-        log = self._get(prefix + "output.log") or ""
+        # output-final.log is put through the API when the job ends; output.log reaches S3 through the mount
+        # about a minute later. Use the final copy unless it is missing or cut short (log-size metadata).
+        from .commands import _final_log
+
+        try:
+            final = _final_log(self.s3, self.bucket, prefix)
+        except (BotoCoreError, ClientError):
+            final = None
+        log = final[0] if final and final[1] is None else self._get(prefix + "output.log") or ""
         # exit_code is written before the last log line, and the S3 copy can lag. Wait a few polls for the
         # runner's final line so the markers the agent printed last are not cut off.
         if f"[kr] finished with exit code {exit_code}" not in log[-2000:]:
@@ -1538,7 +1595,9 @@ def step_dependencies(kind: str, task: str | None, latest: Mapping[tuple[str, st
 class RuntimeStarter:
     """Starts jobs through the same helpers as kr fan (agent jobs) and kr exec (command jobs)."""
 
-    def __init__(self, ctx, remote, repo, root, exec_repo, batch: str | None = None, flow: str | None = None):
+    def __init__(self, ctx, remote, repo, root, exec_repo, batch: str | None = None, flow: str | None = None,
+                 model: str | None = None, protect_tests: bool = False):
+        self.model, self.protect_tests = model, protect_tests
         self.ctx, self.remote, self.repo, self.root, self.exec_repo = ctx, remote, repo, root, exec_repo
         self.batch = batch  # label put in every job spec so kr office can group the jobs of one flow
         self.flow = flow  # the flow name; with step, task, round and depends_on it lets kr office draw the blueprint
@@ -1562,9 +1621,12 @@ class RuntimeStarter:
         out: dict[str, Started] = {}
         agents = [r for r in requests if r.prompt is not None]
         jobs = []
+        # A request without an engine uses the default of kr run: KR_ENGINE, else the saved kr engine, else claude.
+        default = c.engine_and_model(None, None)[0] if any(r.engine is None for r in agents) else None
         for request in agents:
+            engine = request.engine or default
             spec = {"mode": "run", "prompt": request.prompt, "repo": self.repo.to_json(), "base": request.base,
-                    "model": None, "protect_tests": False}
+                    "model": c.claude_model(self.model) if engine == "claude" else self.model, "protect_tests": self.protect_tests, **c._engine_key(engine)}
             if request.role:
                 spec["role"] = request.role
             if self.batch:
@@ -1606,14 +1668,16 @@ class RuntimeStarter:
             results = []
             for job_id, spec in jobs:
                 try:
-                    c._start_recorded(self.ctx, self.remote, job_id, "run", slug, spec["prompt"], spec)
+                    c._start_recorded(self.ctx, self.remote, job_id, "run", slug, spec["prompt"], spec,
+                                      spec.get("engine", "kiro"))
                     results.append({"job": job_id, "ok": True, "recorded": True})
                 except KrError as error:
                     results.append({"job": job_id, "ok": False, "error": str(error)})
         for request, (job_id, spec), result in zip(agents, jobs, results):
             if result.get("ok"):
                 if not result.get("recorded"):
-                    self.ctx.record(job_id, self.remote.session_id, "run", slug, spec["prompt"])
+                    self.ctx.record(job_id, self.remote.session_id, "run", slug, spec["prompt"],
+                                    spec.get("engine", "kiro"))
                 out[request.key] = Started(job_id)
             else:
                 reason = result.get("error") or result.get("reason") or "unknown error"
@@ -1653,12 +1717,34 @@ def existing_branches(manifest: Manifest, fetch_from: str) -> list[str] | None:
     return [b for b in wanted if b in found]
 
 
+def rerun_advice(manifest: Manifest, live: Sequence[str]) -> str:
+    """What to do after a flow that stopped or was interrupted. There is no resume: the branches it pushed
+    would make a second run pass its checks on old work, so kr refuses to start over them."""
+    branches = ", ".join([t.branch for t in manifest.tasks] + [f"agent/integration-{manifest.name}"])
+    lines = [("To run this flow again, kr needs fresh branch names: either delete the branches it may have pushed "
+              f"on your fork ({branches}), or change the task branches and the flow name in the manifest. "
+              "There is no resume.")]
+    if live:
+        lines.append("Job(s) " + ", ".join(live) + " may still be running and pushing to those branches. Wait for them "
+                     "(kr status), or run kr stop first, before you delete the branches or run again.")
+    else:
+        lines.append("No job of this flow is known to be running; kr stop is only needed if kr status shows one.")
+    return "\n".join(lines)
+
+
 def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_arg: str | None,
-             max_jobs: int | None, dry_run: bool, resolve: bool = False) -> int:
+             max_jobs: int | None, dry_run: bool, resolve: bool = False, engine: str | None = None,
+             model: str | None = None, protect_tests: bool = False) -> int:
     from . import commands as c
+    from .config import resolve_engine
     from .gitlocal import repo_root
 
     manifest = load_manifest(manifest_path)
+    if engine:  # the flag replaces the manifest's top-level engine; an engine on a task, planner or reviewer stays
+        manifest = dataclasses.replace(manifest, engine=resolve_engine(engine))
+    if model and "claude" in {manifest.engine or resolve_engine(None), manifest.planner_engine, manifest.reviewer_engine,
+                              *(t.engine for t in manifest.tasks)}:
+        c.claude_model(model)  # a model no claude job can use is refused before anything starts
     limit = DEFAULT_MAX_JOBS if max_jobs is None else max_jobs
     check_job_cap(manifest, limit)
     if dry_run:
@@ -1687,15 +1773,18 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
     reused = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
     remote = ctx.work_session()
     starter = RuntimeStarter(ctx, remote, repo, root, exec_repo, batch=f"flow {manifest.name}"[:60],
-                             flow=manifest.name)
+                             flow=manifest.name,
+                             model=model, protect_tests=protect_tests)
     reader.session_states = lambda: c.session_job_states(remote)
     seen: list[FlowState] = []
     in_flight: list[str] = []   # job IDs that were started and have no result yet
+    started_ids: list[str] = []  # every job ID this flow started
 
     class _Tracking:
         def start(self, requests: Sequence[JobRequest]) -> Mapping[str, Started]:
             started = starter.start(requests)
             in_flight.extend(i.job_id for i in started.values() if i.job_id)
+            started_ids.extend(i.job_id for i in started.values() if i.job_id)
             return started
 
     def show(state: FlowState) -> None:
@@ -1727,7 +1816,13 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
                 ctx.state.save()
             except Exception as error:  # noqa: BLE001 - report it; the flow's own result matters more
                 c.say(f"Couldn't stop the session: {error}. Run: kr stop --session {remote.session_id}")
+        if not seen or seen[-1].outcome != "integrated":
+            c.say(rerun_advice(manifest, live))
         if seen and seen[-1].outcome is None:
             print(format_summary(dataclasses.replace(seen[-1], outcome="interrupted")))
     print(format_summary(final))
+    if final.outcome != "integrated":  # one hint per job whose engine stopped it; kr flow never prompts or switches
+        for job_id in dict.fromkeys(started_ids):
+            if job_id not in in_flight and (record := c.engine_unavailable(ctx, job_id)):
+                c.print_handoff_hint(job_id, record)
     return 0 if final.outcome == "integrated" else 1

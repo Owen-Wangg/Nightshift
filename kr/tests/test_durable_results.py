@@ -834,3 +834,42 @@ def test_an_untracked_nested_repository_is_skipped_and_reported(kr_remote, tmp_p
     assert {"path": "sub/", "reason": "nested git repository"} in result["skipped"]
     assert "sub/ is a nested git repository" in log
     assert "160000" not in _git(work, "ls-tree", "-r", result["sha"])
+
+
+@posix_only
+def test_a_changed_tracked_secret_stays_out_of_the_safety_commit(kr_remote, tmp_path):
+    _, work = _repo(tmp_path)
+    (work / ".env").write_text("A=1\n")
+    _git(work, "add", ".env")
+    _git(work, "commit", "-q", "-m", "env")
+    head = _git(work, "rev-parse", "HEAD").strip()
+    (work / ".env").write_text("AWS=AKIAABCDEFGHIJKLMNOP\n")
+    (work / "a.txt").write_text("edited\n")
+    skipped = []
+    sha = kr_remote.safety_commit(work, "job-s1", head, skipped)
+    assert _git(work, "show", f"{sha}:.env") == "A=1\n"  # the HEAD blob, not the new secret
+    assert _git(work, "show", f"{sha}:a.txt") == "edited\n"
+    assert {"path": ".env", "reason": "looks like a secret"} in skipped
+    assert (work / ".env").read_text() == "AWS=AKIAABCDEFGHIJKLMNOP\n"  # the working tree is untouched
+
+
+@posix_only
+def test_a_claude_budget_stop_is_recorded_saved_and_not_a_handoff(kr_remote, tmp_path, monkeypatch):
+    _, work = _repo(tmp_path)
+
+    def runner(cmd, **kw):
+        if cmd[0] != "/app/run.sh":
+            return REAL_RUN(cmd, **kw)
+        (work / "a.txt").write_text("half done\n")
+        kw["stdout"].write(b"[claude] result: error_max_budget_usd, 9 turns, 20.5 usd\nThrottlingException\n")
+        return types.SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(kr_remote.subprocess, "run", REAL_RUN)
+    spec = {"mode": "run", "prompt": "p", "_context": "c", "engine": "claude", "repo": {"slug": "a/b"}}
+    job = _run_job(kr_remote, tmp_path, monkeypatch, "job-bud", runner, spec, prepare=lambda *a: (work, None))
+    result = json.loads((job / "result.json").read_text())
+    assert result["reason"] == "budget-exceeded"
+    assert result["engine_unavailable"] is None
+    assert result["status"] == "preserved" and result["branch"].startswith("agent/")  # safety commit and push ran
+    assert "engine unavailable" not in (job / "output.log").read_text()
+    assert _git(work, "show", f"{result['sha']}:a.txt") == "half done\n"

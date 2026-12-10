@@ -79,7 +79,7 @@ def test_install_guard_sweeps_old_temp_files_but_not_fresh_ones(tmp_path):
 def test_helper_ignores_a_username_that_would_inject_fields(helper):
     env = {"PATH": os.environ["PATH"], "AWS_REGION": "us-west-2", "GITHUB_USERNAME": "dev\npassword=evil\nquit=1"}
     result = subprocess.run(
-        ["bash", str(helper), "get"], input="protocol=https\nhost=github.com\n\n",
+        ["bash", str(helper), "get"], input="protocol=https\nhost=github.com\npath=owner/repo\n\n",
         capture_output=True, text=True, env=env, check=False,
     )
     assert result.returncode == 0

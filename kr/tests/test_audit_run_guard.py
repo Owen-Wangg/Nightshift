@@ -106,7 +106,7 @@ def test_github_check_survives_a_response_without_a_status_line(tmp_path):
     fakes = tmp_path / "fakes"
     fakes.mkdir()
     helper = fakes / "helper"
-    helper.write_text(f"#!/bin/bash\nprintf 'username=x\\npassword={TOKEN}\\n'\n")
+    helper.write_text(f"#!/bin/bash\ncat >/dev/null\nprintf 'username=x\\npassword={TOKEN}\\n'\n")
     curl = fakes / "curl"
     curl.write_text("#!/bin/bash\ncat >/dev/null\nexit 0\n")
     helper.chmod(0o755)

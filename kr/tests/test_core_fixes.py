@@ -31,9 +31,9 @@ def test_build_image_accepts_allow_dirty_and_passes_it_on(monkeypatch):
     seen = {}
     monkeypatch.setattr(p, "admin_build_image", lambda *args: seen.update(args=args) or 0)
     assert cli.main(["admin", "build-image", "--allow-dirty"]) == 0
-    assert seen["args"][-1] is True
+    assert seen["args"][4] is True
     assert cli.main(["admin", "build-image"]) == 0
-    assert seen["args"][-1] is False
+    assert seen["args"][4] is False
 
 
 @pytest.mark.parametrize("value", ["59", "28801", "0", "-5"])

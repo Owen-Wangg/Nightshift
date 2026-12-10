@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import io
 import json
@@ -9,6 +10,7 @@ import re
 import tarfile
 import time
 import types
+import zlib
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -31,6 +33,7 @@ class FakeRemote:
         self.commands: list[str] = []
         self.stdin: list[bytes | None] = []
         self.stopped = False
+        self._woken = True  # a session that was started; Remote sets it in wake()
         self.stop_result = True
         self.interactive_command = None
         self.woken = 0
@@ -170,6 +173,16 @@ def test_tool_session_warns_when_the_short_lived_one_cannot_be_stopped(ctx, monk
         pass
     err = capsys.readouterr().err
     assert "denied" in err and "kr stop --session sess-temp-123456" in err
+
+
+def test_tool_session_skips_stop_and_says_nothing_when_the_session_never_started(ctx, monkeypatch, capsys):
+    temporary = use_remote(ctx, monkeypatch, FakeRemote("sess-temp-123456"))
+    temporary._woken = False  # the wake failed, for example offline
+    temporary.stop = MagicMock(side_effect=RuntimeError("offline"))
+    with pytest.raises(c.KrError), ctx.tool_session():
+        raise c.KrError("no network")
+    temporary.stop.assert_not_called()
+    assert "short-lived" not in capsys.readouterr().err
 
 
 def test_tool_session_stops_the_short_lived_one_when_the_lookup_fails(ctx, monkeypatch):
@@ -324,7 +337,7 @@ def test_resolve_repo_uses_the_argument_and_the_configured_github_user(ctx):
 
 def test_run_in_the_background_starts_the_job_and_records_it(ctx, monkeypatch, capsys):
     remote = use_remote(ctx, monkeypatch, FakeRemote())
-    assert c.cmd_run(ctx, "Fix it", "o/r", "main", "model-x", True, False) == 0
+    assert c.cmd_run(ctx, "Fix it", "o/r", "main", "model-x", True, False, engine="kiro") == 0
     spec = json.loads(remote.stdin[0])
     assert spec["mode"] == "run" and spec["prompt"] == "Fix it" and spec["base"] == "main"
     assert spec["model"] == "model-x" and remote.commands[0].startswith("/app/kr-remote start j")
@@ -757,7 +770,7 @@ def test_logs_explains_a_job_whose_session_ended(ctx, monkeypatch, capsys):
     use_s3(ctx, monkeypatch, FakeS3())
     use_remote(ctx, monkeypatch, FakeRemote())
     monkeypatch.setattr(c, "follow", lambda remote, job_id, keep_following: "stopped")
-    assert c.cmd_logs(ctx, "abcd", True) == 1
+    assert c.cmd_logs(ctx, "abcd", True) == 125
     assert "session ended" in capsys.readouterr().err
 
 
@@ -1454,7 +1467,7 @@ def test_logs_never_start_a_session_for_a_stopped_one(ctx, monkeypatch, capsys):
     objects = s3_job(JOB, beat=time.time() - 5000)
     use_s3(ctx, monkeypatch, FakeS3(objects))
     monkeypatch.setattr(ctx, "tool_session", no_session)
-    assert c.cmd_logs(ctx, None, True) == 1
+    assert c.cmd_logs(ctx, None, True) == 125
     assert "did not start a session" in capsys.readouterr().err
 
 
@@ -1515,3 +1528,244 @@ def test_shared_snapshots_do_not_cache_a_failed_upload(ctx, snapshots):
         shared.get("changes")
     assert shared.get("changes")[0].endswith("shard-x/changes-changes.bundle")
     assert snapshots == ["changes", "changes"]
+
+
+# ------------------------------------------------------------------ gen2: engines set up, handoff, budget, follow
+
+
+def _only(ctx, *engines):
+    ctx.cfg.engines = list(engines)
+
+
+def test_run_refuses_an_engine_the_developer_did_not_set_up(ctx, monkeypatch):
+    _only(ctx, "claude")
+    remote = use_remote(ctx, monkeypatch, FakeRemote())
+    with pytest.raises(KrError, match=r"kiro engine isn't set up.*kr keys"):
+        c.cmd_run(ctx, "do it", "o/r", None, None, True, False, engine="kiro")
+    assert remote.commands == []
+
+
+def test_fan_refuses_an_engine_the_developer_did_not_set_up(ctx, tmp_path):
+    _only(ctx, "claude")
+    with pytest.raises(KrError, match="kiro engine isn't set up"):
+        c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, engine="kiro")
+
+
+def test_handoff_to_an_engine_not_set_up_is_refused(ctx, monkeypatch):
+    add_job(ctx)
+    ctx.state.jobs[-1].engine = "claude"
+    _only(ctx, "claude")
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/j1\n")]))
+    with pytest.raises(KrError, match=r"kiro engine isn't set up.*kr keys"):
+        c.cmd_resume(ctx, "abcd", "", None, True, engine="kiro")
+    assert remote.commands == []
+
+
+def test_no_handoff_offer_for_an_engine_not_set_up(ctx, monkeypatch, capsys):
+    _only(ctx, "claude")
+    put = {f"{BASE}{JOB}/engine-unavailable-live": json.dumps(
+        {"reason": "bedrock-throttle", "engine": "claude", "message": "Bedrock is throttling requests"})}
+    use_s3(ctx, monkeypatch, FakeS3(put))
+    monkeypatch.setattr(c, "_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("must not ask"))
+    assert c._offer_handoff(ctx, JOB) is None
+    err = capsys.readouterr().err
+    assert "kr keys" in err and "kr resume" not in err
+
+
+def test_handoff_keeps_protect_tests_and_role_of_the_old_job(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    objects = {f"{BASE}{JOB}/spec.json": json.dumps({"mode": "run", "protect_tests": True, "role": "qa"})}
+    use_s3(ctx, monkeypatch, FakeS3(objects))
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/j1\n")]))
+    assert c.cmd_resume(ctx, "abcd", "", None, True, engine="claude") == 0
+    spec = json.loads(remote.stdin[0])
+    assert spec["protect_tests"] is True and spec["role"] == "qa"
+    assert "Keeping --protect-tests" in capsys.readouterr().err
+
+
+def test_handoff_flags_given_win_and_a_plain_resume_does_not_read_the_old_spec(ctx, monkeypatch):
+    add_job(ctx)
+    objects = {f"{BASE}{JOB}/spec.json": json.dumps({"protect_tests": True, "role": "qa"})}
+    s3 = use_s3(ctx, monkeypatch, FakeS3(objects))
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/j1\n"), (0, "/work/j1\n")]))
+    assert c.cmd_resume(ctx, "abcd", "", None, True, role="dev", engine="claude") == 0
+    assert json.loads(remote.stdin[0])["role"] == "dev"
+    s3.gets.clear()
+    ctx.state.jobs[-1].engine = "claude"
+    assert c.cmd_resume(ctx, ctx.state.jobs[-1].id, "more", None, True) == 0
+    assert s3.gets == []
+
+
+def test_stop_when_done_prints_the_engine_hint_when_it_gives_up(ctx, monkeypatch, tmp_path, capsys):
+    from test_cost_controls import Clock, fan_jobs, start_fan
+
+    _remote, s3 = start_fan(ctx, monkeypatch, tmp_path)
+
+    def on_sleep(n, clock):
+        job = fan_jobs(ctx)[0]
+        s3.objects[f"{BASE}{job}/exit_code"] = "1"
+        s3.objects[f"{BASE}{job}/engine-unavailable-live"] = json.dumps(
+            {"reason": "bedrock-throttle", "engine": "claude", "message": "Bedrock is throttling requests"})
+        if n == 2:  # the second job never ends: the wait times out with the first one failed
+            clock.now += 10**6
+
+    Clock(monkeypatch, on_sleep)
+    c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False, stop_when_done=True,
+              timeout_minutes=1, engine="claude")
+    err = capsys.readouterr().err
+    assert "Timed out" in err and "--engine kiro" in err
+
+
+def test_grace_is_zero_when_the_final_log_is_in_s3(ctx, monkeypatch):
+    s3 = use_s3(ctx, monkeypatch, FakeS3({f"{BASE}j1/exit_code": "0", f"{BASE}j1/output-final.log": "done\n"}))
+    s3.modified = time.time() - 5  # inside the settle window: without the final log kr would wait ~55 s
+    assert c._grace_seconds(ctx, ["j1"]) == 0
+    s3.objects[f"{BASE}j2/exit_code"] = "0"
+    assert c._grace_seconds(ctx, ["j1", "j2"]) > 40  # j2 has no final log yet
+
+
+def _fan_spec_remote(ctx, monkeypatch, tmp_path, **kw):
+    return use_remote(ctx, monkeypatch, FakeRemote())
+
+
+def test_run_max_usd_goes_into_the_spec_for_claude_only(ctx, monkeypatch):
+    remote = _fan_spec_remote(ctx, monkeypatch, None)
+    c.cmd_run(ctx, "do it", "o/r", None, None, True, False, engine="claude", max_usd=7.5)
+    assert json.loads(remote.stdin[0])["max_usd"] == 7.5
+    with pytest.raises(KrError, match="only applies to the claude engine"):
+        c.cmd_run(ctx, "do it", "o/r", None, None, True, False, engine="kiro", max_usd=7.5)
+    for bad in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(KrError, match="above 0"):
+            c.cmd_run(ctx, "do it", "o/r", None, None, True, False, engine="claude", max_usd=bad)
+    c.cmd_run(ctx, "again", "o/r", None, None, True, False, engine="claude")
+    assert "max_usd" not in json.loads(remote.stdin[-1])
+
+
+def test_resume_max_usd_goes_into_the_spec(ctx, monkeypatch):
+    add_job(ctx)
+    ctx.state.jobs[-1].engine = "claude"
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/j1\n")]))
+    assert c.cmd_resume(ctx, "abcd", "more", None, True, max_usd=3) == 0
+    assert json.loads(remote.stdin[0])["max_usd"] == 3
+
+
+def test_fan_max_usd_goes_into_every_spec_and_the_worst_case_is_printed(ctx, monkeypatch, tmp_path, capsys):
+    remote = _fan_spec_remote(ctx, monkeypatch, tmp_path)
+    assert c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\nc\n"), "o/r", None, None, False, engine="claude", max_usd=5) == 0
+    assert [item["spec"]["max_usd"] for item in remote.start_many_calls[0]] == [5, 5, 5]
+    assert "Worst case: 3 jobs x $5 per job = $15.00" in capsys.readouterr().err
+
+
+def test_fan_worst_case_uses_the_stack_default_without_max_usd(ctx, monkeypatch, tmp_path, capsys):
+    remote = _fan_spec_remote(ctx, monkeypatch, tmp_path)
+    c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False, engine="claude")
+    assert "Worst case: 2 jobs x $20 per job = $40.00" in capsys.readouterr().err
+    assert "max_usd" not in remote.start_many_calls[0][0]["spec"]
+    c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, engine="kiro")
+    assert "Worst case" not in capsys.readouterr().err
+
+
+def _offline():
+    from botocore.exceptions import EndpointConnectionError
+
+    return EndpointConnectionError(endpoint_url='https://s3.ca-central-1.amazonaws.com/bkt/agents/users/dev/jobs/x')
+
+
+def test_follow_does_not_reconnect_when_offline(monkeypatch):
+    calls = []
+
+    class Offline:
+        def run(self, command, on_text=None, **_):
+            calls.append(command)
+            raise KrError("The connection to the runtime failed.") from _offline()
+
+    monkeypatch.setattr(c, "_backoff", lambda attempt: pytest.fail("must not back off"))
+    with pytest.raises(KrError, match="offline") as raised:
+        c.follow(Offline(), "job-1", keep_following=False)
+    assert len(calls) == 1
+    assert "amazonaws.com" not in str(raised.value)
+
+
+def test_follow_does_not_reconnect_on_access_denied_or_an_expired_login(monkeypatch):
+    from botocore.exceptions import ClientError, SSOTokenLoadError
+
+    for cause in (ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "x"),
+                  SSOTokenLoadError(error_msg="expired")):
+        calls = []
+
+        class Denied:
+            def run(self, command, on_text=None, _calls=calls, _cause=cause, **_):
+                _calls.append(command)
+                raise KrError("failed") from _cause
+
+        monkeypatch.setattr(c, "_backoff", lambda attempt: pytest.fail("must not back off"))
+        with pytest.raises(KrError):
+            c.follow(Denied(), "job-1")
+        assert len(calls) == 1
+
+
+def test_follow_still_retries_a_dropped_stream_that_had_output(monkeypatch):
+    calls = []
+
+    class Flaky:
+        def run(self, command, on_text=None, **_):
+            calls.append(command)
+            if len(calls) == 1:
+                on_text(f"__KR_BLK__ 0 {zlib.crc32(b'hi'):08x} {base64.b64encode(b'hi').decode()}\n")
+                raise KrError("dropped") from _offline()
+            on_text("__KR_END__ 2 0\n")
+            return 0, ""
+
+    monkeypatch.setattr(c, "_backoff", lambda attempt: None)
+    assert c.follow(Flaky(), "job-1") == "0"
+    assert len(calls) == 2 and calls[1].endswith("--from 2 --follow")
+
+
+def test_follow_stops_after_the_reconnect_budget(monkeypatch):
+    clock = iter(range(0, 10**4, 100))
+    monkeypatch.setattr(c.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(c, "_backoff", lambda attempt: None)
+    calls = []
+
+    class Down:
+        def run(self, command, on_text=None, **_):
+            calls.append(command)
+            raise KrError("closed")
+
+    with pytest.raises(KrError, match="closed"):
+        c.follow(Down(), "job-1")
+    assert len(calls) < c._MAX_RECONNECTS
+
+
+def test_an_offline_logs_read_stops_without_asking_the_session(ctx, monkeypatch, capsys):
+    add_job(ctx)
+    s3 = MagicMock()
+    s3.get_object.side_effect = _offline()
+    monkeypatch.setattr(ctx, "s3", lambda: s3)
+    monkeypatch.setattr(ctx, "tool_session", no_session)
+    with pytest.raises(KrError, match="offline") as raised:
+        c.cmd_logs(ctx, "abcd", True)
+    assert "amazonaws.com" not in str(raised.value) + capsys.readouterr().err
+
+
+def test_a_read_timeout_names_no_url_and_falls_back_to_the_session(ctx, monkeypatch, capsys):
+    from botocore.exceptions import ReadTimeoutError
+
+    s3 = MagicMock()
+    s3.get_object.side_effect = ReadTimeoutError(endpoint_url="https://bkt.s3.amazonaws.com/agents/x")
+    monkeypatch.setattr(ctx, "s3", lambda: s3)
+    assert c._logs_from_s3(ctx, JOB) is None
+    err = capsys.readouterr().err
+    assert "asking the session" in err and "amazonaws.com" not in err
+
+
+def test_an_expired_login_in_the_job_list_raises_the_hint_once(ctx, monkeypatch, capsys):
+    from botocore.exceptions import SSOTokenLoadError
+
+    s3 = MagicMock()
+    s3.get_paginator.side_effect = SSOTokenLoadError(error_msg="expired")
+    monkeypatch.setattr(ctx, "s3", lambda: s3)
+    with pytest.raises(KrError, match="aws sso login"):
+        c._jobs_from_s3(ctx)
+    assert capsys.readouterr().err == ""

@@ -183,6 +183,11 @@ class _Tee:
         self.stream.flush()
 
 
+def _with_urls(remotes: list[str], *urls: str | None) -> list[str]:
+    """The runtime allow-list needs the repository the job pushes to, even when it is not a remote of this clone."""
+    return list(remotes) + [u for u in urls if u and u not in remotes]
+
+
 def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str | None, resolve: bool,
               repo_arg: str | None, new_session: bool = False, result_out: dict | None = None) -> int:
     """Run the merge job and return the CLI exit code.
@@ -198,6 +203,7 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
     fork_url = repo.fork or repo.upstream
     root = repo_root()
     exec_repo = c._exec_repo(ctx, root)
+    exec_repo["remotes"] = _with_urls(exec_repo["remotes"], repo.fork, repo.upstream)
     command = build_command(fork_url, base, into, patterns, test, push_partial=resolve)
     remote = ctx.work_session(new_session, "exec")
     job_id = c.new_job_id()

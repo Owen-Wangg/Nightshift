@@ -53,21 +53,47 @@ def test_a_failed_restore_releases_the_resume_lock(kr_remote, tmp_path, monkeypa
     lock.close()
 
 
-def test_doctor_survives_a_hung_credential_helper(kr_remote, monkeypatch, capsys):
-    seen = {}
+def _fake_token_vault(keys):
+    class Client:
+        def get_workload_access_token(self, workloadName):
+            return {"workloadAccessToken": "w"}
+
+        def get_resource_api_key(self, workloadIdentityToken, resourceCredentialProviderName):
+            value = keys[resourceCredentialProviderName]
+            if isinstance(value, Exception):
+                raise value
+            return {"apiKey": value}
+
+    return types.SimpleNamespace(client=lambda *a, **k: Client())
+
+
+def test_doctor_reads_the_github_token_from_token_vault_not_the_scoped_helper(kr_remote, monkeypatch, capsys):
+    # The helper answers only for job repositories (useHttpPath); a request without a path gets nothing,
+    # which made `kr doctor` report a missing token on build-52. The doctor must not call it.
+    calls = []
 
     def run(cmd, **kwargs):
-        if cmd[0] == "/app/git-credential-tokenvault":
-            seen["timeout"] = kwargs.get("timeout")
-            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+        calls.append(cmd[0])
         return subprocess.CompletedProcess(cmd, 0, "v1\n", "")
 
     monkeypatch.setattr(kr_remote.subprocess, "run", run)
+    monkeypatch.setenv("AGENTCORE_GITHUB_CREDENTIAL", "dev-github")
+    monkeypatch.setitem(sys.modules, "boto3", _fake_token_vault({"kiro-api-key": "k", "dev-github": "ghtoken\n"}))
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
+    assert kr_remote.cmd_doctor() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert "/app/git-credential-tokenvault" not in calls
+    assert report["github_token"] is True and "ghtoken" not in json.dumps(report)
+
+
+def test_doctor_reports_a_token_vault_failure_by_type_only(kr_remote, monkeypatch, capsys):
+    monkeypatch.setattr(kr_remote.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "v1\n", ""))
     monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda *a, **k: 1 / 0))
     assert kr_remote.cmd_doctor() == 0
     report = json.loads(capsys.readouterr().out)
-    assert seen["timeout"] == kr_remote.DOCTOR_HELPER_TIMEOUT_SECONDS
-    assert report["github_token"] is False and "TimeoutExpired" in report["github_token_error"]
+    assert report["github_token"] is False and report["github_token_error"].endswith("ZeroDivisionError")
     assert report["kiro_key_error"] == "ZeroDivisionError"  # the type only, not the message
 
 

@@ -34,7 +34,9 @@ def kr_remote(tmp_path, monkeypatch):
     module.HOUSEKEEPING_MARKER = tmp_path / "work" / ".kr-housekeeping"
     module.HOUSEKEEPING_MARKER.parent.mkdir(exist_ok=True)
     module.HOUSEKEEPING_MARKER.touch()  # a fresh marker: tests start no detached prune process
+    module.JOB_REPOS_FILE = None  # never the VM's real allow-list; tests that need it set a temp path
     monkeypatch.setattr(module, "load_runtime_env", lambda: None)  # it rewrites HOME and git identity
+    monkeypatch.setattr(module, "session_age_seconds", lambda: None)  # the test host's PID 1 age is not a session's
     monkeypatch.setattr(module.signal, "SIGHUP", 1, raising=False)  # missing on Windows
     (tmp_path / "jobs").mkdir()
     return module
@@ -249,11 +251,13 @@ def test_cache_setup_is_serialized_so_parallel_jobs_dont_collide(kr_remote, tmp_
     fake_fcntl = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=lambda handle, mode: locks.append(mode))
     monkeypatch.setattr(kr_remote, "fcntl", fake_fcntl)
     monkeypatch.setattr(kr_remote, "REPO_CACHE", tmp_path / "repos")
+    monkeypatch.setattr(kr_remote, "JOB_REPOS_FILE", tmp_path / "kr-job" / "repos")  # the fixture turns it off
     calls = []
     monkeypatch.setattr(kr_remote, "git", lambda *a, **k: calls.append(a) or types.SimpleNamespace(
         returncode=0, stdout="", stderr=""))
     cache = kr_remote.ensure_cache("a/b", {"origin": "u"}, lambda m: None)
-    assert locks == [fake_fcntl.LOCK_EX]            # taken before git init and the config edits
+    # the allow-list lock (repos.lock, now created with its folder) and the cache lock, both before git init
+    assert locks == [fake_fcntl.LOCK_EX, fake_fcntl.LOCK_EX]
     assert calls[0][:2] == ("init", "--bare") and (tmp_path / "repos" / "a__b.git.lock").exists()
     assert cache == tmp_path / "repos" / "a__b.git"
 
@@ -1432,3 +1436,69 @@ def test_dockerfile_pins_a_typescript_ts_node_can_use():
     major = int(re.search(r"^ARG TYPESCRIPT_VERSION=(\d+)\.", text, re.MULTILINE).group(1))
     assert major < 7, "TypeScript 7 has no JS API, so ts-node breaks"
     assert "ts-node /tmp/t.ts" in text
+
+
+def test_the_job_timeout_is_capped_by_the_rest_of_the_session(kr_remote, monkeypatch):
+    messages = []
+    monkeypatch.setattr(kr_remote, "JOB_TIMEOUT_SECONDS", 27000)
+    monkeypatch.setattr(kr_remote, "session_age_seconds", lambda: 5 * 3600)  # 3 h left, minus the 30 min margin
+    assert kr_remote.capped_job_timeout(messages.append) == 8 * 3600 - 1800 - 5 * 3600
+    assert "session ends" in messages[0]
+    monkeypatch.setattr(kr_remote, "JOB_TIMEOUT_SECONDS", 3600)
+    monkeypatch.setattr(kr_remote, "session_age_seconds", lambda: 60)
+    assert kr_remote.capped_job_timeout() == 3600  # a fresh session keeps the configured limit
+    monkeypatch.setattr(kr_remote, "JOB_TIMEOUT_SECONDS", 27000)
+    monkeypatch.setattr(kr_remote, "session_age_seconds", lambda: 8 * 3600)
+    assert kr_remote.capped_job_timeout() == kr_remote.MIN_JOB_SECONDS
+    monkeypatch.setattr(kr_remote, "session_age_seconds", lambda: None)
+    assert kr_remote.capped_job_timeout() == 27000
+
+
+def test_cmd_run_gives_the_capped_timeout_to_the_job(kr_remote, tmp_path, monkeypatch):
+    job = tmp_path / "jobs" / "job-cap"
+    job.mkdir()
+    (job / "spec.json").write_text(json.dumps({"mode": "exec", "command": "true", "repo": {"slug": "a/b"}}))
+    seen = {}
+
+    def runner(cmd, **kwargs):
+        seen["timeout"] = kwargs["timeout"]
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(kr_remote, "session_age_seconds", lambda: 7 * 3600)
+    monkeypatch.setattr(kr_remote, "prepare", lambda *a: (tmp_path, None))
+    _patch_runner(kr_remote, monkeypatch, runner)
+    monkeypatch.setattr(kr_remote.signal, "signal", lambda *a: None)
+    kr_remote.MARKER_DIR.mkdir()
+    kr_remote.cmd_run("job-cap")
+    assert seen["timeout"] == 1800  # 8 h - 30 min margin - 7 h
+
+
+def test_an_unexpected_error_in_cmd_run_logs_a_traceback(kr_remote, tmp_path, monkeypatch):
+    job = tmp_path / "jobs" / "job-tb"
+    job.mkdir()
+    (job / "spec.json").write_text(json.dumps({"mode": "exec", "command": "true", "repo": {"slug": "a/b"}}))
+
+    def boom(*args):
+        raise KeyError("x")
+
+    monkeypatch.setattr(kr_remote, "prepare", boom)
+    monkeypatch.setattr(kr_remote.signal, "signal", lambda *a: None)
+    kr_remote.MARKER_DIR.mkdir()
+    kr_remote.cmd_run("job-tb")
+    log = (job / "output.log").read_text()
+    assert (job / "exit_code").read_text() == "2"
+    assert "unexpected error: KeyError('x')" in log and "Traceback (most recent call last)" in log and "in boom" in log
+
+
+def test_session_age_is_none_or_not_negative_from_proc(tmp_path, monkeypatch):
+    if not sys.platform.startswith("linux"):
+        pytest.skip("reads /proc")
+    import importlib.machinery
+    import importlib.util
+
+    monkeypatch.setitem(sys.modules, "fcntl", sys.modules.get("fcntl") or types.ModuleType("fcntl"))
+    loader = importlib.machinery.SourceFileLoader("kr_remote_age", str(SCRIPT))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    age = module.session_age_seconds()
+    assert age is None or age >= 0

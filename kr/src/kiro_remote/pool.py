@@ -10,6 +10,7 @@ exit code in S3). Idle pool sessions bill until the idle timeout or `kr pool sto
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import time
@@ -132,6 +133,68 @@ def is_busy(ctx: Context, session_id: str, jobs=None) -> bool:
     return False
 
 
+def busy_sessions(ctx: Context, state: State, idle_timeout: int, now: float) -> frozenset[str]:
+    """Ids of recorded sessions that look idle by kr's own clock but run a job without an exit code.
+    Only those are looked up (one S3 read per job), so a listing of fresh sessions costs nothing."""
+    found = set()
+    for record in state.sessions:
+        if record.id in state.stopped or probably_alive(record, idle_timeout, now):
+            continue
+        if any(job.session == record.id for job in state.jobs) and is_busy(ctx, record.id, state.jobs):
+            found.add(record.id)
+    return frozenset(found)
+
+
+@contextlib.contextmanager
+def keep_claimed(session_id: str, every: float = CLAIM_SECONDS / 3):
+    """Hold a claim while a long start step (snapshot, upload, import) runs: the claim window restarts every
+    `every` seconds, so a parallel claim cannot take the session before its job is recorded."""
+    done = threading.Event()
+
+    def beat():
+        while not done.wait(every):
+            with contextlib.suppress(Exception):  # only a shorter claim window is lost
+                refresh(session_id)
+
+    thread = threading.Thread(target=beat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+
+
+def claim_many(ctx: Context, count: int, mode: str = "exec", repo: str | None = None) -> list[str]:
+    """Claim up to count idle pool sessions (fewer when fewer are idle). Never raises."""
+    sessions: list[str] = []
+    while len(sessions) < count:
+        session = claim(ctx, mode, repo)
+        if session is None or session in sessions:
+            break
+        sessions.append(session)
+    return sessions
+
+
+FAN_JOBS_PER_VM = 3  # kr fan --new-session puts at most this many jobs on one pool session
+
+
+def fan_groups(ctx: Context, count: int, repo: str | None = None) -> list[tuple[str, list[int]]]:
+    """Spread count fan jobs over idle pool sessions: [(session id, job indexes)], round robin, at most
+    FAN_JOBS_PER_VM jobs per session when enough sessions are idle (with fewer, each takes more). The
+    sessions are claimed. [] when there is no pool or no idle member: the caller starts a session as before."""
+    try:
+        if not _load():
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+    sessions = claim_many(ctx, min(count, -(-count // FAN_JOBS_PER_VM)), "fan", repo)
+    groups = [(session, []) for session in sessions]
+    for index in range(count if sessions else 0):
+        groups[index % len(groups)][1].append(index)
+    return groups
+
+
 def claim(ctx: Context, mode: str = "exec", repo: str | None = None) -> str | None:
     """Take an idle, probably alive pool session, or None. Never raises: a pool problem means a cold start.
     With repo (a slug), sessions warmed for that repository come first, then ones with no recorded
@@ -149,9 +212,10 @@ def claim(ctx: Context, mode: str = "exec", repo: str | None = None) -> str | No
 
         for session_id, claimed in sorted(members.items(), key=rank):
             record = records.get(session_id)
-            if record is None or not probably_alive(record, ctx.cfg.idle_timeout, now):
+            if record is None or now - claimed < CLAIM_SECONDS:
                 continue
-            if now - claimed < CLAIM_SECONDS or is_busy(ctx, session_id, state.jobs):
+            busy = is_busy(ctx, session_id, state.jobs)
+            if busy or not probably_alive(record, ctx.cfg.idle_timeout, now):
                 continue
             taken: list[bool] = []
 
@@ -190,14 +254,17 @@ def _warm(ctx: Context, session_id: str, root, repo: dict, subdir) -> None:
 
 
 def _live_members(ctx: Context) -> list[str]:
-    """Pool sessions that are still running. Entries for stopped or ended sessions are dropped from pool.json."""
+    """Pool sessions that may still be running. An entry leaves pool.json only when its session is stopped or
+    unknown to state.json (a probably-ended or busy one stays: it may run a long job and `kr pool stop` must find it).
+    The result is what counts against the pool limit."""
     state = State.load()
     _refuse_unreadable(state)
     records = {r.id: r for r in state.sessions if r.id not in state.stopped}
     now = time.time()
     members = pool_ids()
-    live = [i for i in members if i in records and probably_alive(records[i], ctx.cfg.idle_timeout, now)]
-    forget(members - set(live))
+    live = [i for i in members if i in records
+            and (probably_alive(records[i], ctx.cfg.idle_timeout, now) or is_busy(ctx, i, state.jobs))]
+    forget(members - set(records))
     return live
 
 
@@ -302,10 +369,12 @@ def cmd_pool_status(ctx: Context) -> int:
     jobs = State.load().jobs
     print(f"{'SESSION':<40} {'AGE':>6} {'IDLE':>6}  STATE")
     for record in records:
-        if not probably_alive(record, ctx.cfg.idle_timeout, now):
+        if is_busy(ctx, record.id, jobs):
+            label = "busy"
+        elif not probably_alive(record, ctx.cfg.idle_timeout, now):
             label = "probably ended"
         else:
-            label = "busy" if is_busy(ctx, record.id, jobs) else "idle"
+            label = "idle"
         print(f"{record.id:<40} {duration(now - record.started):>6} {duration(now - record.last_used):>6}  {label}")
     return 0
 
