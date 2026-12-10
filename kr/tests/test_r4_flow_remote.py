@@ -51,7 +51,7 @@ def test_a_fix_round_refused_by_the_job_cap_is_not_counted():
     state = f.new_state(f.validate_manifest(MANIFEST), 30)
     state = dataclasses.replace(state, started=30, fix_rounds=0)
     state = f._fix_or_stop(state, ["a"])
-    assert state.outcome == "job-cap" and state.fix_rounds == 0
+    assert state.outcome == "unresolved" and state.fix_rounds == 0
 
 
 def test_flow_opens_no_session_when_the_s3_client_cannot_be_made(tmp_path, monkeypatch):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import re
 import sys
@@ -474,14 +475,28 @@ def test_integration_failures_are_reported():
     assert red.outcome == "integration-tests-failed" and "exited 3" in red.unresolved[0]
 
 
-def test_the_job_cap_stops_the_flow_instead_of_starting_more_jobs():
-    state = f.new_state(manifest(), 7)  # the minimum: any fix round makes a later step pass it
+def test_a_fix_round_is_refused_unless_the_whole_tail_still_fits():
+    state = f.new_state(manifest(), 7)  # the minimum: no fix round can end in an integrated branch
     state = run_to(state, [good()])
     state = f.advance(state, {"test:a:0": f.JobResult("t", 1, "red"), "test:b:0": f.JobResult("t", 0, "KR_CHANGED_DONE")})
-    state = run_to(state, [good(), good(), good(REVIEW_OK)])  # fix a, test a, review
-    assert state.outcome == "job-cap" and state.started == 7 and not state.pending
-    assert "for step 'integrate' would pass the limit of 7" in state.unresolved[0]
-    assert not [row for row in state.rows if row.step == "integrate"]
+    assert state.outcome == "unresolved" and state.started == 4 and not state.pending
+    assert state.fix_rounds == 0 and not [r for r in state.rows if r.step == "fix"]
+    assert "No fix round was started" in state.unresolved[-1] and "--max-jobs" in state.unresolved[-1]
+
+
+def test_a_fix_round_that_fits_still_starts():
+    state = f.new_state(manifest(), 9)  # 4 + fix + its test + 3 = 9
+    state = run_to(state, [good()])
+    state = f.advance(state, {"test:a:0": f.JobResult("t", 1, "red"), "test:b:0": f.JobResult("t", 0, "KR_CHANGED_DONE")})
+    assert state.outcome is None and [r.kind for r in state.pending] == ["fix"]
+
+
+def test_the_job_cap_still_stops_a_batch_that_does_not_fit():
+    state = f.new_state(manifest(), 7)
+    state = run_to(state, [good()])
+    state = dataclasses.replace(state, started=7)
+    state = f.advance(state, {r.key: f.JobResult("t", 0, "KR_CHANGED_DONE") for r in state.pending})
+    assert state.outcome == "job-cap"
 
 
 def test_started_never_passes_max_jobs_on_any_path():
@@ -824,6 +839,29 @@ def test_s3_reader_waits_a_few_polls_for_the_last_log_line_then_gives_up_waiting
     assert f.S3Reader(FakeS3Client(objects), "b", "jane").read("j1").log.startswith("KR_REVIEW_DONE")
 
 
+def test_s3_reader_prefers_output_final_log_which_reaches_s3_at_job_end():
+    # output.log comes through the mount about a minute late; output-final.log is put at job end.
+    prefix = "agents/users/jane/jobs/j1/"
+    final = "KR_CHANGED_DONE\n[kr] finished with exit code 0\n"
+    objects = {prefix + "exit_code": "0", prefix + "output-final.log": final, prefix + "output.log": "old"}
+    assert f.S3Reader(FakeS3Client(objects), "b", "jane").read("j1").log == final
+
+
+def test_s3_reader_uses_output_log_when_the_final_copy_is_cut_short():
+    prefix = "agents/users/jane/jobs/j1/"
+    full = "KR_CHANGED_DONE\n" + "x" * 50 + "\n[kr] finished with exit code 0\n"
+    objects = {prefix + "exit_code": "0", prefix + "output-final.log": full[-40:], prefix + "output.log": full}
+
+    class Truncated(FakeS3Client):
+        def get_object(self, Bucket, Key):
+            response = super().get_object(Bucket, Key)
+            if Key.endswith("output-final.log"):
+                response["Metadata"] = {"log-size": str(len(full))}
+            return response
+
+    assert f.S3Reader(Truncated(objects), "b", "jane").read("j1").log.startswith("KR_CHANGED_DONE")
+
+
 def test_s3_reader_raises_on_access_errors():
     with pytest.raises(KrError, match="Can't read job state"):
         f.S3Reader(FakeS3Client({}, error="AccessDenied"), "b", "jane").read("j1")
@@ -860,11 +898,12 @@ EXEC_REPO = {"slug": "o/r", "upstream": "u", "remotes": {}}
 
 
 def test_runtime_starter_uses_start_many_for_agents_and_exec_helpers_for_commands(ctx, monkeypatch):
+    monkeypatch.setenv("KR_ENGINE", "kiro")  # a kiro spec has no engine key, exactly as before engines
     calls = {"many": [], "import": [], "exec": []}
     monkeypatch.setattr(c, "_start_many", lambda remote, jobs: calls["many"].append(jobs) or
                         [{"job": j, "ok": True} for j, _ in jobs])
     monkeypatch.setattr(c, "_import_changes", lambda *a: calls["import"].append(a[3]))
-    monkeypatch.setattr(c, "_start_recorded", lambda ctx_, remote, job_id, mode, slug, summary, spec:
+    monkeypatch.setattr(c, "_start_recorded", lambda ctx_, remote, job_id, mode, slug, summary, spec, engine="kiro":
                         calls["exec"].append((mode, spec)))
     remote = FakeRemote()
     starter = f.RuntimeStarter(ctx, remote, REPO, Path("."), EXEC_REPO)
@@ -879,12 +918,27 @@ def test_runtime_starter_uses_start_many_for_agents_and_exec_helpers_for_command
     assert calls["exec"][0][0] == "exec" and calls["exec"][0][1]["command"] == "git fetch && npm test"
 
 
+@pytest.mark.parametrize("env, engine", [(None, "claude"), ("claude", "claude"), ("kiro", "kiro")])
+def test_runtime_starter_uses_the_default_engine_like_kr_run(ctx, monkeypatch, env, engine):
+    if env:
+        monkeypatch.setenv("KR_ENGINE", env)
+    else:
+        monkeypatch.delenv("KR_ENGINE", raising=False)
+    calls = []
+    monkeypatch.setattr(c, "_start_many", lambda remote, jobs: calls.append(jobs) or
+                        [{"job": j, "ok": True} for j, _ in jobs])
+    out = f.RuntimeStarter(ctx, FakeRemote(), REPO, Path("."), EXEC_REPO).start(
+        [f.JobRequest("w", "work", prompt="do it")])
+    spec = calls[0][0][1]
+    assert spec.get("engine") == (engine if engine == "claude" else None)
+    assert [(j.id, j.engine) for j in ctx.state.jobs] == [(out["w"].job_id, engine)]
+
 def test_runtime_starter_puts_the_batch_label_in_every_spec_it_starts(ctx, monkeypatch):
     calls = {"many": [], "exec": []}
     monkeypatch.setattr(c, "_start_many", lambda remote, jobs: calls["many"].append(jobs) or
                         [{"job": j, "ok": True} for j, _ in jobs])
     monkeypatch.setattr(c, "_import_changes", lambda *a: None)
-    monkeypatch.setattr(c, "_start_recorded", lambda ctx_, remote, job_id, mode, slug, summary, spec:
+    monkeypatch.setattr(c, "_start_recorded", lambda ctx_, remote, job_id, mode, slug, summary, spec, engine="kiro":
                         calls["exec"].append(spec))
     starter = f.RuntimeStarter(ctx, FakeRemote(), REPO, Path("."), EXEC_REPO, batch="flow demo")
     starter.start([f.JobRequest("w", "work", prompt="do it"), f.JobRequest("t", "test", command="npm test")])
@@ -911,7 +965,7 @@ def test_runtime_starter_falls_back_to_one_by_one_on_an_old_image_and_when_start
     monkeypatch.setattr(c, "_start_many", lambda remote, jobs: None)
     started = []
 
-    def start_recorded(ctx_, remote, job_id, mode, slug, summary, spec):
+    def start_recorded(ctx_, remote, job_id, mode, slug, summary, spec, engine="kiro"):
         if summary == "bad":
             raise KrError("start refused")
         started.append(job_id)
@@ -1016,7 +1070,15 @@ def test_command_stops_the_session_and_prints_progress_when_interrupted(ctx, man
     starter.start = boom
     with pytest.raises(KeyboardInterrupt):
         f.cmd_flow(None, None, manifest_file, "o/r", 20, False)
-    assert remote.stopped and "Result: interrupted" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert remote.stopped and "Result: interrupted" in captured.out
+    assert "no resume" in captured.err.lower() and "agent/integration-" in captured.err
+
+
+def test_rerun_advice_names_jobs_that_may_still_run():
+    m = manifest()
+    assert "may still be running" in f.rerun_advice(m, ["ab12"]) and "ab12" in f.rerun_advice(m, ["ab12"])
+    assert "may still be running" not in f.rerun_advice(m, [])
 
 
 def test_command_reports_a_failing_session_stop(ctx, manifest_file, monkeypatch, capsys):
@@ -1162,3 +1224,34 @@ def test_manifest_warns_when_a_comment_is_cut_from_a_value():
     data = f.parse_manifest_text("prompt: Fix issue #12 now\ngoal: 'a # b'\ncommand: ok  # why\nname: x # y\n", warnings)
     assert data["prompt"] == "Fix issue"
     assert len(warnings) == 2 and "'prompt'" in warnings[0] and "'command'" in warnings[1]
+
+
+def test_runtime_starter_passes_model_and_protect_tests_to_agent_jobs(ctx, monkeypatch):
+    monkeypatch.setenv("KR_ENGINE", "kiro")
+    calls = []
+    monkeypatch.setattr(c, "_start_many", lambda remote, jobs: calls.append(jobs) or [{"job": j, "ok": True} for j, _ in jobs])
+    starter = f.RuntimeStarter(ctx, FakeRemote(), REPO, Path("."), EXEC_REPO, model="m1", protect_tests=True)
+    starter.start([f.JobRequest("w", "work", role="dev", prompt="do it", base="b")])
+    (_, spec), = calls[0]
+    assert spec["model"] == "m1" and spec["protect_tests"] is True
+    starter = f.RuntimeStarter(ctx, FakeRemote(), REPO, Path("."), EXEC_REPO, model="opus")
+    starter.start([f.JobRequest("w", "work", role="dev", prompt="do it", base="b", engine="claude")])
+    (_, spec), = calls[1]
+    assert spec["model"] == c.claude_model("opus") and spec["engine"] == "claude"
+
+
+def test_the_engine_flag_replaces_the_manifest_engine_but_not_a_task_engine(ctx, manifest_file, monkeypatch, capsys):
+    monkeypatch.setenv("KR_ENGINE", "kiro")
+    seen = {}
+    monkeypatch.setattr(f, "format_plan", lambda m, limit, repo: seen.update(top=m.engine) or "plan")
+    assert f.cmd_flow(None, None, manifest_file, "o/r", 20, True, engine="claude", model="sonnet") == 0
+    assert seen["top"] == "claude"
+
+
+def test_flow_flags_reach_cmd_flow(monkeypatch):
+    from kiro_remote import cli
+
+    got = {}
+    monkeypatch.setattr(f, "cmd_flow", lambda *a, **k: got.update(k) or 0)
+    cli.main(["flow", "x.yaml", "--engine", "claude", "--model", "opus", "--protect-tests", "--dry-run"])
+    assert got["engine"] == "claude" and got["model"] == "opus" and got["protect_tests"] is True

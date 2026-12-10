@@ -49,6 +49,9 @@ def _check_config_types(path: Path, data: dict) -> None:
     timeout = data.get("idle_timeout", 3600)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not IDLE_TIMEOUT_RANGE[0] <= timeout <= IDLE_TIMEOUT_RANGE[1]:
         bad.append("idle_timeout")
+    engines = data.get("engines")
+    if engines is not None and not (isinstance(engines, list) and all(e in ("kiro", "claude") for e in engines)):
+        bad.append("engines")
     empty = [key for key in ("region", "bucket", "runtime_arn") if isinstance(data.get(key), str) and not data[key].strip()]
     if empty:
         raise KrError(f"{path} has an empty value for {', '.join(empty)}, so it looks corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
@@ -67,6 +70,9 @@ class Config:
     runtime_arn: str
     stack: str
     idle_timeout: int = 3600
+    engine: str | None = None  # saved default agent engine (kr engine); None means the built-in default (claude)
+    engines: list[str] | None = None  # engines this developer set up at onboard; None (older config) means all
+    engine_notice_shown: bool = False  # the one-time "default engine changed to claude" notice was printed
 
     @classmethod
     def load(cls) -> Config:
@@ -92,6 +98,144 @@ class Config:
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, json.dumps(asdict(self), indent=2) + "\n")
         return path
+
+
+ENGINES = ("kiro", "claude")
+DEFAULT_ENGINE = "claude"
+CLAUDE_MODELS = {"sonnet": "us.anthropic.claude-sonnet-5-5", "haiku": "us.anthropic.claude-haiku-5-5",
+                 "opus": "us.anthropic.claude-opus-5-5"}
+
+
+def claude_model(model: str | None) -> str | None:
+    """--model for the claude engine as the full model id; None stays None (the runtime default, sonnet).
+    Only the three allowed models pass, by alias or full id."""
+    if model is None:
+        return None
+    value = model.strip()
+    if value.lower() in CLAUDE_MODELS:
+        return CLAUDE_MODELS[value.lower()]
+    if value in CLAUDE_MODELS.values():
+        return value
+    raise KrError(f"The claude engine can't use model {model!r}. Use sonnet, haiku or opus "
+                  f"({', '.join(CLAUDE_MODELS.values())}).")
+
+
+STOPPED_EXIT = 125  # kr logs, kr wait and kr run: no job failed but the job's session ended before it finished (failed: 1)
+
+
+def _check_engine(value: object, where: str) -> str:
+    if not isinstance(value, str) or value.strip().lower() not in ENGINES:
+        raise KrError(f"{where} is {value!r}; the engine must be one of: {', '.join(ENGINES)}.")
+    return value.strip().lower()
+
+
+def saved_engine() -> str | None:
+    """The engine saved by `kr engine` in config.json, or None when none is saved or the file is unreadable."""
+    try:
+        data = json.loads((config_dir() / "config.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    value = data.get("engine") if isinstance(data, dict) else None
+    return _check_engine(value, "The saved engine in config.json") if value is not None else None
+
+
+def _only_engine() -> str | None:
+    """The one engine a developer set up at onboard (config.json "engines" holds exactly one), else None."""
+    try:
+        data = json.loads((config_dir() / "config.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    engines = data.get("engines") if isinstance(data, dict) else None
+    if isinstance(engines, list) and len(engines) == 1 and engines[0] in ENGINES:
+        return engines[0]
+    return None
+
+
+def default_engine() -> tuple[str, str]:
+    """The engine used without --engine and where it comes from: KR_ENGINE, config.json (the saved default, else
+    the only engine set up at onboard) or the built-in default."""
+    env = os.environ.get("KR_ENGINE", "").strip()
+    if env:
+        return _check_engine(env, "$KR_ENGINE"), "$KR_ENGINE"
+    saved = saved_engine()
+    if saved:
+        return saved, f"saved in {config_dir() / 'config.json'}"
+    only = _only_engine()
+    if only:
+        return only, "the only engine set up by kr onboard"
+    return DEFAULT_ENGINE, "built-in default"
+
+
+def resolve_engine(flag: str | None) -> str:
+    """--engine, else KR_ENGINE, else the saved default, else claude (kiro before this default changed)."""
+    if flag:
+        return _check_engine(flag, "--engine")
+    engine, source = default_engine()
+    if source == "built-in default":
+        _default_changed_notice()
+    return engine
+
+
+DEFAULT_CHANGED_NOTICE = ("kr: the default engine is now claude (Claude Code on Amazon Bedrock). "
+                          "Run `kr engine kiro` to switch back to Kiro. This notice is shown once.")
+
+
+def _default_changed_notice() -> None:
+    """Tell an existing user, once, that the built-in default engine changed. Never fails the command."""
+    path = config_dir() / "config.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or data.get("engine_notice_shown") or data.get("engine"):
+            return
+        data["engine_notice_shown"] = True
+        atomic_write(path, json.dumps(data, indent=2) + "\n")
+    except (OSError, ValueError, RecursionError):
+        return  # no settings yet, or unreadable: say nothing, and don't write
+    print(DEFAULT_CHANGED_NOTICE, file=sys.stderr)
+
+
+def developer_engines(cfg: Config) -> tuple[str, ...]:
+    """The engines this developer set up. Settings from before the choice existed mean both."""
+    engines = getattr(cfg, "engines", None)
+    return tuple(engines) if engines else ENGINES
+
+
+_URL = re.compile(r"""["']?https?://[^\s"')]+["']?""")
+
+
+def strip_urls(text: str) -> str:
+    """text without raw endpoint URLs (bucket and key paths): they explain nothing to the reader."""
+    return _URL.sub("the AWS endpoint", text)
+
+
+def engine_not_set_up(engine: str) -> KrError:
+    """The error for an engine the developer did not set up at onboard, with the command that adds it."""
+    fix = "kr keys" if engine == "kiro" else "kr onboard"
+    return KrError(f"The {engine} engine isn't set up for you. Run `{fix}` to add it, "
+                   f"or use the other engine.")
+
+
+def require_engine_set_up(cfg: Config, engine: str) -> None:
+    if engine not in developer_engines(cfg):
+        raise engine_not_set_up(engine)
+
+
+def save_engine(engine: str) -> Path:
+    """Save the default engine, keeping the other keys of config.json as they are."""
+    engine = _check_engine(engine, "The engine")
+    path = config_dir() / "config.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        raise KrError("kr isn't set up on this machine yet. Run `kr onboard` first; then `kr engine` can save "
+                      "the default.") from None
+    except (OSError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        raise KrError(f"{path} is unreadable or corrupt, so kr won't change it. See `kr doctor`.")
+    data["engine"] = engine
+    atomic_write(path, json.dumps(data, indent=2) + "\n")
+    return path
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -212,6 +356,7 @@ class JobRecord:
     repo: str | None
     summary: str
     started: float
+    engine: str = "kiro"  # which agent engine ran the job (records from before engines have no such key)
 
 
 MAX_JOBS = 100
@@ -320,13 +465,15 @@ class State:
             except OSError:
                 pass
             return cls()
-        known = {f.name for f in fields(JobRecord)}
+        required = {f.name for f in fields(JobRecord) if f.default is MISSING}
         jobs = []
         dropped = 0
         raw_jobs = data.get("jobs")
         for job in raw_jobs if isinstance(raw_jobs, list) else []:
-            if isinstance(job, dict) and known <= job.keys() and _job_types_ok(job):
-                jobs.append(JobRecord(**{k: job[k] for k in known}))
+            if isinstance(job, dict) and required <= job.keys() and _job_types_ok(job):
+                engine = job.get("engine")
+                jobs.append(JobRecord(**{k: job[k] for k in required},
+                                      engine=engine if engine in ENGINES else "kiro"))
             else:
                 dropped += 1
         if dropped:

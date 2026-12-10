@@ -1,0 +1,11 @@
+### Fixed (guard, gen2 audit)
+- `run-guard.sh` uses absolute `/usr/bin` paths, a fixed `PATH` and a clean environment for python. A `PATH`, `LD_PRELOAD` or `KR_GUARD_PY` set by the job (or by a nested `claude`) can no longer turn the hook into a no-op. `KR_GUARD_PY` is gone; the fail-closed tests run a copy of the hooks directory.
+- Credential coverage is one table: `.netrc`, `~/.config/gh`, `~/.ssh`, `~/.claude/.credentials.json`, `~/.claude.json`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc` are unreadable from the shell, `Read`, `Grep` and `Glob`. Shell start-up files, `~/.aws/config` and the same credential files are not writable.
+- `Grep` and `Glob` join their `path` with `glob`/`pattern`, so `path=/proc glob=*/environ` is blocked. A search rooted in `/proc` or a credential directory is blocked.
+- Environment dumps: `perl %ENV`, `ruby ENV`, `awk ENVIRON`, `jq env`, `os.environb`, `process["env"]`, `Deno.env`, bare `export` and `readonly -p`, and spawned `env`. Secret variables are named by pattern (`AWS_*` keys and tokens, `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_*`), not only `KIRO_API_KEY`. Script files still block the key variable on `echo`, `printf` and `curl`.
+- `ln -s` and hard links to `.github`, kr-managed files or credentials are blocked at the link, so a later write through it in the same command cannot slip past.
+- `gh api` with a write method or fields, `gh pr merge`, `gh repo edit/delete`, `gh auth token` and `gh auth status -t` are blocked. Reads stay allowed.
+- `WebFetch`, `curl`, `wget` and interpreter code cannot reach `169.254.169.254`, `169.254.170.2`, `fd00:ec2::254` or other link-local addresses. `aws configure export-credentials` is blocked.
+- `CLAUDE_*`, `ANTHROPIC_*` and `KR_GUARD_*` cannot be set in front of a command. `PATH`, `HOME`, `LD_*` and `PYTHON*` cannot be set in front of `claude` or its `cli.js`. The nested-claude option check also covers `cli.js`.
+- Linter names are not identity: `uv run --directory shellcheck bash -c ...` is checked, a local file named `shellcheck` is analysed as a script, and `shfmt -w DIR` judges the shell files inside the directory.
+- Python heredocs: every string literal that names a protected or secret path is checked whatever function receives it, and relative names resolve against the directory after `cd`.

@@ -49,19 +49,20 @@ def user_site(tmp_path: Path) -> dict:
 
 
 def _old_wrapper(tmp_path: Path) -> Path:
-    """The wrapper as it was before the fix (plain `python3`), pointed at the current guard.py."""
-    text = HOOK.read_text(encoding="utf-8").replace("python3 -I -S ", "python3 ")
-    assert "python3 -I" not in text
+    """The wrapper as it was before the fix (plain `python3`, inherited environment), pointed at the current guard.py."""
     old = tmp_path / "old-run-guard.sh"
-    old.write_text(text, encoding="utf-8")
+    old.write_text(
+        f'#!/usr/bin/env bash\nerr="$(mktemp)"\ntimeout 8 python3 "{GUARD_DIR / "guard.py"}" 2>"$err"\nrc=$?\n'
+        '[ "$rc" -eq 0 ] && exit 0\ncat "$err" >&2\nexit 2\n',
+        encoding="utf-8",
+    )
     return old
 
 
 def test_usercustomize_disables_the_old_wrapper(tmp_path: Path, user_site: dict) -> None:
     """Reproduction: with plain python3 the planted usercustomize.py makes a push to main pass."""
     old = _old_wrapper(tmp_path)
-    env = {**user_site, "KR_GUARD_PY": str(GUARD_DIR / "guard.py")}
-    assert _run(old, "execute_bash", PUSH_MAIN, env).returncode == 0
+    assert _run(old, "execute_bash", PUSH_MAIN, user_site).returncode == 0
 
 
 def test_isolated_wrapper_ignores_usercustomize(user_site: dict) -> None:

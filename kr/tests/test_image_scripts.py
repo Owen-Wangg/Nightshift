@@ -33,8 +33,11 @@ def _script(path: Path, body: str) -> Path:
 def helper_copy(tmp_path):
     """The credential helper with its Python path pointing at a fake that prints a token."""
     fake_python = _script(tmp_path / "fake-python", f"cat >/dev/null\nprintf '%s' '{TOKEN}'\n")
+    repos = tmp_path / "repos"
+    repos.write_text("Owner/Repo\nupstream-org/Tool\n", encoding="utf-8")
     text = HELPER.read_text(encoding="utf-8").replace("/opt/kr/bin/python", str(fake_python))
-    assert str(fake_python) in text
+    text = text.replace("/run/kr-job/repos", str(repos))
+    assert str(fake_python) in text and str(repos) in text
     copy = tmp_path / "helper"
     copy.write_text(text, encoding="utf-8", newline="\n")
     copy.chmod(0o755)
@@ -50,7 +53,7 @@ def _ask(helper: Path, request: str, action: str = "get"):
 
 @posix_only
 def test_helper_answers_https_github(helper):
-    result = _ask(helper, "protocol=https\nhost=github.com\npath=a/b.git\n\n")
+    result = _ask(helper, "protocol=https\nhost=github.com\npath=owner/repo.git\n\n")
     assert result.returncode == 0
     assert result.stdout == f"username=dev\npassword={TOKEN}\n"
     assert TOKEN not in result.stderr
@@ -95,7 +98,7 @@ def test_helper_rejects_odd_requests(helper, request_text):
 
 @posix_only
 def test_helper_ignores_fields_that_newer_git_sends(helper):
-    request = "protocol=https\nhost=github.com\nauthtype=Bearer\nstate[]=a:b\npassword_expiry_utc=1\nusername=me\n\n"
+    request = "protocol=https\nhost=github.com\npath=owner/repo\nauthtype=Bearer\nstate[]=a:b\npassword_expiry_utc=1\nusername=me\n\n"
     result = _ask(helper, request)
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"username=dev\npassword={TOKEN}\n"
@@ -112,7 +115,7 @@ def test_helper_never_prints_the_token_to_stderr_on_failure(tmp_path, helper):
     failing = _script(tmp_path / "failing-python", f"cat >/dev/null\necho 'boom {TOKEN}' >&2\nexit 1\n")
     text = re.sub(r"/\S*fake-python", str(failing), helper.read_text(encoding="utf-8"))
     helper.write_text(text, encoding="utf-8", newline="\n")
-    result = _ask(helper, "protocol=https\nhost=github.com\n\n")
+    result = _ask(helper, "protocol=https\nhost=github.com\npath=owner/repo\n\n")
     assert result.returncode != 0
     assert result.stdout == ""
 
@@ -268,17 +271,50 @@ def test_fetch_api_key_reports_a_bad_region_cleanly(tmp_path):
     assert "ValueError" in result.stderr
 
 
-def _github(tmp_path: Path, helper_body: str, curl_body: str | None):
+def _fake_helper(path: Path, body: str) -> Path:
+    """A fake credential helper that reads its request first, as the real one does.
+
+    run.sh pipes the request in (`printf ... | helper get`) under `set -o pipefail`. A fake that
+    exits without reading lets printf die of SIGPIPE when the helper wins the race, which happens
+    under load (a parallel test run), so the check sees exit 141 and fails with an empty error.
+    """
+    return _script(path, "cat >/dev/null\n" + body)
+
+
+def _github(tmp_path: Path, helper_body: str, curl_body: str | None, repos_dir: Path | None = None):
     fakes = tmp_path / "fakes"
     fakes.mkdir(exist_ok=True)
-    helper = _script(fakes / "helper", helper_body)
+    work = tmp_path / "jobwork"
+    work.mkdir(exist_ok=True)
+    subprocess.run(["git", "-C", str(work), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(work), "remote", "add", "origin", "https://github.com/Me/Fork.git"], check=True)
+    repos_dir = repos_dir or tmp_path / "kr-job"
+    helper = _fake_helper(fakes / "helper", helper_body)
     if curl_body is not None:
         _script(fakes / "curl", curl_body)
     return _lib(
         tmp_path,
-        f'KR_GITHUB_HELPER="{helper}"\nKR_GITHUB_RETRY_DELAY=0\ncheck_github_token',
+        f'KR_GITHUB_HELPER="{helper}"\nKR_GITHUB_RETRY_DELAY=0\nKR_JOB_REPOS_FILE="{repos_dir}/repos"\n'
+        f'KIRO_WORKDIR="{work}"\ncheck_github_token',
         {"PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}"},
     )
+
+
+@posix_only
+@pytest.mark.parametrize("make", ["github", "launcher"])
+def test_fake_helpers_read_their_request_so_the_pipe_never_breaks(tmp_path, make):
+    """A request larger than a pipe buffer makes the race certain: a fake that does not read it
+    breaks the writer's pipe (exit 141 under pipefail), which made the github checks flaky."""
+    if make == "github":
+        _github(tmp_path, "exit 0\n", None)
+    else:
+        _launcher(tmp_path)
+    helper = tmp_path / "fakes" / "helper"
+    result = subprocess.run(
+        ["bash", "-c", f'set -o pipefail; head -c 1000000 /dev/zero | "{helper}" get >/dev/null; echo "rc=$?"'],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.stdout.strip() == "rc=0", result.stdout + result.stderr
 
 
 @posix_only
@@ -342,14 +378,44 @@ def test_github_check_without_a_token_only_warns(tmp_path):
     assert "Could not retrieve GitHub PAT" in result.stdout
 
 
+@posix_only
+def test_github_check_fails_when_the_allow_list_cannot_be_written(tmp_path):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file, so the directory cannot be created")
+    result = _github(tmp_path, f"printf 'password={TOKEN}\\n'\n", None, repos_dir=blocker / "kr-job")
+    assert result.returncode == 4
+    assert "could not register the job repositories" in result.stderr
+
+
+@posix_only
+def test_run_sh_takes_the_repos_lock_of_kr_remote(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    subprocess.run(["git", "-C", str(work), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(work), "remote", "add", "origin", "https://github.com/Me/Fork.git"], check=True)
+    target = tmp_path / "run" / "repos"
+    (tmp_path / "run").mkdir()
+    # Hold the lock, as kr-remote does, and add a repository while run.sh waits for it.
+    body = (
+        f'KR_JOB_REPOS_FILE="{target}"\nKIRO_WORKDIR="{work}"\n'
+        f'( flock 8; sleep 1; echo late/job > "{target}" ) 8>"{tmp_path}/run/repos.lock" &\n'
+        "sleep 0.3\nwrite_job_repos\nwait"
+    )
+    result = _lib(tmp_path, body, {"PATH": os.environ["PATH"]})
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == "late/job\nme/fork\n"
+
+
 def _launcher(tmp_path: Path, fetch_ok: bool = True):
     """A copy of run.sh that talks to fakes: python (key fetch), kiro-cli (prints its arguments), curl."""
     fakes = tmp_path / "fakes"
     fakes.mkdir()
     python = _script(fakes / "py", 'printf "key" ; exit 0\n' if fetch_ok else "exit 1\n")
-    _script(fakes / "kiro-cli", 'echo "kiro-cli: $*"\n')
+    _script(fakes / "kiro-cli", 'echo "kiro-cli: $*"\necho "kiro-cli key: ${KIRO_API_KEY-unset}"\n')
+    # install_guard runs find after the key is fetched: it shows what other commands of the job see.
+    _script(fakes / "find", 'echo "other key: ${KIRO_API_KEY-unset}" >> "$KR_SEEN"\n')
     _script(fakes / "curl", 'echo "curl was called" >&2\ncat >/dev/null\nprintf "HTTP/2 401 \\r\\n\\r\\n"\n')
-    helper = _script(fakes / "helper", f"printf 'username=x\\npassword={TOKEN}\\n'\n")
+    helper = _fake_helper(fakes / "helper", f"printf 'username=x\\npassword={TOKEN}\\n'\n")
     text = RUN_SH.read_text(encoding="utf-8").replace("/opt/kr/bin/python", str(python))
     text = text.replace("/app/git-credential-tokenvault", str(helper))
     script = tmp_path / "run-under-test.sh"
@@ -361,6 +427,7 @@ def _launcher(tmp_path: Path, fetch_ok: bool = True):
         "KIRO_WORKDIR": str(work),
         "AWS_REGION": "us-west-2",
         "GITHUB_USERNAME": "u",
+        "KR_SEEN": str(tmp_path / "seen"),
     }
 
     def run(*args: str):
@@ -378,6 +445,18 @@ def test_run_sh_rejects_a_model_flag_without_a_value(tmp_path, args):
     assert result.returncode == 2
     assert "--model needs a value" in result.stderr
     assert "unbound variable" not in result.stderr
+
+
+@posix_only
+@pytest.mark.skipif(not Path("/opt/kr/guard/hooks/run-guard.sh").exists() or not Path("/home/agent").is_dir(),
+                    reason="runs the kiro chat path, which needs the image's guard and home (runs on AgentCore)")
+def test_run_sh_gives_the_kiro_key_to_kiro_cli_only(tmp_path):
+    run = _launcher(tmp_path)
+    _script(tmp_path / "fakes" / "curl", "cat >/dev/null\nprintf 'HTTP/2 200 \\r\\n\\r\\n'\n")
+    result = run("chat", "go")
+    assert result.returncode == 0, result.stderr
+    assert "kiro-cli key: key" in result.stdout
+    assert (tmp_path / "seen").read_text().strip() == "other key: unset"
 
 
 @posix_only
@@ -502,7 +581,7 @@ def test_helper_ignores_provider_and_endpoint_from_the_caller_environment(tmp_pa
         "AWS_ENDPOINT_URL": "http://evil.example",
     }
     result = subprocess.run(
-        ["bash", str(helper), "get"], input="protocol=https\nhost=github.com\n\n",
+        ["bash", str(helper), "get"], input="protocol=https\nhost=github.com\npath=owner/repo\n\n",
         capture_output=True, text=True, env=env, check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -514,7 +593,7 @@ def test_helper_ignores_provider_and_endpoint_from_the_caller_environment(tmp_pa
 def test_helper_survives_an_unreadable_pid1_environment(tmp_path, helper):
     text = helper.read_text(encoding="utf-8").replace("/proc/1/environ", str(tmp_path / "missing"))
     helper.write_text(text, encoding="utf-8", newline="\n")
-    result = _ask(helper, "protocol=https\nhost=github.com\n\n")
+    result = _ask(helper, "protocol=https\nhost=github.com\npath=owner/repo\n\n")
     assert result.returncode == 0, result.stderr
     assert f"password={TOKEN}" in result.stdout
 
@@ -524,5 +603,129 @@ def test_helper_answers_nothing_when_the_provider_does_not_exist(tmp_path, helpe
     missing = _script(tmp_path / "missing-python", "cat >/dev/null\nexit 3\n")
     text = re.sub(r"/\S*fake-python", str(missing), helper.read_text(encoding="utf-8"))
     helper.write_text(text, encoding="utf-8", newline="\n")
-    result = _ask(helper, "protocol=https\nhost=github.com\n\n")
+    result = _ask(helper, "protocol=https\nhost=github.com\npath=owner/repo\n\n")
     assert (result.returncode, result.stdout) == (0, "")
+
+
+@posix_only
+@pytest.mark.parametrize("path", ["owner/repo", "owner/repo.git", "OWNER/Repo.GIT", "upstream-org/tool", "owner/repo/",
+                                  "owner/repo.git/info/lfs", "owner/repo.wiki", "owner/repo.wiki.git"])
+def test_helper_answers_only_for_the_job_repositories(helper, path):
+    result = _ask(helper, f"protocol=https\nhost=github.com\npath={path}\n\n")
+    assert result.stdout == f"username=dev\npassword={TOKEN}\n"
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        "protocol=https\nhost=github.com\npath=evil/repo.git\n\n",  # another repository
+        "protocol=https\nhost=github.com\npath=owner/repo2\n\n",
+        "protocol=https\nhost=github.com\npath=owner/repo/extra\n\n",
+        "protocol=https\nhost=github.com\npath=owner\n\n",
+        "protocol=https\nhost=github.com\n\n",  # no path: git credential fill without a repository
+        "protocol=https\nhost=github.com\npath=owner/repo\npath=evil/x\n\n",
+    ],
+)
+def test_helper_gives_nothing_for_other_repositories(helper, request_text):
+    result = _ask(helper, request_text)
+    assert result.stdout == ""
+    assert TOKEN not in result.stderr
+
+
+@posix_only
+def test_helper_gives_nothing_without_a_repository_list(helper, tmp_path):
+    text = helper.read_text(encoding="utf-8").replace(str(tmp_path / "repos"), str(tmp_path / "missing"))
+    helper.write_text(text, encoding="utf-8")
+    assert _ask(helper, "protocol=https\nhost=github.com\npath=owner/repo\n\n").stdout == ""
+
+
+def _retry_helper(tmp_path: Path, failures: int, error: str) -> Path:
+    """The helper's real Python block, run against a stub boto3 that fails `failures` times."""
+    stub = tmp_path / "stub"
+    (stub / "botocore").mkdir(parents=True, exist_ok=True)
+    (stub / "botocore" / "__init__.py").write_text("", encoding="utf-8")
+    (stub / "botocore" / "config.py").write_text("class Config:\n    def __init__(self, **k): pass\n", encoding="utf-8")
+    counter = tmp_path / "n"
+    (stub / "boto3.py").write_text(
+        "import os\n"
+        "class NoCredentialsError(Exception): pass\n"
+        "class ClientError(Exception):\n    response = {'Error': {'Code': 'ValidationException'}}\n"
+        "class C:\n"
+        "    def get_workload_access_token(self, **k):\n"
+        f"        n = int(open(r'{counter}').read()) if os.path.exists(r'{counter}') else 0\n"
+        f"        open(r'{counter}', 'w').write(str(n + 1))\n"
+        f"        if n < {failures}: raise {error}()\n"
+        "        return {'workloadAccessToken': 'w'}\n"
+        f"    def get_resource_api_key(self, **k): return {{'apiKey': '{TOKEN}'}}\n"
+        "def client(*a, **k): return C()\n",
+        encoding="utf-8",
+    )
+    python = _script(tmp_path / "py", f'exec env PYTHONPATH="{stub}" "{sys.executable}" -W ignore -\n')
+    repos = tmp_path / "repos"
+    repos.write_text("owner/repo\n", encoding="utf-8")
+    text = HELPER.read_text(encoding="utf-8").replace("/opt/kr/bin/python", str(python))
+    copy = tmp_path / "helper2"
+    copy.write_text(text.replace("/run/kr-job/repos", str(repos)), encoding="utf-8", newline="\n")
+    copy.chmod(0o755)
+    return copy
+
+
+_REQUEST = "protocol=https\nhost=github.com\npath=owner/repo\n\n"
+
+
+def _run_retry(helper: Path):
+    env = {"PATH": os.environ["PATH"], "KR_TV_RETRY_BASE": "0"}
+    return subprocess.run(["bash", str(helper), "get"], input=_REQUEST, capture_output=True, text=True, env=env, check=False)
+
+
+@posix_only
+def test_helper_ignores_a_huge_retry_base_from_the_caller(tmp_path):
+    helper = _retry_helper(tmp_path, 99, "NoCredentialsError")
+    env = {"PATH": os.environ["PATH"], "KR_TV_RETRY_BASE": "100000"}
+    result = subprocess.run(["bash", str(helper), "get"], input=_REQUEST, capture_output=True, text=True,
+                            env=env, check=False, timeout=30)
+    assert result.returncode == 1
+
+
+@posix_only
+def test_helper_retries_no_credentials_error(tmp_path):
+    result = _run_retry(_retry_helper(tmp_path, 3, "NoCredentialsError"))
+    assert result.stdout.endswith(f"password={TOKEN}\n"), result.stderr
+    assert (tmp_path / "n").read_text() == "4"
+
+
+@posix_only
+def test_helper_gives_up_after_a_few_tries_and_does_not_retry_other_errors(tmp_path):
+    result = _run_retry(_retry_helper(tmp_path, 99, "NoCredentialsError"))
+    assert result.returncode == 1 and "NoCredentialsError" in result.stderr
+    assert (tmp_path / "n").read_text() == "5"
+    (tmp_path / "n").unlink()
+    result = _run_retry(_retry_helper(tmp_path, 99, "ClientError"))
+    assert result.returncode == 1 and (tmp_path / "n").read_text() == "1"
+
+
+@posix_only
+def test_run_sh_writes_the_job_repositories_read_only(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    for args in (["init", "-q"], ["remote", "add", "origin", "https://x@github.com/Me/Fork.git"],
+                 ["remote", "add", "upstream", "https://github.com/Org/Tool"]):
+        subprocess.run(["git", "-C", str(work), *args], check=True)
+    (tmp_path / "run").mkdir()
+    target = tmp_path / "run" / "repos"
+    target.write_text("other/job\n")  # another job on this microVM registered its repository first
+    target.chmod(0o444)
+    result = _lib(
+        tmp_path,
+        f'KR_JOB_REPOS_FILE="{target}"\nKIRO_WORKDIR="{work}"\nwrite_job_repos',
+        {"PATH": os.environ["PATH"]},
+    )
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == "me/fork\norg/tool\nother/job\n"  # a union: other jobs keep their repositories
+    assert stat.S_IMODE(target.stat().st_mode) == 0o444
+
+
+def test_dockerfile_sends_the_repository_path_to_the_helper():
+    text = (KIRO / "Dockerfile").read_text(encoding="utf-8")
+    assert "git config --system credential.https://github.com.useHttpPath true" in text

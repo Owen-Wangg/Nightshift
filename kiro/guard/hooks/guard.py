@@ -11,8 +11,10 @@ includes, push targets or hooks, edits to .github/workflows, and writes to kr's 
 Only when KR_GUARD_PROTECT_TESTS=1 (kr run --protect-tests): edits to existing
 test files. Any other value of the variable leaves the test rule off.
 """
+import ast
 import fnmatch
 import glob
+import io
 import itertools
 import json
 import os
@@ -67,6 +69,13 @@ RUNNERS = {"uv", "uvx", "npx", "bunx", "pnpm", "pnpx", "yarn", "npm", "poetry", 
 # Words after which a runner starts the command itself (`uv run ./x.py`, `npm exec ./x.js`). A data-file word
 # at that position is the thing being executed, so it is still checked; later ones are arguments of a tool.
 RUNNER_SUBCOMMANDS = {"run", "exec", "x", "dlx", "tool", "start", "shell", "script"}
+PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun"}
+PACKAGE_SUBCOMMANDS = {"install", "i", "add", "ci", "update", "upgrade", "remove", "uninstall", "link", "unlink"}
+SCOPED_PACKAGE = re.compile(r"@[a-z0-9][a-z0-9._~-]*/[a-z0-9][a-z0-9._~-]*(@[\w.^~*<>=|-]+)?", re.I)
+# Claude Code options that switch off or replace the controls set in managed settings.
+CLAUDE_UNSAFE_OPTS = {"--settings", "--setting-sources", "--dangerously-skip-permissions",
+                      "--allow-dangerously-skip-permissions", "--permission-mode", "--mcp-config", "--bare",
+                      "--plugin-dir", "--permission-prompt-tool"}
 PYTHON_RUNNERS = {"uv", "uvx", "pipx"}  # these start a .py file with python, never with a shell
 # Package managers whose dependency fetch can run git for a git URL in a manifest or lock file (package.json
 # "github:o/r", Cargo.toml git = ..., requirements.txt git+https://...), so the command line names no git.
@@ -93,10 +102,59 @@ DATA_ARG_EXTS = (".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".
 # kr's own files. A job must not change them: they hold the launcher, the guard and the agent files.
 KIRO_RUNTIME_DIRS = {"sessions", "logs", "session-index", "session-leases",
                      "session-relationships", "cloud-cache"}
-SELF_ROOTS = ("/app", "/opt/kr")
+SELF_ROOTS = ("/app", "/opt/kr", "/etc/claude-code")
 SELF_FILES = ("/etc/gitconfig",)
-SELF_HOME_FILES = (".gitconfig", ".config/git")
-SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|/opt/kr\b|(?<![\w.~-])/app\b"
+# Files and directories under $HOME that a job may not write: git config, shell start-up files (Claude Code's
+# shell snapshot sources them, so a planted function runs unguarded), credential and client config files
+# (credential_process in ~/.aws/config runs a program). One table: add a spelling here.
+SELF_HOME_FILES = (".gitconfig", ".config/git", ".claude.json",
+                   ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc", ".zshenv",
+                   ".zprofile", ".zlogin", ".aws/config", ".aws/credentials", ".ssh", ".config/gh", ".netrc",
+                   ".git-credentials", ".npmrc", ".pypirc", ".docker/config.json")
+# Secrets a job may not read (shell, Read/Grep/Glob, a python heredoc): files and directories under $HOME.
+SECRET_HOME_FILES = (".netrc", ".npmrc", ".pypirc", ".claude.json", ".claude/.credentials.json",
+                     ".docker/config.json", ".git-credentials", ".aws/credentials", ".config/git/credentials")
+SECRET_HOME_DIRS = (".ssh", ".config/gh", ".aws/sso", ".aws/cli", ".gnupg", ".config/gcloud", ".azure")
+# Names of environment variables that hold credentials (a Claude job has Bedrock and GitHub ones too).
+SECRET_VAR = (r"KIRO_API_KEY|AWS_(?:SECRET_ACCESS_KEY|SESSION_TOKEN|ACCESS_KEY_ID|SECURITY_TOKEN|CONTAINER_\w+"
+              r"|BEARER_TOKEN_\w+)|(?:GH|GITHUB)_\w*TOKEN|GITHUB_PAT|ANTHROPIC_\w+"
+              r"|CLAUDE_CODE_\w*(?:TOKEN|KEY|SECRET|CREDENTIAL)\w*|\w+_(?:API_KEY|SECRET_KEY|SECRET|PASSWORD|ACCESS_KEY)")
+SECRET_VAR_REF = re.compile(r"\$\{?!?(?:%s)\b" % SECRET_VAR)
+SECRET_VAR_ANY = re.compile(r"(?<![\w])(?:%s)(?![\w])" % SECRET_VAR)
+# Instance metadata and container credential endpoints and IPv4 link-local, in the spellings curl accepts.
+METADATA_HOST = re.compile(r"169\.254\.\d|\bfd00:ec2::254|\bfe80:|0xa9fe|\b2852\d{6}\b|\b0251\.0?376|metadata\.google\.internal",
+                           re.I)
+# Environment variables a job may not set in front of any command (they move or disable the guard's inputs).
+BAD_ASSIGN = re.compile(r"^(?:KR_GUARD_\w*|CLAUDE_\w*|ANTHROPIC_\w*)=")
+# ... and these only in front of claude or node, where they redirect what it loads.
+CLAUDE_LAUNCH_ASSIGN = re.compile(r"^(?:PATH|HOME|XDG_\w+|LD_\w+|PYTHON\w*|NODE_\w+|BASH_ENV|ENV|TMPDIR)=")
+CLAUDE_WORD = re.compile(r"(?:^|/)claude(?:-code)?$|anthropic-ai/claude-code|claude-code/cli\.js")
+# gh subcommands that merge, delete, rewrite settings or print the token; and the gh api options that write.
+GH_DENY = (("pr", "merge"), ("repo", "edit"), ("repo", "delete"), ("repo", "rename"), ("repo", "archive"),
+           ("auth", "token"), ("auth", "refresh"), ("secret", "set"), ("secret", "delete"), ("release", "delete"),
+           ("ruleset", "delete"))
+GH_API_WRITE_OPTS = {"-f", "-F", "--field", "--raw-field", "--input"}
+HTTP_CLIENTS = {"curl", "wget", "http", "https", "xh", "aria2c", "lynx", "w3m", "links", "elinks", "nc", "ncat",
+                "socat", "telnet"}
+# Interpreter code that dumps or names the environment. (pattern, why); keep one row per spelling family.
+ENV_DUMP = (
+    r"\benviron[b]?\b(?!\s*(\[|\.get\b))",           # python os.environ, os.environb
+    r"\bgetenvb?\s*\(\s*\)|\bos\.getenvb\b",          # php getenv(), python getenvb
+    r"\bprocess\.env\b(?!\s*(\[|\.(?!valueOf|toString|toJSON|constructor|hasOwnProperty|entries|keys|values|assign)\w))",
+    r"\bprocess\s*\[|\b(?:Deno|Bun)\.env\b(?!\s*\.get\b)|\bimport\.meta\.env\b",   # node, deno, bun
+    r"%ENV\b|@ENV\b|\$_ENV\b|\$_SERVER\b|\bENVIRON\b(?!\s*\[)",   # perl, php, awk
+    r"(?<![\w$@.])ENV\b(?!\s*(\[|\.fetch\b|\.key\?|\.dig\b|\.dup\b))",   # ruby ENV, ENV.to_h
+    r"KIRO_API_KEY|/proc/\S*environ",
+)
+ENV_DUMP_RE = re.compile("|".join("(?:%s)" % p for p in ENV_DUMP))
+ENV_SPAWN_RE = re.compile(r"[\"'\[,\s/](?:env|printenv|export|set)[\"'\s\]]")
+# Claude Code state under ~/.claude that a session writes while it runs (the conversation, todos, caches).
+# Everything else there (settings, hooks, agents, skills, commands, plugins) is configuration.
+CLAUDE_RUNTIME_DIRS = {"projects", "sessions", "todos", "shell-snapshots", "statsig", "ide", "logs", "cache",
+                       "debug", "file-history", "plans", "tasks", "session-env", "telemetry", "paste-cache"}
+CLAUDE_CONFIG_FILES = {".mcp.json", "CLAUDE.md", "CLAUDE.local.md"}  # read by Claude Code from any directory
+SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|(?<![\w])\.claude(?:/(?!projects\b|sessions\b)|(?![\w.-]))"
+                       r"|\.claude\.json\b|/etc/claude-code\b|\.mcp\.json\b|\bCLAUDE(?:\.local)?\.md\b|/opt/kr\b|(?<![\w.~-])/app\b"
                        r"|\.gitconfig|\.git/(?:config|hooks)\b|\.config/git\b")
 # An interpreter one-liner that names a kr path is blocked only when it can write, delete, run
 # something or build the path at run time.
@@ -185,8 +243,16 @@ def block(msg):
 
 
 # ---------------------------------------------------------------- paths
+_HOME_CACHE = {}
+
+
 def home_dirs():
-    return {os.path.expanduser("~"), "/home/agent"}
+    # Called for every word of a command (50 000 words took 3 s): cache by $HOME, which decides expanduser.
+    key = os.environ.get("HOME")
+    if key not in _HOME_CACHE:
+        _HOME_CACHE.clear()
+        _HOME_CACHE[key] = frozenset({os.path.expanduser("~"), "/home/agent"})
+    return _HOME_CACHE[key]
 
 
 def is_test_path(p):
@@ -248,6 +314,17 @@ def is_self_path(p):
             if n == h + "/" + f or n.startswith(h + "/" + f + "/"):
                 return True
     parts = n.split("/")
+    if parts[-1] in CLAUDE_CONFIG_FILES:
+        return True
+    for h in home_dirs():
+        claude = h + "/.claude"
+        if n == claude or n.startswith(claude + "/"):
+            if n != claude and n[len(claude) + 1:].split("/")[0] in CLAUDE_RUNTIME_DIRS:
+                continue
+            return True
+    # A repository's .claude folder (settings, hooks, agents, skills, commands) is read by Claude Code at start.
+    if ".claude" in parts and not any(n.startswith(h + "/.claude/") for h in home_dirs()):
+        return True
     # A repository's own .kiro configuration (MCP servers, hooks, steering, agents) is read by
     # kiro-cli at the next start, so a job must not plant files there.
     if ".kiro" in parts:
@@ -608,7 +685,7 @@ def check_external_git_command(sub, cwd):
     any script. The directories are PATH and any PATH=... the command sets (a builtin never reaches them)."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sub):
         return
-    dirs = os.environ.get("PATH", "").split(":")
+    dirs = (os.environ.get("KR_GUARD_JOB_PATH") or os.environ.get("PATH", "")).split(":")
     for m in re.finditer(r"\bPATH=([^\s;&|]+)", COMMAND["text"]):
         dirs += [d for d in m.group(1).strip("'\"").split(":") if d and "$" not in d]
     seen = set()
@@ -693,8 +770,176 @@ def mentions_protected_name(s):
                or ".github/workflows" in w for w in words)
 
 
+PY_HEREDOC_IMPORTS = {"re", "json", "pathlib", "textwrap", "string", "difflib", "io"}
+PY_HEREDOC_BAD_NAMES = {"exec", "eval", "compile", "__import__", "getattr", "setattr", "delattr", "globals",
+                        "locals", "vars", "input", "breakpoint", "memoryview", "type"}
+PY_HEREDOC_BAD_ATTRS = {"with_name", "with_suffix", "with_stem", "parent", "parents", "joinpath", "resolve",
+                        "unlink", "rmdir", "mkdir", "iterdir", "glob", "rglob", "chmod", "touch", "absolute",
+                        "expanduser", "symlink_to", "hardlink_to", "link_to", "cwd", "home", "modules", "walk",
+                        "samefile", "readlink", "lchmod", "relative_to"}
+
+
+SECRET_TEXT = re.compile("|".join(re.escape(x) for x in SECRET_HOME_FILES + SECRET_HOME_DIRS) + r"|/proc/\S*environ")
+
+
+def path_blocked(raw, cwd, why="heredoc literal"):
+    """check_path without exiting: True when it would block."""
+    saved, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        check_path(raw, cwd, why)
+        return False
+    except SystemExit:
+        return True
+    finally:
+        sys.stderr = saved
+
+
+def literal_is_protected(lit, cwd):
+    """A string literal that names a protected or secret path. Relative names resolve against the cwd (after a
+    `cd`), whatever function receives them: open, Path, a PosixPath alias, os.rename, a variable."""
+    if not lit or len(lit) > 4096 or re.search(r"[\s\0]", lit):
+        return False
+    if ENVIRON_FILE.search(lit) or ("/" in lit and mentions_protected_name(lit)):
+        return True
+    full = resolve(expand_home(lit), cwd)
+    if is_secret_path(full) or is_secret_path(os.path.realpath(full)):
+        return True
+    return path_blocked(lit, cwd)
+
+
+PY_TEXT_SINKS = {"replace", "write", "write_text", "format", "join", "startswith", "endswith", "split", "rsplit", "strip",
+                 "lstrip", "rstrip", "count", "find", "index", "sub", "subn", "search", "match", "fullmatch", "print",
+                 "append", "extend", "insert", "add", "encode", "dumps", "writelines", "removeprefix", "removesuffix"}
+
+
+def heredoc_literal_hit(body, cwd):
+    """True when any string literal of a Python heredoc names a protected or secret path (G3-G5)."""
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError):
+        return bool(SECRET_TEXT.search(body))
+    text_args = set()  # strings that are content, not paths: s.replace("a", "~/.kiro/x"), f.write("..."), print("..")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
+            if name in PY_TEXT_SINKS:
+                text_args.update(id(a) for a in list(node.args) + [k.value for k in node.keywords])
+    n = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in text_args:
+            n += 1
+            if n > 2000:
+                return True
+            if literal_is_protected(node.value, cwd):
+                return True
+    return False
+
+
+def python_heredoc_is_data(body):
+    """True for a Python heredoc that only reads and writes files it names with plain string literals
+    (open('a.py', 'w'), Path('a.py').write_text(..)) and imports nothing but text helpers. Other strings
+    are data, so a mention of ~/.kiro or a test path inside them is not a use of that path.
+    Anything else (a computed path, a subprocess, dynamic code) is not data."""
+    if "$" in body or "`" in body:
+        return False  # an unquoted heredoc expands these before Python sees the text
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError):
+        return False
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            if any(a.name.split(".")[0] not in PY_HEREDOC_IMPORTS for a in n.names):
+                return False
+        elif isinstance(n, ast.ImportFrom):
+            if n.level or (n.module or "").split(".")[0] not in PY_HEREDOC_IMPORTS:
+                return False
+        elif isinstance(n, ast.Name):
+            if n.id in PY_HEREDOC_BAD_NAMES or (n.id.startswith("__") and n.id != "__name__"):
+                return False
+        elif isinstance(n, ast.Attribute):
+            if n.attr in PY_HEREDOC_BAD_ATTRS or n.attr.startswith("__"):
+                return False
+        elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div):
+            return False  # Path / "x" builds a path at run time
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            return False
+        elif isinstance(n, ast.Call):
+            f = n.func
+            name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+            if name is None:
+                return False
+            if name in ("rename", "replace") and isinstance(f, ast.Attribute) and len(n.args) + len(n.keywords) == 1:
+                return False  # Path.rename / Path.replace move a file; str.replace takes two arguments
+            if name in ("open", "Path"):
+                if isinstance(f, ast.Attribute) and not (isinstance(f.value, ast.Name) and f.value.id == "pathlib"):
+                    return False  # Path('x').open() and io.open are not judged here
+                if not n.args or not isinstance(n.args[0], ast.Constant) or not isinstance(n.args[0].value, str):
+                    return False
+                if mentions_protected_name(n.args[0].value):
+                    return False
+                if name == "Path" and len(n.args) + len(n.keywords) != 1:
+                    return False
+    return True
+
+
 class Op(str):
     """A shell operator token, as opposed to a word."""
+
+_ANSI_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+                "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def ansi_c_string(s, i):
+    """s[i] is the char after `$'`. Decode bash ANSI-C quoting (backslash escapes apply, so \\' does not
+    end the string). Returns (decoded text, index after the closing quote). Raises ValueError when
+    unterminated. Like bash, the value stops at the first NUL byte."""
+    out, n = [], len(s)
+    hexd = "0123456789abcdefABCDEF"
+    while i < n:
+        c = s[i]
+        if c == "'":
+            text = "".join(out)
+            return (text.split("\0", 1)[0], i + 1)
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        if i + 1 >= n:
+            break
+        d = s[i + 1]
+        if d in _ANSI_SIMPLE:
+            out.append(_ANSI_SIMPLE[d])
+            i += 2
+        elif d in "01234567":
+            j = i + 1
+            while j < n and j < i + 4 and s[j] in "01234567":
+                j += 1
+            out.append(chr(int(s[i + 1:j], 8) & 0xFF))
+            i = j
+        elif d in "xuU":
+            width = {"x": 2, "u": 4, "U": 8}[d]
+            j = i + 2
+            while j < n and j < i + 2 + width and s[j] in hexd:
+                j += 1
+            if j == i + 2:
+                out.append("\\" + d)
+            else:
+                v = int(s[i + 2:j], 16)
+                out.append(chr(v) if v < 0x110000 else "")
+            i = j
+        elif d == "c" and i + 2 < n:
+            out.append(chr(ord(s[i + 2]) & 0x1F))
+            i += 3
+        else:
+            out.append("\\" + d)
+            i += 2
+    raise ValueError("unterminated ANSI-C quote")
+
+
+def _skip_ansi_c(s, i):
+    """s[i] is `$` followed by `'`. Returns the index after the whole $'...' string."""
+    return ansi_c_string(s, i + 2)[1]
 
 
 def _match_paren(s, i):
@@ -704,6 +949,9 @@ def _match_paren(s, i):
         c = s[i]
         if c == "\\":
             i += 2
+            continue
+        if c == "$" and s[i + 1:i + 2] == "'":
+            i = _skip_ansi_c(s, i)
             continue
         if c == "'":
             j = s.find("'", i + 1)
@@ -735,6 +983,9 @@ def _match_brace(s, i):
         c = s[i]
         if c == "\\":
             i += 2
+            continue
+        if c == "$" and s[i + 1:i + 2] == "'":
+            i = _skip_ansi_c(s, i)
             continue
         if c == "'" or c == '"':
             j = s.find(c, i + 1) if c == "'" else i + 1
@@ -830,6 +1081,10 @@ def tokenize(cmd, subs, heredocs):
             cur.append(nxt)
             has = quoted = True
             i += 2
+        elif c == "$" and nxt == "'":
+            text, i = ansi_c_string(cmd, i + 2)
+            cur.append(text)
+            has = quoted = True
         elif c == "'":
             quoted = True
             j = cmd.find("'", i + 1)
@@ -1195,6 +1450,89 @@ def proxy_env_applies(seg):
             or (first in RUNNERS and any(w in RUNNER_SUBCOMMANDS for w in words[1:])))
 
 
+def check_claude_args(args):
+    """A nested claude run: refuse the options that weaken the controls. --version and --help are fine."""
+    for a in args:
+        if a.split("=", 1)[0] in CLAUDE_UNSAFE_OPTS or "disableAllHooks" in a:
+            block("a nested claude run may not use %s (it weakens the controls set in managed settings); "
+                  "claude --version and --help are fine" % a.split("=", 1)[0][:40])
+
+
+def check_symlink_target(raw, cwd):
+    """ln -s TARGET LINK, os.symlink(TARGET, LINK): TARGET must not be a protected or secret path."""
+    if not isinstance(raw, str) or not raw or re.search(r"[$`]", raw):
+        return
+    full = resolve(expand_home(raw), cwd)
+    for cand in {full, os.path.realpath(full)}:
+        if is_workflow_path(cand) or is_github_dir(cand) or is_self_path(cand) or is_secret_path(cand) \
+                or is_secret_root(cand) or os.path.basename(cand) == "environ" and ENVIRON_FILE.search(cand):
+            block("symlink to %s: a link into protected paths (.github, kr-managed files, credentials) would let a later "
+                  "write in the same command bypass the checks" % raw)
+
+
+def check_gh(args):
+    """gh can write to GitHub with the job's token: API writes, merges, repo settings, and printing the token.
+    A read (gh pr view, gh api repos/o/r/pulls, gh api -X GET) stays allowed."""
+    words, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-R", "--repo", "-H", "--hostname"):
+            i += 1
+        elif not a.startswith("-") and not is_op(a):
+            words.append(a)
+        i += 1
+    if words[:1] == ["api"]:
+        method, fields = None, False
+        for j, a in enumerate(args):
+            if a in ("-X", "--method") and j + 1 < len(args):
+                method = args[j + 1].upper()
+            elif a.startswith("--method="):
+                method = a.split("=", 1)[1].upper()
+            elif re.fullmatch(r"-X.+", a):
+                method = a[2:].lstrip("=").upper()
+            elif a in GH_API_WRITE_OPTS or re.fullmatch(r"-[fF].+", a) or a.split("=", 1)[0] in GH_API_WRITE_OPTS:
+                fields = True
+        if (method is not None and method not in ("GET", "HEAD")) or (fields and method not in ("GET", "HEAD")):
+            if method is None and gh_graphql_read(words, args):
+                return check_gh_deny(words, args)
+            block("gh api with a write method or request fields can change GitHub (branches, workflows, settings); "
+                  "reads with gh api -X GET (or a graphql query, not a mutation, in -f query=...) are fine")
+    check_gh_deny(words, args)
+
+
+def gh_graphql_read(words, args):
+    """True for gh api graphql whose only request fields are a query (not a mutation) and its variables."""
+    if words[:2] != ["api", "graphql"]:
+        return False
+    query, i = None, 0
+    while i < len(args):
+        a, val = args[i], None
+        if a in ("-f", "-F", "--raw-field", "--field") and i + 1 < len(args):
+            val, i = args[i + 1], i + 1
+        elif re.fullmatch(r"-[fF].+", a):
+            val = a[2:]
+        elif a.startswith(("--raw-field=", "--field=")):
+            val = a.split("=", 1)[1]
+        elif a in GH_API_WRITE_OPTS or a.split("=", 1)[0] in GH_API_WRITE_OPTS:
+            return False  # --input and the like
+        i += 1
+        if val is not None and val.startswith("query="):
+            query = val[len("query="):]
+    if query is None or query.startswith("@") or query.startswith("$") or "`" in query:
+        return False  # the text is read from a file or expanded later: cannot be checked
+    return not re.search(r"\bmutation\b", query, re.IGNORECASE)
+
+
+def check_gh_deny(words, args):
+    for pair in GH_DENY:
+        if tuple(words[:len(pair)]) == pair:
+            block("gh %s %s is not allowed from the agent shell (merge, repo settings, token); the developer does that" % pair)
+    if tuple(words[:2]) == ("auth", "status") and any(a == "--show-token" or re.fullmatch(r"-[A-Za-z]*t[A-Za-z]*", a) for a in args):
+        block("gh auth status --show-token prints the GitHub token")
+    if (words[:2] == ["config", "get"] and any("token" in a for a in args)) or words[:2] in (["alias", "set"], ["alias", "import"]):
+        block("gh config get ... token and gh alias set are not allowed from the agent shell")
+
+
 def check_segment(seg, cwd, depth, indirect=False):
     """Checks one simple command. Returns the cwd for later segments."""
     for idx, t in enumerate(seg):
@@ -1207,6 +1545,9 @@ def check_segment(seg, cwd, depth, indirect=False):
         if not is_op(t) and BAD_GIT_ENV.match(t):
             block("git config environment variable %r is not allowed (it can inject git config, or trace or redirect "
                   "the GitHub token traffic via proxy, CA or trace settings)" % t.split("=")[0])
+        if not COMMAND["lenient"] and not is_op(t) and (BAD_ASSIGN.match(t) or re.fullmatch(r"KR_GUARD_\w+", t)):
+            block("%r cannot be set or unset in the shell (it changes how the guard and nested claude runs behave)"
+                  % t.split("=")[0])
         m = None if is_op(t) else RUNS_ENV.match(t)
         if m and m.group(1).strip():
             check_command(m.group(1), cwd, depth + 1, indirect)
@@ -1257,12 +1598,33 @@ def check_segment(seg, cwd, depth, indirect=False):
     cmd, args = os.path.basename(seg[0]), seg[1:]
     plain = [a for a in args if not a.startswith("-")]
     check_secret_env(cmd, args)
+    if cmd in LINTERS and "/" in seg[0] and not is_linter(seg[0], cwd) and not re.search(r"[$`]", seg[0]):
+        # A local file named shellcheck/shfmt is not the linter: a link to a shell runs whatever it is given.
+        real = os.path.basename(os.path.realpath(resolve(expand_home(seg[0]), cwd)))
+        if real in SHELLS or INTERPRETER_RE.fullmatch(real):
+            check_segment([real] + args, cwd, depth + 1, indirect)
+            return cwd
     if re.search(r"[$`]|<\(|>\(", seg[0]) and not COMMAND["lenient"]:
         block("command word %r is built by expansion and cannot be analysed (name the command literally)" % seg[0])
     if cmd.startswith("git-credential") or cmd == "git-credential-tokenvault":
         block("the git credential helper (GitHub token) cannot be run from the agent shell")
+    launches_claude = CLAUDE_WORD.search(seg[0]) or (
+        (INTERPRETER_RE.fullmatch(cmd) or (cmd in RUNNERS and not PACKAGE_SUBCOMMANDS.intersection(args)))
+        and any(CLAUDE_WORD.search(a) for a in args))
+    if cmd == "claude" or launches_claude:
+        if launches_claude and not COMMAND["lenient"] and any(CLAUDE_LAUNCH_ASSIGN.match(a) for a in assigns):
+            block("PATH, HOME, LD_*, PYTHON* and similar cannot be set in front of claude (they redirect what it loads)")
+        check_claude_args(args)
+    if cmd == "gh":
+        check_gh(args)
+    if cmd in HTTP_CLIENTS and not COMMAND["lenient"]:
+        for a in args:
+            check_url_text(a, cmd)
     if cmd == "aws" and AWS_BLOCKED_SERVICES.intersection(args):
         block("aws secretsmanager and bedrock-agentcore calls are not allowed from the agent shell")
+    if cmd == "aws" and "configure" in args and ("export-credentials" in args or "get" in args and any(
+            "key" in a or "token" in a for a in args)):
+        block("aws configure export-credentials / get prints the credentials")
     if cmd in ("cd", "pushd", "popd"):
         targets = [a for a in args if not a.startswith("-") or a == "-"]
         if cmd == "popd":
@@ -1280,12 +1642,29 @@ def check_segment(seg, cwd, depth, indirect=False):
     if INTERPRETER_RE.fullmatch(cmd) and not COMMAND["lenient"] and any(
             is_op(t) and t.lstrip("0123456789") in ("<<", "<<-") for t in orig):
         # The script comes from this segment's own heredoc: judge its body, not the rest of the command.
-        if any(mentions_protected_name(b) for b in COMMAND["heredocs"]):
-            block("heredoc script mentions test files, workflows or kr-managed paths")
+        for b in COMMAND["heredocs"]:
+            if env_dump_in(b):
+                block(ENV_MSG + " (heredoc script)")
+            check_url_text(b, "heredoc script")
+            if cmd.startswith("python"):
+                if heredoc_literal_hit(b, cwd):
+                    block("heredoc script names a protected or secret path (workflows, kr-managed files, credentials, "
+                          "/proc/*/environ; relative names count against the current directory)")
+            elif SECRET_TEXT.search(b):
+                block("heredoc script names a credential file or /proc/*/environ")
+            if mentions_protected_name(b) and not (cmd.startswith("python") and python_heredoc_is_data(b)):
+                block("heredoc script mentions test files, workflows or kr-managed paths")
     if cmd in RUNNERS:
         # uv run, npx, poetry run ...: the command to run follows. Check every later word as a command start.
         for j in range(len(args)):
             if not args[j].startswith("-") and not is_op(args[j]):
+                if SCOPED_PACKAGE.fullmatch(args[j]) and not os.path.exists(resolve(expand_home(args[j]), cwd)):
+                    if "anthropic-ai/claude-code" in args[j]:
+                        check_claude_args(args[j + 1:])
+                    continue  # `npm install @scope/pkg`: a package name, not a script path
+                if cmd in PACKAGE_MANAGERS and args[j] in PACKAGE_SUBCOMMANDS and not any(
+                        not a.startswith("-") and not is_op(a) for a in args[:j]):
+                    continue  # `npm install x`: install is the subcommand here, not coreutils install
                 if args[j].lower().endswith(DATA_ARG_EXTS):
                     # `uv run pytest tests/test_x.py`: a source or data file argument is read by the tool,
                     # not run by a shell. Parsing it as a shell script blocks ordinary test runs.
@@ -1296,6 +1675,9 @@ def check_segment(seg, cwd, depth, indirect=False):
                             cmd in PYTHON_RUNNERS and args[j].lower().endswith(".py")):
                         continue
                 check_segment(args[j:], cwd, depth + 1, indirect)
+                if is_linter(args[j], cwd) and not (j > 0 and args[j - 1] in RUNNER_VALUE_OPTS):
+                    break  # `uvx --from shellcheck-py shellcheck f.sh`: the rest are files the linter reads
+                    # (not when the word is an option's value: `uv run --directory shellcheck bash -c ...`)
     if cmd == "git":
         for a in assigns:
             if a.split("=", 1)[0] in GIT_CONTEXT_ENV:
@@ -1345,17 +1727,26 @@ def check_segment(seg, cwd, depth, indirect=False):
                 and "git" in code
                 and re.search(r"[\"']\s*\+|\+\s*[\"']|\bjoin\b|\bchr\(|b64|decode|%s|\bformat\b|\[::-1\]", code)):
             block("interpreter one-liner (%s -c/-e) runs git with a command built at run time" % cmd)
+        if not COMMAND["lenient"] and env_dump_in(code):
+            block(ENV_MSG + "; name the variable you need")
+        if not COMMAND["lenient"]:
+            check_url_text(code, cmd + " one-liner")
+            if SECRET_TEXT.search(code):
+                block("%s one-liner names a credential file or /proc/*/environ" % cmd)
         if SELF_TEXT.search(code) and not SELF_CAPABILITY.search(code):
             # Q8: a plain read or print of a kr path is harmless; keep judging test and workflow names.
             code = SELF_TEXT.sub(" ", code)
             dynamic = re.search(r"[$`]", code) and dynamic
         if mentions_protected_name(code) or (dynamic and (protect_tests() or looks_protected(code))):
             block("interpreter one-liner (%s -c/-e) touches test files, workflows or kr-managed paths, or runs dynamic code" % cmd)
-    elif cmd in LINTERS:
+    elif is_linter(seg[0], cwd):
+        if any(a.startswith("PATH=") for a in assigns):
+            block("PATH cannot be changed in front of a linter (it would run another program under that name)")
         if cmd == "shfmt" and any(a in ("-w", "--write") or re.fullmatch(r"-[A-Za-z]*w[A-Za-z]*", a)
                                   or re.fullmatch(r"--?(w|write)=.*", a) for a in args):
             for a in plain:
                 check_path(a, cwd, "shell shfmt -w")
+            check_shfmt_tree(plain, cwd)
     elif cmd in ("awk", "gawk", "mawk", "nawk") and not is_inplace(cmd, args):
         check_awk(args, cwd)
     elif cmd == "tee":
@@ -1368,6 +1759,14 @@ def check_segment(seg, cwd, depth, indirect=False):
     elif cmd in FILE_MUTATORS:
         paths = option_paths(cmd, args)
         symbolic = any(x == "--symbolic" or re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", x) for x in args)
+        if cmd == "ln" and paths and os.path.basename(paths[-1]) in LINTERS:
+            block("a link named like a linter (shellcheck, shfmt) is not allowed: the guard trusts those names")
+        if cmd == "ln":
+            # A link into a protected tree made earlier in the same command line does not exist yet when
+            # the later write is judged, so refuse the link itself (nobody needs one to .github or a secret).
+            for tgt in (paths[:-1] if len(paths) > 1 else paths):
+                if symbolic or is_secret_path(resolve(expand_home(tgt), cwd)):
+                    check_symlink_target(tgt, cwd)
         if cmd == "ln" and symbolic and paths and not any(x.startswith("-t") or x.startswith("--target-directory") for x in args):
             paths = paths[-1:]  # a symlink's target is only read; the link name is what gets written
         if cmd == "cp" and len(paths) > 1 and not any(
@@ -1417,10 +1816,73 @@ def check_segment(seg, cwd, depth, indirect=False):
 ENVIRON_FILE = re.compile(r"/proc/(self|thread-self|\d+|\*|\$[^/]*)/(task/[^/]+/)?environ\b")
 
 
-CREDENTIAL_FILE = re.compile(r"(?:^|/)(\.git-credentials|\.aws/credentials|\.config/git/credentials)$")
+CREDENTIAL_FILE = re.compile(r"(?:^|/)(\.git-credentials|\.aws/credentials|\.config/git/credentials|\.netrc)$")
 
 
-SECRET_NAMES = ("environ", "credentials", ".git-credentials")
+SECRET_NAMES = ("environ", "credentials", ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".claude.json",
+                ".credentials.json", "config.json", "hosts.yml")
+
+
+def secret_home_paths():
+    """Absolute secret files and directories of every home (table-driven: SECRET_HOME_FILES, SECRET_HOME_DIRS)."""
+    homes = home_dirs()
+    if _SECRET_HOME_CACHE.get("homes") is not homes:
+        _SECRET_HOME_CACHE.update(homes=homes, paths=(
+            [h + "/" + f for h in sorted(homes) for f in SECRET_HOME_FILES],
+            [h + "/" + d for h in sorted(homes) for d in SECRET_HOME_DIRS]))
+    return _SECRET_HOME_CACHE["paths"]
+
+
+_SECRET_HOME_CACHE = {}
+
+
+def is_secret_path(p):
+    """A credential file or the process environment, given a path (normalised here, symlinks not followed)."""
+    n = os.path.normpath(p)
+    if ENVIRON_FILE.search(n) or CREDENTIAL_FILE.search(n):
+        return True
+    files, dirs = secret_home_paths()
+    return n in files or any(n == d or n.startswith(d + "/") for d in dirs)
+
+
+def is_secret_root(p):
+    """A directory whose contents include secrets: /proc, a /proc/<pid>, or a credential directory."""
+    n = os.path.normpath(p)
+    if re.fullmatch(r"/proc(/(self|thread-self|\d+)(/task(/\d+)?)?)?", n):
+        return True
+    files, dirs = secret_home_paths()
+    return any(n == d or n.startswith(d + "/") for d in dirs) or n in {os.path.dirname(f) for f in files if "/.config/git/" in f}
+
+
+def secret_samples():
+    """Concrete secret paths, used to match a wildcard (Grep glob, Glob pattern, shell word) against."""
+    files, dirs = secret_home_paths()
+    out = ["/proc/self/environ", "/proc/1/environ", "/proc/thread-self/environ"] + files
+    for d in dirs:
+        out += [d + "/" + n for n in ("id_rsa", "id_ed25519", "id_ecdsa", "config", "hosts.yml", "known_hosts", "x")]
+    return out
+
+
+def shell_glob_match(path, pat):
+    """Does the shell glob `pat` match `path`? Per component: * and ? stop at /, and a leading dot needs a dot."""
+    a, b = path.split("/"), pat.split("/")
+    if len(a) != len(b):
+        return False
+    return all(fnmatch.fnmatchcase(x, y) and not (x.startswith(".") and not y.startswith((".", "[.]"))) for x, y in zip(a, b))
+
+
+def matching_samples(pat):
+    return [s for s in secret_samples() if shell_glob_match(s, pat)]
+
+
+def wildcard_hits_secret(pattern):
+    """A path pattern (absolute) that can name a secret: matched against the samples, then expanded on disk."""
+    if not any(c in pattern for c in "*?["):
+        return is_secret_path(pattern)
+    pat = re.sub(r"\*\*+", "*", pattern)
+    if matching_samples(pat):
+        return True
+    return any(is_secret_path(m) for m in itertools.islice(glob.iglob(pattern), 500))
 
 
 def secret_candidates(w, cwd):
@@ -1435,11 +1897,15 @@ def secret_candidates(w, cwd):
             continue
         last = alt.rstrip("/").rsplit("/", 1)[-1]
         glob_chars = any(c in last for c in "*?[")
-        if not (last in SECRET_NAMES or (glob_chars and any(fnmatch.fnmatch(n, last) for n in SECRET_NAMES))):
-            continue
         full = resolve(alt, cwd)
+        wild = any(c in alt for c in "*?[")
+        if wild:
+            out.extend(matching_samples(re.sub(r"\*\*+", "*", full)))
+        under_secret = any(full.startswith(d + "/") for d in secret_home_paths()[1])
+        if not (last in SECRET_NAMES or under_secret or (glob_chars and any(fnmatch.fnmatch(n, last) for n in SECRET_NAMES))):
+            continue
         out.append(full)
-        if any(c in alt for c in "*?["):
+        if wild:
             out.extend(itertools.islice(glob.iglob(full), 500))
     return out
 
@@ -1460,36 +1926,75 @@ def physical_candidates(w, cwd):
     return out
 
 
+# In a committed script these only test a path; they never open it.
+DATA_ONLY_CMDS = {"[", "[[", "test"}
+ENV_MSG = "reading the process environment or a credential (/proc/*/environ, secret variables) is not allowed"
+
+
 def check_secret_words(seg, cwd="/"):
-    """Words (redirect targets included) that read the process environment or the key variable."""
-    lenient = COMMAND["lenient"]  # a script's quoted test strings must not count as a read
+    """Words (redirect targets included) that read the process environment, a credential file or a secret variable."""
+    # In a script file (lenient) a quoted test string such as 'echo "$KIRO_API_KEY"' is data, but a word that is
+    # the expansion itself is a use: echo "$KIRO_API_KEY", curl -d "$KIRO_API_KEY" (G8).
+    lenient = COMMAND["lenient"]
+    head = [w for w in seg if w not in RESERVED]
+    test_only = lenient and bool(head) and not is_op(head[0]) and head[0] in DATA_ONLY_CMDS
     for w in seg:
         if is_op(w):
             continue
-        cands = [w] if lenient else [w] + secret_candidates(w, cwd) + physical_candidates(w, cwd)
+        if SECRET_VAR_REF.search(w) if not lenient else (not test_only and re.fullmatch(r"\S*\$\{?KIRO_API_KEY\b\S*", w)):
+            block(ENV_MSG)
+        if test_only:
+            continue  # `[ -r /proc/1/environ ]` names the file, it does not read it
+        cands = [w] + (secret_candidates(w, cwd) + physical_candidates(w, cwd) if not lenient else [])
         # a symlink to a secret file is one too
         cands += [os.path.realpath(c) for c in cands[1:] if os.path.islink(c)]
         for c in cands:
-            if (ENVIRON_FILE.fullmatch(c) if lenient else ENVIRON_FILE.search(c)) or (
-                    not lenient and re.search(r"\$\{?KIRO_API_KEY", c)):
-                block("reading the process environment (/proc/*/environ, $KIRO_API_KEY) is not allowed (it holds the API key)")
-            if CREDENTIAL_FILE.search(c) and not lenient:
-                block("credential files (~/.git-credentials, ~/.aws/credentials) cannot be read from the agent shell")
+            if lenient:
+                if ENVIRON_FILE.fullmatch(os.path.normpath(c) if c.startswith("/") else c):
+                    block(ENV_MSG)
+            elif ENVIRON_FILE.search(c) or is_secret_path(c):
+                block(ENV_MSG)
 
 
 def check_secret_env(cmd, args):
-    """KIRO_API_KEY lives in the environment of every tool process. Block the plain ways to dump it.
-    A heuristic: a script can still read it."""
-    lenient = COMMAND["lenient"]
-    if not lenient and (cmd == "printenv" and (not args or any("KIRO_API_KEY" in a for a in args))):
-        block("printing the environment is not allowed (it holds the API key); name the variable you need")
-    if not lenient and cmd in ("export", "declare", "typeset") and any(a in ("-p", "-x", "-px", "-xp") for a in args) and not [
-            a for a in args if not a.startswith("-")]:
-        block("printing the environment is not allowed (it holds the API key)")
-    if not lenient and cmd == "set" and not args:  # bare `set` lists every variable, exported ones included
-        block("printing the environment is not allowed (it holds the API key)")
-    if not lenient and cmd == "compgen" and "-e" in args:
+    """Block the plain ways to dump the environment, which holds the model key, the GitHub token and the
+    AWS credentials. A heuristic: a script can still read it. (pattern table: ENV_DUMP)"""
+    if COMMAND["lenient"]:
+        return
+    flags = [a for a in args if a.startswith("-")]
+    names = [a for a in args if not a.startswith("-")]
+    if cmd == "printenv" and (not args or any(SECRET_VAR_ANY.search(a) for a in args)):
+        block(ENV_MSG + "; name the variable you need")
+    # `export`, `export -p`, `declare -x`, `readonly -p`: with no variable name they list every variable
+    if cmd in ("export", "declare", "typeset", "readonly") and not names and (
+            not flags or any(a in ("-p", "-x", "-px", "-xp") for a in flags)):
+        block(ENV_MSG)
+    if cmd in ("declare", "typeset", "export", "readonly") and any(SECRET_VAR_ANY.fullmatch(a.split("=", 1)[0]) for a in names) \
+            and "-p" in flags:
+        block(ENV_MSG)
+    if cmd == "set" and not args:  # bare `set` lists every variable, exported ones included
+        block(ENV_MSG)
+    if cmd == "compgen" and "-e" in args:
         block("listing the environment is not allowed")
+    if cmd == "jq" and any(re.search(r"(?<![.\w\"'-])(env|\$ENV)\b(?!\s*:)", a)
+                           and not re.fullmatch(r"[\w./-]+\.(json|jq|ya?ml)", a) for a in names):
+        block(ENV_MSG)  # jq -n env, jq -n '$ENV'
+
+
+def env_dump_in(code):
+    """Interpreter code that dumps the environment, names a secret variable, or spawns env/printenv."""
+    if ENV_DUMP_RE.search(code) or SECRET_VAR_ANY.search(code):
+        return True
+    return bool(re.search(SPAWN_API, code) and ENV_SPAWN_RE.search(code))
+
+
+def check_url_text(text, why):
+    """A URL or any text naming the metadata endpoints, link-local addresses, or a file:// secret."""
+    if METADATA_HOST.search(text):
+        block("%s: the instance metadata, container credentials and link-local endpoints cannot be reached" % why)
+    for m in re.finditer(r"file://(\S+)", text, re.I):
+        if is_secret_path(m.group(1)):
+            block("%s: file:// URL names a credential file or the process environment" % why)
 
 
 # Commands that run another command given as arguments, or as one string.
@@ -1538,6 +2043,52 @@ def option_paths(cmd, args):
 # Linters only read the script they are given. Analysing that script as if it were run (a /proc/*/environ
 # test in kiro/run.sh) would block linting for no reason.
 LINTERS = {"shellcheck", "shfmt"}
+SYSTEM_BIN_DIRS = ("/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin", "/sbin")
+# Options of uv, uvx, npx, pnpm, poetry ... whose next word is a value (a package, a directory), not the command.
+RUNNER_VALUE_OPTS = {"--directory", "--with", "--from", "-p", "--package", "--python", "--project", "--with-requirements",
+                     "--with-editable", "--index-url", "--extra-index-url", "--index", "-w", "-C", "--cwd", "--prefix",
+                     "--workspace", "--env-file", "--config", "--config-file", "--only-group", "--group", "--extra",
+                     "--no-install-package", "--isolated-dir", "--call", "-c", "--cache-dir", "--script", "--registry",
+                     "--filter", "-F", "--shell-mode", "--node-options", "-r", "--requirements", "-e"}
+
+
+def is_linter(word, cwd=None):
+    """shellcheck or shfmt as a real tool: a bare name (found through PATH) or a path in a system directory.
+    A file the job wrote and named shellcheck is a script like any other."""
+    if os.path.basename(word) not in LINTERS or re.search(r"[$`]", word):
+        return False
+    if "/" not in word:
+        return True
+    return os.path.dirname(os.path.normpath(expand_home(word))) in SYSTEM_BIN_DIRS
+
+
+def is_shell_shebang(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(80)
+    except OSError:
+        return False
+    return bool(re.match(rb"#!\s*\S*(?:/env\s+)?(?:ba|z|da|k)?sh\b", head))
+
+
+def check_shfmt_tree(args, cwd):
+    """shfmt -w DIR rewrites every shell file below DIR: judge each of them, not only the argument."""
+    for a in args:
+        if a.startswith("-") or re.search(r"[$`]", a):
+            continue
+        root = resolve(expand_home(a), cwd)
+        if not os.path.isdir(root):
+            continue
+        seen = 0
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if x != ".git"]
+            for f in files:
+                seen += 1
+                if seen > 20000:
+                    block("shfmt -w on a directory this large cannot be checked; name the files")
+                full = os.path.join(d, f)
+                if f.endswith((".sh", ".bash", ".bats", ".zsh", ".ksh")) or is_shell_shebang(full):
+                    check_path(full, cwd, "shell shfmt -w")
 
 
 def is_noexec_shell(args):
@@ -1646,6 +2197,8 @@ def check_awk(args, cwd):
                 progs.append(a)
             break
     for prog in progs:
+        if not COMMAND["lenient"] and (re.search(r"\bENVIRON\b(?!\s*\[)", prog) or SECRET_VAR_ANY.search(prog)):
+            block(ENV_MSG + " (awk ENVIRON)")
         if re.search(r"system\s*\(|\|", prog):
             lits = re.findall(r'"((?:[^"\\]|\\.)*)"', prog)
             for text in lits + ["".join(lits)]:
@@ -1663,7 +2216,7 @@ def check_awk(args, cwd):
 
 
 def is_script_command(cmd, word, cwd):
-    if cmd in LINTERS:
+    if is_linter(word, cwd):
         return False
     if "/" not in word and not cmd.endswith((".sh", ".bash")):
         return False
@@ -1761,20 +2314,70 @@ def walk_paths(tool, v, cwd, key_ok=False, depth=0):
 
 
 def walk_secret_paths(v, cwd, key_ok=False, depth=0):
-    """File-read tools: the credential and environment files the shell rules already protect."""
+    """File-read tools: the credential and environment files the shell rules already protect, and a root
+    directory (/proc, ~/.ssh) that a recursive search would read them through."""
     if depth > 6:
         return
     if isinstance(v, str):
         if key_ok:
             for cand in secret_candidates(v, cwd) + physical_candidates(v, cwd) + [resolve(expand_home(v), cwd)]:
-                if CREDENTIAL_FILE.search(cand) or ENVIRON_FILE.search(cand):
-                    block("credential files (~/.git-credentials, ~/.aws/credentials) and /proc/*/environ cannot be read")
+                if is_secret_path(cand) or ENVIRON_FILE.search(cand) or is_secret_root(cand):
+                    block(ENV_MSG + " (credential files, /proc, ~/.ssh, ~/.config/gh ...)")
     elif isinstance(v, list):
         for x in v:
             walk_secret_paths(x, cwd, key_ok, depth + 1)
     elif isinstance(v, dict):
         for k, x in v.items():
             walk_secret_paths(x, cwd, bool(PATH_KEY_RE.search(str(k))), depth + 1)
+
+
+SEARCH_ROOT_KEYS = ("path", "paths", "directory", "dir", "root", "cwd")
+SEARCH_GLOB_KEYS = ("glob", "globs", "include", "includes", "file_pattern", "filePattern", "file_glob", "filter")
+
+
+def strings_of(v, depth=0):
+    if isinstance(v, str):
+        return [v]
+    if isinstance(v, list) and depth < 3:
+        return [x for e in v for x in strings_of(e, depth + 1)]
+    return []
+
+
+def check_search_tool(tool, ti, cwd):
+    """Grep and Glob: the root (`path`, default the cwd) and the file glob are separate fields, so neither alone
+    names /proc/self/environ. Join them and test the result (CG-01)."""
+    roots = [r for k in SEARCH_ROOT_KEYS for r in strings_of(ti.get(k))] or [cwd]
+    globs = [g for k in SEARCH_GLOB_KEYS for g in strings_of(ti.get(k))]
+    if tool.lower() == "glob":
+        globs += strings_of(ti.get("pattern"))
+    for root in roots:
+        base = resolve(expand_home(root), cwd)
+        if is_secret_root(base) or any(is_secret_path(c) for c in (base, os.path.realpath(base))):
+            block(ENV_MSG + " (a search under /proc or a credential directory)")
+        for g in globs:
+            for alt in (expand_braces(g) if "{" in g else [g]):
+                alt = alt.lstrip("!")
+                joined = alt if alt.startswith(("/", "~")) else base + "/" + alt
+                for pat in {resolve(expand_home(joined), "/"), resolve(expand_home(base + "/*/" + alt), "/")}:
+                    pat = re.sub(r"\*\*+", "*", pat)
+                    if any(fnmatch.fnmatchcase(sm, pat) for sm in secret_samples()) or (
+                            not any(c in pat for c in "*?[") and is_secret_path(pat)):
+                        block(ENV_MSG + " (the root and glob of this search reach a credential file or /proc/*/environ)")
+
+
+def walk_urls(v, why, key_ok=False, depth=0):
+    """Any URL in a tool input (WebFetch, web_fetch, an MCP fetch tool): no metadata or link-local endpoints."""
+    if depth > 6:
+        return
+    if isinstance(v, str):
+        if key_ok or re.match(r"\s*(?:https?|ftp|file)://", v, re.I):
+            check_url_text(v, why)
+    elif isinstance(v, list):
+        for x in v:
+            walk_urls(x, why, key_ok, depth + 1)
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            walk_urls(x, why, bool(re.search(r"url|uri|href|endpoint|host", str(k), re.I)), depth + 1)
 
 
 def check_tool(tool, ti, cwd, depth):
@@ -1797,8 +2400,10 @@ def check_tool(tool, ti, cwd, depth):
             return
         check_tool(name, args, cwd, depth + 1)
         return
+    walk_urls(ti, "tool " + tool)
     if tool.lower() in READ_ONLY_TOOLS:
         walk_secret_paths(ti, cwd)
+        check_search_tool(tool, ti, cwd)
         return
     if tool == "code" and ti.get("operation") not in CODE_WRITE_OPS:
         return

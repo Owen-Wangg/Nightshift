@@ -359,3 +359,145 @@ def test_is_busy_asks_the_live_session_when_s3_is_silent(monkeypatch):
     assert pool.is_busy(ctx, SID)
     listing[0]["state"] = "stopped"
     assert not pool.is_busy(ctx, SID)
+
+
+# ---- gen2: busy sessions stay in the pool, claims are held, fan spreads
+
+
+def old_ctx():
+    ctx = Ctx()
+    ctx.cfg.idle_timeout = 300
+    return ctx
+
+
+def age(ctx, seconds, monkeypatch=None):
+    """Move the clock forward: kr's state file keeps the newest last_used, so the records can't be aged."""
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + seconds)
+
+
+def test_probably_alive_counts_a_busy_session_until_the_8h_cap():
+    record = types.SimpleNamespace(started=time.time() - 7200, last_used=time.time() - 7000)
+    now = time.time()
+    assert not sessions.probably_alive(record, 3600, now)
+    assert sessions.probably_alive(record, 3600, now, busy=True)
+    record.started = now - 9 * 3600
+    assert not sessions.probably_alive(record, 3600, now, busy=True)
+
+
+def test_pool_start_keeps_a_session_busy_with_a_long_job(monkeypatch, tmp_path):
+    ctx = old_ctx()
+    pooled(ctx, SID, SID2)
+    age(ctx, 600, monkeypatch)
+    monkeypatch.setattr(pool, "is_busy", lambda _c, sid, jobs=None: sid == SID)
+    assert pool._live_members(ctx) == [SID]
+    assert pool.pool_ids() == {SID, SID2}  # the idle-expired one stays listed until stopped or unknown
+    ctx.state.forget_session(SID2)
+    ctx.state.save()
+    pool._live_members(ctx)
+    assert pool.pool_ids() == {SID}
+
+
+def test_pool_status_shows_busy_for_a_long_job(monkeypatch, capsys):
+    ctx = old_ctx()
+    pooled(ctx, SID)
+    age(ctx, 600, monkeypatch)
+    monkeypatch.setattr(pool, "is_busy", lambda *_: True)
+    pool.cmd_pool_status(ctx)
+    assert "busy" in capsys.readouterr().out
+
+
+def test_sessions_listing_marks_a_long_job_alive(monkeypatch, capsys):
+    ctx = old_ctx()
+    ctx.state.track_session(SID, "run")
+    ctx.state.add_job(JobRecord(id="j1", session=SID, mode="run", repo=None, summary="x", started=time.time()))
+    ctx.state.save()
+    age(ctx, 600, monkeypatch)
+    monkeypatch.setattr(pool, "is_busy", lambda *_: True)
+    sessions.cmd_sessions(ctx)
+    row = next(line for line in capsys.readouterr().out.splitlines() if SID in line)
+    assert row.endswith("probably alive")
+
+
+def test_keep_claimed_refreshes_while_the_start_runs(monkeypatch):
+    stamps = []
+    monkeypatch.setattr(pool, "refresh", stamps.append)
+    with pool.keep_claimed(SID, every=0.01):
+        deadline = time.time() + 2
+        while len(stamps) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+    assert stamps[:2] == [SID, SID]
+    seen = len(stamps)
+    time.sleep(0.05)
+    assert len(stamps) == seen  # the heartbeat stops with the block
+
+
+def test_registry_holds_only_pooled_sessions(monkeypatch):
+    ctx = Ctx()
+    pooled(ctx, SID)
+    monkeypatch.setattr(pool, "is_busy", lambda *_: False)
+    registry = SessionRegistry(ctx, keep=False)
+    taken = []
+    monkeypatch.setattr(pool, "keep_claimed", lambda sid: taken.append(sid) or __import__("contextlib").nullcontext())
+    assert registry.new() == SID
+    with registry.holding(SID):
+        pass
+    with registry.holding(SID2):
+        pass
+    assert taken == [SID]
+
+
+def test_fan_groups_spread_round_robin_with_a_cap(monkeypatch):
+    ctx = Ctx()
+    ids = [f"kr-dev-{i:032d}" for i in range(12)]
+    pooled(ctx, *ids)
+    monkeypatch.setattr(pool, "is_busy", lambda *_: False)
+    groups = pool.fan_groups(ctx, 24)
+    assert len(groups) == 8  # 24 jobs, at most 3 per session
+    assert sorted(i for _, idx in groups for i in idx) == list(range(24))
+    assert all(len(idx) == 3 for _, idx in groups)
+    assert len({sid for sid, _ in groups}) == 8
+
+
+def test_fan_groups_use_every_idle_session_when_few(monkeypatch):
+    ctx = Ctx()
+    pooled(ctx, SID, SID2)
+    monkeypatch.setattr(pool, "is_busy", lambda *_: False)
+    groups = pool.fan_groups(ctx, 24)
+    assert [len(idx) for _, idx in groups] == [12, 12]
+
+
+def test_fan_groups_without_a_pool_or_idle_member_is_empty(monkeypatch):
+    ctx = Ctx()
+    assert pool.fan_groups(ctx, 5) == []
+    pooled(ctx, SID)
+    monkeypatch.setattr(pool, "is_busy", lambda *_: True)
+    assert pool.fan_groups(ctx, 5) == []
+
+
+def test_fan_new_session_spreads_jobs_over_pool_sessions(monkeypatch, tmp_path):
+    ctx = Ctx()
+    ids = [f"kr-dev-{i:032d}" for i in range(4)]
+    pooled(ctx, *ids)
+    monkeypatch.setattr(pool, "is_busy", lambda *_: False)
+    ctx.boto = None
+    batches = {}
+
+    class Remote:
+        def __init__(self, sid):
+            self.session_id = sid
+
+        def wake(self):
+            pass
+
+    ctx.remote = Remote
+    monkeypatch.setattr(c, "resolve_repo", lambda *_: types.SimpleNamespace(slug="o/r", to_json=dict))
+    monkeypatch.setattr(c, "_start_many", lambda remote, jobs: batches.setdefault(
+        remote.session_id, [spec["prompt"] for _, spec in jobs]) and [{"ok": True} for _ in jobs])
+    monkeypatch.setattr(c.Context if hasattr(c, "Context") else ctx, "record", lambda *a, **k: None, raising=False)
+    ctx.record = lambda *a, **k: None
+    path = tmp_path / "p.txt"
+    path.write_text("\n".join(f"job {i}" for i in range(8)), encoding="utf-8")
+    assert c.cmd_fan(ctx, str(path), "o/r", None, None, True, engine="kiro") == 0
+    assert len(batches) == 3  # 8 jobs, at most 3 per session
+    assert sorted(p for v in batches.values() for p in v) == sorted(f"job {i}" for i in range(8))

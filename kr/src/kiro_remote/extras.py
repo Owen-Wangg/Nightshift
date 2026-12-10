@@ -183,7 +183,7 @@ def local_changes_warning(cwd=None) -> str | None:
         parts.append("uncommitted changes")
     if unpushed:
         parts.append(f"{unpushed} unpushed commit(s)")
-    return (f"Warning: you have {' and '.join(parts)}. They are not sent: Kiro works from the GitHub copy of "
+    return (f"Warning: you have {' and '.join(parts)}. They are not sent: the agent works from the GitHub copy of "
             "the branch. Push first, or use `kr exec` to run a command on your local changes.")
 
 

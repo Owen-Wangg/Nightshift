@@ -34,10 +34,14 @@ def duration(seconds: float) -> str:
     return f"{seconds // 86400}d"
 
 
-def probably_alive(record: SessionRecord, idle_timeout: int, now: float) -> bool:
-    """Same rule as State.session_is_fresh, plus the 8 hour session limit."""
+def probably_alive(record: SessionRecord, idle_timeout: int, now: float, busy: bool = False) -> bool:
+    """Same rule as State.session_is_fresh, plus the 8 hour session limit. busy: the session runs a job kr
+    recorded that has no exit code yet. Such a session stays up through the runtime's health check however
+    long kr has not touched it, so only the 8 hour limit applies."""
     if record.last_used <= 0 or record.started <= 0:
         return False
+    if busy:
+        return now - record.started < SESSION_MAX_SECONDS
     return now - record.last_used < idle_timeout - 60 and now - record.started < SESSION_MAX_SECONDS
 
 
@@ -72,19 +76,20 @@ def session_ended(state: State, session_id: str, idle_timeout: int, now: float) 
 
 
 def describe(records: list[SessionRecord], current: str | None, idle_timeout: int, now: float,
-             pooled: frozenset[str] = frozenset()) -> list[str]:
+             pooled: frozenset[str] = frozenset(), busy: frozenset[str] = frozenset()) -> list[str]:
     """Table lines, newest use first. Warm pool sessions (kr pool) show "pool" as their mode."""
     lines = [f"{'':1} {'SESSION':<40} {'MODE':<5} {'AGE':>6} {'IDLE':>6}  STATE"]
     for record in sorted(records, key=lambda r: r.last_used, reverse=True):
         known = record.started > 0 and record.last_used > 0
         age = duration(now - record.started) if known else "?"
         idle = duration(now - record.last_used) if known else "?"
-        state = "probably alive" if probably_alive(record, idle_timeout, now) else "probably ended"
+        state = "probably alive" if probably_alive(record, idle_timeout, now, record.id in busy) else "probably ended"
         lines.append(f"{'*' if record.id == current else '':1} {record.id:<40} {'pool' if record.id in pooled else record.mode:<5} {age:>6} {idle:>6}  {state}")
     return lines
 
 
-def session_rows(records: list[SessionRecord], current: str | None, idle_timeout: int, now: float) -> list[dict]:
+def session_rows(records: list[SessionRecord], current: str | None, idle_timeout: int, now: float,
+                 busy: frozenset[str] = frozenset()) -> list[dict]:
     """Structured form of the table, newest use first. Seconds are null when kr has no timestamps."""
     rows = []
     for record in sorted(records, key=lambda r: r.last_used, reverse=True):
@@ -97,7 +102,7 @@ def session_rows(records: list[SessionRecord], current: str | None, idle_timeout
             "last_used": record.last_used if record.last_used > 0 else None,
             "age_seconds": int(now - record.started) if known else None,
             "idle_seconds": int(now - record.last_used) if known else None,
-            "probably_alive": probably_alive(record, idle_timeout, now),
+            "probably_alive": probably_alive(record, idle_timeout, now, record.id in busy),
         })
     return rows
 
@@ -112,18 +117,20 @@ def _refuse_unreadable(state: State) -> None:
 def cmd_sessions(ctx: Context, as_json: bool = False) -> int:
     state = State.load()
     _refuse_unreadable(state)
+    from .pool import busy_sessions, pool_ids
+
+    busy = busy_sessions(ctx, state, ctx.cfg.idle_timeout, time.time())
     if as_json:
-        rows = session_rows(state.sessions, state.session, ctx.cfg.idle_timeout, time.time())
+        rows = session_rows(state.sessions, state.session, ctx.cfg.idle_timeout, time.time(), busy)
         print(json.dumps(rows, indent=2), flush=True)
         return 0
     if not state.sessions:
         print("No sessions tracked by kr.")
         return 0
-    from .pool import pool_ids
-
-    print("\n".join(describe(state.sessions, state.session, ctx.cfg.idle_timeout, time.time(), frozenset(pool_ids()))))
+    print("\n".join(describe(state.sessions, state.session, ctx.cfg.idle_timeout, time.time(),
+                          frozenset(pool_ids()), busy)))
     print()
-    print(f"Idle timeout: {duration(ctx.cfg.idle_timeout)}. \"probably alive\" means used less than that ago and "
+    print(f"Idle timeout: {duration(ctx.cfg.idle_timeout)}. \"probably alive\" means used less than that ago (or running a job) and "
           "started under 8 hours ago; kr can't ask AWS. * is the current session.")
     print("End one with: kr stop --session SESSION_ID. End all of them: kr stop --all")
     return 0

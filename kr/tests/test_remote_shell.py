@@ -437,10 +437,12 @@ def test_run_turns_transient_failures_into_krerror_so_follow_can_reconnect(monke
 
     monkeypatch.setattr(r.time, "sleep", fake_sleep)  # the retry back-off is 1-2 s each; don't wait for it
 
-    for error in (ConnectionResetError("reset"), EndpointConnectionError(endpoint_url="https://x"),
+    for error in (ConnectionResetError("reset"),
                   ClientError({"Error": {"Code": "ThrottlingException"}}, "InvokeAgentRuntime")):
         with pytest.raises(KrError, match="connection to the runtime failed"):
             _failing_remote(error).run("echo hi")
+    with pytest.raises(KrError, match="offline"):  # no connection at all: the plain hint, not the endpoint URL
+        _failing_remote(EndpointConnectionError(endpoint_url="https://x")).run("echo hi")
     assert pauses and all(1.0 <= pause < 2.0 for pause in pauses)
 
 

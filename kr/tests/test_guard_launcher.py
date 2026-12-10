@@ -41,13 +41,13 @@ def test_general_task_execution_agent_is_shipped() -> None:
 
 
 def test_run_sh_passes_agent_on_chat_and_resume() -> None:
-    chat = re.search(r"^  chat\)\n(.*?)\n    ;;", RUN_SH, re.MULTILINE | re.DOTALL)
-    resume = re.search(r"^  resume\)\n(.*?)\n    ;;", RUN_SH, re.MULTILINE | re.DOTALL)
+    chat = re.search(r"^    chat\)\n(.*?)\n      ;;", RUN_SH, re.MULTILINE | re.DOTALL)
+    resume = re.search(r"^    resume\)\n(.*?)\n      ;;", RUN_SH, re.MULTILINE | re.DOTALL)
     assert chat and resume
     for block in (chat.group(1), resume.group(1)):
         assert "install_guard" in block
         assert "--agent kr-guard" in block
-    interactive = re.search(r"^  interactive\)\n(.*?)\n    ;;", RUN_SH, re.MULTILINE | re.DOTALL)
+    interactive = re.search(r"^    interactive\)\n(.*?)\n      ;;", RUN_SH, re.MULTILINE | re.DOTALL)
     assert interactive and "--agent" not in interactive.group(1)
     assert "install_guard" not in interactive.group(1)
 
@@ -117,15 +117,13 @@ def test_install_guard_refuses_non_executable_hook(launcher: dict) -> None:
     assert "run-guard.sh" in result.stderr
 
 
-def test_dockerfile_makes_org_standards_manual_except_safety_and_security() -> None:
-    """Headless kiro-cli loads auto files every turn, so the image switches them to manual."""
-    step = re.search(r"^RUN find /home/agent/\.kiro/steering .*?\{\} \+$", DOCKERFILE, re.MULTILINE | re.DOTALL)
-    assert step, "the steering rewrite step is missing"
+def test_dockerfile_team_steering_step_keeps_agent_md_always_on() -> None:
+    """Headless kiro-cli loads auto files every turn, so the image switches team files to manual."""
+    step = re.search(r"^RUN set -eu; \\\n    dest=.*?chown -R agent:agent \"\$dest\"$", DOCKERFILE, re.MULTILINE | re.DOTALL)
+    assert step, "the team steering step is missing"
     text = step.group(0)
-    assert "-name 'ubc-cic-*.md'" in text and "inclusion: manual" in text
-    assert "! -name 'ubc-cic-production-safety.md'" in text
-    assert "! -name 'ubc-cic-security-best-practices.md'" in text
-    assert "agent.md" not in text  # agent.md stays always-on
+    assert "/tmp/team-in/*.md" in text and "inclusion: manual" in text
+    assert "agent.md" not in text  # built-in names are not special-cased, only protected from overwrite
 
 
 def test_install_guard_survives_parallel_launches(launcher: dict) -> None:

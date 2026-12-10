@@ -183,8 +183,6 @@ def _bad_members():
         [_file("a/../../up.txt")],
         [_file("a\\b.txt")],
         [_file("C:/x.txt")],
-        [_file("dir/NUL.txt")],
-        [_file("com1")],
         [_link("l", "../../etc/passwd")],
         [_link("l", "/etc/passwd")],
         [_link("l", "/etc/passwd", hard=True)],
@@ -217,3 +215,38 @@ def test_manual_extract_accepts_normal_content_and_strips_modes(tmp_path):
     assert (dest / "sub" / "ok.txt").read_text() == "hi"
     if os.name != "nt":  # Windows has no group/other or setuid bits to strip
         assert (dest / "sub" / "ok.txt").stat().st_mode & 0o7022 == 0
+
+
+@pytest.mark.parametrize("name", [".git:$I30:$INDEX_ALLOCATION/hooks/pre-commit", ".git::$INDEX_ALLOCATION/hooks/p",
+                                  "GIT~1/hooks/pre-commit", "git~2/x", "dir/f.txt:stream", "COM\u00b9", "lpt\u00b2.txt",
+                                  "a<b", "a|b", "q?", "w*", 'x"y', "dir/NUL.txt", "com1"])
+def test_extract_refuses_windows_stream_short_name_and_reserved_names(tmp_path, name, monkeypatch):
+    monkeypatch.setattr(c, "_on_windows", lambda: True)
+    archive = _tar(tmp_path / "a.tgz", _file(name))
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with tarfile.open(archive) as tar, pytest.raises(KrError, match="unsafe path"):
+        c._safe_extract(tar, dest)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the names are not legal on Windows")
+@pytest.mark.parametrize("name", ["src/a:b.py", "tests/__snapshots__/test_x.py::test_a.ambr", "public/what?.png",
+                                  "a*b.txt", "git~1/x", "con.txt"])
+def test_extract_accepts_names_that_are_legal_off_windows(tmp_path, name):
+    archive = _tar(tmp_path / "a.tgz", _file(name))
+    dest = tmp_path / "out"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(c, "_on_windows", lambda: False)
+        c._extract(archive, dest)
+    assert (dest / name).is_file()
+
+
+@pytest.mark.parametrize("windows", [True, False])
+@pytest.mark.parametrize("name", [".git/hooks/x", "a/.GIT/config", ".git ./x"])
+def test_extract_refuses_git_members_on_every_platform(tmp_path, name, windows, monkeypatch):
+    monkeypatch.setattr(c, "_on_windows", lambda: windows)
+    archive = _tar(tmp_path / "a.tgz", _file(name))
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with tarfile.open(archive) as tar, pytest.raises(KrError, match="unsafe path"):
+        c._safe_extract(tar, dest)

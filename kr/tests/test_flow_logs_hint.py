@@ -9,7 +9,7 @@ import pytest
 from botocore.exceptions import ClientError, SSOTokenLoadError
 
 from kiro_remote import commands as c
-from kiro_remote.config import Config, JobRecord
+from kiro_remote.config import Config, JobRecord, KrError
 
 JOB = "20260101-000000-abcd"
 
@@ -35,8 +35,9 @@ def _fail_with(ctx, monkeypatch, error):
 
 def test_expired_login_prints_only_the_login_hint(ctx, monkeypatch, capsys):
     _fail_with(ctx, monkeypatch, SSOTokenLoadError(error_msg="Error loading SSO Token: expired"))
-    assert c._logs_from_s3(ctx, JOB) is None
-    err = capsys.readouterr().err
+    with pytest.raises(KrError) as raised:  # raised, so main prints the hint once; the session path would fail too
+        c._logs_from_s3(ctx, JOB)
+    err = str(raised.value) + capsys.readouterr().err
     assert "aws sso login" in err
     assert "Couldn't read the log from S3" not in err
     assert "Error loading SSO Token" not in err

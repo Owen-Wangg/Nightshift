@@ -1,7 +1,7 @@
 # Pinned by digest; Dependabot (docker ecosystem) proposes updates. Tag: 2023.
 FROM public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:2a72550bb0fa21f562db34ad3ed2813f388a20a82cb38fafa9f040078f1cda76
 LABEL org.opencontainers.image.title="kr agent" \
-      org.opencontainers.image.description="Kiro CLI, Node, uv, AWS CLI, AWS CDK and Playwright for AgentCore Runtime (kr)" \
+      org.opencontainers.image.description="Kiro CLI and Claude Code (two agent engines), Node, uv, AWS CLI, AWS CDK and Playwright for AgentCore Runtime (kr)" \
       org.opencontainers.image.source="https://github.com/UBC-CIC/Kiro-AgentCore"
 
 # Fail a RUN step when any command in a pipe fails (hadolint DL4006).
@@ -19,7 +19,7 @@ RUN dnf install -y --allowerasing git curl python3 python3-pip jq tar gzip xz un
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
-# Node.js 24 LTS (the version the UBC CIC standards use), pinned from nodejs.org and verified by SHA256.
+# Node.js 24 LTS, pinned from nodejs.org and verified by SHA256.
 # The checksum is pinned here rather than read from SHASUMS256.txt on the same host, so a tampered or
 # replaced tarball fails the build. On a version bump, take the new value from
 # https://nodejs.org/dist/v<VERSION>/SHASUMS256.txt (the node-v<VERSION>-linux-arm64.tar.xz line).
@@ -61,7 +61,7 @@ RUN set -eux; \
     rm -f "${tarball}"; \
     uv --version
 
-# Claude Code, the second agent engine (kr --engine claude). Official native linux-arm64 (glibc) binary
+# Claude Code, an agent engine next to Kiro CLI (kr --engine claude). Official native linux-arm64 (glibc) binary
 # from Anthropic's release bucket, not the npm package: it needs no Node at run time and the vendor
 # publishes a per-platform SHA-256 in the release manifest. As with Node and uv, the checksum is pinned
 # here so a replaced binary fails the build. On a bump take both values from
@@ -87,7 +87,7 @@ RUN npm install -g "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
 # Non-root user
 RUN useradd -m -d /home/agent -u 1000 agent
 
-# Kiro CLI (installed as agent user so it lands in ~/.local/bin). Fail the build if it doesn't install.
+# Kiro CLI, an agent engine next to Claude Code (installed as agent user so it lands in ~/.local/bin). Fail the build if it doesn't install.
 USER agent
 ENV HOME=/home/agent
 # --version pins the release. The installer checks the package's SHA-256, but it reads the
@@ -103,7 +103,7 @@ RUN curl -fsSL -o /tmp/kiro-install.sh https://cli.kiro.dev/install \
     && test -x /home/agent/.local/bin/kiro-cli
 # Chromium for playwright-cli (Google Chrome has no Linux arm64 build), cached in ~/.cache/ms-playwright.
 RUN playwright-cli install-browser chromium
-# Python 3.12 (the version the UBC CIC standards use) and 3.10 (the oldest version kr supports, which CI
+# Python 3.12 and 3.10 (the oldest version kr supports, which CI
 # tests), in uv's default per-user folder, so the first `uv run` doesn't download them. Other versions
 # still download on demand. The cache clean drops what the installs left behind before the warm-up below.
 # The 3.10 build bundles an older pip whose vendored certifi Trivy flags as CRITICAL. uv venvs never use the
@@ -171,7 +171,9 @@ COPY --chown=root:root --chmod=0755 git-credential-tokenvault /app/git-credentia
 COPY --chown=root:root --chmod=0644 healthcheck.py /app/healthcheck.py
 RUN sed -i 's/\r$//' /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
     && chmod 0755 /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
-    && git config --system credential.helper /app/git-credential-tokenvault
+    && git config --system credential.helper /app/git-credential-tokenvault \
+    && git config --system credential.https://github.com.useHttpPath true \
+    && install -d -m 0755 -o agent -g agent /run/kr-job
 
 # Guard layer for `kr run` jobs (see guard/README.md). Root-owned and not writable by the agent
 # user, so a job cannot edit its own hook. run.sh copies the agent JSON files into ~/.kiro/agents at
@@ -197,20 +199,34 @@ RUN find /opt/kr/claude -type f -exec sed -i 's/\r$//' {} + \
     && jq -e . /etc/claude-code/managed-settings.json >/dev/null \
     && test -x /opt/kr/claude/kr-claude-log
 
-# Steering files (global instructions for kiro-cli): agent.md plus the UBC-CIC standards.
+# Steering files (global instructions for the agent, whichever engine runs): agent.md and agent-tools.md,
+# plus the team's own bundle when kr admin build-image got --team-steering DIR (kiro/team-steering/).
 RUN mkdir -p /home/agent/.kiro/steering && chown -R agent:agent /home/agent/.kiro
 COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/
+# healthcheck.py is only an anchor: a COPY glob that matches nothing fails, and team-steerin[g]/ matches
+# only when the bundle is there. Only the *.md files in /tmp/team-in are used.
+COPY healthcheck.py team-steerin[g]/ /tmp/team-in/
 # Headless kiro-cli 3.8.1 loads "auto" steering on every turn and never loads "fileMatch" files
-# (tested in docs/research/headless-kiro-capabilities.md and the lean-steering round). Organization
-# standards therefore become "manual": agent.md lists them and the agent reads the matching ones.
-# Production Safety and Security stay always-on because they apply to every task.
-RUN find /home/agent/.kiro/steering -maxdepth 1 -name 'ubc-cic-*.md' \
-      ! -name 'ubc-cic-production-safety.md' ! -name 'ubc-cic-security-best-practices.md' \
-      -exec sed -i -E '1,/^---[[:space:]]*$/ s/^inclusion:.*/inclusion: manual/' {} +
-# Fail the build if an organization file is still not manual (for example one without an inclusion line).
-RUN ! find /home/agent/.kiro/steering -maxdepth 1 -name 'ubc-cic-*.md' \
-      ! -name 'ubc-cic-production-safety.md' ! -name 'ubc-cic-security-best-practices.md' \
-      -exec grep -L '^inclusion: manual' {} + | grep .
+# (tested in docs/research/headless-kiro-capabilities.md and the lean-steering round), and run.sh gives
+# Claude Code the same split. A team file with front matter "inclusion: always" stays always-on; every other
+# team file becomes "inclusion: manual", and agent.md tells the agent to read the ones that match the task.
+RUN set -eu; \
+    dest=/home/agent/.kiro/steering; \
+    for f in /tmp/team-in/*.md; do \
+      [ -f "$f" ] || continue; \
+      name="$(basename "$f")"; \
+      if [ -e "$dest/$name" ]; then echo "ERROR: team steering file $name has the name of a built-in steering file" >&2; exit 1; fi; \
+      inc="$(awk 'NR==1 && $0!~/^---[ \t\r]*$/ {exit} NR>1 && /^---[ \t\r]*$/ {exit} NR>1 && /^inclusion:/ {sub(/^inclusion:[ \t]*/, ""); print; exit}' "$f" | tr -d "\r\"' ")"; \
+      if [ "$inc" = always ]; then \
+        cp "$f" "$dest/$name"; \
+      else \
+        { printf -- '---\ninclusion: manual\n---\n'; awk 'NR==1 && /^---[ \t\r]*$/ {fm=1; next} fm && /^---[ \t\r]*$/ {fm=0; next} !fm' "$f"; } > "$dest/$name"; \
+      fi; \
+    done; \
+    rm -rf /tmp/team-in; \
+    chown -R agent:agent "$dest"
+# Fail the build if any steering file is neither always-on nor manual (for example one without an inclusion line).
+RUN ! grep -L -E '^inclusion: (always|manual)[[:space:]]*$' /home/agent/.kiro/steering/*.md | grep .
 # Fallback git identity. With kr, each developer's runtime sets GIT_USER_NAME and
 # GIT_USER_EMAIL, and run.sh / kr-remote commit as that developer instead.
 ARG GIT_USER_NAME="Agent"

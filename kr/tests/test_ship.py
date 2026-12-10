@@ -141,16 +141,20 @@ def test_fork_heads(repos):
 # ---------------------------------------------------------------- mocked gh and git
 
 
-def fake_run(calls, gh_view=None, prs="[]", fail=None):
+def fake_run(calls, gh_view=None, prs="[]", fail=None, default="main", pr_base="main", pr_head="abc123"):
     def run(args, cwd=None, check=True):
         calls.append(list(args))
         out = ""
         if fail and " ".join(args).startswith(fail):
             raise KrError("boom")
-        if args[:3] == ["gh", "repo", "view"]:
+        if args[:3] == ["gh", "repo", "view"] and "defaultBranchRef" in args:
+            out = json.dumps({"defaultBranchRef": {"name": default}})
+        elif args[:3] == ["gh", "repo", "view"]:
             out = json.dumps(gh_view or {"nameWithOwner": "me/r", "parent": {"name": "r", "owner": {"login": "o"}}})
         elif args[:3] == ["gh", "pr", "list"]:
             out = prs
+        elif args[:3] == ["gh", "pr", "view"]:
+            out = json.dumps({"baseRefName": pr_base, "headRefOid": pr_head})
         elif args[:3] == ["gh", "pr", "create"]:
             out = "https://github.com/o/r/pull/7\n"
         elif args[:2] == ["git", "ls-remote"]:
@@ -194,11 +198,11 @@ def test_detect_refuses_without_upstream(monkeypatch):
 
 def test_ship_happy_path_order(monkeypatch):
     calls: list = []
-    merge = patch_common(monkeypatch, calls)
+    merge = patch_common(monkeypatch, calls, result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0})
     code = ship.cmd_ship(None, ["agent/*"], "integration/x", "make test", "T", None)
     assert code == 0
     merge.assert_called_once_with(None, ["agent/*"], "main", "integration/x", "make test", False, "me/r", False, {
-        "merged": ["agent/x"], "head": "abc123"})
+        "merged": ["agent/x"], "head": "abc123", "test_exit": 0})
     flat = [" ".join(c) for c in calls]
     create = next(i for i, c in enumerate(flat) if c.startswith("gh pr create"))
     assert "--head me:integration/x" in flat[create] and "--repo o/r" in flat[create] and "--title T" in flat[create]
@@ -212,19 +216,18 @@ def test_ship_happy_path_order(monkeypatch):
 
 def test_ship_deletes_only_merged_branches_and_into(monkeypatch):
     calls: list = []
-    patch_common(monkeypatch, calls, result={"merged": ["agent/x"], "head": "abc"})
+    patch_common(monkeypatch, calls, result={"merged": ["agent/x"], "head": "abc"}, pr_head="abc")
     seen = []
-    monkeypatch.setattr(ship, "delete_merged", lambda root, remote, br: seen.append(br) or (br, []))
+    monkeypatch.setattr(ship, "delete_merged", lambda root, remote, br, into="": seen.append(br) or (br, []))
     monkeypatch.setattr(ship, "fast_forward_main", lambda root, det: None)
-    ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None)
+    ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     assert seen == [["agent/x", "integration/x"]]
 
 
 def test_ship_reuses_open_pr(monkeypatch):
     calls: list = []
-    patch_common(monkeypatch, calls, prs=json.dumps(
-        [{"url": "https://github.com/o/r/pull/3", "headRepositoryOwner": {"login": "me"}}]))
-    assert ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None) == 0
+    patch_common(monkeypatch, calls, prs=reused("main"))
+    assert ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True) == 0
     flat = [" ".join(c) for c in calls]
     assert not any(c.startswith("gh pr create") for c in flat)
     assert any(c.startswith("gh pr merge https://github.com/o/r/pull/3") for c in flat)
@@ -234,29 +237,29 @@ def test_ship_ignores_open_pr_from_other_owner(monkeypatch):
     calls: list = []
     patch_common(monkeypatch, calls, prs=json.dumps(
         [{"url": "https://github.com/o/r/pull/3", "headRepositoryOwner": {"login": "someone"}}]))
-    ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None)
+    ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     assert any(c[:3] == ["gh", "pr", "create"] for c in calls)
 
 
 def test_ship_prints_pr_url_when_pr_merge_fails(monkeypatch, capsys):
     patch_common(monkeypatch, [], fail="gh pr merge")
     with pytest.raises(KrError):
-        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None)
+        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     assert "PR open: https://github.com/o/r/pull/7" in capsys.readouterr().err
 
 
 def test_ship_prints_recovery_when_step_after_merge_fails(monkeypatch, capsys):
     patch_common(monkeypatch, [], fail="git push origin main:main")
     with pytest.raises(KrError):
-        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None)
+        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     err = capsys.readouterr().err
     assert "already merged" in err and "git push origin main:main" in err
 
 
 def test_ship_head_falls_back_to_ls_remote(monkeypatch):
     calls: list = []
-    patch_common(monkeypatch, calls, result={})
-    ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None)
+    patch_common(monkeypatch, calls, result={}, pr_head="abc")
+    ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     assert any(" ".join(c).endswith("--match-head-commit abc") for c in calls)
 
 
@@ -270,7 +273,7 @@ def test_detect_names_origin_slug_in_gh_repo_view(monkeypatch):
 def test_ship_does_nothing_when_merge_fails(monkeypatch):
     calls: list = []
     patch_common(monkeypatch, calls, merge_code=9)
-    assert ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None) == 9
+    assert ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True) == 9
     assert not any(c[0] == "gh" and c[1] == "pr" for c in calls)
     assert not any(c[:2] == ["git", "push"] for c in calls)
 
@@ -286,7 +289,7 @@ def test_ship_refuses_dirty_worktree(monkeypatch):
         return base(args, cwd, check)
     monkeypatch.setattr(ship, "run", run)
     with pytest.raises(KrError, match="dirty"):
-        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None)
+        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     merge.assert_not_called()
 
 
@@ -301,7 +304,7 @@ def test_ship_dry_run_changes_nothing(monkeypatch, capsys):
 
 def test_ship_rejects_bad_into_and_upstream():
     with pytest.raises(KrError):
-        ship.cmd_ship(None, ["agent/*"], "main", None, None, None)
+        ship.cmd_ship(None, ["agent/*"], "main", None, None, None, no_test=True)
     with pytest.raises(KrError):
         ship.check_slug("not a slug")
 
@@ -323,3 +326,102 @@ def test_detect_finds_the_fork_when_origin_is_the_upstream(monkeypatch):
     monkeypatch.setattr(ship, "run", run)
     det = ship.detect("/repo", None)
     assert (det["fork"], det["upstream"], det["fork_remote"], det["upstream_remote"]) == ("me/r", "o/r", "fork", "origin")
+
+def reused(base):
+    return json.dumps([{"url": "https://github.com/o/r/pull/3", "headRepositoryOwner": {"login": "me"},
+                        "baseRefName": base}])
+
+
+def test_ship_refuses_open_pr_with_another_base(monkeypatch):
+    calls: list = []
+    patch_common(monkeypatch, calls, prs=reused("develop"))
+    with pytest.raises(KrError, match="already targets develop, not main"):
+        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
+    assert not any(c[:3] in (["gh", "pr", "create"], ["gh", "pr", "merge"]) for c in calls)
+
+
+def test_ship_refuses_created_pr_with_wrong_base(monkeypatch):
+    calls: list = []
+    patch_common(monkeypatch, calls, pr_base="develop")
+    with pytest.raises(KrError, match="targets develop, not main"):
+        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
+    assert not any(c[:3] == ["gh", "pr", "merge"] for c in calls)
+
+
+def test_ship_refuses_when_upstream_default_is_not_main(monkeypatch):
+    calls: list = []
+    merge = patch_common(monkeypatch, calls, default="develop")
+    with pytest.raises(KrError, match="default branch of o/r is develop"):
+        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
+    merge.assert_not_called()
+
+
+def test_ship_refuses_pr_whose_head_is_not_the_tested_sha(monkeypatch):
+    calls: list = []
+    patch_common(monkeypatch, calls, pr_head="zzz", result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0})
+    with pytest.raises(KrError, match="tested head is abc123"):
+        ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
+    assert not any(c[:3] == ["gh", "pr", "merge"] for c in calls)
+
+
+def test_ship_summary_reports_tests_passed_with_tested_sha(monkeypatch, capsys):
+    patch_common(monkeypatch, [], result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0})
+    ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
+    err = capsys.readouterr().err
+    assert "Tests: passed" in err and "tested sha: abc123" in err
+
+
+def test_ship_summary_does_not_claim_tests_without_a_test_command(monkeypatch, capsys):
+    patch_common(monkeypatch, [], result={"merged": ["agent/x"], "head": "abc123", "test_exit": None})
+    ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
+    err = capsys.readouterr().err
+    assert "Tests: not run" in err and "tested sha: (none)" in err
+
+
+def test_ship_summary_does_not_claim_tests_when_sha_unknown(monkeypatch, capsys):
+    patch_common(monkeypatch, [], result={"merged": ["agent/x"], "test_exit": 0}, pr_head="abc")
+    ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
+    err = capsys.readouterr().err
+    assert "Tests: passed" not in err and "not verified" in err
+
+
+def test_ship_requires_test_or_no_test():
+    with pytest.raises(KrError, match="--no-test"):
+        ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None)
+    with pytest.raises(KrError, match="not both"):
+        ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None, no_test=True)
+
+
+def test_cli_no_test_excludes_nothing_but_parses():
+    from kiro_remote.cli import _parser
+    args = _parser().parse_args(["ship", "agent/x", "--into", "integration/x", "--no-test"])
+    assert args.no_test is True and args.test is None
+
+
+def test_ship_refuses_pr_when_tests_failed(monkeypatch):
+    calls: list = []
+    patch_common(monkeypatch, calls, result={"merged": ["agent/x"], "head": "abc123", "test_exit": 1})
+    with pytest.raises(KrError, match="tests did not pass"):
+        ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in calls)
+
+
+def test_ship_no_test_writes_warning_in_pr_body(monkeypatch):
+    calls: list = []
+    patch_common(monkeypatch, calls, result={"merged": ["agent/x"], "head": "abc123", "test_exit": None})
+    ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
+    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
+    assert "NOT run" in create[create.index("--body") + 1]
+
+
+def test_delete_merged_only_agent_branches_and_into(repos):
+    names = ["staging", "agent/a", "integration/x"]
+    for name in names:
+        g(repos.clone, "checkout", "-b", name, "main")
+        commit(repos.clone, name.replace("/", "-"))
+        g(repos.clone, "push", "origin", name)
+        g(repos.clone, "checkout", "main")
+        g(repos.clone, "merge", "--no-ff", "-m", "m", name)
+    deleted, _ = ship.delete_merged(repos.clone, "origin", [*names, "main"], "integration/x")
+    assert deleted == ["agent/a", "integration/x"]
+    assert "staging" in ship.fork_heads(repos.clone, "origin")

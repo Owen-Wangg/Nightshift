@@ -282,7 +282,8 @@ def remote(env, monkeypatch):
 def healthy_report(**extra):
     expires = (datetime.now(timezone.utc) + timedelta(days=90)).strftime("%Y-%m-%d %H:%M:%S UTC")
     report = {"cpus": 2, "memory_gb": 8, "node": "v24.0.0", "kiro_cli": "kiro 1.2", "storage_mounted": True,
-              "kiro_key": True, "github_token": True, "github_login": "alice", "github_token_expires": expires}
+              "kiro_key": True, "claude_version": "2.1.0 (Claude Code)", "claude_access": True,
+              "claude_profile": "us.anthropic.claude-sonnet-5-5", "github_token": True, "github_login": "alice", "github_token_expires": expires}
     report.update(extra)
     return report
 
@@ -295,7 +296,7 @@ def test_full_run_passes_and_runs_kr_remote_doctor(env, remote, capsys):
     assert "Checking the runtime itself" in captured.err
     assert "[ok  ] Session: 2 vCPU, 8 GB, v24.0.0, kiro 1.2" in captured.out
     assert "[ok  ] Shared storage mounted at /mnt/s3files" in captured.out
-    assert "[ok  ] Kiro API key in Token Vault" in captured.out
+    assert "[ok  ] Kiro engine: API key in Token Vault" in captured.out
     assert "[ok  ] GitHub token for alice, expires " in captured.out
     assert "All good." in captured.out
 
@@ -322,8 +323,8 @@ def test_missing_storage_and_kiro_key_fail(env, remote, capsys):
     out = capsys.readouterr().out
     assert "[FAIL] Shared storage mounted at /mnt/s3files" in out
     assert "Check the developer stack's access point and runtime role." in out
-    assert "[FAIL] Kiro API key in Token Vault" in out
-    assert "fix: No key. Run `kr keys`." in out
+    assert "[FAIL] Kiro engine: no API key in Token Vault" in out
+    assert "No key. Run `kr keys` to store a Kiro API key" in out
     assert "2 problem(s) found." in out
 
 
@@ -332,7 +333,7 @@ def test_missing_github_token_fails(env, remote, capsys):
     assert run(quick=False) == 1
     out = capsys.readouterr().out
     assert "[FAIL] GitHub token in Token Vault" in out
-    assert "fix: Not stored. Run `kr keys`." in out
+    assert "fix: Not stored. Run `kr keys` to store a GitHub token." in out
 
 
 def test_rejected_github_token_fails(env, remote, capsys):
@@ -491,3 +492,53 @@ def test_expired_github_token_fails(env, remote, capsys):
     out = capsys.readouterr().out
     assert "[FAIL] GitHub token (alice) expired" in out
     assert "kr keys" in out
+
+
+def _claude(data, params=None, engines=("claude",)):
+    lines = []
+    doctor._report_claude({"claude_profile": "us.anthropic.claude-sonnet-5-5", **data}, engines,
+                          lambda level, what, fix=None: lines.append((level, what, fix or "")), params)
+    return lines
+
+
+def test_a_failed_claude_version_shows_the_error_not_not_installed():
+    (level, what, _fix), = _claude({"claude_version": None, "claude_version_error": "TimeoutExpired"})
+    assert level == "FAIL" and "TimeoutExpired" in what and "not installed" not in what
+
+
+@pytest.mark.parametrize("code, level, words", [
+    ("ThrottlingException", "warn", "again in a minute"),
+    ("ReadTimeoutError", "warn", "NAT gateway"),
+    ("ValidationException", "FAIL", "BedrockProfilePrefix"),
+    ("AccessDeniedException", "FAIL", "enable the Anthropic model")])
+def test_bedrock_errors_get_the_right_advice(code, level, words):
+    _, (got, _what, fix) = _claude({"claude_version": "2.1", "claude_access": False, "claude_access_error": code})
+    assert got == level and words in fix
+
+
+def test_throttling_does_not_tell_you_to_upgrade():
+    _, (level, _, fix) = _claude({"claude_version": "2.1", "claude_access": False,
+                                  "claude_access_error": "ThrottlingException"})
+    assert level == "warn" and "upgrade" not in fix
+
+
+def test_claude_check_uses_the_stack_region_and_profile_prefix():
+    _, (_level, what, _) = _claude({"claude_version": "2.1", "claude_access": True},
+                                  {"BedrockRegion": "eu-west-1", "BedrockProfilePrefix": "eu"})
+    assert "eu.anthropic.claude-sonnet-5-5 in eu-west-1" in what
+
+
+def test_a_missing_developer_stack_fails_and_doctor_exits_nonzero(env, capsys):
+    env["clients"]["cloudformation"] = Stub(describe_stacks=Exception(
+        "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id kr-alice does not exist"))
+    assert run() == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] Stack kr-alice not found" in out and "kr onboard" in out
+
+
+def test_a_zero_monthly_budget_is_an_info_row(env, capsys):
+    reply = stack_reply()
+    reply["Stacks"][0]["Parameters"].append({"ParameterKey": "MonthlyBudgetUsd", "ParameterValue": "0"})
+    env["clients"]["cloudformation"] = Stub(describe_stacks=reply)
+    run()
+    assert "[info] No monthly budget alert is set" in capsys.readouterr().out

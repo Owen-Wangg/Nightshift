@@ -386,12 +386,15 @@ class Merger:
                 result["skipped"].append({"branch": pattern, "reason": "the base, the integration branch or protected"})
         for pattern in unmatched:
             result["skipped"].append({"branch": pattern, "reason": "no branch matches this glob"})
-        branches, shas = [], {}
+        branches, shas, missing = [], {}, []
         for name in wanted:
             if name in heads:
                 branches.append(name)
             else:
                 result["skipped"].append({"branch": name, "reason": "not found on the fork"})
+                missing.append(name)
+        if missing:
+            raise Failure("named branch(es) not found on the fork: " + ", ".join(missing))
         if not branches:
             raise Failure("no branch to merge")
         if len(branches) > MAX_BRANCHES:

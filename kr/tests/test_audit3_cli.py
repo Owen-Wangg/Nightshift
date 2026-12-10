@@ -28,7 +28,7 @@ ROUTES = [
     (["offboard", "--delete-files", "--yes"], p, "cmd_offboard", (None, None, True, True)),
     (["admin", "deploy-base", "--prefix", "z"], p, "admin_deploy_base", (None, None, "z")),
     (["admin", "build-image", "--source", "s", "--allow-dirty"], p, "admin_build_image",
-     (None, None, "kr", "s", True)),
+     (None, None, "kr", "s", True, None)),
     (["doctor", "--quick"], doctor, "run_doctor", (True, None, None)),
     (["doctor"], doctor, "run_doctor", (False, None, None)),
     (["flow", "m.yaml", "--repo", "o/r", "--max-jobs", "3", "--dry-run"], flow, "cmd_flow",
@@ -87,7 +87,7 @@ def test_every_subcommand_has_a_route():
     assert names == routed
 
 
-EXTRAS_ROUTED = {"whoami", "cancel", "completion", "merge", "shard", "pool", "ship", "wait"}  # merge: test_merge.py; shard: test_shard.py; pool: test_pool.py; ship: test_ship.py; wait: test_wait.py
+EXTRAS_ROUTED = {"whoami", "cancel", "completion", "merge", "shard", "pool", "ship", "wait", "engine"}  # engine: test_engine_client.py; merge: test_merge.py; shard: test_shard.py; pool: test_pool.py; ship: test_ship.py; wait: test_wait.py
 
 
 def test_extras_commands_are_routed(capsys):

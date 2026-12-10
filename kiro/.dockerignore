@@ -8,7 +8,9 @@
 !kr-remote
 !git-credential-tokenvault
 !guard
+!claude
 !steering
+!team-steering
 !kr-lock
 
 # Never in the image, even inside the folders above.

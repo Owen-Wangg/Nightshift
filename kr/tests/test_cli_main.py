@@ -99,3 +99,44 @@ def test_aws_error_prints_code_once_with_hint(monkeypatch, capsys):
     assert _run(monkeypatch, ["sessions"], boom) == 2
     out = capsys.readouterr().err
     assert out.count("ResourceNotFoundException") == 1 and "kr doctor" in out
+
+
+def test_max_usd_must_be_a_positive_number(capsys):
+    import pytest
+
+    for command in (["run", "x"], ["fan", "p.txt"], ["resume", "abcd", "x"]):
+        for bad in ("0", "-1", "nan", "inf", "abc"):
+            with pytest.raises(SystemExit):
+                cli.main([*command, "--max-usd", bad])
+    assert "above 0" in capsys.readouterr().err
+
+
+def test_max_usd_reaches_run_resume_and_fan(monkeypatch):
+    seen = {}
+    from kiro_remote import commands as c
+
+    class Ctx:
+        state = type("S", (), {"jobs": []})()
+
+    monkeypatch.setattr(c, "Context", lambda *a: Ctx())
+    monkeypatch.setattr("kiro_remote.extras.warn_local_changes", lambda repo: None)
+    for name in ("cmd_run", "cmd_fan", "cmd_resume"):
+        monkeypatch.setattr(c, name, lambda *a, _n=name, **kw: seen.setdefault(_n, kw) and 0)
+    cli.main(["run", "x", "--max-usd", "2.5"])
+    cli.main(["fan", "p.txt", "--max-usd", "3"])
+    cli.main(["resume", "abcd", "x", "--max-usd", "4"])
+    assert [seen[n]["max_usd"] for n in ("cmd_run", "cmd_fan", "cmd_resume")] == [2.5, 3, 4]
+    seen.clear()
+    cli.main(["run", "x"])
+    assert "max_usd" not in seen["cmd_run"]
+
+
+def test_a_network_hint_printed_by_main_has_no_raw_url(monkeypatch, capsys):
+    from botocore.exceptions import EndpointConnectionError
+
+    def boom(args):
+        raise EndpointConnectionError(endpoint_url="https://s3.amazonaws.com/bkt/agents/users/dev/jobs/x")
+
+    assert _run(monkeypatch, ["sessions"], boom) == 2
+    err = capsys.readouterr().err
+    assert "offline" in err and "amazonaws.com" not in err

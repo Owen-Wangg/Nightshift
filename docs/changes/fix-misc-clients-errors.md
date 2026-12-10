@@ -1,0 +1,3 @@
+### Smaller fixes for `kr fetch`, `kr wait`, the office and offline errors
+
+`kr fetch` refuses archive paths with `:` (NTFS streams), `<>"|?*`, `git~1` short names and `COM¹`-style names. Ctrl+C in `kr wait` returns at once instead of waiting for running reads. A wake and the shell connection that follows share one time budget, and an offline connection error prints the plain offline hint without the endpoint URL. Stopping a short-lived session that never started no longer prints a second error. Bad access keys (`InvalidAccessKeyId`, `SignatureDoesNotMatch`) get the sign-in hint. The office keeps looking for a late `result.json` for 10 minutes after a job ends (it gave up after 12 polls), and its log view reads `output-final.log` when the synced log is shorter.

@@ -43,6 +43,7 @@ def test_onboard_passes_every_stack_parameter(world):
         # None keeps an existing stack's values on a re-onboard
         "MaxLifetimeSeconds": None, "MonthlyBudgetUsd": None, "BudgetAlertEmail": None,
         "ActivityAlarmGbHours": None, "ActivityAlarmHourlyGbHours": None, "JobTimeoutSeconds": None,
+        "BedrockRegion": None, "BedrockProfilePrefix": None, "JobMaxUsd": None,
     }
     assert tags["Project"] == "kr" and tags["Owner"] == "jane-doe"
 
