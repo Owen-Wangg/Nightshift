@@ -243,6 +243,7 @@ full `uv lock --upgrade` does not clear them. Any other advisory fails the build
 | wcmatch 8.5.2 | CVE-2026-132276 | semgrep requires `wcmatch<9` |
 | asteval 1.0.6 | PYSEC-2026-3807, GHSA-9w56-46f6-3qhx | checkov pins `asteval==1.0.6` |
 | ecdsa 0.19.2 | PYSEC-2026-1325 | no fixed release |
+| orjson 3.13.0 | PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406 | no fixed release (checkov, through cloudsplaining and policy-sentry) |
 
 When Dependabot raises semgrep or checkov, re-run the audit and remove each `--ignore-vuln` in
 .github/workflows/ci.yml that is no longer needed.

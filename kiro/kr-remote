@@ -2280,7 +2280,7 @@ def handoff_prompt(spec: dict, workdir) -> str:
         parts.append("Additional instruction:\n" + spec["prompt"])
     parts.append(note)
     if lines:
-        parts.append(f"Last {len(lines)} lines of the previous agent's output:\n" + "\n".join(l[:300] for l in lines))
+        parts.append(f"Last {len(lines)} lines of the previous agent's output:\n" + "\n".join(line[:300] for line in lines))
     return "\n\n".join(parts)
 
 
