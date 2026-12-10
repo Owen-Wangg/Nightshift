@@ -81,6 +81,31 @@ How it is set up (`kiro/Dockerfile`, `kiro/run.sh`, `kiro/guard/`):
 
 **`KIRO_API_KEY` is visible to every tool process.** `run.sh` fetches the key from Token Vault into memory and exports it, and `kiro-cli` 3.8.1 reads it from that environment variable. The `kiro-cli login` and `kiro-cli chat` help pages list no other way to give it a key (no file, stdin or descriptor option), and `strings` on the binary finds `KIRO_API_KEY` only as an environment variable. So the shell commands the agent runs inherit it (`env`, `printenv`, `/proc/<pid>/environ` of the same user show it), and a prompt-injected agent could print or send it. Whether `kiro-cli` removes the variable from its tool subprocesses was not tested (it needs a real key). The guard does not try to hide it. What limits the damage: the key belongs to the developer and `kr keys` replaces it in Token Vault; it is not written to disk or to git; each job fetches a fresh copy. Rotate it if a job handled untrusted input and could have leaked it.
 
+## Claude engine: data residency, IAM and guard
+
+With `--engine claude` (see the [user guide](user-guide.md#switching-to-claude-when-kiro-credits-run-out)) the job runs Claude Code, which sends prompts, file contents and tool output to Amazon Bedrock. `run.sh` sets `CLAUDE_CODE_USE_BEDROCK=1` and `AWS_REGION=ca-central-1`, so every call is made to Bedrock in `ca-central-1` and signed with the runtime IAM role. Where the model then processes the data depends on the inference profile:
+
+| `--model` | Inference profile (called in `ca-central-1`) | Regions that can process the request |
+| --- | --- | --- |
+| `sonnet` (default) | `us.anthropic.claude-sonnet-5-5` | `ca-central-1`, `us-east-1`, `us-east-2`, `us-west-2` |
+| `haiku` | `us.anthropic.claude-haiku-5-5` | `ca-central-1`, `us-east-1`, `us-east-2`, `us-west-2` |
+| `opus` | `us.anthropic.claude-opus-5-5` | `ca-central-1`, `us-east-1`, `us-east-2`, `us-west-2` |
+
+- All three models can process data in Canada or the United States (cross-Region inference within North America). The Canada-only `ca.` profiles for Sonnet and Haiku are not used: the AWS Organizations service control policy on this account denies Bedrock in `ca-west-1`, and a call through a profile needs every destination Region of that profile to be allowed, so every `ca.` call fails with `AccessDeniedException`. Stored data (job folders, logs, the S3 bucket) stays in `ca-central-1`.
+- The Regions were checked on 2026-12-09 with `aws bedrock get-inference-profile`. AWS can change a profile's Regions, so re-check before relying on this table, and update the Region lists in `developer.yaml` when they change.
+- `global.` profiles are denied by an explicit IAM Deny (`NoGlobalInferenceProfiles`), because they can route to any Region. Note that Claude Code also uses Haiku for small background requests (`run.sh` sets `ANTHROPIC_SMALL_FAST_MODEL` to the Haiku profile), so a Sonnet or Opus job also calls Haiku.
+- For comparison, Kiro processes requests in US or EU geographies, according to the [Kiro data protection documentation](https://kiro.dev/docs/privacy-and-security/data-protection/). Kiro jobs do not use Bedrock in your account.
+
+**What the runtime role allows** (`developer.yaml`, statements starting with `Claude`):
+- `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on the three inference profile ARNs in `ca-central-1`, and `bedrock:GetInferenceProfile` on the same three (used by `kr doctor`).
+- The same two invoke actions on the foundation model of each profile in that profile's destination Regions, only when the call came through the matching profile (condition `bedrock:InferenceProfileArn`). A direct call to a model, or a call to any other model, is not allowed by these statements.
+- No `aws-marketplace` actions: Anthropic model access is enabled once by an admin in the account, not by the role.
+- Existing roles get these statements with `kr upgrade`.
+
+**Telemetry.** The image's managed settings and `run.sh` both set `DISABLE_TELEMETRY=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_AUTOUPDATER=1` and `DISABLE_ERROR_REPORTING=1`. The binary is Claude Code 2.1.341, installed at `/usr/local/bin/claude` with a pinned SHA-256. These are the vendor's documented switches; kr did not capture network traffic to confirm that nothing else leaves the VM.
+
+**Guard hook.** `/etc/claude-code/managed-settings.json` is installed root-owned in the image. It registers `/opt/kr/guard/hooks/run-guard.sh` as a `PreToolUse` hook for every tool (matcher `*`) and sets `allowManagedHooksOnly`, so hooks from a repository or the user's own settings do not run. The hook is the same `guard.py` as for Kiro: it blocks pushes to `main`, `master` and `develop`, force pushes, edits to `.github/workflows`, and writes to Claude Code configuration (`.claude/`, `~/.claude.json`, `/etc/claude-code`, `.mcp.json`, `CLAUDE.md`), and it blocks a nested `claude` run that changes settings or permissions. `run.sh` exits if the managed settings file is missing. The same limits as for the Kiro guard apply: it is a heuristic. Whether the hook also fires under `--permission-mode bypassPermissions` was not tested live (see `kiro/guard/README.md`).
+
 ## Residual risk: secrets reachable from inside the runtime
 
 A prompt-injected or misbehaving agent has the same access to secrets as the job it runs in. The guard does not prevent this.

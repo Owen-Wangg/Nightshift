@@ -14,7 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from . import __version__
 from .aws import login_hint
-from .config import IDLE_TIMEOUT_RANGE, Config, KrError
+from .config import ENGINES, IDLE_TIMEOUT_RANGE, Config, KrError, default_engine, save_engine
 
 ROLE_CHOICES = ("ceo", "board", "dev", "qa", "research", "ops", "judge")  # same as commands.ROLE_CHOICES
 
@@ -93,6 +93,7 @@ setup:
   kr doctor                          check everything and say what to fix
   kr whoami                          show the profile, region, stack and session kr will use
   kr keys | kr upgrade | kr offboard
+  kr engine [kiro|claude]            show or save the default agent engine (--engine on run, fan, resume overrides)
   kr completion bash                 tab completion: kr completion bash >> ~/.bashrc  (zsh works too)
   kr admin deploy-base | kr admin build-image   (once per account, by a lead)
 """
@@ -126,7 +127,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("prompt")
     p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
     p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
-    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto); with --engine claude: sonnet, haiku or opus")
+    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: $KR_ENGINE, else the one saved by kr engine, else kiro)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
@@ -138,7 +140,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("prompt_file", metavar="PROMPT_FILE", help="One prompt per line ('-' reads standard input)")
     p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
     p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
-    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto); with --engine claude: sonnet, haiku or opus")
+    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: $KR_ENGINE, else the one saved by kr engine, else kiro)")
     p.add_argument("--max-jobs", type=_positive_int, default=8, metavar="N",
                    help="Refuse more than N prompts (default: 8; raise it on purpose)")
     p.add_argument("--stop-when-done", action="store_true",
@@ -183,7 +186,8 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
-    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto); with --engine claude: sonnet, haiku or opus")
+    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: the engine of the job being resumed)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
@@ -225,6 +229,10 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("cancel", parents=[common], help="Stop one job (default: the latest); other jobs keep running")
     p.add_argument("job", nargs="?", help="Job ID or its last 4 characters")
+
+    p = sub.add_parser("engine", help="Show or save the default agent engine (kiro or claude)")
+    p.add_argument("engine", nargs="?", choices=ENGINES, help="Save this engine as the default "
+                   "(without it: show the current default and where it comes from)")
 
     sub.add_parser("whoami", parents=[common], help="Show the profile, region, stack and session kr uses")
 
@@ -340,6 +348,11 @@ def _role(args: argparse.Namespace) -> dict:
     return {"role": args.role} if args.role else {}
 
 
+def _engine(args: argparse.Namespace) -> dict:
+    """--engine as a keyword argument, left out when not given."""
+    return {"engine": args.engine} if args.engine else {}
+
+
 def _wait_options(args: argparse.Namespace) -> dict:
     """--stop-when-done, --timeout and --allow-overlap as keyword arguments, left out when not given."""
     options: dict = {}
@@ -396,6 +409,14 @@ def _dispatch(args: argparse.Namespace) -> int:
             sys.stdout.reconfigure(newline="\n")
         print(completion_script(args.shell, words, values), end="")
         return 0
+    if args.command == "engine":
+        if args.engine:
+            print(f"Default engine saved: {args.engine} ({save_engine(args.engine)}). "
+                  "$KR_ENGINE and --engine still override it.")
+        else:
+            engine, source = default_engine()
+            print(f"{engine} ({source})")
+        return 0
     if args.command == "fan" and args.timeout is not None:
         if not args.stop_when_done:
             raise KrError("--timeout only applies together with --stop-when-done.")
@@ -417,15 +438,16 @@ def _dispatch(args: argparse.Namespace) -> int:
         return cmd_cancel(ctx, args.job)
     if args.command == "run":
         return c.cmd_run(ctx, args.prompt, args.repo, args.base, args.model, args.bg, args.new_session,
-                         args.protect_tests, **_role(args))
+                         args.protect_tests, **_role(args), **_engine(args))
     if args.command == "fan":
         return c.cmd_fan(ctx, args.prompt_file, args.repo, args.base, args.model, args.new_session, args.max_jobs,
-                         args.protect_tests, **_role(args), **_wait_options(args))
+                         args.protect_tests, **_role(args), **_wait_options(args), **_engine(args))
     if args.command == "resume":
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')
         job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
-        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args))
+        return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args),
+                           **_engine(args))
     if args.command == "exec":
         return c.cmd_exec(ctx, args.shell_command, args.bg, args.full, args.fetch, args.new_session)
     if args.command == "shard":

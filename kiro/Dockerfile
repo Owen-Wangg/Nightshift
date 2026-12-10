@@ -61,6 +61,23 @@ RUN set -eux; \
     rm -f "${tarball}"; \
     uv --version
 
+# Claude Code, the second agent engine (kr --engine claude). Official native linux-arm64 (glibc) binary
+# from Anthropic's release bucket, not the npm package: it needs no Node at run time and the vendor
+# publishes a per-platform SHA-256 in the release manifest. As with Node and uv, the checksum is pinned
+# here so a replaced binary fails the build. On a bump take both values from
+# https://downloads.claude.ai/claude-code-releases/<VERSION>/manifest.json (platforms.linux-arm64.checksum).
+# Installed in /usr/local/bin, so it is on PATH for every user and the agent cannot replace it.
+ARG CLAUDE_CODE_VERSION=2.1.341
+ARG CLAUDE_CODE_SHA256=b406fb810df10643416b6699bcab0c64a4bb6c7a766b5c09a591ae0f7d3f6b91
+RUN set -eux; \
+    cd /tmp; \
+    curl -fsSLo claude "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/linux-arm64/claude"; \
+    echo "${CLAUDE_CODE_SHA256}  claude" | sha256sum -c -; \
+    install -m 0755 -o root -g root claude /usr/local/bin/claude; \
+    rm -f claude; \
+    test "$(od -An -tx1 -j18 -N1 /usr/local/bin/claude | tr -d ' ')" = b7; \
+    claude --version | grep -F "${CLAUDE_CODE_VERSION}"
+
 # Playwright CLI for agent-driven browser checks (token-efficient alternative to Playwright MCP).
 # https://github.com/microsoft/playwright-cli
 ARG PLAYWRIGHT_CLI_VERSION=0.1.25
@@ -165,6 +182,20 @@ RUN find /opt/kr/guard -type f -exec sed -i 's/\r$//' {} + \
     && chmod -R go-w,a+rX /opt/kr/guard \
     && chmod 0755 /opt/kr/guard/hooks/run-guard.sh /opt/kr/guard/hooks/guard.py /opt/kr/guard/test-guard.sh \
     && test -x /opt/kr/guard/hooks/run-guard.sh
+
+# Claude Code engine files (kr-claude-log and friends), root-owned like the guard. The managed settings
+# register the guard as a PreToolUse hook for every tool. /etc/claude-code is Claude Code's highest-priority
+# settings location, so a user or project settings file cannot override it (allowManagedHooksOnly also
+# ignores user and project hooks).
+COPY --chown=root:root claude/ /opt/kr/claude/
+RUN find /opt/kr/claude -type f -exec sed -i 's/\r$//' {} + \
+    && chown -R root:root /opt/kr/claude \
+    && chmod -R go-w,a+rX /opt/kr/claude \
+    && chmod 0755 /opt/kr/claude/kr-claude-log \
+    && install -d -m 0755 -o root -g root /etc/claude-code \
+    && install -m 0644 -o root -g root /opt/kr/claude/managed-settings.json /etc/claude-code/managed-settings.json \
+    && jq -e . /etc/claude-code/managed-settings.json >/dev/null \
+    && test -x /opt/kr/claude/kr-claude-log
 
 # Steering files (global instructions for kiro-cli): agent.md plus the UBC-CIC standards.
 RUN mkdir -p /home/agent/.kiro/steering && chown -R agent:agent /home/agent/.kiro

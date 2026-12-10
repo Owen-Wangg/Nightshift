@@ -8,6 +8,7 @@
 !kr-remote
 !git-credential-tokenvault
 !guard
+!claude
 !steering
 !kr-lock
 

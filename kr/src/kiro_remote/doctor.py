@@ -170,12 +170,14 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
         ctx = Context(profile, region)
         with ctx.tool_session() as remote:
             data = remote.run_json(f"{KR_REMOTE} doctor")
+            claude_lines = _probe_claude(remote)
     except Exception as error:
         report("FAIL", "Runtime session", login_hint(error, profile) or str(error))
         return _summary(result)
 
     report("ok", f"Session: {data.get('cpus')} vCPU, {data.get('memory_gb')} GB, "
                   f"{data.get('node')}, {data.get('kiro_cli')}")
+    _report_claude(claude_lines, report)
     report("ok" if data.get("storage_mounted") else "FAIL", "Shared storage mounted at /mnt/s3files",
             None if data.get("storage_mounted") else "Check the developer stack's access point and runtime role.")
     report("ok" if data.get("kiro_key") else "FAIL", "Kiro API key in Token Vault",
@@ -209,6 +211,40 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     if state.session_is_fresh(cfg.idle_timeout):
         report("info", f"Session ...{state.session[-6:]} may still be running (billed while idle). End it: kr stop")
     return _summary(result)
+
+
+CLAUDE_DEFAULT_PROFILE = "us.anthropic.claude-sonnet-5-5"
+_CLAUDE_PROBE = (
+    'v=$(claude --version 2>/dev/null) || exit 0; echo "claude-version: $v"; '
+    f'if o=$(aws bedrock get-inference-profile --region ca-central-1 --inference-profile-identifier '
+    f'{CLAUDE_DEFAULT_PROFILE} --query status --output text 2>&1); '
+    'then echo "claude-access: ok $o"; else echo "claude-access: fail $o" | head -c 400; fi'
+)
+
+
+def _probe_claude(remote) -> list[str]:
+    """Ask the session about the claude engine. Any failure gives [], so old images and errors stay silent."""
+    try:
+        rc, out = remote.run(_CLAUDE_PROBE)
+    except Exception:
+        return []
+    if rc != 0 or not isinstance(out, str):
+        return []
+    return [line.strip() for line in out.splitlines() if line.startswith("claude-")]
+
+
+def _report_claude(lines: list[str], report) -> None:
+    """Report the claude version and engine access. Never a FAIL: the claude engine is optional."""
+    for line in lines:
+        key, _, value = line.partition(": ")
+        if key == "claude-version" and value:
+            report("ok", f"Claude Code: {value}")
+        elif key == "claude-access" and value.startswith("ok"):
+            report("ok", f"Claude engine access: Bedrock profile {CLAUDE_DEFAULT_PROFILE} readable")
+        elif key == "claude-access":
+            report("warn", f"Claude engine access: {value[len('fail '):].strip() or 'denied'}",
+                    "Needs the developer stack's bedrock permissions: `kr upgrade`, and Anthropic model access "
+                    "enabled in the AWS account. kiro jobs are not affected.")
 
 
 def _check_results_read(session, cfg: Config, report) -> None:

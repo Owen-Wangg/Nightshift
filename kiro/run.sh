@@ -22,6 +22,7 @@
 #   /app/run.sh chat "fix the bug"      # non-interactive command, runs as --agent kr-guard
 #   /app/run.sh resume "go on"          # same, continues the last conversation
 #   /app/run.sh login                   # force re-login via device-flow
+#   /app/run.sh --engine claude [--model sonnet|haiku|opus] chat "fix the bug"   # Claude Code on Bedrock
 # ============================================================
 set -euo pipefail
 
@@ -53,6 +54,13 @@ CREDENTIAL_PROVIDER="${AGENTCORE_CREDENTIAL_PROVIDER:-kiro-api-key}"
 KR_GITHUB_HELPER="/app/git-credential-tokenvault"
 KR_GUARD_DIR="/opt/kr/guard"
 KR_GITHUB_RETRY_DELAY=1
+KR_CLAUDE_LOG="/opt/kr/claude/kr-claude-log"
+KR_CLAUDE_SETTINGS="/etc/claude-code/managed-settings.json"
+KR_STEERING_DIR="$HOME/.kiro/steering"
+# The only Claude models the runtime role may invoke (alias, then full id). global.* is never allowed.
+KR_CLAUDE_SONNET="us.anthropic.claude-sonnet-5-5"
+KR_CLAUDE_HAIKU="us.anthropic.claude-haiku-5-5"
+KR_CLAUDE_OPUS="us.anthropic.claude-opus-5-5"
 
 # ── Fetch KIRO_API_KEY from AgentCore Identity Token Vault ───
 fetch_api_key() {
@@ -215,6 +223,71 @@ install_guard() {
   echo "[guard] kr-guard agent installed"
 }
 
+# ── Claude engine ────────────────────────────────────────────
+# Maps an alias or a full id to the full id of one of the three allowed models. Prints it.
+claude_model_id() {
+  case "$1" in
+    sonnet|"$KR_CLAUDE_SONNET") printf '%s' "$KR_CLAUDE_SONNET" ;;
+    haiku|"$KR_CLAUDE_HAIKU") printf '%s' "$KR_CLAUDE_HAIKU" ;;
+    opus|"$KR_CLAUDE_OPUS") printf '%s' "$KR_CLAUDE_OPUS" ;;
+    *) return 1 ;;
+  esac
+}
+
+# The steering kiro-cli loads on every turn from the steering folder (inclusion: always, or no
+# inclusion line), front matter removed, written to file $1. Manual and fileMatch files are left out.
+claude_steering() {
+  local out="$1" f inclusion
+  : > "$out"
+  for f in "$KR_STEERING_DIR"/*.md; do
+    [ -f "$f" ] || continue
+    inclusion="$(awk 'NR==1 && $0!~/^---[ \t]*$/ {exit} NR>1 && /^---[ \t]*$/ {exit} NR>1 && /^inclusion:/ {sub(/^inclusion:[ \t]*/, ""); print; exit}' "$f" | tr -d "\r\"' ")"
+    case "$inclusion" in
+      ""|always) ;;
+      *) continue ;;
+    esac
+    awk 'NR==1 && /^---[ \t]*$/ {fm=1; next} fm && /^---[ \t]*$/ {fm=0; next} !fm' "$f" >> "$out"
+    printf '\n\n' >> "$out"
+  done
+}
+
+install_claude_guard() {
+  if [ ! -x "$KR_GUARD_DIR/hooks/run-guard.sh" ]; then
+    echo "[guard] ERROR: $KR_GUARD_DIR/hooks/run-guard.sh is missing or not executable. Rebuild the image: kr admin build-image, then kr upgrade." >&2
+    exit 6
+  fi
+  if [ ! -r "$KR_CLAUDE_SETTINGS" ] || [ ! -x "$KR_CLAUDE_LOG" ]; then
+    echo "[guard] ERROR: $KR_CLAUDE_SETTINGS or $KR_CLAUDE_LOG is missing. Rebuild the image: kr admin build-image, then kr upgrade." >&2
+    exit 6
+  fi
+  echo "[guard] Claude Code managed settings found; PreToolUse guard hook active"
+}
+
+# Runs claude with its output piped through kr-claude-log. Not exec'd: the filter needs this shell
+# alive. claude writes to a fifo that the filter reads, so $! is claude itself and its exit
+# status is the result; SIGTERM, SIGINT and SIGHUP are forwarded to claude.
+run_claude() {
+  local tmp fifo cpid lpid rc=0
+  tmp="$(mktemp -d)" || exit 2
+  fifo="$tmp/log"
+  mkfifo "$fifo" || { rm -rf "$tmp"; exit 2; }
+  export KR_CLAUDE_SESSION_FILE="${KR_CLAUDE_SESSION_FILE:-$tmp/session-id}"
+  "$KR_CLAUDE_LOG" < "$fifo" &
+  lpid=$!
+  claude "$@" < /dev/null > "$fifo" 2>&1 &
+  cpid=$!
+  trap 'kill -TERM "$cpid" 2>/dev/null || true' TERM INT HUP
+  wait "$cpid" || rc=$?
+  while kill -0 "$cpid" 2>/dev/null; do wait "$cpid" || rc=$?; done
+  trap - TERM INT HUP
+  # The filter ends when claude and everything it started closed the fifo; do not wait for ever.
+  for _ in $(seq 1 50); do kill -0 "$lpid" 2>/dev/null || break; sleep 0.2; done
+  kill "$lpid" 2>/dev/null || true
+  wait "$lpid" 2>/dev/null || true
+  rm -rf "$tmp"
+  return "$rc"
+}
+
 # Tests source this file for the functions above and stop here (executing it fails closed).
 if [ -n "${KR_RUN_SH_LIB:-}" ]; then return 0; fi
 
@@ -225,8 +298,23 @@ if [ -n "${KR_RUN_SH_LIB:-}" ]; then return 0; fi
 # that mentions "--model" is left alone. "--model=x" works too; "--" ends the options.
 MODEL="auto"
 MODEL_SET=""
+ENGINE="kiro"
 while [ $# -gt 0 ]; do
   case "$1" in
+    --engine|--engine=*)
+      if [ "$1" = "--engine" ]; then
+        if [ $# -lt 2 ]; then value=""; else value="$2"; fi
+        used=2
+      else
+        value="${1#--engine=}"
+        used=1
+      fi
+      case "$value" in
+        kiro|claude) ENGINE="$value" ;;
+        *) echo "[args] --engine must be kiro or claude" >&2; exit 2 ;;
+      esac
+      shift "$used"
+      ;;
     --model|--model=*)
       if [ "$1" = "--model" ]; then
         if [ $# -lt 2 ]; then value=""; else value="$2"; fi
@@ -253,6 +341,15 @@ while [ $# -gt 0 ]; do
 done
 unset value used
 
+# The Claude engine allows three models only; the alias or the full id is accepted.
+if [ "$ENGINE" = "claude" ]; then
+  if [ -z "$MODEL_SET" ]; then MODEL="sonnet"; fi
+  if ! CLAUDE_MODEL_ID="$(claude_model_id "$MODEL")"; then
+    echo "[args] --model $MODEL is not allowed for the claude engine. Use sonnet ($KR_CLAUDE_SONNET), haiku ($KR_CLAUDE_HAIKU) or opus ($KR_CLAUDE_OPUS)." >&2
+    exit 2
+  fi
+fi
+
 # The model goes on the command line for jobs. A shared settings file would let parallel
 # jobs overwrite each other's choice; it is only written for interactive sessions.
 MODEL_ARGS=()
@@ -268,6 +365,12 @@ case "$ACTION" in
 esac
 shift 2>/dev/null || true
 PROMPT="$*"
+if [ "$ENGINE" = "claude" ]; then
+  case "$ACTION" in
+    chat|resume) ;;
+    *) echo "[args] --engine claude supports only chat and resume" >&2; exit 2 ;;
+  esac
+fi
 case "$ACTION" in
   chat|resume)
     if [ -z "$PROMPT" ]; then
@@ -286,6 +389,13 @@ esac
 # ── Fetch KIRO_API_KEY (every action except an explicit login) ──
 if [ "$ACTION" = "login" ]; then
   KIRO_API_KEY=""
+elif [ "$ENGINE" = "claude" ]; then
+  # Claude Code signs its Bedrock calls with the runtime IAM role: no Kiro key is fetched.
+  KIRO_API_KEY=""
+  GH_OUT="$(mktemp)"; GH_ERR="$(mktemp)"
+  check_github_token >"$GH_OUT" 2>"$GH_ERR" &
+  GH_PID=$!
+  echo "[auth] Claude engine: using the runtime IAM role (no Kiro API key)"
 else
   # The GitHub check is independent of the key fetch: start it now and collect it below, so the
   # two Token Vault round trips overlap. Its output and exit status are replayed in the old place.
@@ -300,8 +410,11 @@ else
   KIRO_API_KEY="$(fetch_api_key)" || KIRO_API_KEY=""
 fi
 export KIRO_API_KEY
+if [ "$ENGINE" = "claude" ]; then unset KIRO_API_KEY; fi
 
-if [ -n "$KIRO_API_KEY" ]; then
+if [ "$ENGINE" = "claude" ]; then
+  :
+elif [ -n "$KIRO_API_KEY" ]; then
   echo "[auth] KIRO_API_KEY retrieved successfully (Pro+ headless mode)"
 elif [ "$ACTION" = "login" ]; then
   :
@@ -327,7 +440,7 @@ if [ -n "${GIT_USER_EMAIL:-}" ]; then
 fi
 
 # ── Login flow (explicit or fallback) ────────────────────────
-if [ "$ACTION" = "login" ] || [ -z "$KIRO_API_KEY" ]; then
+if [ "$ENGINE" != "claude" ] && { [ "$ACTION" = "login" ] || [ -z "$KIRO_API_KEY" ]; }; then
   echo ""
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
   echo "  Starting device-flow login..."
@@ -351,6 +464,33 @@ if [ -n "${GH_PID:-}" ]; then
   cat "$GH_ERR" >&2
   rm -f "$GH_OUT" "$GH_ERR"
   [ "$gh_rc" -eq 0 ] || exit "$gh_rc"
+fi
+
+# ── Launch Claude Code ───────────────────────────────────────
+if [ "$ENGINE" = "claude" ]; then
+  install_claude_guard
+  STEER="$(mktemp)"
+  claude_steering "$STEER"
+  export CLAUDE_CODE_USE_BEDROCK=1 AWS_REGION=ca-central-1 AWS_DEFAULT_REGION=ca-central-1
+  export ANTHROPIC_MODEL="$CLAUDE_MODEL_ID"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$KR_CLAUDE_SONNET" ANTHROPIC_DEFAULT_HAIKU_MODEL="$KR_CLAUDE_HAIKU" \
+         ANTHROPIC_DEFAULT_OPUS_MODEL="$KR_CLAUDE_OPUS" ANTHROPIC_SMALL_FAST_MODEL="$KR_CLAUDE_HAIKU"
+  export DISABLE_TELEMETRY=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_ERROR_REPORTING=1
+  unset ANTHROPIC_BEDROCK_REGION_PREFIX ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+  RESUME_ARGS=()
+  if [ "$ACTION" = "resume" ]; then
+    # kr-remote keeps the session id of the job it continues in the file KR_CLAUDE_SESSION_FILE names.
+    SESSION_ID=""
+    if [ -n "${KR_CLAUDE_RESUME_FILE:-}" ] && [ -r "$KR_CLAUDE_RESUME_FILE" ]; then
+      SESSION_ID="$(tr -dc 'A-Za-z0-9-' < "$KR_CLAUDE_RESUME_FILE" | head -c 100)"
+    fi
+    if [ -n "$SESSION_ID" ]; then RESUME_ARGS=(--resume "$SESSION_ID"); else RESUME_ARGS=(--continue); fi
+  fi
+  rc=0
+  run_claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} -p "$PROMPT" --output-format stream-json --verbose \
+    --permission-mode bypassPermissions --model "$CLAUDE_MODEL_ID" --append-system-prompt-file "$STEER" || rc=$?
+  rm -f "$STEER"
+  exit "$rc"
 fi
 
 # ── Launch kiro-cli ──────────────────────────────────────────

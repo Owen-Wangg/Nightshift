@@ -54,6 +54,8 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr ship 'agent/office-*' --into integration/NAME --test "npm test"` | Runs `kr merge` and, only when it passed, opens the upstream PR with `gh`, merges it, fast-forwards local `main`, pushes `main` to your fork and deletes the merged branches on the fork. `--dry-run` prints the steps. See [kr ship](merge.md#kr-ship). |
 | `kr office` | Opens a read-only local pixel-art office where each job is a character; click one for its live log. Shows the newest 30 jobs; `--limit N` (1 to 100) changes that. See [kr office](#kr-office). |
 | `kr run --protect-tests "..."` | Same as `kr run`, and also asks the guard to block edits to existing test files for this job. Also accepted by `kr resume` and `kr fan`. See [Protecting existing tests](#protecting-existing-tests). |
+| `kr engine [kiro\|claude]` | Shows the default agent engine and where it comes from, or saves `kiro` or `claude` as the default in `~/.kiro-remote/config.json` (needs `kr onboard` first). See [Switching to Claude when Kiro credits run out](#switching-to-claude-when-kiro-credits-run-out). |
+| `kr run --engine claude "..."` | Runs this job with Claude Code on Amazon Bedrock instead of Kiro. Also accepted by `kr fan` and `kr resume`. |
 | `kr run --role qa "..."` | Records the job's role (`ceo`, `board`, `dev`, `qa`, `research`, `ops`, or `judge` stored as `board`) for [kr office](#kr-office). Also accepted by `kr resume` and `kr fan`; in `kr fan` files a line can start with `<role>:`. |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`). If the session that ran the job has ended, it starts a new one and restores the conversation and the saved work ([details](#what-survives-when-a-job-ends)). |
 | `kr status` | Lists your recent jobs and their state. With no current session that is probably still running, it reads the job folders synced to S3 and starts no microVM: a job with an exit code (`exit_code-live`, which the runtime puts to S3 when the job ends, else the `exit_code` file) is finished, otherwise it is `running` if its heartbeat (`heartbeat-live`, which the runtime puts to S3 every 60 seconds, else the `heartbeat` file) is under 90 seconds old and `stale` if not (the job stopped or the S3 copy is behind). A `stale` job whose session kr knows was stopped, or is past 8 hours, shows `stopped`, and so does one whose last heartbeat (or start time, when it has none) is more than 8 hours old, because no session lives that long. The S3 copy can lag the live state by a short time, so a job may briefly show an older state. If S3 can't be read (for example `AccessDenied`) or holds no job folders, kr says so in one line and uses a short-lived session as before. With a current session it asks that session. `--running` and `--failed` keep only running jobs, or jobs that exited non-zero or stopped, among the ones listed. `--json` prints a JSON array on stdout and sends the progress notes (the "From the S3 copy" line, "No jobs yet", "No ... jobs among the latest ones") to stderr, so you can pipe it. Each element has the keys `id`, `state`, `mode`, `started_at`, `repo` and `summary`. The `--running` and `--failed` filters apply to the latest 20 jobs, and when nothing matches stdout is `[]`. Rows from the runtime that are malformed are skipped. |
@@ -221,6 +223,26 @@ The **Office extras** button in the header of `kr office` opens a panel. **Time 
 ### Daily report
 
 **Office extras** starts with a **Daily report** button. It opens a one page summary of today's jobs: how many are done, failed (with the reason), blocked, stale or running, the estimated cost, the branches pushed (with pull request numbers) and the flows and fans. Choose **Plain text** or **Markdown** and press **Copy** to paste it into Slack or an email. The cost is an estimate from run times with the accountant's rates, not your AWS bill. Nothing is sent from the page; the button only copies.
+
+## Switching to Claude when Kiro credits run out
+
+kr can run a job with Claude Code on Amazon Bedrock instead of kiro-cli. Claude calls Bedrock with the runtime's IAM role, so it uses no Kiro API key and no Kiro credits; the usage is billed to your AWS account. The microVM, the guard hook, branches, `kr logs` and `kr office` work the same way.
+
+```bash
+kr engine claude                            # make claude the default for later jobs
+kr run "fix the failing test"               # now runs on Claude
+kr run --engine kiro "..."                  # one job back on Kiro
+kr run --engine claude --model opus "..."   # one job on Claude, Opus
+kr engine kiro                              # back to Kiro as the default
+```
+
+- **`kr engine`** with no argument prints the engine in use and where it comes from: `$KR_ENGINE`, the `config.json` in the kr config folder (`~/.kiro-remote` unless `KR_CONFIG_DIR` says otherwise), or the built-in default `kiro`. `kr engine claude` or `kr engine kiro` saves the choice there and keeps the other settings; it needs `kr onboard` to have run.
+- **Precedence for `kr run` and `kr fan`:** `--engine`, then `$KR_ENGINE`, then the saved default, then `kiro`. An invalid `KR_ENGINE` or saved value is an error that names its source.
+- **`--model` with Claude** takes `sonnet` (the default), `haiku` or `opus`, or the full model id of one of them. Any other value is refused before a job starts. Without `--engine claude`, `--model` is the Kiro model as before.
+- **`kr resume` keeps the engine** of the job it continues, because the conversation belongs to that engine. The saved default and `$KR_ENGINE` are ignored there. `kr resume --engine` with the other engine is refused, with a message that suggests a new `kr run`.
+- **`kr status`** shows a Claude job as `run/claude` (or `resume/claude`) in the MODE column. Kiro jobs show `run` as before.
+- **Credit hint.** When a Kiro job started by `kr run` or `kr resume` ends with a non-zero exit code and the end of its log mentions credits, quota or a usage limit, kr prints `Out of Kiro credits? Switch with: kr engine claude` on stderr. It is a text match, not a check of your balance, and Claude jobs never print it.
+- **Setup.** `kr doctor` reports the installed Claude Code version and whether the default Sonnet profile is readable; a warning there is not a failure. The runtime role gets the Bedrock permissions through `kr upgrade`, and Anthropic model access must be enabled in the AWS account. The engine runs `chat` and `resume` jobs only. See [troubleshooting](troubleshooting.md#common-errors) and the [data residency table](security-guide.md#claude-engine-data-residency-iam-and-guard).
 
 ## Multi-agent workflows
 

@@ -67,6 +67,13 @@ RUNNERS = {"uv", "uvx", "npx", "bunx", "pnpm", "pnpx", "yarn", "npm", "poetry", 
 # Words after which a runner starts the command itself (`uv run ./x.py`, `npm exec ./x.js`). A data-file word
 # at that position is the thing being executed, so it is still checked; later ones are arguments of a tool.
 RUNNER_SUBCOMMANDS = {"run", "exec", "x", "dlx", "tool", "start", "shell", "script"}
+PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun"}
+PACKAGE_SUBCOMMANDS = {"install", "i", "add", "ci", "update", "upgrade", "remove", "uninstall", "link", "unlink"}
+SCOPED_PACKAGE = re.compile(r"@[a-z0-9][a-z0-9._~-]*/[a-z0-9][a-z0-9._~-]*(@[\w.^~*<>=|-]+)?", re.I)
+# Claude Code options that switch off or replace the controls set in managed settings.
+CLAUDE_UNSAFE_OPTS = {"--settings", "--setting-sources", "--dangerously-skip-permissions",
+                      "--allow-dangerously-skip-permissions", "--permission-mode", "--mcp-config", "--bare",
+                      "--plugin-dir", "--permission-prompt-tool"}
 PYTHON_RUNNERS = {"uv", "uvx", "pipx"}  # these start a .py file with python, never with a shell
 # Package managers whose dependency fetch can run git for a git URL in a manifest or lock file (package.json
 # "github:o/r", Cargo.toml git = ..., requirements.txt git+https://...), so the command line names no git.
@@ -93,10 +100,16 @@ DATA_ARG_EXTS = (".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".
 # kr's own files. A job must not change them: they hold the launcher, the guard and the agent files.
 KIRO_RUNTIME_DIRS = {"sessions", "logs", "session-index", "session-leases",
                      "session-relationships", "cloud-cache"}
-SELF_ROOTS = ("/app", "/opt/kr")
+SELF_ROOTS = ("/app", "/opt/kr", "/etc/claude-code")
 SELF_FILES = ("/etc/gitconfig",)
-SELF_HOME_FILES = (".gitconfig", ".config/git")
-SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|/opt/kr\b|(?<![\w.~-])/app\b"
+SELF_HOME_FILES = (".gitconfig", ".config/git", ".claude.json")
+# Claude Code state under ~/.claude that a session writes while it runs (the conversation, todos, caches).
+# Everything else there (settings, hooks, agents, skills, commands, plugins) is configuration.
+CLAUDE_RUNTIME_DIRS = {"projects", "sessions", "todos", "shell-snapshots", "statsig", "ide", "logs", "cache",
+                       "debug", "file-history", "plans", "tasks", "session-env", "telemetry", "paste-cache"}
+CLAUDE_CONFIG_FILES = {".mcp.json", "CLAUDE.md", "CLAUDE.local.md"}  # read by Claude Code from any directory
+SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|(?<![\w])\.claude(?:/(?!projects\b|sessions\b)|(?![\w.-]))"
+                       r"|\.claude\.json\b|/etc/claude-code\b|\.mcp\.json\b|\bCLAUDE(?:\.local)?\.md\b|/opt/kr\b|(?<![\w.~-])/app\b"
                        r"|\.gitconfig|\.git/(?:config|hooks)\b|\.config/git\b")
 # An interpreter one-liner that names a kr path is blocked only when it can write, delete, run
 # something or build the path at run time.
@@ -248,6 +261,17 @@ def is_self_path(p):
             if n == h + "/" + f or n.startswith(h + "/" + f + "/"):
                 return True
     parts = n.split("/")
+    if parts[-1] in CLAUDE_CONFIG_FILES:
+        return True
+    for h in home_dirs():
+        claude = h + "/.claude"
+        if n == claude or n.startswith(claude + "/"):
+            if n != claude and n[len(claude) + 1:].split("/")[0] in CLAUDE_RUNTIME_DIRS:
+                continue
+            return True
+    # A repository's .claude folder (settings, hooks, agents, skills, commands) is read by Claude Code at start.
+    if ".claude" in parts and not any(n.startswith(h + "/.claude/") for h in home_dirs()):
+        return True
     # A repository's own .kiro configuration (MCP servers, hooks, steering, agents) is read by
     # kiro-cli at the next start, so a job must not plant files there.
     if ".kiro" in parts:
@@ -1195,6 +1219,14 @@ def proxy_env_applies(seg):
             or (first in RUNNERS and any(w in RUNNER_SUBCOMMANDS for w in words[1:])))
 
 
+def check_claude_args(args):
+    """A nested claude run: refuse the options that weaken the controls. --version and --help are fine."""
+    for a in args:
+        if a.split("=", 1)[0] in CLAUDE_UNSAFE_OPTS or "disableAllHooks" in a:
+            block("a nested claude run may not use %s (it weakens the controls set in managed settings); "
+                  "claude --version and --help are fine" % a.split("=", 1)[0][:40])
+
+
 def check_segment(seg, cwd, depth, indirect=False):
     """Checks one simple command. Returns the cwd for later segments."""
     for idx, t in enumerate(seg):
@@ -1261,6 +1293,8 @@ def check_segment(seg, cwd, depth, indirect=False):
         block("command word %r is built by expansion and cannot be analysed (name the command literally)" % seg[0])
     if cmd.startswith("git-credential") or cmd == "git-credential-tokenvault":
         block("the git credential helper (GitHub token) cannot be run from the agent shell")
+    if cmd == "claude":
+        check_claude_args(args)
     if cmd == "aws" and AWS_BLOCKED_SERVICES.intersection(args):
         block("aws secretsmanager and bedrock-agentcore calls are not allowed from the agent shell")
     if cmd in ("cd", "pushd", "popd"):
@@ -1286,6 +1320,13 @@ def check_segment(seg, cwd, depth, indirect=False):
         # uv run, npx, poetry run ...: the command to run follows. Check every later word as a command start.
         for j in range(len(args)):
             if not args[j].startswith("-") and not is_op(args[j]):
+                if SCOPED_PACKAGE.fullmatch(args[j]) and not os.path.exists(resolve(expand_home(args[j]), cwd)):
+                    if "anthropic-ai/claude-code" in args[j]:
+                        check_claude_args(args[j + 1:])
+                    continue  # `npm install @scope/pkg`: a package name, not a script path
+                if cmd in PACKAGE_MANAGERS and args[j] in PACKAGE_SUBCOMMANDS and not any(
+                        not a.startswith("-") and not is_op(a) for a in args[:j]):
+                    continue  # `npm install x`: install is the subcommand here, not coreutils install
                 if args[j].lower().endswith(DATA_ARG_EXTS):
                     # `uv run pytest tests/test_x.py`: a source or data file argument is read by the tool,
                     # not run by a shell. Parsing it as a shell script blocks ordinary test runs.

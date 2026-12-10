@@ -46,7 +46,7 @@ _IMAGE_EXCLUDE = {"project.md", "project.example.md", "__pycache__"}
 # node_modules next to it never reaches the registry). Dotfiles are always left out. Keep in step with
 # kiro/Dockerfile and kiro/.dockerignore.
 _IMAGE_INCLUDE = {"Dockerfile", "healthcheck.py", "pip-constraints.txt", "run.sh", "kr-remote",
-                  "git-credential-tokenvault", "guard", "steering", "kr-lock"}
+                  "git-credential-tokenvault", "guard", "steering", "claude", "kr-lock"}
 # kr's own lock files sit outside the build context (kiro/), so the zip carries them from <repo>/kr/ as
 # kr-lock/<name>, the folder the Dockerfile copies the uv warm-up inputs from.
 _LOCK_FILES = ("pyproject.toml", "uv.lock")

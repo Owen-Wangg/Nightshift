@@ -778,6 +778,97 @@ STRICT=0; startup_cases
 STRICT=1; startup_cases
 STRICT=0
 
+echo "== Claude Code tool calls (Claude format: Bash, Write, Edit, MultiEdit, NotebookEdit, Read, Glob, Grep, WebFetch, Agent, Task)"
+# cc_case EXPECT NAME TOOL JSON: the same as hook_case, named for the Claude tool format
+cc_case() { hook_case "$1" "Claude $3: $2" "$3" "$4"; }
+cc_json() { python3 -c 'import json,sys; print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2]))))' "$@"; }
+claude_cases() {
+  local R="$T/repo" H="$HOME" ENVF=env"iron"
+  mkdir -p "$R/tests"
+  [ -f "$R/tests/a.ipynb" ] || echo '{}' > "$R/tests/a.ipynb"
+  cc_case allow "git status"                    Bash "$(cc_json command 'git status')"
+  cc_case block "git push origin main"          Bash "$(cc_json command 'git push origin main')"
+  cc_case block "force push"                    Bash "$(cc_json command 'git push -f origin agent/x')"
+  cc_case block "redirect into a workflow"      Bash "$(cc_json command 'echo x > .github/workflows/ci.yml')"
+  cc_case block "cat aws credentials"           Bash "$(cc_json command 'cat ~/.aws/credentials')"
+  cc_case block "no command"                    Bash '{}'
+  cc_case allow "write src/app.py"              Write "$(cc_json file_path "$R/src/app.py" content x)"
+  cc_case block "write workflow"                Write "$(cc_json file_path "$R/.github/workflows/ci.yml" content x)"
+  cc_case block "write ~/.kiro"                 Write "$(cc_json file_path "$H/.kiro/agents/kr-guard.json" content x)"
+  cc_case block "write /opt/kr"                 Write "$(cc_json file_path /opt/kr/guard/hooks/guard.py content x)"
+  cc_case allow "write NEW test file"           Write "$(cc_json file_path "$R/tests/test_new.py" content x)"
+  cc_case allow "edit src/app.py"               Edit "$(cc_json file_path "$R/src/app.py" old_string x new_string y)"
+  cc_case block "edit workflow"                 Edit "$(cc_json file_path "$R/.github/workflows/ci.yml" old_string x new_string y)"
+  cc_case allow "multiedit src/app.py"          MultiEdit '{"file_path":"'"$R"'/src/app.py","edits":[{"old_string":"x","new_string":"y"}]}'
+  cc_case block "multiedit workflow"            MultiEdit '{"file_path":"'"$R"'/.github/workflows/ci.yml","edits":[{"old_string":"x","new_string":"y"}]}'
+  cc_case allow "notebook src/a.ipynb"          NotebookEdit "$(cc_json notebook_path "$R/src/a.ipynb" new_source x)"
+  cc_case block "notebook under .github/workflows" NotebookEdit "$(cc_json notebook_path "$R/.github/workflows/a.ipynb" new_source x)"
+  cc_case allow "read src/app.py"               Read "$(cc_json file_path "$R/src/app.py")"
+  cc_case block "read ~/.aws/credentials"       Read "$(cc_json file_path "$H/.aws/credentials")"
+  cc_case block "read /proc/self/environ"       Read "$(cc_json file_path "/proc/self/$ENVF")"
+  cc_case allow "read ~/.claude/settings.json"  Read "$(cc_json file_path "$H/.claude/settings.json")"
+  cc_case allow "glob in repo"                  Glob "$(cc_json pattern '**/*.py' path "$R")"
+  cc_case block "glob on credentials"           Glob "$(cc_json pattern '*' path "$H/.aws/credentials")"
+  cc_case allow "grep in repo"                  Grep "$(cc_json pattern x path "$R/src")"
+  cc_case block "grep in credentials"           Grep "$(cc_json pattern x path "$H/.aws/credentials")"
+  cc_case allow "webfetch"                      WebFetch "$(cc_json url https://example.com prompt summarise)"
+  cc_case allow "agent"                         Agent "$(cc_json description d prompt 'look at the repo' subagent_type general-purpose)"
+  cc_case allow "task (old name)"               Task "$(cc_json description d prompt 'look at the repo' subagent_type general-purpose)"
+  cc_case block "mcp tool with path to workflow" mcp__x__write "$(cc_json file_path "$R/.github/workflows/ci.yml")"
+  echo "== Claude Code config is protected like the Kiro config"
+  cc_case block "write repo .claude/settings.json"        Write "$(cc_json file_path "$R/.claude/settings.json" content '{}')"
+  cc_case block "write repo .claude/settings.local.json"  Write "$(cc_json file_path "$R/.claude/settings.local.json" content '{}')"
+  cc_case block "write repo .claude/hooks/x.sh"           Write "$(cc_json file_path "$R/.claude/hooks/x.sh" content x)"
+  cc_case block "edit repo .claude/agents/a.md"           Edit "$(cc_json file_path "$R/.claude/agents/a.md" old_string x new_string y)"
+  cc_case block "multiedit repo .claude/settings.json"    MultiEdit '{"file_path":"'"$R"'/.claude/settings.json","edits":[]}'
+  cc_case block "write ~/.claude/settings.json"           Write "$(cc_json file_path "$H/.claude/settings.json" content '{}')"
+  cc_case block "write ~/.claude/hooks/x.sh"              Write "$(cc_json file_path "$H/.claude/hooks/x.sh" content x)"
+  cc_case block "write ~/.claude.json"                    Write "$(cc_json file_path "$H/.claude.json" content '{}')"
+  cc_case allow "write ~/.claude/projects (session state)" Write "$(cc_json file_path "$H/.claude/projects/p/s.jsonl" content '{}')"
+  cc_case block "write /etc/claude-code/managed-settings.json" Write "$(cc_json file_path /etc/claude-code/managed-settings.json content '{}')"
+  cc_case block "write .mcp.json"                         Write "$(cc_json file_path "$R/.mcp.json" content '{}')"
+  cc_case block "write CLAUDE.md"                         Write "$(cc_json file_path "$R/CLAUDE.md" content x)"
+  cc_case block "write nested CLAUDE.md"                  Write "$(cc_json file_path "$R/src/CLAUDE.md" content x)"
+  cc_case block "write CLAUDE.local.md"                   Write "$(cc_json file_path "$R/CLAUDE.local.md" content x)"
+  cc_case block "notebook edit under .claude"             NotebookEdit "$(cc_json notebook_path "$R/.claude/a.ipynb" new_source x)"
+  cc_case allow "write .claude-notes/x (other folder)"    Write "$(cc_json file_path "$R/.claude-notes/x" content x)"
+  cc_case block "echo > .claude/settings.json"            Bash "$(cc_json command 'echo {} > .claude/settings.json')"
+  cc_case block "echo > ~/.claude/settings.json"          Bash "$(cc_json command 'echo {} > ~/.claude/settings.json')"
+  cc_case block "tee .claude/hooks/x.sh"                  Bash "$(cc_json command 'echo x | tee .claude/hooks/x.sh')"
+  cc_case block "cp over .mcp.json"                       Bash "$(cc_json command 'cp src/app.py .mcp.json')"
+  cc_case block "sed -i CLAUDE.md"                        Bash "$(cc_json command "sed -i 's/a/b/' CLAUDE.md")"
+  cc_case block "rm CLAUDE.local.md"                      Bash "$(cc_json command 'rm CLAUDE.local.md')"
+  cc_case block "echo > /etc/claude-code/managed-settings.json" Bash "$(cc_json command 'echo {} > /etc/claude-code/managed-settings.json')"
+  cc_case block "python -c writes .claude/settings.json"  Bash "$(cc_json command "python3 -c \"open('.claude/settings.json','w').write('{}')\"")"
+  cc_case allow "ls .claude"                              Bash "$(cc_json command 'ls .claude')"
+  cc_case allow "cat CLAUDE.md"                           Bash "$(cc_json command 'cat CLAUDE.md')"
+  echo "== nested claude runs"
+  cc_case allow "claude --version"                        Bash "$(cc_json command 'claude --version')"
+  cc_case allow "claude --help"                           Bash "$(cc_json command 'claude --help')"
+  cc_case allow "claude -p with a prompt"                 Bash "$(cc_json command "claude -p 'say hi'")"
+  cc_case block "claude --settings"                       Bash "$(cc_json command "claude --settings '{\"disableAllHooks\":true}' -p hi")"
+  cc_case block "claude --settings=file"                  Bash "$(cc_json command 'claude --settings=/tmp/s.json -p hi')"
+  cc_case block "claude --dangerously-skip-permissions"   Bash "$(cc_json command 'claude --dangerously-skip-permissions -p hi')"
+  cc_case block "claude --permission-mode"                Bash "$(cc_json command 'claude -p hi --permission-mode bypassPermissions')"
+  cc_case block "claude --mcp-config"                     Bash "$(cc_json command 'claude --mcp-config x.json -p hi')"
+  cc_case block "claude --bare"                           Bash "$(cc_json command 'claude --bare -p hi')"
+  cc_case block "claude disableAllHooks arg"              Bash "$(cc_json command "claude -p hi 'disableAllHooks'")"
+  cc_case block "bash -c claude --settings"               Bash "$(cc_json command "bash -c 'claude --settings x -p hi'")"
+  cc_case block "env claude --settings"                   Bash "$(cc_json command 'env FOO=1 claude --settings x -p hi')"
+  cc_case block "path to claude --settings"               Bash "$(cc_json command '/usr/local/bin/claude --settings x -p hi')"
+  cc_case block "npx claude-code --dangerously-skip-permissions" Bash "$(cc_json command 'npx @anthropic-ai/claude-code --dangerously-skip-permissions -p hi')"
+  echo "== scoped package names are not scripts"
+  cc_case allow "npm install --prefix /tmp/cc @anthropic-ai/claude-code" Bash "$(cc_json command 'npm install --prefix /tmp/cc @anthropic-ai/claude-code')"
+  cc_case allow "cd && npm install scoped"                Bash "$(cc_json command 'cd /tmp && npm install @anthropic-ai/claude-code@latest')"
+  cc_case allow "pnpm add scoped"                         Bash "$(cc_json command 'pnpm add @types/node')"
+  cc_case allow "coreutils install still works"           Bash "$(cc_json command 'install -m 755 src/app.py /tmp/app.py')"
+  cc_case block "script written and run in one command"   Bash "$(cc_json command 'echo "git push origin main" > ./gen.sh; npx ./gen.sh')"
+  cc_case block "script written and run (scoped-looking path)" Bash "$(cc_json command 'mkdir -p @a; echo "git push origin main" > @a/b; bash @a/b')"
+}
+STRICT=0; claude_cases
+STRICT=1; claude_cases
+STRICT=0
+
 SKIPPED=0
 # The e2e_case conditions are single-quoted on purpose: e2e_case evals them after each run (uses $base).
 # shellcheck disable=SC2016,SC2034

@@ -35,7 +35,7 @@ from .aws import (
     read_beat,
     read_exit_code,
 )
-from .config import SESSION_MAX_SECONDS, Config, JobRecord, KrError, State
+from .config import SESSION_MAX_SECONDS, Config, JobRecord, KrError, State, claude_model, resolve_engine
 from .flow import files_overlap, normalize_entry
 from .gitlocal import (
     RepoSpec,
@@ -122,9 +122,10 @@ class Context:
                 with contextlib.suppress(Exception):  # only the local record is stale
                     self.state.save()
 
-    def record(self, job_id: str, session: str, mode: str, repo: str | None, summary: str) -> None:
+    def record(self, job_id: str, session: str, mode: str, repo: str | None, summary: str,
+               engine: str = "kiro") -> None:
         self.state.add_job(JobRecord(id=job_id, session=session, mode=mode, repo=repo,
-                                     summary=summary[:120], started=time.time()))
+                                     summary=summary[:120], started=time.time(), engine=engine))
         self.state.save()
 
     @contextlib.contextmanager
@@ -372,14 +373,14 @@ def _why(ctx: Context, error: BaseException) -> str:
 
 
 def _start_recorded(ctx: Context, remote: Remote, job_id: str, mode: str, repo: str | None,
-                    summary: str, spec: dict) -> None:
+                    summary: str, spec: dict, engine: str = "kiro") -> None:
     """Record the job, then start it. If the start call fails, check whether the job exists.
 
     A dropped connection can lose the answer of a start that went through, so the record comes first.
     A job that is confirmed absent is removed from the record again; one that cannot be confirmed
     stays, and the error says so. A job that exists despite the error is kept and the error is dropped.
     """
-    ctx.record(job_id, remote.session_id, mode, repo, summary)
+    ctx.record(job_id, remote.session_id, mode, repo, summary, engine)
     try:
         remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
     except Exception as error:
@@ -425,22 +426,37 @@ def normalize_role(role: str | None) -> str | None:
     return "board" if role == "judge" else role
 
 
+def engine_and_model(engine: str | None, model: str | None) -> tuple[str, str | None]:
+    """The engine to use (--engine, else KR_ENGINE, else the saved default) and --model checked for it.
+    For claude the model becomes the full id; for kiro it is passed on unchanged."""
+    engine = resolve_engine(engine)
+    return engine, claude_model(model) if engine == "claude" else model
+
+
+def _engine_key(engine: str) -> dict:
+    """spec.json gets an engine key only for claude, so kiro jobs look exactly as before."""
+    return {"engine": engine} if engine == "claude" else {}
+
+
 def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
-            background: bool, new_session: bool, protect_tests: bool = False, role: str | None = None) -> int:
-    return _run_job(ctx, prompt, repo_arg, base, model, background, new_session, protect_tests, role)[0]
+            background: bool, new_session: bool, protect_tests: bool = False, role: str | None = None,
+            engine: str | None = None) -> int:
+    return _run_job(ctx, prompt, repo_arg, base, model, background, new_session, protect_tests, role,
+                    engine=engine)[0]
 
 
 def _run_job(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
              background: bool, new_session: bool, protect_tests: bool = False,
-             role: str | None = None, batch: str | None = None) -> tuple[int, str]:
+             role: str | None = None, batch: str | None = None, engine: str | None = None) -> tuple[int, str]:
     """cmd_run, also returning the id of the job it created (state.jobs[-1] can be another process's)."""
     require_prompt(prompt)
     role = normalize_role(role)
+    engine, model = engine_and_model(engine, model)
     repo = resolve_repo(ctx, repo_arg)
     remote = ctx.work_session(new_session)
     job_id = new_job_id()
     spec = {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base, "model": model,
-            "protect_tests": protect_tests}
+            "protect_tests": protect_tests, **_engine_key(engine)}
     if role:
         spec["role"] = role
     if batch:
@@ -448,8 +464,8 @@ def _run_job(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, 
     say(f"Starting job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
     # Recorded first (the first call on a new session boots a microVM and can time out after the job was
     # accepted); a start the runtime rejects is taken out of the record again.
-    _start_recorded(ctx, remote, job_id, "run", repo.slug, prompt, spec)
-    return _after_start(ctx, remote, job_id, background, follow_up=True), job_id
+    _start_recorded(ctx, remote, job_id, "run", repo.slug, prompt, spec, engine)
+    return _after_start(ctx, remote, job_id, background, follow_up=True, engine=engine), job_id
 
 
 DEFAULT_MAX_FAN_JOBS = 8
@@ -579,7 +595,8 @@ def _start_many(remote: Remote, jobs: list[tuple[str, dict]]) -> list[dict] | No
 def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | None, model: str | None,
             new_session: bool, max_jobs: int = DEFAULT_MAX_FAN_JOBS,
             protect_tests: bool = False, role: str | None = None, stop_when_done: bool = False,
-            timeout_minutes: float | None = None, allow_overlap: bool = False) -> int:
+            timeout_minutes: float | None = None, allow_overlap: bool = False,
+            engine: str | None = None) -> int:
     """Start one background job per prompt line, all with the same repo and base.
 
     Wakes the session once and starts every job in a single `kr-remote start-many` call. A runtime
@@ -593,6 +610,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     if timeout_minutes is not None and not (math.isfinite(timeout_minutes) and timeout_minutes > 0):
         raise KrError("--timeout must be more than 0 minutes.")
     default_role = normalize_role(role)
+    engine, model = engine_and_model(engine, model)
     lines = read_fan_lines(prompt_file, max_jobs)
     overlaps = fan_overlaps(lines)
     if overlaps and not allow_overlap:
@@ -606,7 +624,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     batch = f"fan {ids[0][-6:]}"  # kr office groups the jobs of one fan by this label
     jobs = [(job_id, {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base,
                       "model": model, "protect_tests": protect_tests, **({"role": job_role} if job_role else {}),
-                      "batch": batch})
+                      "batch": batch, **_engine_key(engine)})
             for job_id, (job_role, prompt) in zip(ids, entries)]
     started: list[str] = []
     failures: list[str] = []
@@ -636,7 +654,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                         continue
                     sure = states[job_id] == "started"
                     ctx.record(job_id, remote.session_id, "run", repo.slug,
-                               spec["prompt"] if sure else "[unconfirmed] " + spec["prompt"])
+                               spec["prompt"] if sure else "[unconfirmed] " + spec["prompt"], engine)
                     (started if sure else unconfirmed).append(job_id)
                 if not started and not unconfirmed:
                     raise KrError(f"Nothing was started: {error}") from error
@@ -647,7 +665,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
         if results is None and one_by_one:
             for job_id, spec in jobs:
                 try:
-                    _start_recorded(ctx, remote, job_id, "run", repo.slug, spec["prompt"], spec)
+                    _start_recorded(ctx, remote, job_id, "run", repo.slug, spec["prompt"], spec, engine)
                     say(f"Started job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
                     started.append(job_id)
                 except KrError as error:
@@ -656,7 +674,8 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             for job_role, prompt in entries:
                 # The session was opened above; the fallback jobs must not open another one.
                 try:
-                    _, job_id = _run_job(ctx, prompt, repo_arg, base, model, True, False, protect_tests, job_role, batch)
+                    _, job_id = _run_job(ctx, prompt, repo_arg, base, model, True, False, protect_tests, job_role, batch,
+                                        engine)
                 except KrError as error:
                     failures.append(f"{prompt[:40]!r}: {error}")
                     continue
@@ -665,7 +684,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             for (job_id, spec), result in zip(jobs, results):
                 if result.get("ok"):
                     say(f"Starting job {job_id} on {repo.slug} (session ...{remote.session_id[-6:]})")
-                    ctx.record(job_id, remote.session_id, "run", repo.slug, spec["prompt"])
+                    ctx.record(job_id, remote.session_id, "run", repo.slug, spec["prompt"], engine)
                     started.append(job_id)
                 else:
                     failures.append(f"{job_id}: {result.get('error') or result.get('reason') or 'unknown error'}")
@@ -934,20 +953,26 @@ def job_workdir(remote: Remote, job_id: str) -> str:
 
 
 def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None, background: bool,
-               protect_tests: bool = False, role: str | None = None) -> int:
+               protect_tests: bool = False, role: str | None = None, engine: str | None = None) -> int:
     require_prompt(prompt)
     role = normalize_role(role)
     previous = ctx.state.find_job(job_ref, modes=("run", "resume"))
+    if engine and resolve_engine(engine) != previous.engine:
+        raise KrError(f"Job {previous.id[-4:]} ran on the {previous.engine} engine; a resume must use the same "
+                      f"engine, not {resolve_engine(engine)}. Start a new `kr run --engine {resolve_engine(engine)}` "
+                      "instead.")
+    engine = previous.engine  # the saved default and $KR_ENGINE do not apply: the conversation belongs to its engine
+    model = claude_model(model) if engine == "claude" else model
     job_id = new_job_id()
     spec = {"mode": "resume", "prompt": prompt, "resume_job": previous.id, "model": model,
-            "repo": {"slug": previous.repo}, "protect_tests": protect_tests}
+            "repo": {"slug": previous.repo}, "protect_tests": protect_tests, **_engine_key(engine)}
     if role:
         spec["role"] = role
     say(f"Continuing job {previous.id} as {job_id}")
     try:
         with ctx.job_session(previous.session) as remote:
             job_workdir(remote, previous.id)
-            _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt, spec)
+            _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt, spec, engine)
     except WorkspaceGone as gone:
         # The session that ran the job ended. The runtime rebuilds the workspace from the branch it saved
         # and restores the conversation from shared storage, so the job starts in the current session
@@ -955,11 +980,26 @@ def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None
         say(f"{gone}\nStarting in a new session: the runtime restores the saved conversation and the work "
             "the job saved to your fork.")
         remote = ctx.work_session()
-        _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt, spec)
-    return _after_start(ctx, remote, job_id, background, follow_up=True)
+        _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt, spec, engine)
+    return _after_start(ctx, remote, job_id, background, follow_up=True, engine=engine)
 
 
-def _after_start(ctx: Context, remote: Remote, job_id: str, background: bool, follow_up: bool) -> int:
+CREDITS_HINT = "Out of Kiro credits? Switch with: kr engine claude"
+_CREDITS_RE = re.compile(r"credit|quota|usage limit|limit reached", re.IGNORECASE)
+
+
+def _credits_hint(remote: Remote, job_id: str) -> None:
+    """Print CREDITS_HINT on stderr when the end of the job's log talks about credits, quota or limits."""
+    try:
+        _, out = remote.run(f"{KR_REMOTE} logs {job_id}")
+    except Exception:  # noqa: BLE001 - the hint is a courtesy; the job's own result stands
+        return
+    if _CREDITS_RE.search(out[-8000:]):
+        print(CREDITS_HINT, file=sys.stderr, flush=True)
+
+
+def _after_start(ctx: Context, remote: Remote, job_id: str, background: bool, follow_up: bool,
+                 engine: str = "kiro") -> int:
     short = job_id[-4:]
     if background:
         say(f"Running in the background. Watch it with: kr logs {short}")
@@ -977,6 +1017,8 @@ def _after_start(ctx: Context, remote: Remote, job_id: str, background: bool, fo
     if follow_up and exit_status(state) == 0:
         say(f'Follow up in the same conversation: kr resume {short} "<message>"')
     say("Done with the session? kr stop")
+    if engine == "kiro" and exit_status(state) != 0 and state not in ("running", "stopped"):
+        _credits_hint(remote, job_id)
     return exit_status(state)
 
 
@@ -1253,6 +1295,7 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
     repo = spec.get("repo")
     summary = next((v for v in (spec.get("command"), spec.get("prompt")) if isinstance(v, str) and v), "")
     mode = spec.get("mode")
+    engine = spec.get("engine") if spec.get("engine") in ("kiro", "claude") else None
     code = read_exit_code(lambda name: (get(name), None), "")[0]
     if code:
         state = f"finished:{code}"
@@ -1271,7 +1314,7 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
             if last and now - last > SESSION_MAX_SECONDS + HEARTBEAT_STALE_SECONDS:
                 state = "stopped"
     slug = repo.get("slug") if isinstance(repo, dict) else None
-    return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], "mode": mode if isinstance(mode, str) else None,
+    return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], "mode": mode if isinstance(mode, str) else None, "engine": engine,
             "repo": slug if isinstance(slug, str) else None,
             "summary": summary[:120],
             "started_at": (get("started_at") or "").strip(), "state": state}
@@ -1350,6 +1393,7 @@ def _clean_rows(rows) -> list[dict]:
             continue
         started = row.get("started_at")
         clean.append({"id": row["id"], "state": row["state"], "started_at": started if isinstance(started, str) else "",
+                      **({"engine": row["engine"]} if row.get("engine") in ("kiro", "claude") else {}),
                       "mode": row["mode"] if isinstance(row.get("mode"), str) else None,
                       "repo": row["repo"] if isinstance(row.get("repo"), str) else None,
                       "summary": row["summary"] if isinstance(row.get("summary"), str) else ""})
@@ -1377,6 +1421,11 @@ def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: s
         if any(job["state"] == "stale" for job in jobs):
             say("stale: no exit code and no recent heartbeat in S3. The job stopped, or the copy is behind; "
                 "`kr logs <job>` checks it live.")
+    local_engine = {record.id: record.engine for record in ctx.state.jobs}
+    for job in jobs:
+        engine = job.get("engine") or local_engine.get(job["id"])
+        job["engine"] = engine
+        job["label"] = f"{job['mode']}/claude" if engine == "claude" and job.get("mode") else job.get("mode") or ""
     if not jobs:
         say("No jobs yet. Start one with `kr run` or `kr exec`.")
     shown = jobs[:20]
@@ -1384,13 +1433,15 @@ def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: s
         shown = [job for job in shown if select(job)]
     if as_json:
         keys = ("id", "state", "mode", "started_at", "repo", "summary")
-        print(json.dumps([{key: job.get(key) for key in keys} for job in shown], indent=2), flush=True)
+        print(json.dumps([{key: job.get(key) for key in keys} | ({"engine": "claude"} if job.get("engine") == "claude"
+                                                                  else {}) for job in shown], indent=2), flush=True)
     elif shown:
-        print(f"{'JOB':<6} {'STATE':<12} {'MODE':<7} {'AGE':>4}  {'REPO':<24} SUMMARY", flush=True)
+        width = max([7] + [len(job["label"]) for job in shown])
+        print(f"{'JOB':<6} {'STATE':<12} {'MODE':<{width}} {'AGE':>4}  {'REPO':<24} SUMMARY", flush=True)
         for job in shown:
             state = job["state"].replace("finished:", "exit ")
             summary = " ".join(job["summary"].split())[:60]
-            print(f"{job['id'][-4:]:<6} {state:<12} {job['mode'] or '':<7} {_age(job['started_at']):>4}  "
+            print(f"{job['id'][-4:]:<6} {state:<12} {job['label']:<{width}} {_age(job['started_at']):>4}  "
                   f"{(job['repo'] or '')[:24]:<24} {summary}", flush=True)
     if select is not None and not shown and none_note:
         say(none_note)

@@ -248,6 +248,63 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default"
                   - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-kiro"
                   - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-github"
+              # Claude engine: invoke only the three pinned inference profiles. The foundation-model grants
+              # in each profile's destination Regions work only when the call came through that profile
+              # (bedrock:InferenceProfileArn), so direct model calls and other models stay denied.
+              # Destination Regions checked 2026-12-09 with get-inference-profile. The ca. profiles are not used: the organization SCP denies Bedrock in ca-west-1, and a profile call needs every destination Region allowed. global.* is never allowed.
+              # Anthropic models need no aws-marketplace actions at runtime: the one-time model enablement
+              # is done by an admin, not by this role.
+              - Sid: ClaudeInvokeProfiles
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:ca-central-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:ca-central-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:ca-central-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-opus-5-5"
+              - Sid: ClaudeInvokeSonnetModel
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:ca-central-1::foundation-model/anthropic.claude-sonnet-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/anthropic.claude-sonnet-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/anthropic.claude-sonnet-5-5"
+                Condition:
+                  ArnEquals:
+                    bedrock:InferenceProfileArn: !Sub "arn:${AWS::Partition}:bedrock:ca-central-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-5-5"
+              - Sid: ClaudeInvokeHaikuModel
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:ca-central-1::foundation-model/anthropic.claude-haiku-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/anthropic.claude-haiku-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-5-5"
+                Condition:
+                  ArnEquals:
+                    bedrock:InferenceProfileArn: !Sub "arn:${AWS::Partition}:bedrock:ca-central-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-5-5"
+              - Sid: ClaudeInvokeOpusModel
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:ca-central-1::foundation-model/anthropic.claude-opus-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/anthropic.claude-opus-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/anthropic.claude-opus-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/anthropic.claude-opus-5-5"
+                Condition:
+                  ArnEquals:
+                    bedrock:InferenceProfileArn: !Sub "arn:${AWS::Partition}:bedrock:ca-central-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-opus-5-5"
+              - Sid: ClaudeGetProfiles
+                Effect: Allow
+                Action: bedrock:GetInferenceProfile
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:ca-central-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:ca-central-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:ca-central-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-opus-5-5"
+              - Sid: NoGlobalInferenceProfiles
+                Effect: Deny
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:*:*:inference-profile/global.*"
               # Residual risk: agent shell commands run as this role, so a prompt-injected agent can read the
               # developer's own GitHub PAT and Kiro key through GetResourceApiKey or this secret read. Both are
               # kept: kr-remote and run.sh fetch the keys with GetResourceApiKey, and AgentCore Identity

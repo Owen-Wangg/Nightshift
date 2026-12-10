@@ -70,6 +70,11 @@ RESULT_FILE = "result.json"  # in the job folder: what became of the job's work 
 STATE_DIR = "kiro-state"  # in the job folder: the part of Kiro's data folder that `kr resume` needs
 # Kiro's conversation store: sessions and their index files. Credentials, logs, agents and caches are left out.
 KIRO_STATE_PATHS = ("sessions", "session-index", "session-relationships")
+ENGINES = ("kiro", "claude")  # spec["engine"]; absent means kiro
+CLAUDE_MODELS = {"sonnet": "us.anthropic.claude-sonnet-5-5", "haiku": "us.anthropic.claude-haiku-5-5",
+                 "opus": "us.anthropic.claude-opus-5-5"}  # the only models the runtime role may invoke
+CLAUDE_SESSION_FILE = "claude-session-id"  # in the job folder: the Claude session the job ran (kr-claude-log)
+CLAUDE_STATE_DIR = "claude-state"  # in the job folder: the saved ~/.claude/projects conversation files
 STATE_MAX_BYTES = 200 * 1024 * 1024  # a job's saved conversation state stops growing here
 PUSH_TIMEOUT_SECONDS = 120  # for the safety branch push
 GIT_TIMEOUT_SECONDS = 60  # every other git call of the runner (git_safe, git_read)
@@ -582,9 +587,49 @@ def cmd_start_many() -> int:
     return 0
 
 
+def job_engine(job_id: str) -> Optional[str]:
+    """The engine of an earlier job (kiro when its spec has none); None when its spec cannot be read."""
+    try:
+        spec = json.loads((JOBS_DIR / job_id / "spec.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(spec, dict):
+        return None
+    engine = spec.get("engine")
+    return engine if engine in ENGINES else "kiro"
+
+
+def spec_engine(spec: dict) -> str:
+    return "claude" if spec.get("engine") == "claude" else "kiro"
+
+
+def validate_engine(spec: dict) -> None:
+    """Check spec["engine"] and, for the claude engine, the model; a resume must use its job's engine.
+    A resume spec without an engine takes the engine of the job it continues."""
+    engine = spec.get("engine")
+    if engine is not None and engine not in ENGINES:
+        raise JobError(f"engine must be one of {', '.join(ENGINES)}, got {engine!r}")
+    if spec.get("mode") == "resume" and isinstance(spec.get("resume_job"), str) \
+            and JOB_ID_PATTERN.match(spec["resume_job"]):
+        previous = job_engine(spec["resume_job"])
+        if previous is not None:
+            if engine is None:
+                if previous != "kiro":
+                    spec["engine"] = previous
+            elif engine != previous:
+                raise JobError(f"job {spec['resume_job']} ran on the {previous} engine; a resume must use the same "
+                               f"engine, not {engine}. Start a new job to switch engines.")
+    if spec.get("engine") == "claude":
+        model = spec.get("model")
+        if model is not None and model not in CLAUDE_MODELS and model not in CLAUDE_MODELS.values():
+            raise JobError(f"model {model!r} is not allowed for the claude engine; use sonnet, haiku or opus "
+                           f"({', '.join(CLAUDE_MODELS.values())})")
+
+
 def validate_spec(spec: dict) -> None:
     """Reject a spec that would only fail later, asynchronously, inside the job."""
     mode = spec["mode"]
+    validate_engine(spec)
     repo = spec.get("repo")
     if mode == "run" or repo is not None:
         slug = repo.get("slug") if isinstance(repo, dict) else None
@@ -1343,6 +1388,124 @@ def restore_kiro_state(previous: str, log, carried: Optional[set] = None) -> int
     return restored
 
 
+def claude_projects_dir() -> Path:
+    """Claude Code's conversation folder (KR_CLAUDE_DIR overrides ~/.claude for tests)."""
+    return Path(os.environ.get("KR_CLAUDE_DIR") or os.path.join(os.path.expanduser("~"), ".claude")) / "projects"
+
+
+def claude_project_name(path: Path) -> str:
+    """The folder name Claude Code gives a working directory: every character but letters and digits becomes -."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def save_claude_state(d: Path, since: float, log, sessions: Optional[set] = None) -> int:
+    """Copy this job's Claude conversation files (~/.claude/projects/<folder>/<session>.jsonl and its folder)
+    into the job folder, so `kr resume` works after the session ends. Saved: files changed since the job began
+    and every file of the session ids in `sessions` (the one this job resumed and the one it wrote to
+    claude-session-id). Same size limit and markers as save_kiro_state. Returns the number of files saved.
+    Never raises."""
+    root = claude_projects_dir()
+    state = d / CLAUDE_STATE_DIR
+    own = read_text(d / CLAUDE_SESSION_FILE)
+    wanted = set(sessions or ()) | ({own} if own else set())
+    saved = total = 0
+    skipped = stopped = False
+    for base, dirs, files in os.walk(str(root)):
+        dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
+        for file in files:
+            src = Path(base) / file
+            try:
+                rel = src.relative_to(root)
+                if len(rel.parts) < 2:
+                    continue
+                info = src.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                in_session = any(part == w or part == w + ".jsonl" for w in wanted for part in rel.parts[1:2])
+                if not in_session and info.st_mtime < since - 2:
+                    continue
+                left = shutdown_time_left()
+                if left is not None and left <= 0:
+                    if not stopped:
+                        log("warning: the shutdown time budget is used up; the Claude conversation state is incomplete")
+                    stopped = True
+                    continue
+                if total + info.st_size > STATE_MAX_BYTES:
+                    log(f"warning: the conversation state is over {STATE_MAX_BYTES // (1024 * 1024)} MB; "
+                        f"not saving {rel}")
+                    skipped = True
+                    continue
+                dst = state / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if not saved:
+                    (state / STATE_INCOMPLETE).write_text(str(int(time.time())))
+                    try:
+                        (state / STATE_COMPLETE).unlink()
+                    except OSError:
+                        pass
+                tmp = dst.with_name(dst.name + ".tmp")
+                try:
+                    copy_with_mtime(src, tmp)
+                    os.replace(str(tmp), str(dst))
+                except OSError:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                total += info.st_size
+                saved += 1
+            except OSError as error:
+                log(f"warning: could not save {file}: {error}")
+    if saved and not stopped and not skipped:
+        try:
+            (state / STATE_COMPLETE).write_text(str(int(time.time())))
+            (state / STATE_INCOMPLETE).unlink()
+        except OSError as error:
+            log(f"warning: could not mark the Claude conversation state complete: {error}")
+    return saved
+
+
+def restore_claude_state(previous: str, workdir: Path, log) -> int:
+    """Copy the saved Claude conversation files of a job and the jobs it resumed back under ~/.claude/projects
+    before claude starts. Claude finds a conversation by the folder name of the working directory, which differs
+    when the workspace was rebuilt elsewhere, so every file goes under the name of `workdir`. A saved file
+    replaces an existing one only when it is newer. Incomplete saves are skipped as in restore_kiro_state."""
+    dest_root = claude_projects_dir() / claude_project_name(workdir)
+    restored = 0
+    for job in state_chain(previous):
+        src_root = JOBS_DIR / job / CLAUDE_STATE_DIR
+        if (src_root / STATE_INCOMPLETE).exists() and not (src_root / STATE_COMPLETE).exists():
+            log(f"warning: the Claude conversation state saved by job {job} is incomplete; not restoring it")
+            continue
+        count = 0
+        for base, dirs, files in os.walk(str(src_root)):
+            dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(base, x))]
+            for file in files:
+                src = Path(base) / file
+                if file.endswith(".tmp") or src.is_symlink() or file in (STATE_COMPLETE, STATE_INCOMPLETE):
+                    continue
+                rel = src.relative_to(src_root)
+                if len(rel.parts) < 2:
+                    continue
+                dst = dest_root.joinpath(*rel.parts[1:])
+                try:
+                    if dst.is_symlink() or (dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime):
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dst.with_name(dst.name + ".tmp")
+                    try:
+                        copy_with_mtime(src, tmp)
+                        os.replace(str(tmp), str(dst))
+                    except OSError:
+                        tmp.unlink(missing_ok=True)
+                        raise
+                    count += 1
+                except OSError as error:
+                    log(f"warning: could not restore {file}: {error}")
+        restored += count
+        if count:
+            log(f"restored {count} Claude conversation files saved by job {job}")
+    return restored
+
+
 def write_atomic(path: Path, text: str) -> None:
     """Replace a file in one step, so readers never see it empty or half-written."""
     # A name of its own per process and thread: the heartbeat thread and the main thread must not share one.
@@ -1953,7 +2116,12 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
         write_atomic(d / RESULT_FILE, json.dumps(record, indent=1, sort_keys=True))
     except OSError as error:
         log(f"couldn't write {RESULT_FILE}: {error}")
-    if spec.get("mode") in ("run", "resume"):
+    if spec.get("mode") in ("run", "resume") and spec_engine(spec) == "claude":
+        resumed = {read_text(JOBS_DIR / job / CLAUDE_SESSION_FILE) for job in state_chain(str(spec.get("resume_job") or ""))}
+        count = save_claude_state(d, began, log, resumed - {""})
+        if count:
+            log(f"saved {count} Claude conversation files for kr resume")
+    elif spec.get("mode") in ("run", "resume"):
         count = save_kiro_state(d, began, log, baseline, carried)
         if count:
             log(f"saved {count} Kiro conversation files for kr resume")
@@ -2016,11 +2184,22 @@ def cmd_run(job_id: str) -> int:
             env.pop("KR_GUARD_PROTECT_TESTS", None)
             if spec.get("protect_tests") is True:
                 env["KR_GUARD_PROTECT_TESTS"] = "1"
+            engine = spec_engine(spec)
             model = ["--model", spec["model"]] if spec.get("model") else []
+            if engine == "claude":
+                model = ["--engine", "claude", *model]
+                env["KR_CLAUDE_SESSION_FILE"] = str(d / CLAUDE_SESSION_FILE)  # kr-claude-log writes the session id
+                env.pop("KR_CLAUDE_RESUME_FILE", None)
             restored = 0
-            if spec["mode"] in ("run", "resume"):
+            if spec["mode"] in ("run", "resume") and engine == "kiro":
                 baseline = state_entries()
-            if spec["mode"] == "resume":
+            if spec["mode"] == "resume" and engine == "claude":
+                restored = restore_claude_state(spec["resume_job"], start_dir, log)  # before claude starts
+                for job in state_chain(spec["resume_job"]):  # the newest job that has a session id
+                    if read_text(JOBS_DIR / job / CLAUDE_SESSION_FILE):
+                        env["KR_CLAUDE_RESUME_FILE"] = str(JOBS_DIR / job / CLAUDE_SESSION_FILE)
+                        break
+            elif spec["mode"] == "resume":
                 restored = restore_kiro_state(spec["resume_job"], log, carried)  # before kiro-cli starts
             if spec["mode"] == "exec":
                 log(f"$ {spec['command']}")
