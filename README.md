@@ -1,6 +1,13 @@
-# Kiro on AgentCore
+# kr: coding agents on AgentCore
 
-Run Kiro tasks, test suites and builds on Amazon Bedrock AgentCore instead of your laptop. Each developer gets their own cloud machine (a microVM with up to 8 vCPU and 32 GB) that keeps working when the laptop is closed. It is for teams that want Kiro to work on GitHub repositories, or want slow builds and tests off their own machines, without sharing keys.
+Run coding-agent tasks, test suites and builds on Amazon Bedrock AgentCore instead of your laptop. Each developer gets their own cloud machine (a microVM with up to 8 vCPU and 32 GB) that keeps working when the laptop is closed. It is for developers and teams that want an agent to work on GitHub repositories, or want slow builds and tests off their own machines, without sharing keys.
+
+Two agent engines run the same way, with the same guard, branches, logs and `kr office`:
+
+- **Claude Code on Amazon Bedrock** is the default. It uses the runtime's IAM role, so it needs no extra key. The usage is billed to your AWS account.
+- **Kiro** (kiro-cli) is an equal option. It needs a Kiro Pro+ subscription and a Kiro API key.
+
+The command is `kr` and the Python package is `kiro_remote`. Both names stay for now.
 
 You use this repository through `kr`, an installable command-line tool. Every developer gets their own runtime and keys, and nobody needs Docker, Node.js or CDK on their laptop.
 
@@ -13,7 +20,7 @@ You use this repository through `kr`, an installable command-line tool. Every de
 | [Directories](#directories) | Repository layout |
 | [Troubleshooting](#troubleshooting) | Fixes keyed by `kr doctor` output |
 | [Security](#security) | What is enforced and what is only recommended, and the incident runbook |
-| [Modification Guide](#modification-guide) | Change the agent's behavior and steering |
+| [Modification Guide](#modification-guide) | Change the agent's behavior, and add your team's steering |
 | [Dependency Management](#dependency-management) | Lock files and pinned versions |
 | [Contributing](#contributing) | Set up, test and submit changes |
 | [Changelog](#changelog) | Release history |
@@ -25,16 +32,21 @@ You use this repository through `kr`, an installable command-line tool. Every de
 For a developer whose lead has already set up the account:
 
 ```bash
-uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"   # from a fork: use the fork's owner
+uv tool install "git+https://github.com/OWNER/Kiro-AgentCore#subdirectory=kr"   # OWNER: the owner of the repository you use, for example your fork
 aws sso login --profile <PROFILE>
-kr onboard --profile <PROFILE> --region <REGION>   # asks for a Kiro API key and a GitHub token
+kr onboard --profile <PROFILE> --region <REGION>   # asks which engines you want (default: claude) and for a GitHub token
 cd path/to/your-git-repo                           # kr exec and kr run work from inside a git repository
-kr exec "echo hi"                                  # runs on your local files, no Kiro credits
-kr run "Explain what this repository does"         # sees only what is pushed to GitHub; code changes end as an agent/* branch
+kr exec "echo hi"                                  # runs on your local files, no AI
+kr run "Explain what this repository does"         # runs on Claude by default (--engine kiro for Kiro); sees only what is pushed to GitHub; code changes end as an agent/* branch
 kr stop                                            # end the session so it stops billing
 ```
 
-Run `kr doctor` if anything fails. The [User Guide](docs/user-guide.md#first-15-minutes) explains each step.
+Before you start, each engine needs:
+
+- **Claude:** an AWS account where Anthropic models are enabled in Amazon Bedrock. kr calls Bedrock in `ca-central-1` through the `us.` cross-Region inference profiles for Sonnet, Haiku and Opus. `global.` profiles are denied.
+- **Kiro:** a Kiro Pro+ subscription and a Kiro API key from [app.kiro.dev](https://app.kiro.dev).
+
+Both need a GitHub fine-grained token. Run `kr doctor` if anything fails. The [User Guide](docs/user-guide.md#first-15-minutes) explains each step, and [Choosing an engine](docs/user-guide.md#choosing-an-engine) covers switching.
 
 ## High-Level Architecture
 
@@ -50,7 +62,7 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"`, then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. (If you install from a fork, replace `UBC-CIC` with the fork's owner, or you get the upstream code.) `kr status --json` and `kr sessions --json` print a JSON array on stdout for scripts. `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. `kr merge` merges many `agent/*` branches into one tested integration branch with a script, no AI ([docs/merge.md](docs/merge.md)). Out of Kiro credits? `kr engine claude` (or `kr run --engine claude`) runs jobs with Claude Code on Amazon Bedrock instead, using the runtime's IAM role; see the [user guide](docs/user-guide.md#switching-to-claude-when-kiro-credits-run-out) and the [data residency table](docs/security-guide.md#claude-engine-data-residency-iam-and-guard). The guide also lists what works on AgentCore and its limits.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/OWNER/Kiro-AgentCore#subdirectory=kr"` (replace `OWNER` with the owner of the repository you use, or you get that repository's code), then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. `kr engine kiro` or `kr run --engine kiro` runs jobs with Kiro instead of Claude; `KR_ENGINE` does the same from the environment. If an engine stops a job (no credits, throttling, no model access), kr prints the command that continues on the other engine. It never switches by itself. See [Choosing an engine](docs/user-guide.md#choosing-an-engine) and the [data residency table](docs/security-guide.md#claude-engine-data-residency-iam-and-guard). `kr status --json` and `kr sessions --json` print a JSON array on stdout for scripts. `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. `kr merge` merges many `agent/*` branches into one tested integration branch with a script, no AI ([docs/merge.md](docs/merge.md)). The guide also lists what works on AgentCore and its limits.
 
 ## Directories
 
@@ -62,15 +74,15 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 │   ├── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
 │   └── research/                 # Background notes on agent workflows and the guard
 ├── kiro/                         # The agent image (Python, shell)
-│   ├── Dockerfile                # Amazon Linux image: Node, AWS CLI, CDK, uv, kiro-cli, Playwright CLI, tmux
+│   ├── Dockerfile                # Amazon Linux image: Node, AWS CLI, CDK, uv, kiro-cli, Claude Code, Playwright CLI, tmux
 │   ├── kr-remote                 # Job runner inside the microVM, driven by kr (Python 3.9)
-│   ├── run.sh                    # Starts kiro-cli with the Kiro key from Token Vault
+│   ├── run.sh                    # Starts the chosen engine (Claude Code with the runtime role, or kiro-cli with the Kiro key from Token Vault)
 │   ├── healthcheck.py            # /ping endpoint (HealthyBusy while a job runs)
 │   ├── git-credential-tokenvault # git credential helper: GitHub token from Token Vault on demand
 │   ├── .hadolint.yaml            # Hadolint rules the image build ignores on purpose
 │   ├── ruff.toml                 # Lint settings for the Python 3.9 files in kiro/
 │   ├── guard/                    # kr-guard agent, hook (guard.py, run-guard.sh) and test-guard.sh
-│   ├── steering/                 # agent.md, agent-tools.md and project.example.md (plus organization standards)
+│   ├── steering/                 # agent.md, agent-tools.md and project.example.md (a team's own files come in with --team-steering)
 └── kr/                           # The kr CLI (Python 3.10+, uv)
     ├── src/kiro_remote/          # cli, commands, remote (runtime shell), sessions, aws, gitlocal, config, provisioning, doctor, console, extras, output, flow, merge, merge_remote, ship, wait, shard, pool, office
     │   └── templates/            # base.yaml (shared stack) and developer.yaml (per-developer stack)
@@ -95,7 +107,7 @@ See [docs/security-guide.md](docs/security-guide.md). Its [incident runbook](doc
 
 ## Modification Guide
 
-See [docs/modification-guide.md](docs/modification-guide.md) for steering files, project context and agent rules.
+See [docs/modification-guide.md](docs/modification-guide.md) for steering files, the team steering bundle, project context and agent rules.
 
 ## Dependency Management
 
@@ -115,4 +127,4 @@ Built by the UBC Cloud Innovation Centre (UBC CIC). Powered by AWS.
 
 ## License
 
-Released under the [MIT License](LICENSE). Notable dependencies keep their own licenses: [boto3](https://github.com/boto/boto3) and [bedrock-agentcore](https://github.com/aws/bedrock-agentcore-sdk-python) (Apache-2.0), [uv](https://github.com/astral-sh/uv) (MIT or Apache-2.0), and [Playwright CLI](https://github.com/microsoft/playwright-cli) (Apache-2.0). Kiro CLI is subject to the [Kiro terms](https://kiro.dev).
+Released under the [MIT License](LICENSE). Notable dependencies keep their own licenses: [boto3](https://github.com/boto/boto3) and [bedrock-agentcore](https://github.com/aws/bedrock-agentcore-sdk-python) (Apache-2.0), [uv](https://github.com/astral-sh/uv) (MIT or Apache-2.0), and [Playwright CLI](https://github.com/microsoft/playwright-cli) (Apache-2.0). Kiro CLI is subject to the [Kiro terms](https://kiro.dev), and Claude Code to Anthropic's terms.

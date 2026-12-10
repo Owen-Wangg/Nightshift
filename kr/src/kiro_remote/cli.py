@@ -71,9 +71,9 @@ def _positive_int(text: str) -> int:
 
 EXAMPLES = """\
 everyday:
-  kr exec "npm test"                 run a command on your current changes (no AI, no Kiro credits)
+  kr exec "npm test"                 run a command on your current changes (no AI, so no agent cost)
   kr exec "npm ci && npm run build" --fetch dist
-  kr run "Fix the flaky login test"  give Kiro a task; it pushes an agent/* branch to your fork
+  kr run "Fix the flaky login test"  give the agent a task; it pushes an agent/* branch to your fork
   kr shard --jobs 4 -- pytest -q tests   split a pytest run by file across 4 microVMs, one table, one exit code
   kr fan prompts.txt                 start one background kr run per line (max 8; --max-jobs N)
   kr merge 'agent/office-*' --test "npm test"   merge many branches deterministically, test, push one branch
@@ -83,7 +83,7 @@ everyday:
   kr cancel [JOB]                    stop one job and leave the session and other jobs running
   kr office                          watch your jobs as characters in a local pixel-art office
   kr logs [JOB]                      follow a job's output
-  kr attach                          live Kiro session (Ctrl+B then D to detach)
+  kr attach                          live agent session (Ctrl+B then D to detach)
   kr fan prompts.txt --stop-when-done   ... and stop the session once every job has finished
   kr sessions                        list the sessions kr started and which are probably alive
   kr stop                            end the session so it stops billing (--all: every tracked session)
@@ -117,18 +117,18 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--profile", help="AWS profile (default: the one saved by kr onboard; $AWS_PROFILE overrides both)")
     common.add_argument("--region", help="AWS Region (default: the one saved by kr onboard)")
 
-    parser = _KrParser(prog="kr", description="Run Kiro tasks and ordinary commands on Amazon "
+    parser = _KrParser(prog="kr", description="Run AI agent tasks (Claude Code or Kiro) and ordinary commands on Amazon "
                                      "Bedrock AgentCore instead of your laptop.", epilog=EXAMPLES,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"kr {__version__}")
     sub = parser.add_subparsers(dest="command", required=True, metavar="<command>")
 
-    p = sub.add_parser("run", parents=[common], help="Give Kiro a task in a fresh copy of the repository")
+    p = sub.add_parser("run", parents=[common], help="Give the agent a task in a fresh copy of the repository")
     p.add_argument("prompt")
     p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
     p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
-    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto); with --engine claude: sonnet, haiku or opus")
-    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: $KR_ENGINE, else the one saved by kr engine, else kiro)")
+    p.add_argument("--model", help="claude: sonnet, haiku or opus; kiro: a Kiro model id such as claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: $KR_ENGINE, else the one saved by kr engine, else claude)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
@@ -140,8 +140,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("prompt_file", metavar="PROMPT_FILE", help="One prompt per line ('-' reads standard input)")
     p.add_argument("--repo", help="owner/name or GitHub URL (default: the repository you're in)")
     p.add_argument("--base", help="Branch to start from (default: the repository's default branch)")
-    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto); with --engine claude: sonnet, haiku or opus")
-    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: $KR_ENGINE, else the one saved by kr engine, else kiro)")
+    p.add_argument("--model", help="claude: sonnet, haiku or opus; kiro: a Kiro model id such as claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: $KR_ENGINE, else the one saved by kr engine, else claude)")
     p.add_argument("--max-jobs", type=_positive_int, default=8, metavar="N",
                    help="Refuse more than N prompts (default: 8; raise it on purpose)")
     p.add_argument("--stop-when-done", action="store_true",
@@ -186,8 +186,9 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("resume", parents=[common], help="Follow up on an earlier kr run, same conversation")
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
-    p.add_argument("--model", help="Kiro model, for example claude-sonnet-4-5 (default: auto); with --engine claude: sonnet, haiku or opus")
-    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: the engine of the job being resumed)")
+    p.add_argument("--model", help="claude: sonnet, haiku or opus; kiro: a Kiro model id such as claude-sonnet-4-5 (default: auto)")
+    p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: the engine of the job being resumed; "
+                   "the other engine hands the task over: kr resume JOB --engine OTHER [PROMPT], fresh conversation, same branch)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
@@ -250,8 +251,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--job", help="Job ID or its last 4 characters (default: the latest job)")
     p.add_argument("--to", default=".", help="Local folder to extract into (default: current folder)")
 
-    p = sub.add_parser("attach", parents=[common], help="Live Kiro session in tmux")
-    p.add_argument("--job", help="Open Kiro in that job's workspace")
+    p = sub.add_parser("attach", parents=[common], help="Live agent session in tmux")
+    p.add_argument("--job", help="Open the agent in that job's workspace")
     p.add_argument("--new-session", action="store_true")
 
     p = sub.add_parser("stop", parents=[common], help="End the current session now")
@@ -287,7 +288,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--takeover", action="store_true",
                    help="Use a name even though another login created it (for example after your login name changed)")
 
-    sub.add_parser("keys", parents=[common], help="Replace your Kiro key and GitHub token")
+    sub.add_parser("keys", parents=[common], help="Replace your GitHub token (and the optional Kiro key)")
     p = sub.add_parser("upgrade", parents=[common], help="Move your runtime to the latest agent image")
     p.add_argument("--aws-access", choices=["none", "view"], default=None,
                    help="Change the AWS permissions inside the session (default: keep the current setting)")
@@ -312,6 +313,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--source", help="Image source folder (default: kiro/ in this repository)")
     p.add_argument("--allow-dirty", action="store_true",
                    help="Build even though the image source has uncommitted changes")
+    p.add_argument("--team-steering", metavar="DIR",
+                   help="Folder of team steering *.md files to put in the image (saved in config.json; "
+                        "KR_TEAM_STEERING overrides)")
     parser.commands = sub.choices  # name -> subparser, for kr completion
     return parser
 
@@ -346,6 +350,12 @@ def _completion_tables(parser: argparse.ArgumentParser) -> tuple[dict[str, list[
 def _role(args: argparse.Namespace) -> dict:
     """--role as a keyword argument, left out when not given."""
     return {"role": args.role} if args.role else {}
+
+
+def _is_job_ref(ctx, text: str) -> bool:
+    """True when `text` is one word that names a job started from this machine (its id or its last characters)."""
+    word = text.strip()
+    return bool(word) and " " not in word and any(job.id == word or job.id.endswith(word) for job in ctx.state.jobs)
 
 
 def _engine(args: argparse.Namespace) -> dict:
@@ -387,7 +397,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "admin":
         if args.admin_command == "deploy-base":
             return p.admin_deploy_base(args.profile, args.region, args.prefix)
-        return p.admin_build_image(args.profile, args.region, args.prefix, args.source, args.allow_dirty)
+        return p.admin_build_image(args.profile, args.region, args.prefix, args.source, args.allow_dirty, args.team_steering)
     if args.command == "doctor":
         from .doctor import run_doctor
 
@@ -445,7 +455,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "resume":
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: kr resume [JOB] "PROMPT" (quote the prompt).')
-        job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
+        if len(args.args) == 1 and args.engine and _is_job_ref(ctx, args.args[0]):
+            job, prompt = args.args[0], ""  # `kr resume JOB --engine OTHER`: a handoff needs no prompt
+        else:
+            job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
         return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args),
                            **_engine(args))
     if args.command == "exec":

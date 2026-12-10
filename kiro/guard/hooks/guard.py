@@ -11,6 +11,7 @@ includes, push targets or hooks, edits to .github/workflows, and writes to kr's 
 Only when KR_GUARD_PROTECT_TESTS=1 (kr run --protect-tests): edits to existing
 test files. Any other value of the variable leaves the test rule off.
 """
+import ast
 import fnmatch
 import glob
 import itertools
@@ -717,6 +718,62 @@ def mentions_protected_name(s):
                or ".github/workflows" in w for w in words)
 
 
+PY_HEREDOC_IMPORTS = {"re", "json", "pathlib", "textwrap", "string", "difflib", "io"}
+PY_HEREDOC_BAD_NAMES = {"exec", "eval", "compile", "__import__", "getattr", "setattr", "delattr", "globals",
+                        "locals", "vars", "input", "breakpoint", "memoryview", "type"}
+PY_HEREDOC_BAD_ATTRS = {"with_name", "with_suffix", "with_stem", "parent", "parents", "joinpath", "resolve",
+                        "unlink", "rmdir", "mkdir", "iterdir", "glob", "rglob", "chmod", "touch", "absolute",
+                        "expanduser", "symlink_to", "hardlink_to", "link_to", "cwd", "home", "modules", "walk",
+                        "samefile", "readlink", "lchmod", "relative_to"}
+
+
+def python_heredoc_is_data(body):
+    """True for a Python heredoc that only reads and writes files it names with plain string literals
+    (open('a.py', 'w'), Path('a.py').write_text(..)) and imports nothing but text helpers. Other strings
+    are data, so a mention of ~/.kiro or a test path inside them is not a use of that path.
+    Anything else (a computed path, a subprocess, dynamic code) is not data."""
+    if "$" in body or "`" in body:
+        return False  # an unquoted heredoc expands these before Python sees the text
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError):
+        return False
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            if any(a.name.split(".")[0] not in PY_HEREDOC_IMPORTS for a in n.names):
+                return False
+        elif isinstance(n, ast.ImportFrom):
+            if n.level or (n.module or "").split(".")[0] not in PY_HEREDOC_IMPORTS:
+                return False
+        elif isinstance(n, ast.Name):
+            if n.id in PY_HEREDOC_BAD_NAMES or (n.id.startswith("__") and n.id != "__name__"):
+                return False
+        elif isinstance(n, ast.Attribute):
+            if n.attr in PY_HEREDOC_BAD_ATTRS or n.attr.startswith("__"):
+                return False
+        elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div):
+            return False  # Path / "x" builds a path at run time
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            return False
+        elif isinstance(n, ast.Call):
+            f = n.func
+            name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+            if name is None:
+                return False
+            if name in ("rename", "replace") and isinstance(f, ast.Attribute) and len(n.args) + len(n.keywords) == 1:
+                return False  # Path.rename / Path.replace move a file; str.replace takes two arguments
+            if name in ("open", "Path"):
+                if isinstance(f, ast.Attribute) and not (isinstance(f.value, ast.Name) and f.value.id == "pathlib"):
+                    return False  # Path('x').open() and io.open are not judged here
+                if not n.args or not isinstance(n.args[0], ast.Constant) or not isinstance(n.args[0].value, str):
+                    return False
+                if mentions_protected_name(n.args[0].value):
+                    return False
+                if name == "Path" and len(n.args) + len(n.keywords) != 1:
+                    return False
+    return True
+
+
 class Op(str):
     """A shell operator token, as opposed to a word."""
 
@@ -1314,7 +1371,8 @@ def check_segment(seg, cwd, depth, indirect=False):
     if INTERPRETER_RE.fullmatch(cmd) and not COMMAND["lenient"] and any(
             is_op(t) and t.lstrip("0123456789") in ("<<", "<<-") for t in orig):
         # The script comes from this segment's own heredoc: judge its body, not the rest of the command.
-        if any(mentions_protected_name(b) for b in COMMAND["heredocs"]):
+        if any(mentions_protected_name(b) and not (cmd.startswith("python") and python_heredoc_is_data(b))
+               for b in COMMAND["heredocs"]):
             block("heredoc script mentions test files, workflows or kr-managed paths")
     if cmd in RUNNERS:
         # uv run, npx, poetry run ...: the command to run follows. Check every later word as a command start.
@@ -1337,6 +1395,8 @@ def check_segment(seg, cwd, depth, indirect=False):
                             cmd in PYTHON_RUNNERS and args[j].lower().endswith(".py")):
                         continue
                 check_segment(args[j:], cwd, depth + 1, indirect)
+                if os.path.basename(args[j]) in LINTERS:
+                    break  # `uvx --from shellcheck-py shellcheck f.sh`: the rest are files the linter reads
     if cmd == "git":
         for a in assigns:
             if a.split("=", 1)[0] in GIT_CONTEXT_ENV:
@@ -1386,6 +1446,10 @@ def check_segment(seg, cwd, depth, indirect=False):
                 and "git" in code
                 and re.search(r"[\"']\s*\+|\+\s*[\"']|\bjoin\b|\bchr\(|b64|decode|%s|\bformat\b|\[::-1\]", code)):
             block("interpreter one-liner (%s -c/-e) runs git with a command built at run time" % cmd)
+        if not COMMAND["lenient"] and (
+                re.search(r"\benviron\b(?!\s*(\[|\.get\b))|\bprocess\.env\b(?!\s*(\[|\.\w))|KIRO_API_KEY|/proc/\S*environ", code)):
+            block("reading the process environment (/proc/*/environ, $KIRO_API_KEY) is not allowed (it holds the API key); "
+                  "name the variable you need")
         if SELF_TEXT.search(code) and not SELF_CAPABILITY.search(code):
             # Q8: a plain read or print of a kr path is harmless; keep judging test and workflow names.
             code = SELF_TEXT.sub(" ", code)
@@ -1501,9 +1565,16 @@ def physical_candidates(w, cwd):
     return out
 
 
+# In a committed script these only test or print a path; they never open it.
+DATA_ONLY_CMDS = {"[", "[[", "test", "echo", "printf"}
+
+
 def check_secret_words(seg, cwd="/"):
     """Words (redirect targets included) that read the process environment or the key variable."""
     lenient = COMMAND["lenient"]  # a script's quoted test strings must not count as a read
+    head = [w for w in seg if w not in RESERVED]
+    if lenient and head and not is_op(head[0]) and head[0] in DATA_ONLY_CMDS:
+        return  # `[ -r /proc/1/environ ]` and `echo ...environ` name the file, they do not read it
     for w in seg:
         if is_op(w):
             continue

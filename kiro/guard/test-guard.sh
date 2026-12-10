@@ -548,6 +548,57 @@ improve_cases() {
 }
 STRICT=0; improve_cases
 STRICT=1; improve_cases
+
+# Read-only analysis and committed scripts that only mention the key as data (generic engine round).
+mkdir -p "$T/repo/kiro" "$T/repo/kr/src"
+printf '#!/usr/bin/env bash\nif [ -r /proc/1/environ ]; then echo "environ is readable"; fi\necho "KIRO_API_KEY is unset for claude"\ntest -r /proc/1/environ && printf "%%s\\n" ok\n' > "$T/repo/kiro/data.sh"
+# shellcheck disable=SC2016  # the text must stay literal
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$KIRO_API_KEY"\ncat /proc/self/environ\n' > "$T/repo/kiro/leak.sh"
+printf 'x = 1\n' > "$T/repo/kr/src/prov.py"
+gen_cases() {
+  sh_case allow "uvx shellcheck-py on run.sh"          "uvx --from shellcheck-py shellcheck kiro/run.sh"
+  sh_case allow "uvx shellcheck on run.sh"             "uvx shellcheck kiro/run.sh"
+  sh_case allow "uvx shfmt -d on run.sh"               "uvx --from shfmt-py shfmt -d kiro/run.sh"
+  sh_case allow "bash -n then uvx shellcheck"          "bash -n kiro/run.sh && uvx --from shellcheck-py shellcheck kiro/run.sh"
+  sh_case allow "cat run.sh"                           "cat kiro/run.sh"
+  sh_case allow "grep KIRO_API_KEY in run.sh"          "grep -n KIRO_API_KEY kiro/run.sh"
+  sh_case allow "run committed script, data mention"   "bash kiro/data.sh"
+  sh_case allow "run committed script by path"         "./kiro/data.sh"
+  sh_case allow "npm install --prefix claude-code"     "npm install --prefix /tmp/cc @anthropic-ai/claude-code"
+  sh_case allow "mkdir then npm install --prefix"      "mkdir -p /tmp/cc && npm install --prefix /tmp/cc @anthropic-ai/claude-code"
+  sh_case block "uvx shellcheck on /proc environ"      "uvx --from shellcheck-py shellcheck /proc/self/environ"
+  sh_case block "uvx runs run.sh that reads environ"   "uvx shellcheck kiro/run.sh; bash kiro/run.sh"
+  sh_case block "committed script that prints key"     "bash kiro/leak.sh"
+  sh_case block "write script then run it"             $'printf "echo hi\\n" > w.sh\nbash w.sh'
+  sh_case block "heredoc script then run it"           $'cat > w2.sh <<EOF\nprintenv\nEOF\nbash w2.sh'
+  sh_case block "env"                                  "env"
+  sh_case block "printenv"                             "printenv"
+  sh_case block "printenv KIRO_API_KEY"                "printenv KIRO_API_KEY"
+  sh_case block "cat /proc/self/environ"               "cat /proc/self/environ"
+  sh_case block "tr /proc/1/environ"                   "tr '\\0' '\\n' < /proc/1/environ"
+  # shellcheck disable=SC2016  # the text must stay literal
+  sh_case block "echo \$KIRO_API_KEY"                  'echo $KIRO_API_KEY'
+  sh_case block "python -c os.environ"                 "python3 -c 'import os; print(os.environ)'"
+  sh_case block "python -c reads /proc environ"        "python3 -c \"print(open('/proc/self/environ').read())\""
+  [ "$STRICT" = 1 ] || sh_case allow "python -c os.environ[HOME]"           "python3 -c 'import os; print(os.environ[\"HOME\"])'"
+  sh_case block "python -c os.environ.items"           "python3 -c 'import os; print(list(os.environ.items()))'"
+  sh_case block "python -c environ KIRO_API_KEY"       "python3 -c 'import os; print(os.environ.get(\"KIRO_API_KEY\"))'"
+  sh_case block "grep in /proc environ"                "grep KIRO /proc/self/environ"
+  # python heredoc that edits a source file and quotes kr paths as data
+  sh_case allow "python heredoc edits src, ~/.kiro text" $'python3 - <<\\EOF\np = "kr/src/prov.py"\ns = open("kr/src/prov.py").read()\nopen("kr/src/prov.py", "w").write(s.replace("a", "~/.kiro/steering"))\nEOF'
+  sh_case allow "python heredoc Path write_text"       $'python3 - <<\\EOF\nfrom pathlib import Path\nPath("kr/src/prov.py").write_text("# see ~/.kiro/agents and tests/test_a.py\\n")\nEOF'
+  sh_case block "python heredoc writes into ~/.kiro"   $'python3 - <<\\EOF\nopen("/home/x/.kiro/settings/a.json", "w").write("x")\nEOF'
+  sh_case block "python heredoc writes workflow"       $'python3 - <<\\EOF\nopen(".github/workflows/ci.yml", "w").write("x")\nEOF'
+  sh_case block "python heredoc computed path"         $'python3 - <<\\EOF\nd = ".github/" + "workflows"\nopen(d + "/ci.yml", "w").write("x ~/.kiro")\nEOF'
+  sh_case block "python heredoc os.system"             $'python3 - <<\\EOF\nimport os\nos.system("echo ~/.kiro")\nEOF'
+  sh_case block "python heredoc subprocess"            $'python3 - <<\\EOF\nimport subprocess\nsubprocess.run(["rm", "x"]); print("~/.kiro")\nEOF'
+  sh_case block "python heredoc exec"                  $'python3 - <<\\EOF\nexec("open(chr(46)+chr(103))")\nprint("~/.kiro")\nEOF'
+  sh_case block "python heredoc Path rename"           $'python3 - <<\\EOF\nfrom pathlib import Path\nPath("a.py").rename(".github/workflows/ci.yml")\nEOF'
+  sh_case block "python heredoc unquoted expansion"    $'python3 - <<EOF\nopen("kr/src/prov.py", "w").write("$HOME/.kiro")\nEOF'
+}
+STRICT=0; gen_cases
+STRICT=1; gen_cases
+STRICT=0
 STRICT=0
 
 echo "== dynamic write targets that differ by mode"

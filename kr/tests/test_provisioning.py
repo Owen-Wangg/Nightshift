@@ -647,7 +647,7 @@ def test_keys_keeps_the_runtime_when_the_github_user_is_unchanged(monkeypatch, t
     saved_config().save()
     stored, deployed = [], []
     monkeypatch.setattr(p, "make_session", lambda *a: session_with())
-    monkeypatch.setattr(p, "_prompt_keys", lambda hint: ("k", "t", "Jane", None))
+    monkeypatch.setattr(p, "_prompt_keys", lambda hint, **kw: ("k", "t", "Jane", None))
     monkeypatch.setattr(p, "store_keys", lambda *a: stored.append(a[2:]))
     monkeypatch.setattr(p, "_deploy_developer", lambda *a: deployed.append(a))
     assert p.cmd_keys(None, None) == 0
@@ -659,7 +659,7 @@ def test_keys_updates_the_runtime_when_the_github_user_changed(monkeypatch, tmp_
     saved_config().save()
     deployed = []
     monkeypatch.setattr(p, "make_session", lambda *a: session_with())
-    monkeypatch.setattr(p, "_prompt_keys", lambda hint: ("k", "t", "new-login", None))
+    monkeypatch.setattr(p, "_prompt_keys", lambda hint, **kw: ("k", "t", "new-login", None))
     monkeypatch.setattr(p, "store_keys", lambda *a: None)
     monkeypatch.setattr(p, "_deploy_developer", lambda session, names, changes: deployed.append(changes))
     assert p.cmd_keys(None, None) == 0
@@ -699,7 +699,7 @@ def onboarding(monkeypatch, tmp_path):
     done["session"], done["ssm"] = session, ssm
     monkeypatch.setattr(p, "make_session", lambda *a: session)
     monkeypatch.setattr(p, "stack_outputs", lambda *a: {"BucketName": "bkt"})
-    monkeypatch.setattr(p, "_prompt_keys", lambda hint: ("kiro", "gh", "jane", None))
+    monkeypatch.setattr(p, "_prompt_keys", lambda hint, **kw: ("kiro", "gh", "jane", None))
     monkeypatch.setattr(p, "store_keys", lambda *a: done["stored"].append(a[2:4]))
     monkeypatch.setattr(p, "_git_config", lambda key: None)
     monkeypatch.setattr(p, "ensure_log_retention", lambda *a: done.__setitem__("retention", done["retention"] + 1))
@@ -1302,18 +1302,21 @@ def test_steering_files_are_hashed_into_the_git_tag_and_listed(tmp_path, monkeyp
     src.mkdir()
     _git_repo(src)
     (src / "steering").mkdir()
-    (src / "steering" / "ubc-cic-a.md").write_text("one")  # untracked, like the git-ignored ubc-cic files
+    (src / "steering" / "agent.md").write_text("own")  # untracked: the tree is dirty
+    team = tmp_path / "team"
+    team.mkdir()
+    (team / "a.md").write_text("one")  # outside the repository, like a team's own bundle
 
     def build() -> str:
         session = build_session([{"currentPhase": "COMPLETED", "buildStatus": "SUCCEEDED", "buildNumber": 7}])
         monkeypatch.setattr(p, "make_session", lambda *a: session)
-        p.admin_build_image(None, None, "kr", str(src), allow_dirty=True)
+        p.admin_build_image(None, None, "kr", str(src), allow_dirty=True, team_steering=str(team))
         return session.client("codebuild").start_build.call_args.kwargs["environmentVariablesOverride"][0]["value"]
 
     first = build()
-    assert re.fullmatch(r"git-[0-9a-f]{12}-s[0-9a-f]{8}-dirty", first)  # the steering file is untracked: dirty
-    assert "steering/ubc-cic-a.md" in capsys.readouterr().err
-    (src / "steering" / "ubc-cic-a.md").write_text("two")
+    assert re.fullmatch(r"git-[0-9a-f]{12}-s[0-9a-f]{8}-dirty", first)  # the steering folder is untracked: dirty
+    assert "team-steering/a.md" in capsys.readouterr().err
+    (team / "a.md").write_text("two")
     assert build().split("-s")[1] != first.split("-s")[1]
 
 

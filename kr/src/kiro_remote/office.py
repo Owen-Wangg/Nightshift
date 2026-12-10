@@ -235,6 +235,10 @@ def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | 
                           "branch": _branch_name(data.get("branch")), "head_branch": _branch_name(data.get("head_branch")),
                           "reason": reason, "began_at": _epoch(data.get("began_at")), "ended_at": _epoch(data.get("ended_at")),
                           "diff": diff}
+        stopped = data.get("engine_unavailable")
+        if isinstance(stopped, dict) and isinstance(stopped.get("reason"), str):
+            meta["result"]["engine_unavailable"] = {"reason": clean_text(stopped["reason"][:40]),
+                                                    "message": clean_text(str(stopped.get("message") or "")[:RESULT_TEXT_CHARS])}
         counts = _result_counts(data.get("counts"))
         if counts:
             meta["result"]["counts"] = counts  # absent from results of older runtimes
@@ -547,6 +551,8 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     return {"id": job_id, "short": job_id[-4:], "role": role, "role_source": role_source, "mode": mode if mode in ("run", "resume", "exec")
             else "run", "repo": repo.get("slug") if isinstance(repo, dict) else None,
             "summary": clean_text(_first_line(full)[:SUMMARY_CHARS]), "prompt": clean_text(full[:PROMPT_CHARS]),
+            "engine": None if mode == "exec" else ("claude" if spec.get("engine") == "claude" else "kiro"),
+            "engine_unavailable": (result or {}).get("engine_unavailable"),
             "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info,
             "branch": branch, "branch_source": branch_source, "links": links, "result": result,
             "elapsed": elapsed, "elapsed_approx": elapsed_approx, "beat_age": beat_age, "live_log": live_log,

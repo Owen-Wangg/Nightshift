@@ -824,6 +824,29 @@ def test_s3_reader_waits_a_few_polls_for_the_last_log_line_then_gives_up_waiting
     assert f.S3Reader(FakeS3Client(objects), "b", "jane").read("j1").log.startswith("KR_REVIEW_DONE")
 
 
+def test_s3_reader_prefers_output_final_log_which_reaches_s3_at_job_end():
+    # output.log comes through the mount about a minute late; output-final.log is put at job end.
+    prefix = "agents/users/jane/jobs/j1/"
+    final = "KR_CHANGED_DONE\n[kr] finished with exit code 0\n"
+    objects = {prefix + "exit_code": "0", prefix + "output-final.log": final, prefix + "output.log": "old"}
+    assert f.S3Reader(FakeS3Client(objects), "b", "jane").read("j1").log == final
+
+
+def test_s3_reader_uses_output_log_when_the_final_copy_is_cut_short():
+    prefix = "agents/users/jane/jobs/j1/"
+    full = "KR_CHANGED_DONE\n" + "x" * 50 + "\n[kr] finished with exit code 0\n"
+    objects = {prefix + "exit_code": "0", prefix + "output-final.log": full[-40:], prefix + "output.log": full}
+
+    class Truncated(FakeS3Client):
+        def get_object(self, Bucket, Key):
+            response = super().get_object(Bucket, Key)
+            if Key.endswith("output-final.log"):
+                response["Metadata"] = {"log-size": str(len(full))}
+            return response
+
+    assert f.S3Reader(Truncated(objects), "b", "jane").read("j1").log.startswith("KR_CHANGED_DONE")
+
+
 def test_s3_reader_raises_on_access_errors():
     with pytest.raises(KrError, match="Can't read job state"):
         f.S3Reader(FakeS3Client({}, error="AccessDenied"), "b", "jane").read("j1")
@@ -860,11 +883,12 @@ EXEC_REPO = {"slug": "o/r", "upstream": "u", "remotes": {}}
 
 
 def test_runtime_starter_uses_start_many_for_agents_and_exec_helpers_for_commands(ctx, monkeypatch):
+    monkeypatch.setenv("KR_ENGINE", "kiro")  # a kiro spec has no engine key, exactly as before engines
     calls = {"many": [], "import": [], "exec": []}
     monkeypatch.setattr(c, "_start_many", lambda remote, jobs: calls["many"].append(jobs) or
                         [{"job": j, "ok": True} for j, _ in jobs])
     monkeypatch.setattr(c, "_import_changes", lambda *a: calls["import"].append(a[3]))
-    monkeypatch.setattr(c, "_start_recorded", lambda ctx_, remote, job_id, mode, slug, summary, spec:
+    monkeypatch.setattr(c, "_start_recorded", lambda ctx_, remote, job_id, mode, slug, summary, spec, engine="kiro":
                         calls["exec"].append((mode, spec)))
     remote = FakeRemote()
     starter = f.RuntimeStarter(ctx, remote, REPO, Path("."), EXEC_REPO)
@@ -879,12 +903,27 @@ def test_runtime_starter_uses_start_many_for_agents_and_exec_helpers_for_command
     assert calls["exec"][0][0] == "exec" and calls["exec"][0][1]["command"] == "git fetch && npm test"
 
 
+@pytest.mark.parametrize("env, engine", [(None, "claude"), ("claude", "claude"), ("kiro", "kiro")])
+def test_runtime_starter_uses_the_default_engine_like_kr_run(ctx, monkeypatch, env, engine):
+    if env:
+        monkeypatch.setenv("KR_ENGINE", env)
+    else:
+        monkeypatch.delenv("KR_ENGINE", raising=False)
+    calls = []
+    monkeypatch.setattr(c, "_start_many", lambda remote, jobs: calls.append(jobs) or
+                        [{"job": j, "ok": True} for j, _ in jobs])
+    out = f.RuntimeStarter(ctx, FakeRemote(), REPO, Path("."), EXEC_REPO).start(
+        [f.JobRequest("w", "work", prompt="do it")])
+    spec = calls[0][0][1]
+    assert spec.get("engine") == (engine if engine == "claude" else None)
+    assert [(j.id, j.engine) for j in ctx.state.jobs] == [(out["w"].job_id, engine)]
+
 def test_runtime_starter_puts_the_batch_label_in_every_spec_it_starts(ctx, monkeypatch):
     calls = {"many": [], "exec": []}
     monkeypatch.setattr(c, "_start_many", lambda remote, jobs: calls["many"].append(jobs) or
                         [{"job": j, "ok": True} for j, _ in jobs])
     monkeypatch.setattr(c, "_import_changes", lambda *a: None)
-    monkeypatch.setattr(c, "_start_recorded", lambda ctx_, remote, job_id, mode, slug, summary, spec:
+    monkeypatch.setattr(c, "_start_recorded", lambda ctx_, remote, job_id, mode, slug, summary, spec, engine="kiro":
                         calls["exec"].append(spec))
     starter = f.RuntimeStarter(ctx, FakeRemote(), REPO, Path("."), EXEC_REPO, batch="flow demo")
     starter.start([f.JobRequest("w", "work", prompt="do it"), f.JobRequest("t", "test", command="npm test")])
@@ -911,7 +950,7 @@ def test_runtime_starter_falls_back_to_one_by_one_on_an_old_image_and_when_start
     monkeypatch.setattr(c, "_start_many", lambda remote, jobs: None)
     started = []
 
-    def start_recorded(ctx_, remote, job_id, mode, slug, summary, spec):
+    def start_recorded(ctx_, remote, job_id, mode, slug, summary, spec, engine="kiro"):
         if summary == "bad":
             raise KrError("start refused")
         started.append(job_id)

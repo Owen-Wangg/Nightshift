@@ -561,7 +561,7 @@ def check_job_cap(manifest: Manifest, max_jobs: int) -> None:
     minimum, _ = job_counts(manifest)
     if minimum > max_jobs:
         raise KrError(f"This flow needs at least {minimum} jobs (without any fix round) but the limit is "
-                      f"{max_jobs}. Each job uses the shared session's CPU and Kiro credits. Raise it "
+                      f"{max_jobs}. Each job uses the shared session's CPU and AI usage (Kiro credits, or Bedrock usage billed to the AWS account). Raise it "
                       "with --max-jobs N, or remove tasks or the planner.")
 
 
@@ -1470,7 +1470,15 @@ class S3Reader:
             exit_code = int(code)
         except ValueError:
             return JobResult(job_id, None, "", f"unreadable exit code {code!r}", dead=True)
-        log = self._get(prefix + "output.log") or ""
+        # output-final.log is put through the API when the job ends; output.log reaches S3 through the mount
+        # about a minute later. Use the final copy unless it is missing or cut short (log-size metadata).
+        from .commands import _final_log
+
+        try:
+            final = _final_log(self.s3, self.bucket, prefix)
+        except (BotoCoreError, ClientError):
+            final = None
+        log = final[0] if final and final[1] is None else self._get(prefix + "output.log") or ""
         # exit_code is written before the last log line, and the S3 copy can lag. Wait a few polls for the
         # runner's final line so the markers the agent printed last are not cut off.
         if f"[kr] finished with exit code {exit_code}" not in log[-2000:]:
@@ -1562,9 +1570,11 @@ class RuntimeStarter:
         out: dict[str, Started] = {}
         agents = [r for r in requests if r.prompt is not None]
         jobs = []
+        # Same default as kr run: KR_ENGINE, else the saved kr engine, else claude.
+        engine = c.engine_and_model(None, None)[0] if agents else "kiro"
         for request in agents:
             spec = {"mode": "run", "prompt": request.prompt, "repo": self.repo.to_json(), "base": request.base,
-                    "model": None, "protect_tests": False}
+                    "model": None, "protect_tests": False, **c._engine_key(engine)}
             if request.role:
                 spec["role"] = request.role
             if self.batch:
@@ -1606,14 +1616,16 @@ class RuntimeStarter:
             results = []
             for job_id, spec in jobs:
                 try:
-                    c._start_recorded(self.ctx, self.remote, job_id, "run", slug, spec["prompt"], spec)
+                    c._start_recorded(self.ctx, self.remote, job_id, "run", slug, spec["prompt"], spec,
+                                      spec.get("engine", "kiro"))
                     results.append({"job": job_id, "ok": True, "recorded": True})
                 except KrError as error:
                     results.append({"job": job_id, "ok": False, "error": str(error)})
         for request, (job_id, spec), result in zip(agents, jobs, results):
             if result.get("ok"):
                 if not result.get("recorded"):
-                    self.ctx.record(job_id, self.remote.session_id, "run", slug, spec["prompt"])
+                    self.ctx.record(job_id, self.remote.session_id, "run", slug, spec["prompt"],
+                                    spec.get("engine", "kiro"))
                 out[request.key] = Started(job_id)
             else:
                 reason = result.get("error") or result.get("reason") or "unknown error"
@@ -1691,11 +1703,13 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
     reader.session_states = lambda: c.session_job_states(remote)
     seen: list[FlowState] = []
     in_flight: list[str] = []   # job IDs that were started and have no result yet
+    started_ids: list[str] = []  # every job ID this flow started
 
     class _Tracking:
         def start(self, requests: Sequence[JobRequest]) -> Mapping[str, Started]:
             started = starter.start(requests)
             in_flight.extend(i.job_id for i in started.values() if i.job_id)
+            started_ids.extend(i.job_id for i in started.values() if i.job_id)
             return started
 
     def show(state: FlowState) -> None:
@@ -1730,4 +1744,8 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
         if seen and seen[-1].outcome is None:
             print(format_summary(dataclasses.replace(seen[-1], outcome="interrupted")))
     print(format_summary(final))
+    if final.outcome != "integrated":  # one hint per job whose engine stopped it; kr flow never prompts or switches
+        for job_id in dict.fromkeys(started_ids):
+            if job_id not in in_flight and (record := c.engine_unavailable(ctx, job_id)):
+                c.print_handoff_hint(job_id, record)
     return 0 if final.outcome == "integrated" else 1

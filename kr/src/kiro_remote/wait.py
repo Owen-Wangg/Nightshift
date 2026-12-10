@@ -137,6 +137,7 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
         say("\nStopped waiting. The jobs keep running.")
         return 130
     _print(ids, states)
+    _print_hints(ctx, ids, states)
     ended = [states[j] for j in ids if is_done(states[j])]
     return 0 if all(succeeded(s) for s in ended) else 1
 
@@ -144,3 +145,14 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
 def _print(ids: list[str], states: dict[str, str]) -> None:
     for job_id in ids:
         print(_row(job_id, states[job_id]))
+
+
+def _print_hints(ctx, ids: list[str], states: dict[str, str]) -> None:
+    """For each waited job that ended with an error, one line when its engine stopped it: how to continue on the other."""
+    from .commands import engine_unavailable, print_handoff_hint
+
+    for job_id in ids:
+        if states[job_id].startswith("finished:") and not succeeded(states[job_id]):
+            record = engine_unavailable(ctx, job_id)
+            if record:
+                print_handoff_hint(job_id, record)

@@ -42,7 +42,7 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
   until everything has worked.
 
 **Jobs**
-- Jobs stop after 7 h 30 min by default (`JobTimeoutSeconds`, at most 8 hours). A detached job whose Kiro key can't be fetched fails with exit code 3 instead
+- Jobs stop after 7 h 30 min by default (`JobTimeoutSeconds`, at most 8 hours). A detached Kiro job whose Kiro key can't be fetched fails with exit code 3 instead
   of waiting for a device-flow login that nobody can answer.
 - The markers that frame a command's output in the runtime shell carry a random per-run token. Job logs are read as checksummed blocks, and the `__KR_EXIT__` line is a job's exit status only when it ends the stream, so job output cannot fake an exit status.
 
@@ -67,7 +67,7 @@ Known limits, not fixed:
 
 ## Guard layer for jobs
 
-`kr run` and `kr resume` start the agent as `kiro-cli chat --agent kr-guard`. The `kr-guard` agent has one `preToolUse` hook (`/opt/kr/guard/hooks/run-guard.sh`) that checks every tool call and blocks: `git push` to `main`, `master` or `develop` (also inside subshells, groups, `if`/`while`, `$( )`, backticks, `bash -lc`, wrappers such as `timeout`, `env -i` and `nohup`, and scripts it runs), force pushes, git config that hides or redirects a push (`alias.*`, `include.*`, `remote.*.push`, `push.*`, `core.hooksPath`, `branch.*.merge`, the `GIT_CONFIG_*` variables), edits to `.github/workflows`, writes to kr's own files (`~/.kiro` except runtime state, `/app`, `/opt/kr`, `~/.gitconfig`, `/etc/gitconfig`) and to a repository's `.kiro/settings`, `.kiro/hooks`, `.kiro/steering` and `.kiro/agents`, and calls to the git credential helper (`git credential`, `git-credential-tokenvault`), `aws secretsmanager` and `aws bedrock-agentcore`. The full table is in `kiro/guard/README.md`. One more rule, no edits to existing test files, is off by default and on only for jobs started with `kr run --protect-tests`, because many tasks legitimately extend existing tests.
+`kr run` and `kr resume` start the agent as `kiro-cli chat --agent kr-guard` (Kiro engine) or as Claude Code with the same hook registered in its managed settings (see [Claude engine](#claude-engine-data-residency-iam-and-guard)). The `kr-guard` agent has one `preToolUse` hook (`/opt/kr/guard/hooks/run-guard.sh`) that checks every tool call and blocks: `git push` to `main`, `master` or `develop` (also inside subshells, groups, `if`/`while`, `$( )`, backticks, `bash -lc`, wrappers such as `timeout`, `env -i` and `nohup`, and scripts it runs), force pushes, git config that hides or redirects a push (`alias.*`, `include.*`, `remote.*.push`, `push.*`, `core.hooksPath`, `branch.*.merge`, the `GIT_CONFIG_*` variables), edits to `.github/workflows`, writes to kr's own files (`~/.kiro` except runtime state, `/app`, `/opt/kr`, `~/.gitconfig`, `/etc/gitconfig`) and to a repository's `.kiro/settings`, `.kiro/hooks`, `.kiro/steering` and `.kiro/agents`, and calls to the git credential helper (`git credential`, `git-credential-tokenvault`), `aws secretsmanager` and `aws bedrock-agentcore`. The full table is in `kiro/guard/README.md`. One more rule, no edits to existing test files, is off by default and on only for jobs started with `kr run --protect-tests`, because many tasks legitimately extend existing tests.
 
 How it is set up (`kiro/Dockerfile`, `kiro/run.sh`, `kiro/guard/`):
 - The guard files are copied to `/opt/kr/guard` in the image, owned by root and not writable by the `agent` user, so a job cannot edit the hook. The launcher files in `/app` are root-owned too (0755, `healthcheck.py` 0644), and the build fails if anything under `/app` or `/opt/kr` is group- or world-writable or owned by `agent`.
@@ -83,7 +83,7 @@ How it is set up (`kiro/Dockerfile`, `kiro/run.sh`, `kiro/guard/`):
 
 ## Claude engine: data residency, IAM and guard
 
-With `--engine claude` (see the [user guide](user-guide.md#switching-to-claude-when-kiro-credits-run-out)) the job runs Claude Code, which sends prompts, file contents and tool output to Amazon Bedrock. `run.sh` sets `CLAUDE_CODE_USE_BEDROCK=1` and `AWS_REGION=ca-central-1`, so every call is made to Bedrock in `ca-central-1` and signed with the runtime IAM role. Where the model then processes the data depends on the inference profile:
+With the claude engine (the default, see [Choosing an engine](user-guide.md#choosing-an-engine)) the job runs Claude Code, which sends prompts, file contents and tool output to Amazon Bedrock. `run.sh` sets `CLAUDE_CODE_USE_BEDROCK=1` and `AWS_REGION=ca-central-1`, so every call is made to Bedrock in `ca-central-1` and signed with the runtime IAM role. Where the model then processes the data depends on the inference profile:
 
 | `--model` | Inference profile (called in `ca-central-1`) | Regions that can process the request |
 | --- | --- | --- |
@@ -91,7 +91,7 @@ With `--engine claude` (see the [user guide](user-guide.md#switching-to-claude-w
 | `haiku` | `us.anthropic.claude-haiku-5-5` | `ca-central-1`, `us-east-1`, `us-east-2`, `us-west-2` |
 | `opus` | `us.anthropic.claude-opus-5-5` | `ca-central-1`, `us-east-1`, `us-east-2`, `us-west-2` |
 
-- All three models can process data in Canada or the United States (cross-Region inference within North America). The Canada-only `ca.` profiles for Sonnet and Haiku are not used: the AWS Organizations service control policy on this account denies Bedrock in `ca-west-1`, and a call through a profile needs every destination Region of that profile to be allowed, so every `ca.` call fails with `AccessDeniedException`. Stored data (job folders, logs, the S3 bucket) stays in `ca-central-1`.
+- All three models can process data in Canada or the United States (cross-Region inference within North America). The Canada-only `ca.` profiles for Sonnet and Haiku are not used, and the runtime role does not allow them. A call through a profile needs every destination Region of that profile to be allowed, so an account whose policy denies Bedrock in `ca-west-1` would fail every `ca.` call with `AccessDeniedException`. Stored data (job folders, logs, the S3 bucket) stays in `ca-central-1`.
 - The Regions were checked on 2026-12-09 with `aws bedrock get-inference-profile`. AWS can change a profile's Regions, so re-check before relying on this table, and update the Region lists in `developer.yaml` when they change.
 - `global.` profiles are denied by an explicit IAM Deny (`NoGlobalInferenceProfiles`), because they can route to any Region. Note that Claude Code also uses Haiku for small background requests (`run.sh` sets `ANTHROPIC_SMALL_FAST_MODEL` to the Haiku profile), so a Sonnet or Opus job also calls Haiku.
 - For comparison, Kiro processes requests in US or EU geographies, according to the [Kiro data protection documentation](https://kiro.dev/docs/privacy-and-security/data-protection/). Kiro jobs do not use Bedrock in your account.

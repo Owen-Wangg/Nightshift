@@ -13,7 +13,9 @@ Amazon Bedrock AgentCore provides the runtime environment where Kiro can execute
 
 Together, these components create a consistent, secure, and reliable development environment.
 
-> **How this repository (`kr`) does it.** The sections on environment variables are general background. In `kr`, you do not set `GITHUB_TOKEN`, `KIRO_API_KEY` or `AWS_PROFILE` in the runtime. `kr onboard` and `kr keys` store the Kiro key and the GitHub token in AgentCore Token Vault, and the runtime fetches them on demand with its IAM role. The runtime's AWS permissions come from that role (`--aws-access none|view`), not from a profile. The runtime's own settings (`AWS_REGION`, `GITHUB_USERNAME`, `KR_BUCKET` and similar) come from `developer.yaml`. See the [Security Guide](security-guide.md) and the [Architecture Deep Dive](architecture-deep-dive.md).
+> **Engines.** This guide is written around Kiro, one of the two engines `kr` runs. The other, Claude Code on Amazon Bedrock (the default), receives the same steering instructions (always-on files in its system prompt, manual files listed for it to read on demand) and needs no API key, because it signs in with the runtime's IAM role. See [Choosing an engine](user-guide.md#choosing-an-engine).
+
+> **How this repository (`kr`) does it.** The sections on environment variables are general background. In `kr`, you do not set `GITHUB_TOKEN`, `KIRO_API_KEY` or `AWS_PROFILE` in the runtime. `kr onboard` and `kr keys` store the GitHub token (and the Kiro key, if you use Kiro) in AgentCore Token Vault, and the runtime fetches them on demand with its IAM role. The runtime's AWS permissions come from that role (`--aws-access none|view`), not from a profile. The runtime's own settings (`AWS_REGION`, `GITHUB_USERNAME`, `KR_BUCKET` and similar) come from `developer.yaml`. See the [Security Guide](security-guide.md) and the [Architecture Deep Dive](architecture-deep-dive.md).
 
 ---
 
@@ -92,7 +94,7 @@ With steering files, Kiro starts each session with a clear understanding of how 
 
 ### **Inclusion modes and context cost**
 
-Every steering file with `inclusion: always` is sent on every turn. In this image `agent.md` uses it, and so do `ubc-cic-production-safety.md` and `ubc-cic-security-best-practices.md`, which the Dockerfile leaves as written. The Dockerfile sets every other `ubc-cic-*.md` file to `inclusion: manual`, so those are not loaded unless the agent opens them. Keep domain guidance out of the always-on mode.
+Every steering file with `inclusion: always` is sent on every turn. In this image `agent.md` uses it. A team's own files (added with `kr admin build-image --team-steering DIR`, see the [Modification Guide](modification-guide.md#team-steering-bundle)) stay always-on only if their front matter says `inclusion: always`; the Dockerfile sets every other team file to `inclusion: manual`, so it is not loaded unless the agent opens it. Keep domain guidance out of the always-on mode.
 
 Measured with kiro-cli 3.8.1 in headless mode (`kiro-cli chat --no-interactive`, a throwaway `HOME`, a codeword in each file, one to three runs per row):
 
@@ -103,7 +105,7 @@ Measured with kiro-cli 3.8.1 in headless mode (`kiro-cli chat --no-interactive`,
 | `inclusion: manual` | Not loaded for an unrelated task. |
 | `inclusion: manual`, plus a line in an always file telling the agent to `fs_read` it | Not read for `2+2`. Read by the agent for a CDK task. |
 
-So headless, `auto` loads the file every turn and `fileMatch` did not fire. The image therefore uses `manual` files plus the "On-demand steering" list in `agent.md`. Organization files such as `ubc-cic-security-best-practices.md` are git-ignored and copied in by you (see the Modification Guide). The image build (`kiro/Dockerfile`) sets every `ubc-cic-*.md` file to `inclusion: manual` in the image, except `ubc-cic-production-safety.md` and `ubc-cic-security-best-practices.md`, which stay as written because they apply to every task. Your copies in `kiro/steering/` are not changed. With the 2026-12-03 set of files, the steering loaded every turn (`always` plus `auto` files, including `agent.md` and `project.md`) drops from about 89 KB to about 28 KB. To keep another file always-on, add a `! -name` line to that `RUN` step.
+So headless, `auto` loads the file every turn and `fileMatch` did not fire. The image therefore uses `manual` files plus the "On-demand steering" list in `agent.md`. Team files follow the same split, so the agent reads the ones that match the task. The image build (`kiro/Dockerfile`) sets every team file to `inclusion: manual` unless its front matter says `inclusion: always`, and your source files are not changed. To keep a team file always-on, put `inclusion: always` in its front matter.
 
 ---
 

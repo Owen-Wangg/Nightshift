@@ -409,7 +409,7 @@ def resolve_repo(ctx: Context, repo_arg: str | None) -> RepoSpec:
 
 def require_prompt(prompt: str) -> None:
     if not prompt.strip():
-        raise KrError("The prompt is empty. Say what you want Kiro to do.")
+        raise KrError("The prompt is empty. Say what you want the agent to do.")
 
 
 ROLES = ("ceo", "board", "dev", "qa", "research", "ops")
@@ -442,12 +442,13 @@ def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, m
             background: bool, new_session: bool, protect_tests: bool = False, role: str | None = None,
             engine: str | None = None) -> int:
     return _run_job(ctx, prompt, repo_arg, base, model, background, new_session, protect_tests, role,
-                    engine=engine)[0]
+                    engine=engine, offer=True)[0]
 
 
 def _run_job(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
              background: bool, new_session: bool, protect_tests: bool = False,
-             role: str | None = None, batch: str | None = None, engine: str | None = None) -> tuple[int, str]:
+             role: str | None = None, batch: str | None = None, engine: str | None = None,
+             offer: bool = False) -> tuple[int, str]:
     """cmd_run, also returning the id of the job it created (state.jobs[-1] can be another process's)."""
     require_prompt(prompt)
     role = normalize_role(role)
@@ -465,7 +466,7 @@ def _run_job(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, 
     # Recorded first (the first call on a new session boots a microVM and can time out after the job was
     # accepted); a start the runtime rejects is taken out of the record again.
     _start_recorded(ctx, remote, job_id, "run", repo.slug, prompt, spec, engine)
-    return _after_start(ctx, remote, job_id, background, follow_up=True, engine=engine), job_id
+    return _after_start(ctx, remote, job_id, background, follow_up=True, engine=engine, offer=offer), job_id
 
 
 DEFAULT_MAX_FAN_JOBS = 8
@@ -528,7 +529,7 @@ def read_fan_lines(prompt_file: str, max_jobs: int) -> list[tuple[str | None, tu
         entries.append((role, files, prompt))
     if len(lines) > max_jobs:
         raise KrError(f"{prompt_file} has {len(lines)} prompts, over the limit of {max_jobs}. "
-                      f"Each job uses the shared session's CPU and Kiro credits. Raise it with --max-jobs N.")
+                      f"Each job uses the shared session's CPU and AI usage (Kiro credits for kiro; Bedrock usage billed to the AWS account for claude). Raise it with --max-jobs N.")
     return entries
 
 
@@ -844,6 +845,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     pending = list(job_ids)
     dead: list[str] = []
     failed: list[str] = []
+    failed_ids: list[str] = []
     began = {job.id: job.started for job in ctx.state.jobs}
     suspects: set[str] = set()  # looked dead on the last pass; dead only when the next pass agrees
     deadline = time.monotonic() + timeout_minutes * 60
@@ -867,6 +869,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
                     if code is not None:
                         if exit_status(code) != 0:
                             new_failed.append(f"{job_id[-4:]} (exit {code})")
+                            failed_ids.append(job_id)
                         continue
                     stale = looks_dead(ctx, states, job_id, began.get(job_id, 0.0))
                     if not stale:
@@ -921,6 +924,9 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
         _leave_running(sid, "Stopped waiting.")
         return 130
     say("All jobs finished." if not failed else f"All jobs finished; {len(failed)} failed: {', '.join(failed)}.")
+    for job_id in failed_ids:  # one hint per job whose engine stopped it; kr fan never prompts
+        if record := engine_unavailable(ctx, job_id):
+            print_handoff_hint(job_id, record)
     try:
         ended = remote.stop()
     except KeyboardInterrupt:
@@ -954,25 +960,35 @@ def job_workdir(remote: Remote, job_id: str) -> str:
 
 def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None, background: bool,
                protect_tests: bool = False, role: str | None = None, engine: str | None = None) -> int:
-    require_prompt(prompt)
-    role = normalize_role(role)
+    if not engine:
+        require_prompt(prompt)  # with --engine the prompt is optional (a handoff), checked below
     previous = ctx.state.find_job(job_ref, modes=("run", "resume"))
-    if engine and resolve_engine(engine) != previous.engine:
-        raise KrError(f"Job {previous.id[-4:]} ran on the {previous.engine} engine; a resume must use the same "
-                      f"engine, not {resolve_engine(engine)}. Start a new `kr run --engine {resolve_engine(engine)}` "
-                      "instead.")
-    engine = previous.engine  # the saved default and $KR_ENGINE do not apply: the conversation belongs to its engine
+    handoff = bool(engine) and resolve_engine(engine) != previous.engine
+    if not handoff:
+        require_prompt(prompt)
+    role = normalize_role(role)
+    if handoff:
+        engine = resolve_engine(engine)  # a handoff: the other engine, a fresh conversation (formats differ)
+    else:
+        engine = previous.engine  # the saved default and $KR_ENGINE do not apply: the conversation belongs to its engine
     model = claude_model(model) if engine == "claude" else model
     job_id = new_job_id()
     spec = {"mode": "resume", "prompt": prompt, "resume_job": previous.id, "model": model,
             "repo": {"slug": previous.repo}, "protect_tests": protect_tests, **_engine_key(engine)}
+    if handoff:
+        spec["engine"] = engine  # kiro too: the runtime must see an engine that differs from the old job's
+        record = engine_unavailable(ctx, previous.id)
+        spec["handoff_from"] = {"job": previous.id, "engine": previous.engine,
+                                "reason": record["reason"] if record else None}
     if role:
         spec["role"] = role
-    say(f"Continuing job {previous.id} as {job_id}")
+    say(f"Continuing job {previous.id} as {job_id}"
+        + (f" on the {engine} engine (a fresh conversation; the work on the branch carries over)" if handoff else ""))
     try:
         with ctx.job_session(previous.session) as remote:
             job_workdir(remote, previous.id)
-            _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt, spec, engine)
+            _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt or f"[handoff from {previous.engine}]",
+                            spec, engine)
     except WorkspaceGone as gone:
         # The session that ran the job ended. The runtime rebuilds the workspace from the branch it saved
         # and restores the conversation from shared storage, so the job starts in the current session
@@ -980,26 +996,80 @@ def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None
         say(f"{gone}\nStarting in a new session: the runtime restores the saved conversation and the work "
             "the job saved to your fork.")
         remote = ctx.work_session()
-        _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt, spec, engine)
-    return _after_start(ctx, remote, job_id, background, follow_up=True, engine=engine)
+        _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt or f"[handoff from {previous.engine}]",
+                        spec, engine)
+    return _after_start(ctx, remote, job_id, background, follow_up=True, engine=engine, offer=True)
 
 
-CREDITS_HINT = "Out of Kiro credits? Switch with: kr engine claude"
-_CREDITS_RE = re.compile(r"credit|quota|usage limit|limit reached", re.IGNORECASE)
+ENGINE_UNAVAILABLE_NAME = "engine-unavailable-live"  # put to S3 by kr-remote when the engine stopped the job
+_STATE_MARKERS = {"kiro-credits": "no credits", "kiro-throttle": "throttled", "kiro-auth": "no auth",
+                  "bedrock-throttle": "throttled", "bedrock-quota": "no quota", "bedrock-denied": "no access"}
 
 
-def _credits_hint(remote: Remote, job_id: str) -> None:
-    """Print CREDITS_HINT on stderr when the end of the job's log talks about credits, quota or limits."""
+def other_engine(engine: str) -> str:
+    return "kiro" if engine == "claude" else "claude"
+
+
+def engine_unavailable(ctx: Context, job_id: str) -> dict | None:
+    """The {reason, engine, message} kr-remote recorded when the job's engine stopped it, else None. Also None
+    when S3 can't be read or the object is malformed: the hint is a courtesy and never changes a job's result."""
     try:
-        _, out = remote.run(f"{KR_REMOTE} logs {job_id}")
-    except Exception:  # noqa: BLE001 - the hint is a courtesy; the job's own result stands
-        return
-    if _CREDITS_RE.search(out[-8000:]):
-        print(CREDITS_HINT, file=sys.stderr, flush=True)
+        text = _s3_text(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job_id) + ENGINE_UNAVAILABLE_NAME)
+        record = json.loads(text) if text else None
+    except Exception:  # noqa: BLE001 - S3 errors, a malformed object: no hint, the job's result stands
+        return None
+    if isinstance(record, dict) and record.get("reason") in _STATE_MARKERS and record.get("engine") in ("kiro", "claude"):
+        return record
+    return None
+
+
+def state_marker(record: dict | None) -> str | None:
+    return _STATE_MARKERS.get(record["reason"]) if record else None
+
+
+def handoff_hint(job_id: str, record: dict) -> str:
+    return f"kr resume {job_id[-4:]} --engine {other_engine(record['engine'])}"
+
+
+def print_handoff_hint(job_id: str, record: dict) -> None:
+    """One hint line on stderr: what stopped the job and the command that continues it on the other engine."""
+    message = str(record.get("message") or record["reason"])[:100]
+    print(f"Job {job_id[-4:]} stopped: {message}. Continue on {other_engine(record['engine'])}: "
+          f"{handoff_hint(job_id, record)}", file=sys.stderr, flush=True)
+
+
+def _interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _offer_handoff(ctx: Context, job_id: str) -> int | None:
+    """After a foreground job ended: when its engine was the cause, print the hint or, on a terminal, ask
+    whether to continue on the other engine. Returns the handoff job's exit code when the user said yes."""
+    record = engine_unavailable(ctx, job_id)
+    if record is None:
+        return None
+    other = other_engine(record["engine"])
+    if _interactive():
+        _print_stop_reason(job_id, record)
+        try:
+            answer = input(f"Continue on {other}? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer.strip().lower() in ("y", "yes"):
+            return cmd_resume(ctx, job_id, "", None, False, engine=other)
+        say(f"Later: {handoff_hint(job_id, record)}")
+        return None
+    print_handoff_hint(job_id, record)
+    return None
+
+
+def _print_stop_reason(job_id: str, record: dict) -> None:
+    print(f"Job {job_id[-4:]} stopped: {str(record.get('message') or record['reason'])[:100]}.",
+          file=sys.stderr, flush=True)
 
 
 def _after_start(ctx: Context, remote: Remote, job_id: str, background: bool, follow_up: bool,
-                 engine: str = "kiro") -> int:
+                 engine: str = "kiro", offer: bool = False) -> int:
     short = job_id[-4:]
     if background:
         say(f"Running in the background. Watch it with: kr logs {short}")
@@ -1017,8 +1087,12 @@ def _after_start(ctx: Context, remote: Remote, job_id: str, background: bool, fo
     if follow_up and exit_status(state) == 0:
         say(f'Follow up in the same conversation: kr resume {short} "<message>"')
     say("Done with the session? kr stop")
-    if engine == "kiro" and exit_status(state) != 0 and state not in ("running", "stopped"):
-        _credits_hint(remote, job_id)
+    if exit_status(state) != 0 and state not in ("running", "stopped"):
+        handed = _offer_handoff(ctx, job_id) if offer else None
+        if handed is not None:
+            return handed
+        if not offer and (record := engine_unavailable(ctx, job_id)):
+            print_handoff_hint(job_id, record)
     return exit_status(state)
 
 
@@ -1400,6 +1474,15 @@ def _clean_rows(rows) -> list[dict]:
     return clean
 
 
+def _mark_engine_unavailable(ctx: Context, jobs: list[dict]) -> None:
+    """Set job["engine_unavailable"] on the failed jobs whose engine stopped them (one small S3 read each)."""
+    failed = [job for job in jobs if job["state"].startswith("finished:") and job["state"] != "finished:0"]
+    if not failed:
+        return
+    for job, record in zip(failed, parallel_map(lambda job: engine_unavailable(ctx, job["id"]), failed)):
+        job["engine_unavailable"] = None if isinstance(record, Exception) else record
+
+
 def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: str | None = None) -> int:
     """List recent jobs. select: keep only jobs it accepts (among the latest 20). as_json: JSON array on stdout."""
     fresh = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
@@ -1431,20 +1514,26 @@ def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: s
     shown = jobs[:20]
     if select is not None:
         shown = [job for job in shown if select(job)]
+    _mark_engine_unavailable(ctx, shown)
     if as_json:
         keys = ("id", "state", "mode", "started_at", "repo", "summary")
         print(json.dumps([{key: job.get(key) for key in keys} | ({"engine": "claude"} if job.get("engine") == "claude"
-                                                                  else {}) for job in shown], indent=2), flush=True)
+                                                                  else {})
+                          | ({"engine_unavailable": job["engine_unavailable"]} if job.get("engine_unavailable") else {})
+                          for job in shown], indent=2), flush=True)
     elif shown:
         width = max([7] + [len(job["label"]) for job in shown])
         print(f"{'JOB':<6} {'STATE':<12} {'MODE':<{width}} {'AGE':>4}  {'REPO':<24} SUMMARY", flush=True)
         for job in shown:
-            state = job["state"].replace("finished:", "exit ")
+            state = state_marker(job.get("engine_unavailable")) or job["state"].replace("finished:", "exit ")
             summary = " ".join(job["summary"].split())[:60]
             print(f"{job['id'][-4:]:<6} {state:<12} {job['label']:<{width}} {_age(job['started_at']):>4}  "
                   f"{(job['repo'] or '')[:24]:<24} {summary}", flush=True)
     if select is not None and not shown and none_note:
         say(none_note)
+    hinted = next((job for job in shown if job.get("engine_unavailable")), None)
+    if hinted:  # one line, for the newest job the engine stopped
+        print_handoff_hint(hinted["id"], hinted["engine_unavailable"])
     if ctx.state.session_is_fresh(ctx.cfg.idle_timeout):
         say(f"\nCurrent session ...{ctx.state.session[-6:]} is probably still running. End it with: kr stop")
     return 0
@@ -1617,7 +1706,7 @@ def cmd_attach(ctx: Context, job_ref: str | None, new_session: bool) -> int:
     else:
         remote = ctx.work_session(new_session, "other")
         tmux = "tmux new-session -A -s kiro /app/run.sh"
-    say("Attaching. Detach with Ctrl+B then D; Kiro keeps running.")
+    say("Attaching. Detach with Ctrl+B then D; the agent keeps running.")
     remote.interactive(tmux)
     ctx.state.touch_session(remote.session_id)
     ctx.state.save()

@@ -134,8 +134,8 @@ def _launcher(tmp_path: Path, claude_body: str = 'echo "claude: $*"\n'):
     steering = tmp_path / "steering"
     steering.mkdir()
     (steering / "agent.md").write_text("---\ninclusion: always\n---\n\n# Agent rules\nALWAYS-ON\n")
-    (steering / "ubc-cic-docs.md").write_text("---\ninclusion: manual\n---\nMANUAL-ONLY\n")
-    (steering / "ubc-cic-react.md").write_text("---\ninclusion: fileMatch\n---\nFILEMATCH-ONLY\n")
+    (steering / "team-docs.md").write_text("---\ninclusion: manual\n---\nMANUAL-ONLY\n")
+    (steering / "team-react.md").write_text("---\ninclusion: fileMatch\n---\nFILEMATCH-ONLY\n")
     text = RUN_SH.read_text(encoding="utf-8").replace("/opt/kr/bin/python", str(python))
     for old, new in (("/app/git-credential-tokenvault", helper), ("/opt/kr/claude/kr-claude-log", logger),
                      ("/opt/kr/guard", tmp_path / "guard"), ("/etc/claude-code/managed-settings.json", settings),

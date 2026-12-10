@@ -1,6 +1,6 @@
 # Contributing
 
-This repository has two parts: `kr/` (the command-line client, Python 3.10+, managed with uv) and `kiro/` (the agent image: Dockerfile, shell scripts and a Python 3.9 job runner). Docs are in `docs/`.
+kr runs coding agents (Claude Code on Amazon Bedrock by default, or Kiro) on Amazon Bedrock AgentCore. This repository has two parts: `kr/` (the command-line client, Python 3.10+, managed with uv) and `kiro/` (the agent image: Dockerfile, shell scripts and a Python 3.9 job runner). Docs are in `docs/`.
 
 ## Set up
 
@@ -36,7 +36,7 @@ bash -n kiro/run.sh kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh
 
 CI also runs cfn-lint and Checkov on the templates, Bandit and Semgrep, `pip-audit`, gitleaks, and an image job (ShellCheck, Hadolint, a build and a Trivy scan). See [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
-The Windows and macOS test jobs run only in the upstream repository (UBC-CIC/Kiro-AgentCore). A fork runs the two Linux test jobs, because GitHub bills a private fork's Windows minutes at 2x and macOS minutes at 10x against the fork owner's quota. Code with Windows or macOS paths is checked only after it reaches upstream, so keep such changes small.
+The Windows and macOS test jobs run only in the upstream repository (the one named in the CI workflow's `if` condition, currently UBC-CIC/Kiro-AgentCore). A fork runs the two Linux test jobs, because GitHub bills a private fork's Windows minutes at 2x and macOS minutes at 10x against the fork owner's quota. Code with Windows or macOS paths is checked only after it reaches upstream, so keep such changes small.
 
 ## Code style
 
@@ -44,6 +44,7 @@ The Windows and macOS test jobs run only in the upstream repository (UBC-CIC/Kir
 - `kiro/kr-remote` runs in the microVM on the system Python 3.9, so keep it compatible.
 - Pin versions and commit lock files. See [Dependency Management](docs/dependency-management.md).
 - Never put keys or tokens in code, tests, logs or docs.
+- Keep kr engine-neutral. Do not add an organization's files, names or rules as a default. A team's own standards belong in the team steering bundle (see the [Modification Guide](docs/modification-guide.md#team-steering-bundle)).
 - Keep the CloudFormation templates least-privilege, and explain any new IAM permission in your pull request.
 
 ## Docs

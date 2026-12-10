@@ -49,6 +49,9 @@ def _check_config_types(path: Path, data: dict) -> None:
     timeout = data.get("idle_timeout", 3600)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not IDLE_TIMEOUT_RANGE[0] <= timeout <= IDLE_TIMEOUT_RANGE[1]:
         bad.append("idle_timeout")
+    engines = data.get("engines")
+    if engines is not None and not (isinstance(engines, list) and all(e in ("kiro", "claude") for e in engines)):
+        bad.append("engines")
     empty = [key for key in ("region", "bucket", "runtime_arn") if isinstance(data.get(key), str) and not data[key].strip()]
     if empty:
         raise KrError(f"{path} has an empty value for {', '.join(empty)}, so it looks corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
@@ -67,7 +70,9 @@ class Config:
     runtime_arn: str
     stack: str
     idle_timeout: int = 3600
-    engine: str | None = None  # saved default agent engine (kr engine); None means kiro
+    engine: str | None = None  # saved default agent engine (kr engine); None means the built-in default (claude)
+    engines: list[str] | None = None  # engines this developer set up at onboard; None (older config) means all
+    engine_notice_shown: bool = False  # the one-time "default engine changed to claude" notice was printed
 
     @classmethod
     def load(cls) -> Config:
@@ -96,7 +101,7 @@ class Config:
 
 
 ENGINES = ("kiro", "claude")
-DEFAULT_ENGINE = "kiro"
+DEFAULT_ENGINE = "claude"
 CLAUDE_MODELS = {"sonnet": "us.anthropic.claude-sonnet-5-5", "haiku": "us.anthropic.claude-haiku-5-5",
                  "opus": "us.anthropic.claude-opus-5-5"}
 
@@ -143,8 +148,36 @@ def default_engine() -> tuple[str, str]:
 
 
 def resolve_engine(flag: str | None) -> str:
-    """--engine, else KR_ENGINE, else the saved default, else kiro."""
-    return _check_engine(flag, "--engine") if flag else default_engine()[0]
+    """--engine, else KR_ENGINE, else the saved default, else claude (kiro before this default changed)."""
+    if flag:
+        return _check_engine(flag, "--engine")
+    engine, source = default_engine()
+    if source == "built-in default":
+        _default_changed_notice()
+    return engine
+
+
+DEFAULT_CHANGED_NOTICE = ("kr: the default engine is now claude (Claude Code on Amazon Bedrock). "
+                          "Run `kr engine kiro` to switch back to Kiro. This notice is shown once.")
+
+
+def _default_changed_notice() -> None:
+    """Tell an existing user, once, that the built-in default engine changed. Never fails the command."""
+    path = config_dir() / "config.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or data.get("engine_notice_shown") or data.get("engine"):
+            return
+        data["engine_notice_shown"] = True
+        atomic_write(path, json.dumps(data, indent=2) + "\n")
+    except (OSError, ValueError, RecursionError):
+        return  # no settings yet, or unreadable: say nothing, and don't write
+    print(DEFAULT_CHANGED_NOTICE, file=sys.stderr)
+
+
+def developer_engines(cfg: Config) -> tuple[str, ...]:
+    """The engines this developer set up. Settings from before the choice existed mean both."""
+    return tuple(cfg.engines) if cfg.engines else ENGINES
 
 
 def save_engine(engine: str) -> Path:

@@ -270,7 +270,7 @@
             el('li', { text: 'A job is priced as if it had a session to itself, from its start to its end. Jobs that run together share one session, so job costs do not add up to the session cost; the per-job and per-batch figures only compare jobs.' }),
             el('li', { text: 'A session is priced from its start until now while it is probably up, and until its last use plus the idle timeout once it has ended (at most 8 hours). kr cannot ask AWS, so this is a guess; kr stop ends the bill.' }),
             el('li', { text: 'Today means since midnight on this computer.' + (DEMO ? ' In the demo it is the day of the newest demo job, and the demo session has an invented age.' : '') }),
-            el('li', { text: 'Not included: Kiro credits (billed to your Kiro account; kr does not record them and the job logs are not read for them, so no number is shown), the NAT gateway, S3, ECR, CodeBuild and model usage outside Kiro.' }),
+            el('li', { text: 'Not included: Kiro credits (billed to your Kiro account; kr does not record them and the job logs are not read for them, so no number is shown), the NAT gateway, S3, ECR, CodeBuild and model usage outside Kiro (for claude jobs, Bedrock usage is billed to the AWS account and is not included either).' }),
           ]));
           body.appendChild(el('p', {}, el('button', { type: 'button', text: 'hide the accountant', on: { click: () => { api.prefs.set(NAME, false); api.panel.close(); } } })));
         } });

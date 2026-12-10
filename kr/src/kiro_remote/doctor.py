@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 
 from .aws import job_prefix, login_hint, make_session
-from .config import Config, KrError, State, config_dir
+from .config import CLAUDE_MODELS, Config, KrError, State, config_dir, developer_engines
 from .output import say
 from .provisioning import build_number, describe_image, image_parameter, runtime_log_group
 from .sessions import _refuse_unreadable
@@ -170,20 +170,19 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
         ctx = Context(profile, region)
         with ctx.tool_session() as remote:
             data = remote.run_json(f"{KR_REMOTE} doctor")
-            claude_lines = _probe_claude(remote)
     except Exception as error:
         report("FAIL", "Runtime session", login_hint(error, profile) or str(error))
         return _summary(result)
 
     report("ok", f"Session: {data.get('cpus')} vCPU, {data.get('memory_gb')} GB, "
                   f"{data.get('node')}, {data.get('kiro_cli')}")
-    _report_claude(claude_lines, report)
+    engines = developer_engines(cfg)
+    _report_claude(data, engines, report)
     report("ok" if data.get("storage_mounted") else "FAIL", "Shared storage mounted at /mnt/s3files",
             None if data.get("storage_mounted") else "Check the developer stack's access point and runtime role.")
-    report("ok" if data.get("kiro_key") else "FAIL", "Kiro API key in Token Vault",
-            None if data.get("kiro_key") else f"{data.get('kiro_key_error', '')} Run `kr keys`.".strip())
+    _report_kiro_key(data, engines, report)
     if not data.get("github_token"):
-        report("FAIL", "GitHub token in Token Vault", f"{data.get('github_token_error', '')} Run `kr keys`.".strip())
+        report("FAIL", "GitHub token in Token Vault", f"{data.get('github_token_error', '')} Run `kr keys` to store a GitHub token.".strip())
     elif data.get("github_token_error"):
         report("FAIL", f"GitHub token: {data['github_token_error']}", "Create a new token and run `kr keys`.")
     else:
@@ -213,38 +212,45 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     return _summary(result)
 
 
-CLAUDE_DEFAULT_PROFILE = "us.anthropic.claude-sonnet-5-5"
-_CLAUDE_PROBE = (
-    'v=$(claude --version 2>/dev/null) || exit 0; echo "claude-version: $v"; '
-    f'if o=$(aws bedrock get-inference-profile --region ca-central-1 --inference-profile-identifier '
-    f'{CLAUDE_DEFAULT_PROFILE} --query status --output text 2>&1); '
-    'then echo "claude-access: ok $o"; else echo "claude-access: fail $o" | head -c 400; fi'
-)
+CLAUDE_DEFAULT_PROFILE = CLAUDE_MODELS["sonnet"]
 
 
-def _probe_claude(remote) -> list[str]:
-    """Ask the session about the claude engine. Any failure gives [], so old images and errors stay silent."""
-    try:
-        rc, out = remote.run(_CLAUDE_PROBE)
-    except Exception:
-        return []
-    if rc != 0 or not isinstance(out, str):
-        return []
-    return [line.strip() for line in out.splitlines() if line.startswith("claude-")]
+def _report_claude(data: dict, engines: tuple[str, ...], report) -> None:
+    """The claude engine: binary, version and Bedrock access for the default profile (from kr-remote doctor).
+
+    FAIL only when claude is one of the developer's engines; otherwise an info line saying how to add it."""
+    wanted = "claude" in engines
+    bad = "FAIL" if wanted else "info"
+    if "claude_version" not in data:
+        # Images before build 47 don't report on claude at all.
+        report(bad, "Claude engine: this runtime image doesn't report on Claude Code",
+               "Run `kr upgrade` to get an image with the claude engine.")
+        return
+    if not data["claude_version"]:
+        report(bad, "Claude engine: Claude Code is not installed in the runtime image",
+               "Run `kr upgrade` to move to the latest image. Kiro jobs are not affected.")
+        return
+    report("ok", f"Claude engine: Claude Code {data['claude_version']}")
+    profile = data.get("claude_profile") or CLAUDE_DEFAULT_PROFILE
+    if data.get("claude_access"):
+        report("ok", f"Claude engine access: Bedrock profile {profile} answered a one-token request")
+    else:
+        reason = data.get("claude_access_error") or "no answer"
+        report(bad, f"Claude engine access: Bedrock profile {profile} not usable ({reason})",
+               "Claude engine: run `kr upgrade` for the runtime role's Bedrock permissions, and ask an AWS "
+               "admin to enable the Anthropic model in this account. Kiro jobs are not affected.")
 
 
-def _report_claude(lines: list[str], report) -> None:
-    """Report the claude version and engine access. Never a FAIL: the claude engine is optional."""
-    for line in lines:
-        key, _, value = line.partition(": ")
-        if key == "claude-version" and value:
-            report("ok", f"Claude Code: {value}")
-        elif key == "claude-access" and value.startswith("ok"):
-            report("ok", f"Claude engine access: Bedrock profile {CLAUDE_DEFAULT_PROFILE} readable")
-        elif key == "claude-access":
-            report("warn", f"Claude engine access: {value[len('fail '):].strip() or 'denied'}",
-                    "Needs the developer stack's bedrock permissions: `kr upgrade`, and Anthropic model access "
-                    "enabled in the AWS account. kiro jobs are not affected.")
+def _report_kiro_key(data: dict, engines: tuple[str, ...], report) -> None:
+    if "kiro" not in engines:
+        report("info", "Kiro engine: not set up (no Kiro API key needed for claude)",
+               "To add it, run `kr keys` and answer y to the Kiro question.")
+    elif data.get("kiro_key"):
+        report("ok", "Kiro engine: API key in Token Vault")
+    else:
+        report("FAIL", "Kiro engine: no API key in Token Vault",
+               f"{data.get('kiro_key_error', '')} Run `kr keys` to store a Kiro API key, or use only claude "
+               "(`kr engine claude`).".strip())
 
 
 def _check_results_read(session, cfg: Config, report) -> None:

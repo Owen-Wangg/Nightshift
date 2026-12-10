@@ -324,7 +324,7 @@ def test_resolve_repo_uses_the_argument_and_the_configured_github_user(ctx):
 
 def test_run_in_the_background_starts_the_job_and_records_it(ctx, monkeypatch, capsys):
     remote = use_remote(ctx, monkeypatch, FakeRemote())
-    assert c.cmd_run(ctx, "Fix it", "o/r", "main", "model-x", True, False) == 0
+    assert c.cmd_run(ctx, "Fix it", "o/r", "main", "model-x", True, False, engine="kiro") == 0
     spec = json.loads(remote.stdin[0])
     assert spec["mode"] == "run" and spec["prompt"] == "Fix it" and spec["base"] == "main"
     assert spec["model"] == "model-x" and remote.commands[0].startswith("/app/kr-remote start j")

@@ -71,6 +71,8 @@ STATE_DIR = "kiro-state"  # in the job folder: the part of Kiro's data folder th
 # Kiro's conversation store: sessions and their index files. Credentials, logs, agents and caches are left out.
 KIRO_STATE_PATHS = ("sessions", "session-index", "session-relationships")
 ENGINES = ("kiro", "claude")  # spec["engine"]; absent means kiro
+HANDOFF_TASK_MAX = 20000  # characters of the original prompt a handoff job records
+HANDOFF_LOG_LINES = 30  # lines of the old job's output a handoff prompt carries
 CLAUDE_MODELS = {"sonnet": "us.anthropic.claude-sonnet-5-5", "haiku": "us.anthropic.claude-haiku-5-5",
                  "opus": "us.anthropic.claude-opus-5-5"}  # the only models the runtime role may invoke
 CLAUDE_SESSION_FILE = "claude-session-id"  # in the job folder: the Claude session the job ran (kr-claude-log)
@@ -603,22 +605,59 @@ def spec_engine(spec: dict) -> str:
     return "claude" if spec.get("engine") == "claude" else "kiro"
 
 
+def original_prompt(job_id: str) -> str:
+    """The task a job (or the job chain it continues) was started with: the prompt of the oldest run job, or
+    the task a handoff recorded."""
+    for job in state_chain(job_id):
+        try:
+            spec = json.loads(read_text(JOBS_DIR / job / "spec.json") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(spec, dict):
+            continue
+        handoff = spec.get("handoff_from")
+        if isinstance(handoff, dict) and isinstance(handoff.get("task"), str) and handoff["task"]:
+            return handoff["task"]
+        if spec.get("mode") == "run" and isinstance(spec.get("prompt"), str):
+            return spec["prompt"]
+    return ""
+
+
 def validate_engine(spec: dict) -> None:
-    """Check spec["engine"] and, for the claude engine, the model; a resume must use its job's engine.
-    A resume spec without an engine takes the engine of the job it continues."""
+    """Check spec["engine"] and, for the claude engine, the model. A resume uses its job's engine; only a
+    handoff (spec["handoff_from"], sent by `kr resume --engine OTHER`) may name the other one. A resume spec
+    without an engine takes the engine of the job it continues."""
     engine = spec.get("engine")
     if engine is not None and engine not in ENGINES:
         raise JobError(f"engine must be one of {', '.join(ENGINES)}, got {engine!r}")
+    handoff = spec.pop("handoff_from", None)
+    if handoff is not None and spec.get("mode") != "resume":
+        raise JobError("handoff_from belongs to a resume job")
     if spec.get("mode") == "resume" and isinstance(spec.get("resume_job"), str) \
             and JOB_ID_PATTERN.match(spec["resume_job"]):
         previous = job_engine(spec["resume_job"])
         if previous is not None:
-            if engine is None:
+            if handoff is not None:
+                if engine is None or engine == previous:
+                    raise JobError(f"a handoff continues job {spec['resume_job']} on the other engine; "
+                                   f"it ran on {previous}")
+                reason = handoff.get("reason") if isinstance(handoff, dict) else None
+                if not (isinstance(reason, str) and re.fullmatch(r"[a-z-]{1,30}", reason)):
+                    reason = None
+                result = read_result(spec["resume_job"]).get("engine_unavailable")
+                if isinstance(result, dict) and isinstance(result.get("reason"), str):
+                    reason = result["reason"]  # what the old job recorded wins over what the client says
+                spec["handoff_from"] = {"job": spec["resume_job"], "engine": previous, "reason": reason,
+                                        "task": original_prompt(spec["resume_job"])[:HANDOFF_TASK_MAX]}
+            elif engine is None:
                 if previous != "kiro":
                     spec["engine"] = previous
             elif engine != previous:
                 raise JobError(f"job {spec['resume_job']} ran on the {previous} engine; a resume must use the same "
-                               f"engine, not {engine}. Start a new job to switch engines.")
+                               f"engine, not {engine}. Use `kr resume --engine {engine}` to hand the task over, "
+                               "or start a new job.")
+    elif handoff is not None:
+        raise JobError("a handoff needs resume_job")
     if spec.get("engine") == "claude":
         model = spec.get("model")
         if model is not None and model not in CLAUDE_MODELS and model not in CLAUDE_MODELS.values():
@@ -644,7 +683,8 @@ def validate_spec(spec: dict) -> None:
                 raise JobError(f"repo.{field} must be an https://github.com/<owner>/<repo> URL, got {url!r}")
         if mode == "run" and not repo.get("upstream"):  # the workspace setup reads repo["upstream"]
             raise JobError("a run job needs repo.upstream, an https://github.com/<owner>/<repo> URL")
-    if mode in ("run", "resume") and not (isinstance(spec.get("prompt"), str) and spec["prompt"]):
+    if mode in ("run", "resume") and not (isinstance(spec.get("prompt"), str) and (spec["prompt"] or
+                                                                                    spec.get("handoff_from"))):
         raise JobError(f"a {mode} job needs a prompt")
     if mode == "exec" and not (isinstance(spec.get("command"), str) and spec["command"]):
         raise JobError("an exec job needs a command")
@@ -1339,7 +1379,8 @@ def state_chain(previous: str) -> List[str]:
             spec = json.loads(read_text(JOBS_DIR / previous / "spec.json") or "{}")
         except ValueError:
             break
-        previous = str(spec.get("resume_job") or "") if isinstance(spec, dict) else ""
+        # A handoff does not continue the old conversation (the engines' formats differ): the chain ends there.
+        previous = str(spec.get("resume_job") or "") if isinstance(spec, dict) and not spec.get("handoff_from") else ""
     return chain
 
 
@@ -1647,6 +1688,90 @@ def put_exit_code_live(job_id: str, code: int, log=None) -> bool:
         if log is not None:
             try:
                 log(f"live exit code put failed ({error!r})")
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+ENGINE_UNAVAILABLE_FILE = "engine-unavailable-live"  # in the job's S3 folder: the JSON of result.json's engine_unavailable
+ENGINE_UNAVAILABLE_TAIL_BYTES = 6000  # the end of output.log that classify_engine_unavailable reads
+# Exit codes that are never an engine problem: 5 commits not pushed, 6 guard stop, 124 timeout; 128+ signals (cancel).
+NOT_ENGINE_EXITS = (0, EXIT_NOT_PUSHED, 6, 124)
+# One table of every engine-unavailable error: (engine, reason, pattern, what happened). The first match for the
+# job's engine wins, so the order inside an engine matters. Texts come from kiro-cli 3.8 (its retry classifier
+# logs "Monthly limit error detected"; its throttle error is ClientThrottleError), from Bedrock's error names,
+# and from Claude Code, which prints the API error as "API Error: <status> ..." in its result.
+ENGINE_UNAVAILABLE = (
+    ("kiro", "kiro-credits",
+     r"monthly limit|usage limit|out of credits|MONTHLY_REQUEST_COUNT|(?:no|insufficient) credits"
+     r"|credits? (?:have been |are |is )?(?:used up|exhausted|depleted)",
+     "Kiro credits or monthly limit used up"),
+    ("kiro", "kiro-throttle",
+     r"ClientThrottleError|ThrottlingError|too many requests|model (?:is )?overloaded|rate limit (?:exceeded|reached)",
+     "Kiro is throttling requests"),
+    ("kiro", "kiro-auth",
+     r"not logged in|invalid (?:or expired )?(?:kiro )?api key|api key[^\n]{0,40}(?:invalid|expired|revoked|rejected)"
+     r"|KIRO_API_KEY[^\n]{0,40}(?:not set|missing|empty)",
+     "Kiro API key missing or rejected"),
+    ("claude", "bedrock-quota",
+     r"ServiceQuotaExceeded",
+     "Bedrock service quota exceeded"),
+    ("claude", "bedrock-throttle",
+     r"ThrottlingException|too many requests|API Error: 429|\"api_error_status\": ?429",
+     "Bedrock is throttling requests"),
+    ("claude", "bedrock-denied",
+     r"AccessDenied(?:Exception)?[\s\S]{0,200}(?:InvokeModel|bedrock)|(?:InvokeModel|bedrock:)[\s\S]{0,200}AccessDenied"
+     r"|(?:don't|do not) have access to the model|model access (?:is )?(?:not|isn't) enabled",
+     "no access to the Bedrock model"),
+)
+_ENGINE_UNAVAILABLE_RES = tuple((engine, reason, re.compile(pattern, re.IGNORECASE), what)
+                                for engine, reason, pattern, what in ENGINE_UNAVAILABLE)
+
+
+def classify_engine_unavailable(engine: str, code: int, tail: str) -> Optional[dict]:
+    """{"reason", "engine", "message"} when a job that exited with `code` stopped because its engine is
+    unavailable (credits, throttling, authentication, quota, model access), else None. `tail` is the end of its
+    output log. The message is fixed text from ENGINE_UNAVAILABLE, so it never carries a secret from the log."""
+    if code in NOT_ENGINE_EXITS or code >= 128 or code < 0:
+        return None
+    if engine == "claude" and re.search(r"\[claude\] result: success", tail):
+        return None  # Claude finished its task; a matching word in the log is not the engine's failure
+    for name, reason, pattern, what in _ENGINE_UNAVAILABLE_RES:
+        if name == engine and pattern.search(tail):
+            return {"reason": reason, "engine": engine, "message": what}
+    return None
+
+
+def job_engine_unavailable(job_id: str, engine: str, code: int) -> Optional[dict]:
+    """classify_engine_unavailable for a job's own log; None when the log can't be read."""
+    if code in NOT_ENGINE_EXITS or code >= 128 or code < 0:
+        return None
+    tail = read_log_tail(job_id, ENGINE_UNAVAILABLE_TAIL_BYTES)
+    if tail is None:
+        return None
+    return classify_engine_unavailable(engine, code, tail[0].decode("utf-8", "replace"))
+
+
+def engine_unavailable_key(job_id: str) -> str:
+    """Where the live engine-unavailable record goes: beside exit_code-live."""
+    return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/" + ENGINE_UNAVAILABLE_FILE
+
+
+def put_engine_unavailable_live(job_id: str, record: Optional[dict], log=None) -> bool:
+    """Put the engine_unavailable record to S3 (only when there is one), like put_exit_code_live, so clients
+    see it within seconds. Best effort: never raises."""
+    if not record or not os.environ.get("KR_BUCKET"):
+        return False
+    try:
+        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=engine_unavailable_key(job_id),
+                               Body=json.dumps(record).encode())
+        return True
+    except BaseException as error:  # noqa: BLE001 - nothing here may keep the job from finishing
+        if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+            raise
+        if log is not None:
+            try:
+                log(f"live engine-unavailable put failed ({error!r})")
             except Exception:  # noqa: BLE001
                 pass
         return False
@@ -2077,7 +2202,8 @@ def check_workspace_owner(workdir: Path, job_id: str) -> None:
 
 
 def save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, problems, code: int,
-                 began: float, log, baseline: Optional[set] = None, carried: Optional[set] = None) -> None:
+                 began: float, log, baseline: Optional[set] = None, carried: Optional[set] = None,
+                 unavailable: Optional[dict] = None) -> None:
     """At the end of every job: save unsaved work to a safety branch, write result.json, and copy the
     conversation state to the job folder. Each step is independent; a failure of one is logged, not raised.
     The whole path has one budget, SHUTDOWN_BUDGET_SECONDS: when it is used up, git calls fail at once and
@@ -2085,13 +2211,15 @@ def save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, p
     global _shutdown_deadline
     _shutdown_deadline = time.monotonic() + SHUTDOWN_BUDGET_SECONDS
     try:
-        _save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log, baseline, carried)
+        _save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log, baseline, carried,
+                      unavailable)
     finally:
         _shutdown_deadline = None
 
 
 def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, problems, code: int,
-                  began: float, log, baseline: Optional[set], carried: Optional[set]) -> None:
+                  began: float, log, baseline: Optional[set], carried: Optional[set],
+                  unavailable: Optional[dict] = None) -> None:
     record = {"job": job_id, "mode": spec.get("mode"), "exit_code": code, "status": "skipped",
               "reason": "no git workspace for this job"}
     if workdir is not None and start_commit:
@@ -2108,6 +2236,9 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
             record["diff"] = summary
     elif workdir is not None:
         record["reason"] = "exec jobs have no branch to save; their workspace is a copy of your local changes"
+    record["engine_unavailable"] = unavailable  # null unless the engine itself stopped the job
+    if isinstance(spec.get("handoff_from"), dict):
+        record["handoff_from"] = {k: v for k, v in spec["handoff_from"].items() if k != "task"}
     record.update(began_at=int(began), ended_at=int(time.time()))  # kr office shows how long the job ran
     counts = log_counts(d / "output.log")  # whole-log counters; kr office falls back to its log tail without them
     if counts:
@@ -2125,6 +2256,32 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
         count = save_kiro_state(d, began, log, baseline, carried)
         if count:
             log(f"saved {count} Kiro conversation files for kr resume")
+
+
+def handoff_prompt(spec: dict, workdir) -> str:
+    """The prompt of a handoff job: the original task, a note about the engine that stopped, and the last
+    lines of its output. The old conversation is not restored (the engines' formats differ), so the new agent
+    works from the repository."""
+    handoff = spec["handoff_from"]
+    old = handoff["job"]
+    reasons = {reason: what for _, reason, _, what in ENGINE_UNAVAILABLE}
+    because = f"because {reasons[handoff['reason']]}" if handoff.get("reason") in reasons else "before it finished"
+    result = read_result(old)
+    branch = result.get("branch") or result.get("head_branch")
+    base = previous_repo(old).get("base")
+    against = f"upstream/{base}" if base else "the base branch"
+    note = (f"A previous agent on {handoff['engine']} stopped partway {because}. Inspect git log and git diff "
+            f"against {against} and continue the task."
+            + (f" Its work is on branch {branch}; this workspace holds it." if branch else ""))
+    tail = read_log_tail(old, 16 * 1024)
+    lines = tail[0].decode("utf-8", "replace").splitlines()[-HANDOFF_LOG_LINES:] if tail else []
+    parts = [handoff.get("task") or "(the original prompt is not available)"]
+    if spec.get("prompt"):
+        parts.append("Additional instruction:\n" + spec["prompt"])
+    parts.append(note)
+    if lines:
+        parts.append(f"Last {len(lines)} lines of the previous agent's output:\n" + "\n".join(l[:300] for l in lines))
+    return "\n\n".join(parts)
 
 
 def cmd_run(job_id: str) -> int:
@@ -2193,13 +2350,14 @@ def cmd_run(job_id: str) -> int:
             restored = 0
             if spec["mode"] in ("run", "resume") and engine == "kiro":
                 baseline = state_entries()
-            if spec["mode"] == "resume" and engine == "claude":
+            handoff = spec.get("handoff_from") if spec["mode"] == "resume" else None
+            if spec["mode"] == "resume" and engine == "claude" and not handoff:
                 restored = restore_claude_state(spec["resume_job"], start_dir, log)  # before claude starts
                 for job in state_chain(spec["resume_job"]):  # the newest job that has a session id
                     if read_text(JOBS_DIR / job / CLAUDE_SESSION_FILE):
                         env["KR_CLAUDE_RESUME_FILE"] = str(JOBS_DIR / job / CLAUDE_SESSION_FILE)
                         break
-            elif spec["mode"] == "resume":
+            elif spec["mode"] == "resume" and not handoff:
                 restored = restore_kiro_state(spec["resume_job"], log, carried)  # before kiro-cli starts
             if spec["mode"] == "exec":
                 log(f"$ {spec['command']}")
@@ -2208,14 +2366,17 @@ def cmd_run(job_id: str) -> int:
                 cmd = ["/app/run.sh", *model, "chat", spec["_context"]]
             else:
                 prompt = spec["prompt"]
-                if spec.get("_restored"):
+                if handoff:
+                    prompt = handoff_prompt(spec, workdir)
+                elif spec.get("_restored"):
                     prompt = ("Context for this task (from kr): the session that ran the earlier job ended, so "
                               f"this workspace was rebuilt at {spec['_restored']}. Uncommitted changes of that job "
                               "are on its agent/*-wip or agent/safety-* branch if the runner could save them. "
                               + ("Your earlier conversation was restored." if restored else
                                  "Your earlier conversation could not be restored; rely on the files here.")
                               + "\n\nTask:\n" + prompt)
-                cmd = ["/app/run.sh", *model, "resume", prompt]
+                # A handoff starts a fresh conversation on the new engine: "chat", not "resume".
+                cmd = ["/app/run.sh", *model, "chat" if handoff else "resume", prompt]
             start_commit = ""
             if spec["mode"] in ("run", "resume"):
                 start_commit = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
@@ -2253,10 +2414,19 @@ def cmd_run(job_id: str) -> int:
                         continue
                     except (ValueError, OSError):
                         break
+            unavailable = None
+            if spec.get("mode") in ("run", "resume"):
+                try:
+                    unavailable = job_engine_unavailable(job_id, spec_engine(spec), code)
+                    if unavailable:
+                        log(f"engine unavailable ({unavailable['reason']}): {unavailable['message']}")
+                except Exception as error:  # noqa: BLE001 - a classifier bug must not hide the job's result
+                    log(f"couldn't classify the end of the job: {error!r}")
             # Save the work while the heartbeat still runs (a push can take a while), before the exit code
             # marks the job finished. It never changes the exit code (see EXIT_NOT_PUSHED above).
             try:
-                save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log, baseline, carried)
+                save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log, baseline, carried,
+                             unavailable)
             except BaseException as error:  # whatever happens here, exit_code must still be written
                 try:
                     log(f"couldn't save the job's results: {error!r}")
@@ -2271,6 +2441,8 @@ def cmd_run(job_id: str) -> int:
             # Atomic: a reader that saw "1" of "124" would report the job as finished with the wrong code.
             # Written first: nothing after it may keep the job from being recorded as finished.
             try:
+                # Before the exit code: a client that sees the job end finds the record already there.
+                put_engine_unavailable_live(job_id, unavailable, log)
                 write_exit_code(d, job_id, code, log)
                 # The log is complete: later problems go to stderr so its last line stays the exit code.
                 put_output_final_live(job_id, late_log)
@@ -2460,6 +2632,37 @@ def cmd_workdir(job_id: str) -> int:
 
 
 DOCTOR_HELPER_TIMEOUT_SECONDS = 30
+CLAUDE_DOCTOR_REGION = "ca-central-1"  # the Region of the inference profiles the runtime role may invoke
+
+
+def claude_doctor_report() -> dict:
+    """The claude engine's health: the binary and version, and Bedrock access for the default profile.
+
+    Uses boto3 with the runtime role (no aws CLI, no shell), so the result always comes back inside the
+    doctor JSON. The access check is one converse call with max tokens 1 on the default profile."""
+    out: dict = {"claude_profile": CLAUDE_MODELS["sonnet"]}
+    binary = shutil.which("claude") or ("/usr/local/bin/claude" if os.access("/usr/local/bin/claude", os.X_OK) else None)
+    if not binary:
+        out["claude_version"] = None
+        return out
+    try:
+        done = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=20, check=False)
+        out["claude_version"] = done.stdout.strip().splitlines()[0] if done.stdout.strip() else None
+    except Exception as error:
+        out["claude_version"] = None
+        out["claude_version_error"] = type(error).__name__
+    try:
+        import boto3
+
+        runtime = boto3.client("bedrock-runtime", region_name=CLAUDE_DOCTOR_REGION)
+        runtime.converse(modelId=CLAUDE_MODELS["sonnet"], messages=[{"role": "user", "content": [{"text": "hi"}]}],
+                         inferenceConfig={"maxTokens": 1})
+        out["claude_access"] = True
+    except Exception as error:
+        code = getattr(error, "response", {}).get("Error", {}).get("Code") if hasattr(error, "response") else None
+        out["claude_access"] = False
+        out["claude_access_error"] = (code or type(error).__name__)[:100]  # the message may carry request details
+    return out
 
 
 def cmd_doctor() -> int:
@@ -2487,6 +2690,8 @@ def cmd_doctor() -> int:
         report["memory_gb"] = None
     report["storage_mounted"] = os.path.ismount("/mnt/s3files")
     report["developer"] = os.environ.get("KR_DEVELOPER")
+
+    report.update(claude_doctor_report())
 
     try:
         import boto3

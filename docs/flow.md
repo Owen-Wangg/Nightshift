@@ -46,6 +46,8 @@ kr checks the manifest before anything starts and lists every problem at once:
 - A task branch may not equal, or differ only by case from, `agent/integration-<name>` or the `base`, and may not be a folder of one of them (`agent/a` and `agent/a/b`). Ref names git refuses (a part ending in `.lock` or starting with `.`) are rejected.
 - At most 8 tasks, 50 files per task, 8000 characters per text.
 
+Agent jobs (planner, workers, reviewer, fix rounds) run on the same engine as `kr run`: `KR_ENGINE`, else the engine saved by `kr engine`, else claude. The manifest has no engine key, so set `KR_ENGINE=kiro` for a Kiro flow.
+
 The file lists go into each worker's prompt. kr also checks them after the worker: each test job first lists the files its branch changed against the base (`git diff --name-only <base>...<branch>`, the base being `base` or the remote's default branch). A changed file outside the task's `files` is a violation. It counts as a failed task: there is a fix round with the file names in the prompt, and nothing is integrated while one remains. Paths are compared unquoted (`core.quotepath=off`, and git's C-style quoting is undone). If the list can't be produced (for example the base can't be fetched) and the tests otherwise pass, the flow stops as unresolved with that task listed, because it never integrates with the ownership rule unchecked. The check runs inside the test job, so it adds no job.
 
 ## Steps

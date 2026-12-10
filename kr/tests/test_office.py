@@ -187,7 +187,7 @@ def test_jobs_fields_order_and_limit(server, s3):
     running, done = data["jobs"]
     assert running.pop("elapsed") > 0 and 0 <= running.pop("beat_age") <= 5  # both depend on the clock
     assert running == {"id": J2, "short": "0a1b", "role": "ops", "role_source": "inferred",
-                       "mode": "exec", "repo": None,
+                       "mode": "exec", "repo": None, "engine": None, "engine_unavailable": None,
                        "summary": "npm test " + "x" * 111, "prompt": "npm test " + "x" * 200, "state": "running", "exit_code": None,
                        "started_at": "2026-12-03T23:00:00Z", "activity": "tool", "last_line": "[tool] Read a", "last_tool": "Read a",
                        "tools": 1, "subagents": 0, "blocked": 0,
@@ -205,6 +205,17 @@ def test_summary_is_the_first_line_and_prompt_is_the_full_text(server, s3):
     job = api(server, "/api/jobs")[2]["jobs"][0]
     assert job["summary"] == "First line"
     assert job["prompt"] == long_prompt[:office.PROMPT_CHARS]
+
+def test_jobs_show_the_engine_and_why_it_was_unavailable(server, s3):
+    finished_job(s3, J1, "1", spec={"mode": "run", "prompt": "a", "repo": {"slug": "o/r"}, "engine": "claude"})
+    s3.put(J1, "result.json", json.dumps({"status": "clean", "engine_unavailable": {"reason": "bedrock-throttle",
+                                                                                     "engine": "claude", "message": "Bedrock is throttling requests"}}))
+    finished_job(s3, J2, "0", spec={"mode": "run", "prompt": "b", "repo": {"slug": "o/r"}})
+    jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
+    assert jobs[J1]["engine"] == "claude"
+    assert jobs[J1]["engine_unavailable"] == {"reason": "bedrock-throttle", "message": "Bedrock is throttling requests"}
+    assert jobs[J2]["engine"] == "kiro" and jobs[J2]["engine_unavailable"] is None
+
 
 def test_jobs_returns_at_most_30_newest(server, s3):
     for n in range(35):

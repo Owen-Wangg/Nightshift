@@ -5,9 +5,9 @@ How to use `kr` from a developer's laptop. Setup is in the [Deployment Guide](de
 ## First 15 minutes
 
 1. Install `kr` (step 1 below).
-2. Create the two keys (step 2) and run `kr onboard` (step 3, roughly 5 minutes).
-3. In any git repository, run `kr exec "echo hi"`. It runs on your current files, uses no Kiro credits and prints `hi`.
-4. Run `kr run "Explain what this repository does"`. When it ends, `kr logs` shows the output. A task that changes code ends with an `agent/*` branch on your fork and a compare link.
+2. Check the prerequisites and create your GitHub token (step 2), then run `kr onboard` (step 3, roughly 5 minutes).
+3. In any git repository, run `kr exec "echo hi"`. It runs on your current files, uses no AI and prints `hi`.
+4. Run `kr run "Explain what this repository does"`. It runs on Claude Code on Amazon Bedrock unless you chose Kiro. When it ends, `kr logs` shows the output. A task that changes code ends with an `agent/*` branch on your fork and a compare link.
 5. Run `kr stop` so the session stops billing. If a command misbehaves, run `kr doctor`.
 
 Everything else is reference. The command table is in step 4 of the quick start, and the limits are at the end of this page.
@@ -19,15 +19,17 @@ Your team lead has set up the account once (see [Setting up an account](deployme
 **1. Install** (needs [uv](https://docs.astral.sh/uv/getting-started/installation/) and git; the repository is private, so git must be able to read it):
 
 ```bash
-uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"
+uv tool install "git+https://github.com/OWNER/Kiro-AgentCore#subdirectory=kr"
 ```
 
-If you install from a fork, replace `UBC-CIC` with the fork's owner, or you get the upstream code.
+Replace `OWNER` with the owner of the repository you use (your fork, for example), or you get that repository's code.
 
-**2. Get two keys:**
+**2. Check the prerequisites for your engine, and get a GitHub token.** You need the prerequisites of at least one engine:
 
-- A **Kiro API key** from [app.kiro.dev](https://app.kiro.dev). Your Kiro admin has to enable API keys, and they need a Pro+ plan.
-- A **GitHub fine-grained token** on your own account. Limit it to the repositories the agent should push to (normally your forks), with Contents and Pull requests set to read and write, and everything else to no access.
+- **Claude Code on Amazon Bedrock (the default).** An AWS account where access to the Anthropic models (Sonnet, Haiku, Opus) is enabled in Amazon Bedrock. An admin enables it once in the account. kr calls Bedrock in `ca-central-1` through `us.` cross-Region inference profiles, and `global.` profiles are denied. The runtime role signs the calls, so Claude needs no API key. See the [data residency table](security-guide.md#claude-engine-data-residency-iam-and-guard).
+- **Kiro (optional).** A Kiro Pro+ subscription and a **Kiro API key** from [app.kiro.dev](https://app.kiro.dev). Your Kiro admin has to enable API keys.
+
+You always need a **GitHub fine-grained token** on your own account. Limit it to the repositories the agent should push to (normally your forks), with Contents and Pull requests set to read and write, and everything else to no access.
 
 **3. Set up your runtime** (roughly 5 minutes; every duration in this guide is approximate):
 
@@ -36,16 +38,16 @@ aws sso login --profile <PROFILE>
 kr onboard --profile <PROFILE> --region <REGION>
 ```
 
-`kr onboard` and `kr upgrade` stop before changing anything if the stack has `MaxLifetimeSeconds` below `JobTimeoutSeconds` + 1800 (edit the parameters in CloudFormation, see the [Deployment Guide](deployment-guide.md#change-the-maximum-lifetime-of-an-existing-runtime)). `kr onboard` also refuses a new name whose runtime name (prefix and name joined with `_`) another stack already uses; pick another `--name`. It asks for both keys with hidden input and stores them in AgentCore Token Vault. It then deploys your own runtime and runs `kr doctor` to check everything. Your settings go in `~/.kiro-remote/config.json`.
+`kr onboard` and `kr upgrade` stop before changing anything if the stack has `MaxLifetimeSeconds` below `JobTimeoutSeconds` + 1800 (edit the parameters in CloudFormation, see the [Deployment Guide](deployment-guide.md#change-the-maximum-lifetime-of-an-existing-runtime)). `kr onboard` also refuses a new name whose runtime name (prefix and name joined with `_`) another stack already uses; pick another `--name`. It asks which engines you want (`claude`, `kiro` or both; the default is `claude` only), then asks with hidden input for your GitHub token and, only if you chose Kiro, your Kiro API key. It stores them in AgentCore Token Vault. `KR_ENGINES=claude,kiro` answers the engine question in automation, and `KR_KIRO_API_KEY` supplies the Kiro key. Re-running onboard keeps the engines you chose and the stored Kiro key (press Enter at the prompt). It then deploys your own runtime and runs `kr doctor` to check everything. Your settings go in `~/.kiro-remote/config.json`.
 
 **4. Use it** from inside any git repository:
 
 | Command | What it does |
 |---------|--------------|
-| `kr exec "npm test"` | Runs a command on your **current local changes**, uncommitted ones included, and streams the output. No AI, no Kiro credits. Its exit code is the command's. |
+| `kr exec "npm test"` | Runs a command on your **current local changes**, uncommitted ones included, and streams the output. No AI, so no engine is involved. Its exit code is the command's. |
 | `kr exec "npm run build" --fetch dist` | Same, then downloads `dist/` into the current folder |
 | `kr shard --jobs 4 -- pytest -q tests` | Splits a pytest run by test file across 4 microVMs (one new session each, started together), waits for all, prints one table and the failed test ids, and exits 0 only if every shard passed. Each shard runs your command with only its own files, so `-n auto` still works inside each microVM. kr stops the sessions it started when it is done, on Ctrl+C and on errors. See [kr shard](shard.md). |
-| `kr run "Fix the flaky login test"` | Gives Kiro a task in a fresh copy of the repository from GitHub: it sees only what is pushed, not your local or uncommitted changes (use `kr exec` for those). Kiro pushes an `agent/*` branch to your fork and prints a link for opening the PR. |
+| `kr run "Fix the flaky login test"` | Gives the agent (your default engine: Claude unless you chose Kiro) a task in a fresh copy of the repository from GitHub: it sees only what is pushed, not your local or uncommitted changes (use `kr exec` for those). The agent pushes an `agent/*` branch to your fork and prints a link for opening the PR. |
 | `kr fan prompts.txt` | Starts one background `kr run` per line of the file (`-` reads standard input), all with the same `--repo`, `--base` and `--model`, and prints the job IDs. Refuses an empty file, a blank line, or more than 8 prompts (`--max-jobs N` raises the limit; `0` or a negative number is a usage error from the argument parser, exit code 2). |
 | `kr fan prompts.txt --stop-when-done` | After starting the jobs, waits until every job it started has an `exit_code` in S3 (the read `kr status` uses; no microVM is started, checked every 30 seconds), then stops the fan session; exits 1 if any job's `exit_code` is not 0. `--timeout MINUTES` stops waiting after that long (default 480; kr itself does not know the stack's job timeout, which is 7 h 30 min unless you set `JobTimeoutSeconds`). Ctrl+C, a timeout, five failed S3 reads in a row, or a failed stop leave the session running and print `kr stop --session ...`. It also leaves the session running if another job of this machine on the same session has no `exit_code` yet, and it never stops any other session. Jobs that can't be confirmed as started (`[unconfirmed]`) prevent the automatic stop. After the last `exit_code` it waits until 60 seconds have passed since that file was written (20 seconds when S3 gives no time) for the final log lines, then re-checks other jobs. A job with no `exit_code` and no heartbeat in S3 for 15 minutes, seen on two polls in a row, counts as dead only if the session agrees: kr then asks the session (`kr-remote status`, which may wake it) and a job it reports as running or finished is still waited for. If the session can't be reached, the S3 rule alone decides. A dead job makes kr stop waiting for it, leave the session running and exit 1; another job on the session with that state no longer blocks the stop. |
 | `kr fan prompts.txt` with `[files: ...]` | A line may declare the files or folders its prompt may edit: `[files: src/api/, docs/api.md] Add the endpoint`. Entries are comma separated, relative to the repository, with no `..`; globs such as `src/*.py` work. Write it after the optional role (`qa: [files: tests/] Add tests`) and before the prompt; the tag is removed from the prompt. An empty list, an absolute or `..` path, or a tag with no prompt is refused with the line number. Before any job starts, kr compares the declared lists of all lines with the overlap rule `kr flow` uses (conservative: two globs in one folder overlap, and so does an entry like `.` or an unusable path) and refuses with one line per overlapping pair, such as `line 1 and line 3: 'src/' overlaps 'src/a.py'`. `--allow-overlap` starts the jobs anyway. A line with a list gets a sentence appended to its prompt: the agent owns only those paths and must not change any other file. kr does not check the changed files afterwards, so this is guidance for the agent, not enforcement. Lines without `[files: ...]` are neither compared nor changed. |
@@ -54,8 +56,8 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr ship 'agent/office-*' --into integration/NAME --test "npm test"` | Runs `kr merge` and, only when it passed, opens the upstream PR with `gh`, merges it, fast-forwards local `main`, pushes `main` to your fork and deletes the merged branches on the fork. `--dry-run` prints the steps. See [kr ship](merge.md#kr-ship). |
 | `kr office` | Opens a read-only local pixel-art office where each job is a character; click one for its live log. Shows the newest 30 jobs; `--limit N` (1 to 100) changes that. See [kr office](#kr-office). |
 | `kr run --protect-tests "..."` | Same as `kr run`, and also asks the guard to block edits to existing test files for this job. Also accepted by `kr resume` and `kr fan`. See [Protecting existing tests](#protecting-existing-tests). |
-| `kr engine [kiro\|claude]` | Shows the default agent engine and where it comes from, or saves `kiro` or `claude` as the default in `~/.kiro-remote/config.json` (needs `kr onboard` first). See [Switching to Claude when Kiro credits run out](#switching-to-claude-when-kiro-credits-run-out). |
-| `kr run --engine claude "..."` | Runs this job with Claude Code on Amazon Bedrock instead of Kiro. Also accepted by `kr fan` and `kr resume`. |
+| `kr engine [kiro\|claude]` | Shows the default agent engine and where it comes from, or saves `kiro` or `claude` as the default in `~/.kiro-remote/config.json` (needs `kr onboard` first). See [Choosing an engine](#choosing-an-engine). |
+| `kr run --engine kiro "..."` | Runs this job with Kiro (or `--engine claude` for Claude Code on Amazon Bedrock) instead of your default engine. Also accepted by `kr fan`. On `kr resume`, `--engine OTHER` is a handoff, see [Choosing an engine](#choosing-an-engine). |
 | `kr run --role qa "..."` | Records the job's role (`ceo`, `board`, `dev`, `qa`, `research`, `ops`, or `judge` stored as `board`) for [kr office](#kr-office). Also accepted by `kr resume` and `kr fan`; in `kr fan` files a line can start with `<role>:`. |
 | `kr resume "Also add a test"` | Follow-up in the same conversation (defaults to the last task; or `kr resume <job> "..."`). If the session that ran the job has ended, it starts a new one and restores the conversation and the saved work ([details](#what-survives-when-a-job-ends)). |
 | `kr status` | Lists your recent jobs and their state. With no current session that is probably still running, it reads the job folders synced to S3 and starts no microVM: a job with an exit code (`exit_code-live`, which the runtime puts to S3 when the job ends, else the `exit_code` file) is finished, otherwise it is `running` if its heartbeat (`heartbeat-live`, which the runtime puts to S3 every 60 seconds, else the `heartbeat` file) is under 90 seconds old and `stale` if not (the job stopped or the S3 copy is behind). A `stale` job whose session kr knows was stopped, or is past 8 hours, shows `stopped`, and so does one whose last heartbeat (or start time, when it has none) is more than 8 hours old, because no session lives that long. The S3 copy can lag the live state by a short time, so a job may briefly show an older state. If S3 can't be read (for example `AccessDenied`) or holds no job folders, kr says so in one line and uses a short-lived session as before. With a current session it asks that session. `--running` and `--failed` keep only running jobs, or jobs that exited non-zero or stopped, among the ones listed. `--json` prints a JSON array on stdout and sends the progress notes (the "From the S3 copy" line, "No jobs yet", "No ... jobs among the latest ones") to stderr, so you can pipe it. Each element has the keys `id`, `state`, `mode`, `started_at`, `repo` and `summary`. The `--running` and `--failed` filters apply to the latest 20 jobs, and when nothing matches stdout is `[]`. Rows from the runtime that are malformed are skipped. |
@@ -65,7 +67,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 | `kr completion bash` | Prints a tab-completion script for commands, options and the choice values of options, including the options of `kr admin <sub>`, `--help` and `--version` (`zsh` works too). Only an option followed by a space and its value completes, not the `=` form. Install it with `kr completion bash >> ~/.bashrc`. |
 | `kr logs [job]` | Follows a job's output (`--no-follow` to just print it). If the job has finished (its `exit_code` is in S3), kr prints `output.log` from S3 and starts no microVM; the copy can lag the live log by a short time. A job still running, or an S3 read that fails, goes through the session as before (a current session, else a short-lived one). If kr knows the job's session ended (`kr stop`, or past 8 hours), it prints the S3 log if there is one and never starts a session. |
 | `kr fetch <path> --job <job>` | Downloads files from a job's workspace, or from `/mnt/s3files/...`. See [Windows and macOS notes](#windows-and-macos-notes) for Git Bash and backslash paths. |
-| `kr attach` | Live Kiro session in tmux. Detach with Ctrl+B then D, and reattach with `kr attach`. |
+| `kr attach` | Live Kiro session in tmux (it starts kiro-cli, so it needs the Kiro engine). Detach with Ctrl+B then D, and reattach with `kr attach`. |
 | `kr stop` | Ends the session now, so it stops billing. If AWS rejects a locally recorded session ID as malformed, kr removes it from local state and says so |
 | `kr stop --all` | Ends every session kr has recorded on this machine (see `kr sessions`), stopping up to 8 at a time (the per-session lines and the exit code are the same as when one at a time), prints one line per session, goes on when one fails, forgets the ones it ended, and exits non-zero if any could not be stopped. Can't be combined with `--session`. |
 | `kr pool start N` | Starts N sessions in parallel (1 to 16) and warms each one: it runs a trivial job that creates the exec workspace for the current repository and, if the repository has `kr/pyproject.toml`, runs `uv sync` in `kr/`, so a later `kr exec` in that session skips the sync. A session that fails to warm is stopped and reported, and the command exits 1; if the stop fails too, the session stays in `kr sessions` and kr prints `kr stop --session <id>`. Ctrl+C stops the sessions that are not in the pool yet (exit 130). Pool membership and the repository each session was warmed for are kept in `pool.json` next to `state.json`. |
@@ -74,7 +76,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 | Using the pool | `kr shard`, `kr run --new-session` and `kr exec --new-session` take an idle, probably alive pool session first and start a cold one (about 25 s) only when none is free. `kr shard` takes sessions warmed for the current repository first, and releases a pool session as soon as its shard passed or failed, so a second run right after reuses it. A pool session whose shard did not finish cleanly is cancelled, removed from the pool and stopped. Idle pool sessions bill until the 1 h idle timeout or `kr pool stop`; the pool trades cost for speed. |
 | `kr sessions` | Lists the sessions kr started from this machine (run, exec, fan, or other: `kr attach`, `kr sh`, lookups) with their age and idle time. A session is marked `probably alive` when it was used less than the idle timeout (minus a 60 second margin) ago and started less than 8 hours ago; kr can't ask AWS, so this is an estimate. Sessions started by another machine, or before this version, are not listed. `kr sessions --json` prints a JSON array on stdout with the keys `id`, `mode`, `current`, `started`, `last_used` (Unix times), `age_seconds`, `idle_seconds` (both `null` when kr has no timestamps) and `probably_alive`; it prints `[]` when no session is recorded. |
 | `kr doctor` | Checks the AWS login, runtime, image, keys and token expiry, and says what to fix. It also lists one object under `s3://<bucket>/agents/users/<dev>/jobs/` (the place `kr status`, `kr logs` and `kr fetch` read job results from): `[FAIL]` on `AccessDenied`, `[warn]` on other errors. The probe is a list call, so it tests `s3:ListBucket`, not `s3:GetObject`. If kr's `state.json` can't be read, it warns that it can't tell whether a session is still running. |
-| `kr keys` | Replaces your Kiro key and GitHub token (no redeploy) |
+| `kr keys` | Replaces your GitHub token and, if you use Kiro, your Kiro key (no redeploy). If you set up only Claude, it offers to add Kiro. |
 | `kr upgrade` | Moves your runtime to the latest agent image (`--image build-7` rolls back to a specific build). It waits until the stack update finishes (usually 4 to 5 minutes, approximate; it gives up after 60 minutes and says to check CloudFormation, and a throttled status call is retried); `--no-wait` starts it, prints the stack name, target image and how to check, and returns. Ctrl+C while waiting does not stop the update. Check it with `kr doctor`. |
 | `kr offboard` | Deletes your runtime and keys. If the stack was already deleted, it deletes a key provider only when it carries your `KrIdentity` tag (or an `Owner` tag equal to your name); otherwise it reports a problem, keeps your local settings and exits 1. |
 | `kr sh "ls /mnt/s3files"` | Runs a raw shell command on the microVM (debugging) |
@@ -84,7 +86,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 
 `kr run --new-session` starts a separate microVM and makes it the current session, so later jobs, `kr stop` and `kr attach` use it. The session you left is no longer tracked by kr; it ends at its idle timeout, or stop it with `kr stop --session SESSION_ID`. The job is saved in the local job list as soon as it is started, so `kr logs` and `kr status` find it.
 
-`kr fan` jobs share one session, so they share its CPU and your Kiro credits, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed. If the one-call start fails with an answer from the runtime, nothing was started and nothing is recorded. If the connection drops or times out, kr asks the session (`kr-remote status`, else the S3 copy) which jobs exist and records only those; jobs it can't confirm are recorded as `[unconfirmed]` and listed that way. After the 90 second "Couldn't start the command" timeout with no job started, kr starts the jobs one at a time on the same session. `kr exec` and `kr resume` record the job before starting it and drop the record again when the check shows it never started. With `--new-session` the fallback for older images reuses the new session instead of opening a second one. On a runtime image that has `kr-remote start-many`, `kr fan` wakes the session once and starts all jobs in one call; on an older image it starts them one by one.
+`kr fan` jobs share one session, so they share its CPU and your engine's credits or Bedrock quota, and the session keeps billing until you run `kr stop`. Every prompt is checked before the first job starts. If starting a job fails part way, the jobs already started keep running and are listed. If the one-call start fails with an answer from the runtime, nothing was started and nothing is recorded. If the connection drops or times out, kr asks the session (`kr-remote status`, else the S3 copy) which jobs exist and records only those; jobs it can't confirm are recorded as `[unconfirmed]` and listed that way. After the 90 second "Couldn't start the command" timeout with no job started, kr starts the jobs one at a time on the same session. `kr exec` and `kr resume` record the job before starting it and drop the record again when the check shows it never started. With `--new-session` the fallback for older images reuses the new session instead of opening a second one. On a runtime image that has `kr-remote start-many`, `kr fan` wakes the session once and starts all jobs in one call; on an older image it starts them one by one.
 
 ### What `kr exec` sends
 
@@ -224,25 +226,54 @@ The **Office extras** button in the header of `kr office` opens a panel. **Time 
 
 **Office extras** starts with a **Daily report** button. It opens a one page summary of today's jobs: how many are done, failed (with the reason), blocked, stale or running, the estimated cost, the branches pushed (with pull request numbers) and the flows and fans. Choose **Plain text** or **Markdown** and press **Copy** to paste it into Slack or an email. The cost is an estimate from run times with the accountant's rates, not your AWS bill. Nothing is sent from the page; the button only copies.
 
-## Switching to Claude when Kiro credits run out
+## Choosing an engine
 
-kr can run a job with Claude Code on Amazon Bedrock instead of kiro-cli. Claude calls Bedrock with the runtime's IAM role, so it uses no Kiro API key and no Kiro credits; the usage is billed to your AWS account. The microVM, the guard hook, branches, `kr logs` and `kr office` work the same way.
+kr runs jobs with one of two engines. Both run in the same microVM with the same guard hook, and branches, `kr logs` and `kr office` work the same way.
+
+| | Claude Code on Amazon Bedrock | Kiro |
+| --- | --- | --- |
+| Default | Yes | No |
+| Needs | Anthropic model access in Bedrock in your AWS account | Kiro Pro+ subscription and a Kiro API key |
+| Authentication | The runtime's IAM role | The API key in Token Vault |
+| Billed to | Your AWS account | Your Kiro plan |
 
 ```bash
-kr engine claude                            # make claude the default for later jobs
-kr run "fix the failing test"               # now runs on Claude
-kr run --engine kiro "..."                  # one job back on Kiro
+kr engine                                   # which engine is used, and why
+kr engine kiro                              # make kiro the default for later jobs
+kr run "fix the failing test"               # now runs on Kiro
+kr run --engine claude "..."                # one job on Claude
 kr run --engine claude --model opus "..."   # one job on Claude, Opus
-kr engine kiro                              # back to Kiro as the default
+KR_ENGINE=kiro kr run "..."                 # the environment variable, for scripts
+kr engine claude                            # back to claude as the default
 ```
 
-- **`kr engine`** with no argument prints the engine in use and where it comes from: `$KR_ENGINE`, the `config.json` in the kr config folder (`~/.kiro-remote` unless `KR_CONFIG_DIR` says otherwise), or the built-in default `kiro`. `kr engine claude` or `kr engine kiro` saves the choice there and keeps the other settings; it needs `kr onboard` to have run.
-- **Precedence for `kr run` and `kr fan`:** `--engine`, then `$KR_ENGINE`, then the saved default, then `kiro`. An invalid `KR_ENGINE` or saved value is an error that names its source.
-- **`--model` with Claude** takes `sonnet` (the default), `haiku` or `opus`, or the full model id of one of them. Any other value is refused before a job starts. Without `--engine claude`, `--model` is the Kiro model as before.
-- **`kr resume` keeps the engine** of the job it continues, because the conversation belongs to that engine. The saved default and `$KR_ENGINE` are ignored there. `kr resume --engine` with the other engine is refused, with a message that suggests a new `kr run`.
-- **`kr status`** shows a Claude job as `run/claude` (or `resume/claude`) in the MODE column. Kiro jobs show `run` as before.
-- **Credit hint.** When a Kiro job started by `kr run` or `kr resume` ends with a non-zero exit code and the end of its log mentions credits, quota or a usage limit, kr prints `Out of Kiro credits? Switch with: kr engine claude` on stderr. It is a text match, not a check of your balance, and Claude jobs never print it.
-- **Setup.** `kr doctor` reports the installed Claude Code version and whether the default Sonnet profile is readable; a warning there is not a failure. The runtime role gets the Bedrock permissions through `kr upgrade`, and Anthropic model access must be enabled in the AWS account. The engine runs `chat` and `resume` jobs only. See [troubleshooting](troubleshooting.md#common-errors) and the [data residency table](security-guide.md#claude-engine-data-residency-iam-and-guard).
+- **`kr engine`** with no argument prints the engine in use and where it comes from: `$KR_ENGINE`, the `config.json` in the kr config folder (`~/.kiro-remote` unless `KR_CONFIG_DIR` says otherwise), or the built-in default `claude`. `kr engine claude` or `kr engine kiro` saves the choice there and keeps the other settings; it needs `kr onboard` to have run.
+- **Precedence for `kr run` and `kr fan`:** `--engine`, then `$KR_ENGINE`, then the saved default, then `claude`. An invalid `KR_ENGINE` or saved value is an error that names its source.
+- **The default changed to claude.** If you never saved an engine, kr prints a one-time notice on stderr that the default is now claude and that `kr engine kiro` switches back. Job records from before engines existed count as kiro.
+- **Which engines you set up.** `kr onboard` asks which engines you want. If you chose only claude, no Kiro key is stored, and `kr doctor` shows an info line instead of a failure for Kiro. Add Kiro later with `kr keys` and answer `y` to the Kiro question.
+- **`--model` with Claude** takes `sonnet` (the default), `haiku` or `opus`, or the full model id of one of them. Any other value is refused before a job starts. With the Kiro engine, `--model` is the Kiro model.
+- **`kr resume` keeps the engine** of the job it continues, because the conversation belongs to that engine. The saved default and `$KR_ENGINE` are ignored there. `kr resume JOB --engine OTHER [PROMPT]` is a handoff instead: see below.
+- **`kr status`** shows a Claude job as `run/claude` (or `resume/claude`) in the MODE column. Kiro jobs show `run`.
+- **The Claude engine runs `chat` and `resume` jobs only.**
+
+### When an engine is unavailable
+
+When a `kr run` or `kr resume` job ends with a non-zero exit and the end of its log shows that the engine itself stopped it, the runtime records the reason in `result.json` (`engine_unavailable`) and in S3 (`engine-unavailable-live`). The reasons are Kiro credits or monthly limit used up, Kiro throttling or a bad Kiro API key, and Bedrock throttling, a Bedrock quota or no access to the Bedrock model. This is a text match on the log, not a check of your balance or quota.
+
+- `kr status` shows `no credits`, `throttled`, `no auth`, `no quota` or `no access` in the STATE column and prints one hint line, `kr resume XXXX --engine claude` (or `kiro`) for the other engine. `kr wait` and `kr fan` print the same hint.
+- In a foreground `kr run` or `kr resume` on a terminal, kr asks `Continue on OTHER? [y/N]`. With `--bg`, without a terminal, and in `kr fan`, it prints the hint only.
+- **kr never switches engines on its own.** Nothing continues until you run the command or answer `y`.
+
+**Handoff.** `kr resume JOB --engine OTHER [PROMPT]` starts a new job on the other engine in the same workspace and branch. It is a new conversation: the old one is not restored, because the formats differ. The new job gets the original prompt, a note that a previous agent stopped partway and why, and the last 30 lines of the old output; `PROMPT`, if given, is added. `spec.json` and `result.json` record `handoff_from`. A later plain `kr resume` of the new job continues on the new engine. The other engine must be set up: Kiro needs a key (`kr keys`), Claude needs Bedrock model access.
+
+### Checking the setup
+
+`kr doctor` reports each engine on its own lines:
+
+- `Claude engine: Claude Code <version>` and `Claude engine access: Bedrock profile ... answered a one-token request` (one 1-token call on the default Sonnet profile). A failure here is a `[FAIL]` when claude is one of your engines and an info line otherwise.
+- `Kiro engine: API key in Token Vault`, or `[FAIL] Kiro engine: no API key in Token Vault` when kiro is one of your engines. If you set up only claude, you get `[info] Kiro engine: not set up (no Kiro API key needed for claude)` and how to add it.
+
+The runtime role gets the Bedrock permissions through `kr upgrade`. See [troubleshooting](troubleshooting.md#common-errors) and the [data residency table](security-guide.md#claude-engine-data-residency-iam-and-guard).
 
 ## Multi-agent workflows
 
@@ -303,7 +334,7 @@ Neither stops the runtime. Use `kr stop` to end a session.
 
 ## Project MCP servers, agents and hooks
 
-`kr run` and `kr exec` start from your repository, so commit the Kiro configuration there:
+`kr run` and `kr exec` start from your repository, so commit the Kiro configuration there (the Kiro engine reads it):
 
 - `.kiro/settings/mcp.json` for MCP servers.
 - `.kiro/agents/<name>.json` for custom agents and their hooks.
@@ -324,7 +355,7 @@ Checked inside sessions with kiro-cli 3.8.1, through `kr exec` running `/app/run
 
 Not verified: pasting images from your laptop clipboard into `kr attach` (`/paste` reads the microVM's clipboard, not your laptop's), mouse support, Kiro Powers, and `kiro-cli --cloud`.
 
-Not in the image, on purpose: Docker and Podman (they cannot run in the microVM; build container images in CodeBuild), Java, Go and Rust (the UBC CIC stack is TypeScript, Node and Python), `gh` (the agent opens no PRs; it prints a compare link) and `sudo`.
+Not in the image, on purpose: Docker and Podman (they cannot run in the microVM; build container images in CodeBuild), Java, Go and Rust (the image is built for TypeScript, Node and Python work), `gh` (the agent opens no PRs; it prints a compare link) and `sudo`.
 
 ## Limitations
 
@@ -337,7 +368,7 @@ Not in the image, on purpose: Docker and Podman (they cannot run in the microVM;
 | No inbound ports | Nothing can connect in. Use Playwright screenshots and `kr fetch` to see results. |
 | No private networks | The runtime cannot reach a VPN, a private network or services running on your laptop. |
 | Open outbound internet | Traffic leaves through the shared NAT gateway to any destination. |
-| Kiro API key | Kiro signs in with a Kiro API key, which needs a plan that allows API keys. |
+| Engine access | Claude needs Anthropic model access in Bedrock in your AWS account. Kiro signs in with a Kiro API key, which needs a plan that allows API keys. |
 | GitHub vs local files | `kr run` works on GitHub and sees only pushed code. `kr exec` sends your local changes. |
 | Push check | After a `kr run` or `kr resume` job that would otherwise exit 0, `kr` checks every local branch and a detached HEAD for new commits. An `agent/*` branch must be on your fork under the same name and commit, and any other branch must be contained in some fork ref. If not, the log says so and the job exits with code 5, even if the agent claimed a push. A job that already failed keeps its own exit code. Jobs without new commits are not affected. Unpushed commits and uncommitted changes are also saved to a safety branch (see [What survives when a job ends](#what-survives-when-a-job-ends)). |
 | Time limits | A job stops after 7 h 30 min by default (stack parameter `JobTimeoutSeconds`, at most 8 hours). A session lasts at most 8 hours and ends after 1 hour idle by default (`kr onboard --idle-timeout`). |

@@ -100,7 +100,7 @@ function sign(str, x, y, size, align) {
 function normRole(r) { return r === 'judge' ? 'board' : (ROLES.indexOf(r) >= 0 ? r : 'dev'); }
 // What an exit code means (docs/troubleshooting.md has the full table). Short form for pins, long form for the panel.
 const EXIT_SHORT = { 1: 'error', 2: 'not run', 3: 'no key', 4: 'setup', 5: 'not pushed', 6: 'guard', 124: 'timeout', 130: 'interrupted', 137: 'killed', 143: 'cancelled' };
-const EXIT_LONG = { 0: 'finished', 1: 'the agent or the command returned an error', 2: 'kr-remote could not run it (see the log)', 3: 'no Kiro key (run kr keys)',
+const EXIT_LONG = { 0: 'finished', 1: 'the agent or the command returned an error', 2: 'kr-remote could not run it (see the log)', 3: 'no API key for the engine (for kiro, run kr keys)',
   4: 'workspace gone, guard agent missing or GitHub token problem', 5: 'commits were not pushed to your fork', 6: 'the guard did not start',
   124: 'the time limit was reached', 130: 'interrupted', 137: 'killed', 143: 'cancelled or stopped (SIGTERM)' };
 function exitShort(code) { return code === null || code === undefined ? '' : (EXIT_SHORT[code] || (code > 128 && code < 160 ? 'signal ' + (code - 128) : '')); }
@@ -710,6 +710,7 @@ function fillPanel() {
   const dl = $('pInfo'); dl.textContent = '';
   row(dl, 'role', role + (j.role_source === 'inferred' ? ' (inferred from the ' + (j.mode === 'exec' ? 'command' : 'prompt') + ')' : ''));
   row(dl, 'mode', String(j.mode)); row(dl, 'repo', j.repo || '-');
+  if (j.engine) row(dl, 'engine', String(j.engine) + (j.engine_unavailable ? ' (unavailable: ' + (j.engine_unavailable.message || j.engine_unavailable.reason) + ')' : ''));
   row(dl, 'state', String(j.state) + ' (' + String(j.activity) + ')' + (j.state === 'stale' ? ': no heartbeat lately, the job has probably stopped (its session may have ended)' : ''));
   row(dl, 'exit code', j.exit_code === null || j.exit_code === undefined ? '-' : String(j.exit_code) + (exitLong(j.exit_code) ? ' (' + exitLong(j.exit_code) + ')' : ''));
   row(dl, 'started', String(j.started_at || '-'));
@@ -1375,7 +1376,7 @@ cv.addEventListener('mousemove', ev => {
   if (r) { cv.style.cursor = r.cursor; cv.title = r.label; return; }
   const c = hit(p); cv.style.cursor = c ? 'pointer' : 'default';
   const j = c && jobsById.get(c.id);
-  cv.title = j ? String(j.prompt || j.summary || '').slice(0, 600) : '';   // native tooltip, text only
+  cv.title = j ? (j.engine ? '[' + j.engine + (j.engine_unavailable ? ', engine unavailable' : '') + '] ' : '') + String(j.prompt || j.summary || '').slice(0, 600) : '';   // native tooltip, text only
 });
 function isTyping(el) { return !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable === true); }
 function navOrder() { return order.filter(id => jobMatches(jobsById.get(id) || {})); }   // the jobs the keys number: those the filters show

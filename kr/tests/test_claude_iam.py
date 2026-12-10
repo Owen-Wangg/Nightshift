@@ -54,35 +54,3 @@ def test_no_wildcard_bedrock_or_marketplace():
 
 def test_image_include_has_claude_folder():
     assert "claude" in provisioning._IMAGE_INCLUDE
-
-
-def test_claude_lines_ok():
-    out = []
-    doctor._report_claude(["claude-version: 2.1.0 (Claude Code)", "claude-access: ok ACTIVE"],
-                          lambda level, what, fix=None: out.append((level, what)))
-    assert out[0] == ("ok", "Claude Code: 2.1.0 (Claude Code)")
-    assert out[1][0] == "ok" and "us.anthropic.claude-sonnet-5-5" in out[1][1]
-
-
-def test_claude_access_denied_is_a_warning():
-    out = []
-    doctor._report_claude(["claude-access: fail AccessDenied"], lambda level, what, fix=None: out.append((level, what)))
-    assert out == [("warn", "Claude engine access: AccessDenied")]
-
-
-class _Remote:
-    def __init__(self, result):
-        self.result = result
-
-    def run(self, command):
-        if isinstance(self.result, BaseException):
-            raise self.result
-        return self.result
-
-
-def test_probe_parses_and_stays_silent_when_absent():
-    got = doctor._probe_claude(_Remote((0, "claude-version: 2.1\nclaude-access: ok ACTIVE\n")))
-    assert got == ["claude-version: 2.1", "claude-access: ok ACTIVE"]
-    assert doctor._probe_claude(_Remote((0, ""))) == []
-    assert doctor._probe_claude(_Remote(RuntimeError("x"))) == []
-    assert doctor._probe_claude(object()) == []

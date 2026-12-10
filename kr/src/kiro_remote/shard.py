@@ -588,9 +588,19 @@ def cmd_shard(ctx, jobs: int, command: str, history: bool = False, weights_file:
         pool.shutdown(wait=not interrupted, cancel_futures=True)
         sessions.stop_all()
     print(format_report(results, interrupted), flush=True)
+    _print_handoff_hints(ctx, results)
     if write_weights is not None:
         _write_weights(Path(write_weights) if write_weights else base / WEIGHTS_NAME, results)
     return combine_exit(results, interrupted)
+
+
+def _print_handoff_hints(ctx, results: list[ShardResult]) -> None:
+    """One hint line per ended, failed shard job whose engine stopped it. Never prompts, never switches engines."""
+    from . import commands as c
+
+    for result in results:
+        if result.job_id and result.code not in (None, 0) and (record := c.engine_unavailable(ctx, result.job_id)):
+            c.print_handoff_hint(result.job_id, record)
 
 
 def _write_weights(path: Path, results: list[ShardResult]) -> None:

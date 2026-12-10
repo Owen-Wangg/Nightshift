@@ -282,7 +282,8 @@ def remote(env, monkeypatch):
 def healthy_report(**extra):
     expires = (datetime.now(timezone.utc) + timedelta(days=90)).strftime("%Y-%m-%d %H:%M:%S UTC")
     report = {"cpus": 2, "memory_gb": 8, "node": "v24.0.0", "kiro_cli": "kiro 1.2", "storage_mounted": True,
-              "kiro_key": True, "github_token": True, "github_login": "alice", "github_token_expires": expires}
+              "kiro_key": True, "claude_version": "2.1.0 (Claude Code)", "claude_access": True,
+              "claude_profile": "us.anthropic.claude-sonnet-5-5", "github_token": True, "github_login": "alice", "github_token_expires": expires}
     report.update(extra)
     return report
 
@@ -295,7 +296,7 @@ def test_full_run_passes_and_runs_kr_remote_doctor(env, remote, capsys):
     assert "Checking the runtime itself" in captured.err
     assert "[ok  ] Session: 2 vCPU, 8 GB, v24.0.0, kiro 1.2" in captured.out
     assert "[ok  ] Shared storage mounted at /mnt/s3files" in captured.out
-    assert "[ok  ] Kiro API key in Token Vault" in captured.out
+    assert "[ok  ] Kiro engine: API key in Token Vault" in captured.out
     assert "[ok  ] GitHub token for alice, expires " in captured.out
     assert "All good." in captured.out
 
@@ -322,8 +323,8 @@ def test_missing_storage_and_kiro_key_fail(env, remote, capsys):
     out = capsys.readouterr().out
     assert "[FAIL] Shared storage mounted at /mnt/s3files" in out
     assert "Check the developer stack's access point and runtime role." in out
-    assert "[FAIL] Kiro API key in Token Vault" in out
-    assert "fix: No key. Run `kr keys`." in out
+    assert "[FAIL] Kiro engine: no API key in Token Vault" in out
+    assert "No key. Run `kr keys` to store a Kiro API key" in out
     assert "2 problem(s) found." in out
 
 
@@ -332,7 +333,7 @@ def test_missing_github_token_fails(env, remote, capsys):
     assert run(quick=False) == 1
     out = capsys.readouterr().out
     assert "[FAIL] GitHub token in Token Vault" in out
-    assert "fix: Not stored. Run `kr keys`." in out
+    assert "fix: Not stored. Run `kr keys` to store a GitHub token." in out
 
 
 def test_rejected_github_token_fails(env, remote, capsys):

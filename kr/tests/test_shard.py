@@ -495,3 +495,16 @@ def test_registry_passes_the_repo_slug_to_claim(world, monkeypatch):
     monkeypatch.setattr(shard, "claim", lambda ctx, mode="exec", repo=None: seen.append(repo))
     shard.cmd_shard(world.ctx, 1, "pytest tests/test_a.py")
     assert seen == ["local/x"]
+
+
+def test_handoff_hints_only_for_failed_jobs_whose_engine_stopped_them(monkeypatch, capsys):
+    from kiro_remote import commands as c
+
+    record = {"reason": "bedrock-throttle", "engine": "claude", "message": "Bedrock is throttling requests"}
+    monkeypatch.setattr(c, "engine_unavailable", lambda ctx, job_id: record if job_id.endswith("aaaa") else None)
+    results = [shard.ShardResult(0, [], state="failed", code=1, job_id="j20261210-000000-aaaa"),
+               shard.ShardResult(1, [], state="failed", code=1, job_id="j20261210-000000-bbbb"),
+               shard.ShardResult(2, [], state="passed", code=0, job_id="j20261210-000000-cccc")]
+    shard._print_handoff_hints(None, results)
+    err = capsys.readouterr().err
+    assert err.count("kr resume") == 1 and "kr resume aaaa --engine kiro" in err

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -27,7 +28,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .aws import make_session
-from .config import IDLE_TIMEOUT_RANGE, Config, KrError, config_dir
+from .config import ENGINES, IDLE_TIMEOUT_RANGE, Config, KrError, atomic_write, config_dir, developer_engines
 from .gitlocal import _git
 from .output import say
 
@@ -46,7 +47,9 @@ _IMAGE_EXCLUDE = {"project.md", "project.example.md", "__pycache__"}
 # node_modules next to it never reaches the registry). Dotfiles are always left out. Keep in step with
 # kiro/Dockerfile and kiro/.dockerignore.
 _IMAGE_INCLUDE = {"Dockerfile", "healthcheck.py", "pip-constraints.txt", "run.sh", "kr-remote",
-                  "git-credential-tokenvault", "guard", "steering", "claude", "kr-lock"}
+                  "git-credential-tokenvault", "guard", "steering", "claude", "kr-lock", "team-steering"}
+# Steering folder of the image, and the folder of the team's files inside the build context.
+_TEAM_DIR = "team-steering"
 # kr's own lock files sit outside the build context (kiro/), so the zip carries them from <repo>/kr/ as
 # kr-lock/<name>, the folder the Dockerfile copies the uv warm-up inputs from.
 _LOCK_FILES = ("pyproject.toml", "uv.lock")
@@ -449,12 +452,74 @@ def _find_image_source(source: str | None) -> Path:
                   "repo, or pass --source.")
 
 
-def _image_files(source: Path) -> list[tuple[Path, str]]:
-    """(path, name in the zip) for each file that goes into the image build, in a stable order."""
+def resolve_team_steering(flag: str | None) -> Path | None:
+    """The team steering folder: --team-steering, else $KR_TEAM_STEERING, else the value saved in
+    config.json. None means no team steering (the image then holds only kr's own files)."""
+    value = (flag or "").strip() or os.environ.get("KR_TEAM_STEERING", "").strip()
+    if not value:
+        try:
+            data = json.loads((config_dir() / "config.json").read_text(encoding="utf-8-sig"))
+            saved = data.get("team_steering") if isinstance(data, dict) else None
+        except (OSError, ValueError, RecursionError):
+            saved = None
+        value = saved.strip() if isinstance(saved, str) else ""
+    if not value:
+        return None
+    folder = Path(value).expanduser()
+    if not folder.is_dir():
+        raise KrError(f"The team steering folder {folder} does not exist. Fix --team-steering, "
+                      "$KR_TEAM_STEERING or team_steering in config.json.")
+    return folder.resolve()
+
+
+def _save_team_steering(folder: Path) -> None:
+    """Remember the folder in config.json (other keys stay), so the next build needs no option."""
+    path = config_dir() / "config.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict) and data.get("team_steering") != str(folder):
+            data["team_steering"] = str(folder)
+            atomic_write(path, json.dumps(data, indent=2) + "\n")
+    except (OSError, ValueError, RecursionError):
+        pass  # kr isn't set up here, or the file is unreadable: the option still works for this build
+
+
+def ignored_steering(source: Path) -> list[str]:
+    """Markdown files in kiro/steering/ that git ignores (old copies of a team's files, say). The build
+    leaves them out: a team's own files come in through --team-steering."""
+    folder = source / "steering"
+    if not folder.is_dir() or shutil.which("git") is None:
+        return []
+    names = sorted(p.name for p in folder.glob("*.md") if p.name not in _IMAGE_EXCLUDE)
+    return [name for name in names
+            if subprocess.run(["git", "check-ignore", "-q", "--", f"steering/{name}"], cwd=source,
+                              capture_output=True, check=False).returncode == 0]
+
+
+def _team_files(team: Path, source: Path) -> list[tuple[Path, str]]:
+    # Git-ignored leftovers (old copies of these very team files) are not kr's own and stay out of the image.
+    own = ({p.name for p in (source / "steering").glob("*.md")} - set(ignored_steering(source))) | {"project.md"}
     files = []
+    for path in sorted(team.glob("*.md")):
+        if path.is_file() and not path.is_symlink() and not path.name.startswith("."):
+            if path.name in own:
+                raise KrError(f"{path} has the name of one of kr's own steering files ({path.name}). Rename it.")
+            files.append((path, f"{_TEAM_DIR}/{path.name}"))
+    return files
+
+
+def _image_files(source: Path, team: Path | None = None) -> list[tuple[Path, str]]:
+    """(path, name in the zip) for each file that goes into the image build, in a stable order.
+    The files of the team steering folder, when there is one, go in as team-steering/<name>."""
+    files = []
+    skipped = {f"steering/{name}" for name in ignored_steering(source)}
     for path in sorted(source.rglob("*")):
         rel = path.relative_to(source)
         if path.is_dir() or path.is_symlink() or rel.parts[0] not in _IMAGE_INCLUDE or path.suffix == ".pyc":
+            continue
+        if rel.parts[0] == _TEAM_DIR:
+            continue  # only the folder named by the option, never a leftover in the source tree
+        if rel.as_posix() in skipped:
             continue
         if any(part in _IMAGE_EXCLUDE or part.startswith(".") for part in rel.parts):
             continue
@@ -465,7 +530,9 @@ def _image_files(source: Path) -> list[tuple[Path, str]]:
     if fresh:
         files = [(p, n) for p, n in files if not n.startswith("kr-lock/")]
         files += [(path, f"kr-lock/{name}") for name, path in sorted(fresh.items())]
-        files.sort(key=lambda item: item[1])
+    if team is not None:
+        files += _team_files(team, source)
+    files.sort(key=lambda item: item[1])
     return files
 
 
@@ -476,19 +543,21 @@ def _image_bytes(path: Path) -> bytes:
     return data if b"\0" in data[:8192] else data.replace(b"\r\n", b"\n")
 
 
-def _zip_image_source(source: Path, target: Path) -> int:
-    files = _image_files(source)
+def _zip_image_source(source: Path, target: Path, team: Path | None = None) -> int:
+    files = _image_files(source, team)
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
         for path, name in files:
             archive.writestr(zipfile.ZipInfo.from_file(path, name), _image_bytes(path), zipfile.ZIP_DEFLATED)
     return len(files)
 
 
-def steering_hashes(source: Path) -> dict[str, str]:
-    """SHA-256 of each steering file that goes into the image. Some of these (kiro/steering/ubc-cic-*.md)
-    are git-ignored, so the commit SHA alone doesn't say what the image contains."""
+def steering_hashes(source: Path, team: Path | None = None) -> dict[str, str]:
+    """SHA-256 of each steering file that goes into the image. The team's files come from outside the
+    repository, so the commit SHA alone doesn't say what the image contains. Names of kr's own files
+    are plain; a team file is listed as team-steering/<name>."""
     return {name.removeprefix("steering/"): hashlib.sha256(_image_bytes(path)).hexdigest()
-            for path, name in _image_files(source) if name.startswith("steering/")}
+            for path, name in _image_files(source, team)
+            if name.startswith(("steering/", f"{_TEAM_DIR}/"))}
 
 
 def steering_digest(hashes: dict[str, str]) -> str:
@@ -512,9 +581,16 @@ def _poll_build(codebuild, build_id: str, tries: int = 4) -> dict:
 
 
 def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None,
-                      allow_dirty: bool = False) -> int:
+                      allow_dirty: bool = False, team_steering: str | None = None) -> int:
     validate_prefix(prefix)
     src = _find_image_source(source)
+    team = resolve_team_steering(team_steering)
+    if team is not None and team_steering:
+        _save_team_steering(team)
+    stray = ignored_steering(src)
+    if stray and team is None:
+        say(f"Note: {src / 'steering'} has {', '.join(stray)}, which the build no longer picks up. "
+            "To put such files in the image, pass --team-steering <folder>.")
     git_tag = git_image_tag(src)
     if git_tag and git_tag.endswith("-dirty") and not allow_dirty:
         # A build-N image moves `latest` for every developer, so it must come from committed code.
@@ -523,17 +599,17 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
                       "or pass allow_dirty (kr admin build-image --allow-dirty). Nothing was built.")
     session = _admin_session(profile, region)
     outputs = stack_outputs(session, base_stack(prefix))
-    hashes = steering_hashes(src)
-    say(f"Packaging {src} ({len(hashes)} steering files):")
+    hashes = steering_hashes(src, team)
+    say(f"Packaging {src} ({len(hashes)} steering files" + (f", team files from {team}" if team else "") + "):")
     for name, digest in hashes.items():
-        say(f"  {digest[:12]}  steering/{name}")
+        say(f"  {digest[:12]}  " + (name if name.startswith(f"{_TEAM_DIR}/") else f"steering/{name}"))
     # A zip and an S3 key of its own per build: two builds started together can't swap sources.
     token = uuid.uuid4().hex
     key = f"build/{token}.zip"
     tmp = Path(config_dir()) / f"agent-image-{token}.zip"
     tmp.parent.mkdir(parents=True, exist_ok=True)
     try:
-        files = _zip_image_source(src, tmp)
+        files = _zip_image_source(src, tmp, team)
         session.client("s3").upload_file(str(tmp), outputs["BucketName"], key)
     finally:
         tmp.unlink(missing_ok=True)
@@ -681,10 +757,24 @@ def store_keys(session: boto3.Session, names: Names, kiro_key: str | None, githu
             say(f"  Stored {provider}")
 
 
-def _prompt_keys(github_user_hint: str | None) -> tuple[str, str, str, str | None]:
-    """Ask for both keys (hidden input). KR_KIRO_API_KEY / KR_GITHUB_TOKEN skip the prompts (automation)."""
+def _ask_secret_optional(prompt: str) -> str | None:
+    """Hidden input where an empty answer is allowed (returns None)."""
+    return getpass.getpass(f"{prompt}: ").strip() or None
+
+
+def _prompt_keys(github_user_hint: str | None, kiro: str = "ask") -> tuple[str | None, str, str, str | None]:
+    """Ask for the keys (hidden input). KR_KIRO_API_KEY / KR_GITHUB_TOKEN skip the prompts (automation).
+
+    kiro says what to do about the Kiro key: "ask" (required), "optional" (Enter keeps the stored key,
+    returns None) or "skip" (the developer doesn't use the kiro engine; an env key still counts).
+    The GitHub token is always required.
+    """
     say("Your keys go straight to AgentCore Token Vault; kr never writes them to disk.")
-    kiro_key = os.environ.get("KR_KIRO_API_KEY") or _ask_secret("Kiro API key (from app.kiro.dev)")
+    kiro_key = os.environ.get("KR_KIRO_API_KEY") or None
+    if kiro_key is None and kiro == "ask":
+        kiro_key = _ask_secret("Kiro API key (from app.kiro.dev)")
+    elif kiro_key is None and kiro == "optional":
+        kiro_key = _ask_secret_optional("Kiro API key (from app.kiro.dev; Enter keeps the stored one)")
     if not os.environ.get("KR_GITHUB_TOKEN"):
         say("GitHub fine-grained token: your own account, only the repos (forks) the agent should push to,")
         say("Contents and Pull requests read and write, everything else no access.")
@@ -696,11 +786,68 @@ def _prompt_keys(github_user_hint: str | None) -> tuple[str, str, str, str | Non
     return kiro_key, github_token, login, expires
 
 
+def _choose_engines(previous: list[str] | None) -> list[str]:
+    """Which engines the developer wants: KR_ENGINES (automation), else asked, default claude only.
+
+    A KR_KIRO_API_KEY in the environment means kiro is wanted too. previous is the saved choice of a
+    re-onboard (None: none saved)."""
+    env = os.environ.get("KR_ENGINES", "").replace(",", " ").lower().split()
+    if env:
+        bad = [e for e in env if e not in ENGINES]
+        if bad:
+            raise KrError(f"$KR_ENGINES has {bad[0]!r}; use claude, kiro or both (comma separated).")
+        chosen = list(env)
+    else:
+        default = list(previous) if previous else ["claude"]
+        try:
+            answer = input(f"Which engines do you want: claude, kiro or both? [{' and '.join(default)}]: ")
+        except (EOFError, OSError):  # no terminal: take the default
+            answer = ""
+        words = answer.replace(",", " ").lower().split()
+        words = [w for w in words if w != "and"]
+        if not words:
+            chosen = default
+        elif words == ["both"]:
+            chosen = list(ENGINES)
+        elif all(w in ENGINES for w in words):
+            chosen = words
+        else:
+            raise KrError(f"Answer claude, kiro or both (you typed {answer.strip()!r}).")
+    if os.environ.get("KR_KIRO_API_KEY"):
+        chosen.append("kiro")
+    return [e for e in ENGINES if e in chosen]
+
+
+def _saved_config_or_none() -> Config | None:
+    try:
+        return Config.load()
+    except KrError:
+        return None
+
+
 def cmd_keys(profile: str | None, region: str | None) -> int:
     cfg = Config.load()
     session = make_session(profile or cfg.profile, region or cfg.region)
-    kiro_key, github_token, login, _ = _prompt_keys(cfg.github_user)
+    had = list(developer_engines(cfg))
+    engines = list(had)
+    if "kiro" not in engines and not os.environ.get("KR_KIRO_API_KEY"):
+        try:
+            answer = input("Also set up the Kiro engine (needs a Kiro API key)? [y/N]: ")
+        except (EOFError, OSError):  # no terminal: take the default
+            answer = ""
+        if answer.strip().lower() in ("y", "yes"):
+            engines.append("kiro")
+    if os.environ.get("KR_KIRO_API_KEY") and "kiro" not in engines:
+        engines.append("kiro")
+    if "kiro" not in engines:
+        mode = "skip"
+    else:
+        mode = "optional" if "kiro" in had else "ask"  # an existing Kiro key can stay
+    kiro_key, github_token, login, _ = _prompt_keys(cfg.github_user, kiro=mode)
     store_keys(session, Names(cfg.prefix, cfg.developer), kiro_key, github_token)
+    if cfg.engines is not None and "kiro" in engines and "kiro" not in cfg.engines:
+        cfg.engines = [e for e in ENGINES if e in engines]
+        cfg.save()
     if login.lower() != cfg.github_user.lower():
         say(f"Your GitHub user changed to {login}; updating the runtime...")
         _deploy_developer(session, Names(cfg.prefix, cfg.developer), {"GitHubUsername": login})
@@ -857,7 +1004,17 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
         existing = {}
     check_lifetime(existing.get("MaxLifetimeSeconds"), existing.get("JobTimeoutSeconds"))
 
-    kiro_key, github_token, login, _ = _prompt_keys(None)
+    before = _saved_config_or_none()
+    same = before is not None and before.developer == developer and before.prefix == prefix
+    previous = list(developer_engines(before)) if same and before is not None else None
+    engines = _choose_engines(previous)
+    if "kiro" not in engines:
+        kiro_mode = "skip"
+    elif previous and "kiro" in previous:
+        kiro_mode = "optional"  # a re-run keeps the Kiro key already in the Token Vault
+    else:
+        kiro_mode = "ask"
+    kiro_key, github_token, login, _ = _prompt_keys(None, kiro=kiro_mode)
     say("Storing keys...")
     store_keys(session, names, kiro_key, github_token, takeover)
     del kiro_key, github_token
@@ -886,7 +1043,10 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
         idle_timeout = int(existing.get("IdleTimeoutSeconds") or 3600)
     cfg = Config(profile=profile, region=session.region_name, prefix=prefix, developer=developer, github_user=login,
                  bucket=base["BucketName"], runtime_arn=outputs["RuntimeArn"], stack=names.stack,
-                 idle_timeout=idle_timeout)
+                 idle_timeout=idle_timeout, engines=engines, engine_notice_shown=True)
+    if same and before is not None:  # a re-run keeps the saved default engine and its notice state
+        cfg.engine = before.engine
+        cfg.engine_notice_shown = before.engine_notice_shown or before.engine is not None
     path = cfg.save()
     say(f"Saved settings to {path}.")
     ensure_log_retention(session, outputs["RuntimeArn"])
@@ -902,7 +1062,7 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
             return 1
     say("\nYou're set up. Try, from a git repository:")
     say('  kr exec "npm test"        run a command on your current changes')
-    say('  kr run "Fix the bug..."   give Kiro a task; it pushes a branch to your fork')
+    say('  kr run "Fix the bug..."   give the agent a task; it pushes a branch to your fork')
     return 0
 
 

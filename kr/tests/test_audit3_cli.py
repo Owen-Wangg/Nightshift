@@ -28,7 +28,7 @@ ROUTES = [
     (["offboard", "--delete-files", "--yes"], p, "cmd_offboard", (None, None, True, True)),
     (["admin", "deploy-base", "--prefix", "z"], p, "admin_deploy_base", (None, None, "z")),
     (["admin", "build-image", "--source", "s", "--allow-dirty"], p, "admin_build_image",
-     (None, None, "kr", "s", True)),
+     (None, None, "kr", "s", True, None)),
     (["doctor", "--quick"], doctor, "run_doctor", (True, None, None)),
     (["doctor"], doctor, "run_doctor", (False, None, None)),
     (["flow", "m.yaml", "--repo", "o/r", "--max-jobs", "3", "--dry-run"], flow, "cmd_flow",

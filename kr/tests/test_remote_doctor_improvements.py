@@ -133,7 +133,8 @@ def test_doctor_final_hint_refuses_unreadable_state(env, monkeypatch, capsys):  
 
     class FakeRemote:
         def run_json(self, cmd):
-            return {"storage_mounted": True, "kiro_key": True, "github_token": True, "github_login": "Alice"}
+            return {"storage_mounted": True, "kiro_key": True, "claude_version": "2.1", "claude_access": True,
+                    "github_token": True, "github_login": "Alice"}
 
     class Ctx:
         def __init__(self, *a):

@@ -58,9 +58,9 @@ def test_completion_lists_the_engine_command_and_flag_values():
 # ------------------------------------------------------------------ precedence
 
 
-def test_default_is_kiro_without_flag_env_or_saved(ctx, monkeypatch):
+def test_default_is_claude_without_flag_env_or_saved(ctx, monkeypatch):
     monkeypatch.delenv("KR_ENGINE", raising=False)
-    assert config.resolve_engine(None) == "kiro"
+    assert config.resolve_engine(None) == "claude"
     assert config.default_engine()[1] == "built-in default"
 
 
@@ -95,7 +95,7 @@ def test_save_engine_keeps_the_other_config_keys_and_still_loads(ctx):
 def test_kr_engine_prints_and_saves(ctx, monkeypatch, capsys):
     monkeypatch.delenv("KR_ENGINE", raising=False)
     assert cli._dispatch(parse("engine")) == 0
-    assert capsys.readouterr().out.startswith("kiro (built-in default)")
+    assert capsys.readouterr().out.startswith("claude (built-in default)")
     assert cli._dispatch(parse("engine", "claude")) == 0
     assert "claude" in capsys.readouterr().out
     cli._dispatch(parse("engine"))
@@ -135,7 +135,7 @@ def test_kiro_keeps_any_model(ctx, monkeypatch):
 def test_kiro_run_has_no_engine_key(ctx, monkeypatch):
     monkeypatch.delenv("KR_ENGINE", raising=False)
     remote = use_remote(ctx, monkeypatch, FakeRemote())
-    assert c.cmd_run(ctx, "Fix it", "o/r", None, None, True, False) == 0
+    assert c.cmd_run(ctx, "Fix it", "o/r", None, None, True, False, engine="kiro") == 0
     assert "engine" not in json.loads(remote.stdin[0])
     assert State.load().jobs[-1].engine == "kiro"
 
@@ -182,12 +182,13 @@ def test_resume_follows_the_engine_of_the_job(ctx, monkeypatch):
     assert State.load().jobs[-1].engine == "claude"
 
 
-def test_resume_refuses_a_different_engine(ctx, monkeypatch):
+def test_resume_on_a_different_engine_is_a_handoff(ctx, monkeypatch):
     add_job(ctx)
-    remote = use_remote(ctx, monkeypatch, FakeRemote())
-    with pytest.raises(KrError, match="same engine"):
-        c.cmd_resume(ctx, "abcd", "more", None, True, engine="claude")
-    assert remote.commands == []
+    remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/j1\n")]))
+    assert c.cmd_resume(ctx, "abcd", "", None, True, engine="claude") == 0
+    spec = json.loads(remote.stdin[0])
+    assert spec["engine"] == "claude" and spec["handoff_from"]["engine"] == "kiro"
+    assert spec["handoff_from"]["job"] == JOB
 
 
 def test_resume_of_a_kiro_job_ignores_the_claude_default(ctx, monkeypatch):
@@ -252,17 +253,7 @@ def run_with_log(ctx, monkeypatch, state, log, engine=None):
     return c.cmd_run(ctx, "Fix it", "o/r", None, None, False, False, engine=engine), remote
 
 
-@pytest.mark.parametrize("log", ["Error: You have run out of credits", "monthly Quota exceeded",
-                                 "Usage limit reached for this plan"])
-def test_failed_kiro_job_with_credit_error_prints_the_hint(ctx, monkeypatch, capsys, log):
-    rc, _ = run_with_log(ctx, monkeypatch, "1", log, "kiro")
-    assert rc == 1
-    assert c.CREDITS_HINT in capsys.readouterr().err
-    assert c.CREDITS_HINT == "Out of Kiro credits? Switch with: kr engine claude"
-
-
-def test_no_hint_for_other_failures_success_or_claude(ctx, monkeypatch, capsys):
-    run_with_log(ctx, monkeypatch, "1", "tests failed", "kiro")
-    run_with_log(ctx, monkeypatch, "0", "credits", "kiro")
-    run_with_log(ctx, monkeypatch, "1", "credits", "claude")
-    assert c.CREDITS_HINT not in capsys.readouterr().err
+def test_log_words_alone_no_longer_print_a_credits_hint(ctx, monkeypatch, capsys):
+    """The old regex hint is gone: only the runtime's engine-unavailable record (test_handoff.py) prints a hint."""
+    run_with_log(ctx, monkeypatch, "1", "Error: You have run out of credits", "kiro")
+    assert "kr resume" not in capsys.readouterr().err
