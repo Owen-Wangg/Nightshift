@@ -71,8 +71,11 @@ def _git(*args: str, cwd: Path | str | None = None, env: dict | None = None, che
          strip: bool = True, stdin: str | None = None) -> str:
     if shutil.which("git") is None:
         raise KrError("git isn't installed or isn't on PATH.")
-    result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True,
-                            encoding="utf-8", errors="surrogateescape", check=False, input=stdin)
+    # stdin goes as bytes: text mode on Windows turns "\n" into "\r\n", which git reads as part of the line.
+    data = None if stdin is None else stdin.encode("utf-8", "surrogateescape")
+    raw = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, check=False, input=data)
+    result = subprocess.CompletedProcess(raw.args, raw.returncode, raw.stdout.decode("utf-8", "surrogateescape"),
+                                         raw.stderr.decode("utf-8", "surrogateescape"))
     if check and result.returncode != 0:
         message = result.stderr.strip() or result.stdout.strip()
         raise KrError(f"git {' '.join(args[:2])} failed: {_printable(message)}")
@@ -523,8 +526,9 @@ def _delete_refs(root: Path, ref: str) -> None:
     The sweep needs the commit dates, so it asks git; it only runs when another refs/kr/exec-* ref exists."""
     if _other_snapshot_refs(root, ref) is not False:
         sweep_stale_refs(root)
-    result = subprocess.run(["git", "update-ref", "--stdin"], cwd=root, input=f"delete {ref}\n", capture_output=True,
-                            text=True, check=False)
+    # Bytes, not text: on Windows text mode sends "\r\n", git reads the ref name with a "\r" and fails (one more git call).
+    result = subprocess.run(["git", "update-ref", "--stdin"], cwd=root, input=f"delete {ref}\n".encode(), capture_output=True,
+                            check=False)
     if result.returncode != 0:
         _git("update-ref", "-d", ref, cwd=root, check=False)
 
