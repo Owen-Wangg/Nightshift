@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import sys
+import threading
 
 from . import __version__
 from .aws import login_hint
@@ -408,7 +409,30 @@ def _wait_options(args: argparse.Namespace) -> dict:
     return options
 
 
+_SESSION_COMMANDS = frozenset({"exec", "run", "logs", "status", "wait", "fan", "shard", "merge", "ship", "flow",
+                               "attach", "resume"})
+
+
+def _preload_sdk(command: str | None) -> None:
+    """Import boto3 and the AgentCore SDK on a background thread for a command that talks to a session, so the
+    import overlaps config and credential work. Safe: load_sdk holds one lock for the whole import chain, and
+    every other import of those packages goes through load_sdk."""
+    if command not in _SESSION_COMMANDS or os.environ.get("KR_NO_PRELOAD"):
+        return
+
+    def work() -> None:
+        try:
+            from .aws import load_sdk
+
+            load_sdk(runtime=True)
+        except Exception:  # noqa: BLE001, S110 - the command's own import reports it
+            pass
+
+    threading.Thread(target=work, name="kr-sdk", daemon=True).start()
+
+
 def _dispatch(args: argparse.Namespace) -> int:
+    _preload_sdk(getattr(args, "command", None))
     if getattr(args, "json", False):
         # stdout carries only the JSON. Progress normally goes to stdout on Windows (see
         # progress_stream), which would mix notes into the JSON there.

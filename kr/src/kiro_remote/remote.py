@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import concurrent.futures
 import contextlib
 import json
 import random
@@ -336,11 +337,64 @@ def _transient(error: BaseException) -> bool:
     return isinstance(error, OSError)
 
 
+class _PreOpened:
+    """A shell being opened on its own thread and event loop while the caller does local work.
+
+    `opened` is a concurrent future of (context manager, shell, guard). run() drives the shell on this loop."""
+
+    used = False
+
+    def __init__(self, remote: Remote):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, name="kr-preopen", daemon=True)
+        self.thread.start()
+        self.opened = asyncio.run_coroutine_threadsafe(remote._open_shell(FAST_OPEN_TIMEOUT), self.loop)
+
+    def run(self, coro) -> None:
+        self.used = True  # _run_script closes the shell itself
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        try:
+            while True:  # a wait with no timeout ignores Ctrl+C on Windows: wake up often so it is seen
+                try:
+                    return future.result(timeout=0.25)
+                except concurrent.futures.TimeoutError:
+                    continue
+        except KeyboardInterrupt:
+            future.cancel()  # cancels the task on the loop thread; _run_script's finally closes the shell
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(asyncio.sleep(0.1), self.loop).result(timeout=5)
+            raise
+
+    def close(self) -> None:
+        """Close the shell if it opened and was not used, then stop the loop. Never raises."""
+        try:
+            if not self.opened.done():
+                self.opened.cancel()
+                # the cancel lands on the loop thread; give it a moment to unwind
+                asyncio.run_coroutine_threadsafe(asyncio.sleep(0), self.loop).result(timeout=5)
+            if not self.used and not self.opened.cancelled() and self.opened.exception() is None:
+                shell_cm = self.opened.result()[0]
+                asyncio.run_coroutine_threadsafe(_quiet_exit(shell_cm), self.loop).result(timeout=10)
+        except Exception:  # noqa: BLE001, S110 - closing must not hide the real error
+            pass
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(timeout=5)
+            if not self.thread.is_alive():
+                self.loop.close()
+
+
+async def _quiet_exit(shell_cm) -> None:
+    with contextlib.suppress(Exception):
+        await shell_cm.__aexit__(None, None, None)
+
+
 class Remote:
     """One developer runtime session (one microVM)."""
 
     _known_up = False  # class defaults, so a Remote built without __init__ (tests) still works
     _open_failed = False
+    _pre: _PreOpened | None = None
 
     def __init__(self, session: boto3.Session, runtime_arn: str, session_id: str, known_up: bool = False):
         self._known_up = known_up  # the caller's hint: the session was used recently, so its microVM is up
@@ -405,6 +459,24 @@ class Remote:
         finally:
             self._woken = False  # the next command has to wake the session again
 
+    def preopen(self) -> None:
+        """Start opening a shell on a background thread; the next run() uses it, so the open overlaps local work.
+
+        Only for a session known to be up (a cold one needs the wake first). Never raises: a failed open is
+        found by run(), which then opens a shell the usual way. Call close_preopen() when done."""
+        if self._pre is not None or not (self._known_up and not self._woken):
+            return
+        try:
+            self._pre = _PreOpened(self)
+        except Exception:  # noqa: BLE001 - an optimisation only
+            self._pre = None
+
+    def close_preopen(self) -> None:
+        """Close a pre-opened shell that run() never used."""
+        pre, self._pre = self._pre, None
+        if pre is not None:
+            pre.close()
+
     def _client(self):
         load_sdk(runtime=True)
         from bedrock_agentcore.runtime import AgentCoreRuntimeClient
@@ -426,12 +498,28 @@ class Remote:
         script = build_script(command, flt.token, stdin, tty_stdin)
         # One budget for the wake and the WebSocket tries together, so the two waits do not add up.
         budget_end = time.monotonic() + WAKE_RETRY_SECONDS
+        pre, self._pre = self._pre, None  # a pre-opened shell serves one command only
         try:
+            served = False
+            if pre is not None:
+                try:
+                    self._script_sent = False
+                    pre.run(self._run_script(script, flt, FAST_OPEN_TIMEOUT, pre.opened))
+                    served = True
+                except Exception:
+                    # A failed early open (or a stale shell) before anything went out: do it the usual way,
+                    # which raises the usual errors. Once the script went out, this is the error as ever.
+                    if self._script_sent:
+                        raise
+                    flt = OutputFilter(on_text)
+                    script = build_script(command, flt.token, stdin, tty_stdin)
+                finally:
+                    pre.close()
             fast = self._known_up and not self._woken
-            if not fast:
+            if not fast and not served:
                 self.wake(budget_end)
             attempt = 0
-            while attempt < RUN_CONNECT_ATTEMPTS:
+            while attempt < RUN_CONNECT_ATTEMPTS and not served:
                 self._script_sent = False
                 self._open_failed = False
                 try:
@@ -466,10 +554,9 @@ class Remote:
                           "If it was a job, it is still running: check `kr status`.")
         return flt.rc, flt.text
 
-    async def _run_script(self, script: str, flt: OutputFilter, open_timeout: float | None = None) -> None:
+    async def _open_shell(self, open_timeout: float):
+        """Open a shell: (context manager, shell, replay guard)."""
         load_sdk(runtime=True)
-        from bedrock_agentcore.runtime.shell import ShellChannel
-
         guard = ReplayGuard()
         options: dict = {}
         try:
@@ -479,12 +566,23 @@ class Remote:
                                                           on_reconnect=guard.reconnected)
         except ImportError:  # older SDK: a close code 1001 then ends the command
             pass
-        first = self._shells == 0
         shell_cm = self._client().open_shell(runtime_arn=self.runtime_arn, session_id=self.session_id,
                                              shell_id=str(uuid.uuid4()), **options)
+        shell = await _within(shell_cm.__aenter__(), "open a shell on the runtime", open_timeout, "open")
+        return shell_cm, shell, guard
+
+    async def _run_script(self, script: str, flt: OutputFilter, open_timeout: float | None = None,
+                          opened=None) -> None:
+        load_sdk(runtime=True)
+        from bedrock_agentcore.runtime.shell import ShellChannel
+
+        first = self._shells == 0
         try:
-            shell = await _within(shell_cm.__aenter__(), "open a shell on the runtime",
-                                  SHELL_TIMEOUT if open_timeout is None else open_timeout, "open")
+            if opened is not None:  # the shell was opened early, on another thread's loop
+                shell_cm, shell, guard = await asyncio.wrap_future(opened)
+            else:
+                shell_cm, shell, guard = await self._open_shell(SHELL_TIMEOUT if open_timeout is None
+                                                                else open_timeout)
         except BaseException:
             self._open_failed = True
             raise

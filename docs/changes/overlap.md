@@ -1,0 +1,3 @@
+### Shell open and SDK import overlap with other work
+
+`kr exec` on a session that is already up opens its shell on a background thread while the snapshot is built and uploaded, then sends the exec-run script on it; a failed early open falls back to the usual path with the usual errors, and the shell is closed on every exit path. Commands that talk to a session (`exec`, `run`, `logs`, `status`, `wait`, `fan`, `shard`, `merge`, `ship`, `flow`, `attach`, `resume`) import boto3 and the AgentCore SDK on a background thread through `load_sdk` while config and credentials load (set `KR_NO_PRELOAD=1` to turn it off). `kr-remote status` reads job folders in parallel (16 threads) with the same JSON output. Older runtime images keep working.

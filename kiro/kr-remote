@@ -60,6 +60,7 @@ HEARTBEAT_LIVE_SECONDS = 60  # how often the heartbeat-live object is put straig
 OUTPUT_FINAL_MAX_BYTES = 8 * 1024 * 1024  # largest output-final.log put through the S3 API (else the tail)
 LOG_TAIL_LIVE_BYTES = 64 * 1024  # the last bytes of output.log that log-tail-live holds (see heartbeat_live)
 SWEEP_GRACE_SECONDS = 2  # escaped job processes get this long after SIGTERM, then SIGKILL
+STATUS_THREADS = 16  # parallel folder reads in `status`
 STATUS_LIMIT = 50  # `status` reads at most this many of the newest job folders
 FETCH_BACKOFF_SECONDS = (1, 3, 9)  # waits before retries 1, 2 and 3 of a failed fetch
 BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
@@ -3290,18 +3291,16 @@ def cmd_status(limit: int = STATUS_LIMIT) -> int:
         names = sorted((n for n in os.listdir(JOBS_DIR) if JOB_ID_PATTERN.match(n)), reverse=True)
     except OSError:
         names = []
-    for name in names:
-        if len(jobs) >= limit:
-            break
+    def read_job(name: str) -> Optional[dict]:
         d = JOBS_DIR / name
         try:
             spec = json.loads((d / "spec.json").read_text())
         except (OSError, ValueError):
-            continue
+            return None
         if not isinstance(spec, dict):
-            continue
+            return None
         repo = spec.get("repo")
-        jobs.append({
+        return {
             "id": d.name,
             "mode": spec.get("mode"),
             "repo": repo.get("slug") if isinstance(repo, dict) else None,
@@ -3309,7 +3308,19 @@ def cmd_status(limit: int = STATUS_LIMIT) -> int:
             "started_at": read_text(d / "started_at"),
             "state": job_state(d.name),
             "workdir_here": Path(read_text(d / "workdir") or "/nonexistent").is_dir(),
-        })
+        }
+
+    # Each folder costs several small reads on the S3 Files mount, each a network round trip: read the folders
+    # in parallel, `limit` at a time in newest-first order (a folder without a readable spec is skipped, so
+    # another chunk may be needed), and keep the same order and result as reading them one by one.
+    from concurrent.futures import ThreadPoolExecutor
+
+    position = 0
+    with ThreadPoolExecutor(max_workers=STATUS_THREADS) as pool:
+        while len(jobs) < limit and position < len(names):
+            chunk = names[position:position + (limit - len(jobs))]
+            position += len(chunk)
+            jobs.extend(job for job in pool.map(read_job, chunk) if job is not None)
     jobs.sort(key=lambda job: job["started_at"], reverse=True)
     print(json.dumps(jobs[:limit]))
     return 0

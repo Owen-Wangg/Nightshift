@@ -1721,6 +1721,8 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
     try:
         job_id = new_job_id()
         spec = {"mode": "exec", "command": command, "repo": repo, "subdir": _subdir(root)}
+        if waker is None and remote.session_id not in _NO_EXEC_RUN:
+            getattr(remote, "preopen", lambda: None)()  # the ~1 s shell open overlaps building and uploading the snapshot
         shell = _OneShell(ctx, remote, job_id, "exec", repo["slug"], command, spec, background)
         try:
             extra = (None, waker.join) if waker else ()  # (shared, ready)
@@ -1738,6 +1740,7 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
         if not shell.recorded:  # a runtime without exec-run: import-bundle ran, now start and follow
             _start_recorded(ctx, remote, job_id, "exec", repo["slug"], command, spec)
     finally:
+        getattr(remote, "close_preopen", lambda: None)()
         _release_hold(remote.session_id)
     if not shell.announced:
         say(f"Job {job_id}: {command}")
