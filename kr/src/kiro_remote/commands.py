@@ -26,6 +26,7 @@ from pathlib import Path
 from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError, ReadTimeoutError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
+from . import gitlocal
 from .aws import (
     HEARTBEAT_STALE_SECONDS,
     NETWORK_HINT,
@@ -1429,6 +1430,37 @@ def _exec_repo(ctx: Context, root: Path) -> dict:
     return {"slug": slug, "upstream": upstream, "remotes": github_remote_urls(root)}
 
 
+def _clean_commit(root: Path, history: bool, find_repo) -> tuple[str | None, dict]:
+    """(commit, repo): HEAD's commit id when the work tree is clean and HEAD is already on a remote-tracking
+    branch (then no bundle is needed), and the repository description from find_repo().
+    `git status` runs on a thread while the remotes are read.
+
+    With uncommitted changes the status is kept for snapshot_bundle, which would otherwise ask git again."""
+    if history:  # --history asks for the full history in a bundle
+        return None, find_repo()
+    outcome: dict = {}
+
+    def read() -> None:
+        try:
+            outcome["state"] = gitlocal.read_state(root)
+        except Exception:  # noqa: BLE001 - snapshot_bundle reads it again and reports the real error
+            outcome["state"] = None
+
+    thread = threading.Thread(target=read)
+    thread.start()
+    try:
+        repo = find_repo()
+    finally:
+        thread.join()
+    state = outcome.get("state")
+    if state is None:
+        return None, repo
+    commit = gitlocal.clean_pushed_commit(root, state)
+    if commit is None:
+        gitlocal.prime_state(root, state)
+    return commit, repo
+
+
 def _upload_snapshot(ctx: Context, root: Path, key: str, kind: str):
     snap = snapshot_bundle(root, kind=kind)
     try:
@@ -1505,6 +1537,7 @@ def _stop_woken(ctx: Context, remote: Remote, waker: _BackgroundWake) -> None:
 
 _ONESHELL: contextvars.ContextVar[_OneShell | None] = contextvars.ContextVar("kr_oneshell", default=None)
 _NO_EXEC_RUN: set[str] = set()  # sessions whose runtime image has no `exec-run` yet (older image)
+_NO_COMMIT_SPEC: set[str] = set()  # sessions whose runtime image can't import a commit id without a bundle
 
 
 class _OneShell:
@@ -1571,9 +1604,11 @@ class _OneShell:
 
 
 def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo: dict, history: bool,
-                    shared: SharedSnapshots | None = None, ready=None) -> None:
+                    shared: SharedSnapshots | None = None, ready=None, commit: str | None = None) -> None:
     """Get the working tree onto the runtime, falling back to bigger, self-contained bundles.
 
+    0. With `commit` (a clean tree whose HEAD is already on GitHub): just the commit id, no bundle at all.
+       A runtime that can't use it (older image, commit not fetchable) answers not-ok and step 1 follows.
     1. Just your changes; the runtime fetches the rest from GitHub (fails for repos it can't read).
     2. Full history (fails for shallow clones).
     3. The files alone, as one commit without history (always works).
@@ -1586,22 +1621,29 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
     order = ["history", "files"] if history else ["changes", "history", "files"]
     tried: set[str] = set()
     result: dict = {}
-    for kind in order:
-        if kind in tried:  # snapshot_bundle may already have upgraded to a later kind
-            continue
-        if shared is not None:
-            use_key, ref, snap_kind = shared.get(kind)
+    attempts: list[str | None] = [None] if commit is not None and remote.session_id not in _NO_COMMIT_SPEC else []
+    attempts += order
+    for kind in attempts:
+        if kind is None:  # the commit id alone
+            snap_kind = "commit"
+            bundle = {"commit": commit}
         else:
-            snap = _upload_snapshot(ctx, root, key, kind)
-            use_key, ref, snap_kind = key, snap.ref, snap.kind
-        tried.add(snap_kind)
-        spec = json.dumps({"repo": repo, "bundle": {"key": use_key, "ref": ref}}).encode()
+            if kind in tried:  # snapshot_bundle may already have upgraded to a later kind
+                continue
+            if shared is not None:
+                use_key, ref, snap_kind = shared.get(kind)
+            else:
+                snap = _upload_snapshot(ctx, root, key, kind)
+                use_key, ref, snap_kind = key, snap.ref, snap.kind
+            tried.add(snap_kind)
+            bundle = {"key": use_key, "ref": ref}
+        spec = json.dumps({"repo": repo, "bundle": bundle}).encode()
         if ready is not None:
             ready()  # the wake started in the background must be over before the first command
             ready = None
         # Not run_json: it raises on ok:false, and the reason is what picks the next bundle.
         if oneshell is not None and remote.session_id not in _NO_EXEC_RUN:
-            result = _exec_run_attempt(ctx, remote, oneshell, repo, {"key": use_key, "ref": ref})
+            result = _exec_run_attempt(ctx, remote, oneshell, repo, bundle)
             if result is None:  # an older image: this and every later attempt use import-bundle
                 _NO_EXEC_RUN.add(remote.session_id)
                 oneshell.reset()
@@ -1614,6 +1656,10 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
                 raise KrError(f"Unexpected output from the runtime (exit {rc}):\n{out.strip()[-2000:]}")
         if result.get("ok"):
             return
+        if snap_kind == "commit":  # an older image rejects the spec; otherwise the commit isn't on GitHub
+            if "bundle ref must be" in str(result.get("error", "")):
+                _NO_COMMIT_SPEC.add(remote.session_id)
+            continue  # send the bundle instead
         if snap_kind == "files" or result.get("reason") not in ("missing-prerequisites", "invalid-bundle"):
             break  # a bigger bundle can't help (and costs another upload)
         reason = ("couldn't fetch the commits your changes build on"
@@ -1666,7 +1712,7 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
     if not command.strip():
         raise KrError("The command is empty.")
     root = repo_root()
-    repo = _exec_repo(ctx, root)
+    commit, repo = _clean_commit(root, history, lambda: _exec_repo(ctx, root))
     was_fresh = ctx.state.session_is_fresh(ctx.cfg.idle_timeout) and not new_session
     current = ctx.state.session
     remote = ctx.work_session(new_session, "exec", repo["slug"], hold=True)
@@ -1678,11 +1724,13 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
         shell = _OneShell(ctx, remote, job_id, "exec", repo["slug"], command, spec, background)
         try:
             extra = (None, waker.join) if waker else ()  # (shared, ready)
-            token = _ONESHELL.set(shell)
+            more = {"commit": commit} if commit else {}
+            oneshell_var = _ONESHELL.set(shell)
             try:
-                _import_changes(ctx, remote, root, job_id, repo, history, *extra)
+                with gitlocal.deferred_cleanup():  # the snapshot's temporary ref goes while the bundle uploads
+                    _import_changes(ctx, remote, root, job_id, repo, history, *extra, **more)
             finally:
-                _ONESHELL.reset(token)
+                _ONESHELL.reset(oneshell_var)
         except BaseException:
             if waker is not None and not shell.recorded:
                 _stop_woken(ctx, remote, waker)  # a session woken for nothing would idle and bill

@@ -617,11 +617,47 @@ def refuse_existing_job(job_id: str) -> None:
         raise JobError(f"job {job_id} already exists")
 
 
+COMMIT_ID_PATTERN = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def import_commit(job_id: str, spec: dict, log, messages: List[str]) -> dict:
+    """A spec without a bundle: {"commit": "<id>"} is a commit already on GitHub (the local tree was clean).
+
+    Fetches the job repositories if the cache lacks it, then points refs/kr/jobs/<job-id> at it. When the
+    commit can't be found the result says so, and the client sends a bundle instead."""
+    commit = spec["bundle"].get("commit")
+    if not isinstance(commit, str) or not COMMIT_ID_PATTERN.match(commit):
+        raise JobError(f"bundle commit must be a full lowercase hex commit id, got {commit!r}")
+    remotes = spec["repo"].get("remotes") or []
+    if not all(isinstance(url, str) and GITHUB_HTTPS_URL.match(url) for url in remotes):
+        raise JobError("remote URLs must be https://github.com/<owner>/<repo> URLs")
+    allow_job_repos(remotes, log)
+    cache = ensure_cache(spec["repo"]["slug"], {}, log)
+    check_job_id(job_id)
+
+    def have() -> bool:
+        return git("cat-file", "-e", f"{commit}^{{commit}}", cwd=cache, check=False).returncode == 0
+
+    if not have():
+        for i, url in enumerate(remotes):
+            log(f"fetching {url}")
+            git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False, log=log)
+            if have():
+                break
+    if not have():
+        return {"ok": False, "reason": "missing-commit", "detail": f"commit {commit} is not on GitHub",
+                "log": messages}
+    git("update-ref", f"refs/kr/jobs/{job_id}", commit, cwd=cache)
+    return {"ok": True, "commit": commit, "log": messages}
+
+
 def import_bundle(job_id: str, spec: dict) -> dict:
     """The work of import-bundle: the JSON result to print ({"ok": true, "commit": ...} or the failure reason)."""
     messages: List[str] = []
     log = messages.append
     bundle = spec["bundle"]
+    if "commit" in bundle:
+        return import_commit(job_id, spec, log, messages)
     if not isinstance(bundle.get("ref"), str) or not BUNDLE_REF_PATTERN.match(bundle["ref"]) \
             or ".." in bundle["ref"] or bundle["ref"].endswith((".lock", "/", ".")):
         raise JobError(f"bundle ref must be a refs/kr/ name of letters, digits and ._/- only, got {bundle.get('ref')!r}")

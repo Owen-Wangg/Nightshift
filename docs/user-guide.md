@@ -93,7 +93,7 @@ kr onboard --profile <PROFILE> --region <REGION>
 
 ### What `kr exec` sends
 
-`kr exec` builds a git bundle of your committed work plus your uncommitted changes and untracked files that `.gitignore` does not exclude. It builds the bundle in a private temporary folder named `kr-bundle-*` (mode 0700) and removes it afterwards. New files (untracked, or staged with `git add`) are left out and listed in one line when they:
+When your work tree is clean and HEAD is already on a remote-tracking branch, `kr exec` uploads nothing: it sends the commit id and the runtime fetches the commit from GitHub (an older runtime image, or a commit it can't fetch, gets the bundle below instead). Otherwise `kr exec` builds a git bundle of your committed work plus your uncommitted changes and untracked files that `.gitignore` does not exclude. It builds the bundle in a private temporary folder named `kr-bundle-*` (mode 0700) and removes it afterwards. New files (untracked, or staged with `git add`) are left out and listed in one line when they:
 
 - are over 10 MB, would take the new files past 100 MB together, or are nested git repositories;
 - have a secret-looking name: `.env*` (except `.env.example`, `.sample`, `.template`, `.dist`), `*.pem`, `*.key`, `id_rsa*` and other SSH keys, `credentials*`, `.npmrc`, `.pypirc`, `.netrc`, `terraform.tfstate*`, `token.txt`, `token.json`, `token.yaml` (also `tokens.*`), `*-key.json` and `firebase-adminsdk-*.json`;
