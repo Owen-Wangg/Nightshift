@@ -986,6 +986,59 @@ def run_context(spec: dict, workdir: Path, base: str, commit: str, remote: str =
     return "\n".join(lines) + "\n\nTask:\n" + spec["prompt"]
 
 
+PHASE_FILE = "phases"  # in the job folder: the lines `name epoch_ms` that run.sh appends (KR_PHASE_FILE)
+PHASE_SH_PREFIX = "sh_"  # run.sh phase names carry it in result.json, so they never collide with kr-remote's own
+
+
+class PhaseTimer:
+    """Seconds since the job started for each phase of its lifecycle (time.monotonic stamps). A later stamp
+    with the same name replaces the earlier one (an engine retry runs the engine phases again)."""
+
+    def __init__(self) -> None:
+        self.mono0 = time.monotonic()
+        self.wall0 = time.time()
+        self.marks: dict = {}
+
+    def mark(self, name: str) -> None:
+        self.marks[name] = round(time.monotonic() - self.mono0, 3)
+
+    def merge_file(self, path: Path) -> None:
+        """Add the run.sh stamps. A missing file (an older image's run.sh) or a bad line adds nothing."""
+        for line in read_text(path).splitlines():
+            parts = line.split()
+            if len(parts) != 2 or not re.fullmatch(r"[a-z_]{1,40}", parts[0]):
+                continue
+            try:
+                seconds = int(parts[1]) / 1000.0 - self.wall0
+            except ValueError:
+                continue
+            self.marks[PHASE_SH_PREFIX + parts[0]] = round(max(seconds, 0.0), 3)
+
+    def summary(self) -> str:
+        """`prepare 2.1s, boot 3.4s, engine 7.4s, finish 5.2s` from the stamps that exist; a part whose stamps
+        are missing is left out."""
+        m = self.marks
+        sh_exec = m.get(PHASE_SH_PREFIX + "exec")
+        parts = []
+        if "worktree" in m:
+            parts.append(("prepare", m["worktree"] - m.get("accepted", 0.0)))
+        if "engine_start" in m and sh_exec is not None:
+            parts.append(("boot", sh_exec - m["engine_start"]))
+        if "engine_end" in m:
+            began = sh_exec if sh_exec is not None else m.get("engine_start", m["engine_end"])
+            parts.append(("engine", m["engine_end"] - began))
+            parts.append(("finish", max(m.values()) - m["engine_end"]))
+        return ", ".join(f"{name} {max(value, 0.0):.1f}s" for name, value in parts)
+
+
+_phases: Optional[PhaseTimer] = None  # set by cmd_run for the job it runs
+
+
+def phase_mark(name: str) -> None:
+    if _phases is not None:
+        _phases.mark(name)
+
+
 def prepare(job_id: str, spec: dict, log):
     """Set up the job's workspace. Returns (workdir, lock); keep the lock open until the job ends."""
     mode = spec["mode"]
@@ -1024,12 +1077,16 @@ def prepare(job_id: str, spec: dict, log):
     if mode == "run":
         remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
         cache = ensure_cache(repo["slug"], remotes, log)
+        phase_mark("cache")
         fetch(cache, "upstream", log, fork=repo.get("fork") or "")
+        phase_mark("fetch_upstream")
         # Refresh origin with --prune so remote-tracking refs of branches deleted on the fork are gone, then drop
         # local branches an earlier job left behind (see drop_stale_branches). This fetch also tells whether the
         # fork can be reached, so there is no separate ls-remote.
         origin_errors: list = []
-        if fetch(cache, "origin", log, required=False, error=origin_errors):
+        origin_fetched = fetch(cache, "origin", log, required=False, error=origin_errors)
+        phase_mark("fetch_origin")
+        if origin_fetched:
             drop_stale_branches(cache, log)
         elif repo.get("fork"):
             detail = (origin_errors[-1].strip() if origin_errors else "")[-300:]
@@ -1043,6 +1100,7 @@ def prepare(job_id: str, spec: dict, log):
         if found.returncode != 0 and repo.get("fork"):
             # A base such as agent/<name> from an earlier job exists only on the fork.
             fetch(cache, "origin", log)
+            phase_mark("fetch_base")
             source = "origin"
             found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base}^{{commit}}", cwd=cache,
                         check=False)
@@ -1053,6 +1111,7 @@ def prepare(job_id: str, spec: dict, log):
         commit = found.stdout.strip()
         workdir = WORK_ROOT / job_id
         add_worktree(cache, workdir, commit)
+        phase_mark("worktree_add")
         spec["_context"] = run_context(spec, workdir, base, commit, source)
         log(f"workspace {workdir} at {source}/{base} {commit[:12]}")
         return workdir, None
@@ -2598,6 +2657,7 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
                 log(f"couldn't check for a push: {error!r}")
         record = dict(preserve_work(workdir, job_id, problems, log), job=job_id, mode=spec.get("mode"),
                       exit_code=code, start_commit=start_commit)
+        phase_mark("safety_snapshot")
         summary = diff_summary(workdir, start_commit)
         if summary:
             record["diff"] = summary
@@ -2615,6 +2675,9 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
     counts = log_counts(d / "output.log")  # whole-log counters; kr office falls back to its log tail without them
     if counts:
         record["counts"] = counts
+    if _phases is not None:  # phases so far; finish_phases adds the last ones when the job has ended
+        _phases.merge_file(d / PHASE_FILE)
+        record["phases"] = dict(_phases.marks)
     try:
         write_atomic(d / RESULT_FILE, json.dumps(record, indent=1, sort_keys=True))
     except OSError as error:
@@ -2628,6 +2691,29 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
         count = save_kiro_state(d, began, log, baseline, carried)
         if count:
             log(f"saved {count} Kiro conversation files for kr resume")
+    phase_mark("conversation_save")
+    if _phases is not None:
+        line = _phases.summary()
+        if line:
+            log(f"timing: {line}")
+
+
+def finish_phases(d: Path, log) -> None:
+    """After the final puts: bring the phases in result.json up to date (conversation_save, final_puts, end). Never raises."""
+    if _phases is None:
+        return
+    try:
+        record = json.loads(read_text(d / RESULT_FILE) or "{}")
+        if not isinstance(record, dict) or not isinstance(record.get("phases"), dict):
+            return
+        _phases.mark("end")
+        record["phases"].update(_phases.marks)  # adds conversation_save, final_puts and end
+        write_atomic(d / RESULT_FILE, json.dumps(record, indent=1, sort_keys=True))
+    except Exception as error:  # noqa: BLE001 - timing must never affect the job
+        try:
+            log(f"couldn't add the end phases to {RESULT_FILE}: {error!r}")
+        except OSError:
+            pass
 
 
 SCRUB_ENV_NAMES = ("KIRO_API_KEY", "GITHUB_TOKEN", "GH_TOKEN")
@@ -2679,8 +2765,15 @@ def handoff_prompt(spec: dict, workdir) -> str:
 
 
 def cmd_run(job_id: str) -> int:
+    global _phases
     load_runtime_env()
     d = job_dir(job_id)
+    _phases = PhaseTimer()
+    _phases.mark("accepted")
+    try:
+        (d / PHASE_FILE).unlink()
+    except OSError:
+        pass
     stop = threading.Event()
     spec: dict = {}
     code = 1
@@ -2731,6 +2824,7 @@ def cmd_run(job_id: str) -> int:
                 except OSError:
                     pass
             workdir, lock = prepare(job_id, spec, log)
+            phase_mark("worktree")
             write_atomic(d / "workdir", str(workdir))
             if spec["mode"] == "exec":
                 record_workspace_owner(workdir, job_id)
@@ -2743,6 +2837,7 @@ def cmd_run(job_id: str) -> int:
                 else:
                     log(f"folder {subdir!r} isn't in the workspace; running at its root")
             env = dict(os.environ, KIRO_WORKDIR=str(start_dir), KR_JOB_ID=job_id)  # the marker sweep_job_processes looks for
+            env["KR_PHASE_FILE"] = str(d / PHASE_FILE)  # run.sh appends `name epoch_ms` lines (an older run.sh ignores it)
             # Only an explicit boolean true from the spec turns the guard's test-file rule on.
             env.pop("KR_GUARD_PROTECT_TESTS", None)
             if spec.get("protect_tests") is True:
@@ -2794,6 +2889,7 @@ def cmd_run(job_id: str) -> int:
             if spec["mode"] in ("run", "resume"):
                 start_commit = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
             job_started = time.monotonic()
+            phase_mark("engine_start")
             job_timeout = capped_job_timeout(log)
             max_retries = throttle_retries() if spec["mode"] in ("run", "resume") else 0
             while True:
@@ -2806,6 +2902,7 @@ def cmd_run(job_id: str) -> int:
                 except subprocess.TimeoutExpired:
                     log(f"error: the job ran longer than {timeout_text(job_timeout)} and was stopped")
                     code = 124
+                phase_mark("engine_end")
                 if not max_retries:
                     break
                 if engine == "claude":
@@ -2849,6 +2946,7 @@ def cmd_run(job_id: str) -> int:
                         code = EXIT_NOT_PUSHED  # reflog-only commits are saved to safety branches, not failed
                 except Exception as error:  # the check must never hide the agent's own result
                     log(f"couldn't check for a push: {error!r}")
+                phase_mark("push_check")
         except Terminated as error:
             code = 128 + error.signum  # first: a second signal during the log write must not lose it
             log(f"error: {error}")
@@ -2916,6 +3014,8 @@ def cmd_run(job_id: str) -> int:
                 # The log is complete: later problems go to stderr so its last line stays the exit code.
                 put_output_final_live(job_id, late_log)
                 put_exit_code_live(job_id, code, late_log)
+                phase_mark("final_puts")
+                finish_phases(d, late_log)
             finally:
                 if lock is not None:
                     lock.close()
