@@ -2656,7 +2656,17 @@ def cmd_run(job_id: str) -> int:
             out.write(f"[kr] {message}\n".encode())
 
         threading.Thread(target=heartbeat, args=(d / "heartbeat", stop, log), daemon=True).start()
-        threading.Thread(target=heartbeat_live, args=(job_id, stop, log), daemon=True).start()
+        # The live thread's warnings must never land after the "finished with exit code" line (clients and
+        # tests read it as the end of the log): it logs only while the job runs, under the lock that also
+        # covers the final line and the stop signal.
+        end_lock = threading.Lock()
+
+        def live_log(message: str) -> None:
+            with end_lock:
+                if not stop.is_set():
+                    log(message)
+
+        threading.Thread(target=heartbeat_live, args=(job_id, stop, live_log), daemon=True).start()
 
         try:
             # The first statement of the try that ends in the exit_code write: a SIGTERM or SIGHUP from here on
@@ -2849,11 +2859,12 @@ def cmd_run(job_id: str) -> int:
                 except OSError:
                     pass
             # The last log line goes in before the final tail put (stop.set) and before the exit code.
-            try:
-                log(f"finished with exit code {code}")
-            except OSError:
-                pass
-            stop.set()
+            with end_lock:
+                try:
+                    log(f"finished with exit code {code}")
+                except OSError:
+                    pass
+                stop.set()
             # Atomic: a reader that saw "1" of "124" would report the job as finished with the wrong code.
             # Written first: nothing after it may keep the job from being recorded as finished.
             try:
