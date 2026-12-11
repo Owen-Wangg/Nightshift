@@ -35,6 +35,9 @@ def git(repo, *args):
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     """A repository with origin on GitHub, one commit, and a remote-tracking branch holding it."""
+    # Same git config for building the repo and for kr's own git calls: the CI Windows image has a system config
+    # (autocrlf, fscache) that made a fresh commit look modified once GIT_CONFIG_NOSYSTEM was set after it.
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     root = tmp_path / "work" / "proj"
     root.mkdir(parents=True)
     git(root, "init", "-q", "-b", "main")
@@ -112,7 +115,7 @@ def test_clean_pushed_tree_sends_only_the_commit_id(repo, ctx, s3, monkeypatch, 
     assert run_exec(ctx, monkeypatch, remote) == 0
     used = list(git_calls)  # the helper below starts git too
     body = json.loads(remote.stdin[0])
-    assert body["bundle"] == {"commit": git(repo, "rev-parse", "HEAD")}
+    assert body["bundle"] == {"commit": git(repo, "rev-parse", "HEAD")}, gitlocal.read_state(repo)
     assert s3.keys == []
     assert not any(call[1] == "bundle" for call in used)
     assert len(used) <= 3, used  # config (remotes), status, for-each-ref --contains

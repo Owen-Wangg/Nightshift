@@ -122,6 +122,7 @@ def _run_sh(body: str, env_extra: dict[str, str]):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runs bash")
+@linux_only  # run.sh runs only on the Linux microVM; BSD date (macOS) has no %3N
 def test_run_sh_appends_name_and_epoch_ms(tmp_path):
     phase_file = tmp_path / "phases"
     before = int(time.time() * 1000)
