@@ -23,15 +23,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Any
-
-import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from typing import TYPE_CHECKING, Any
 
 from .aws import make_session
 from .config import ENGINES, IDLE_TIMEOUT_RANGE, Config, KrError, atomic_write, config_dir, developer_engines
 from .gitlocal import _git
 from .output import say
+
+if TYPE_CHECKING:
+    import boto3
 
 _TERMINAL_OK = {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
 # Stack states from which kr can only tell you what to do; it never guesses.
@@ -164,6 +164,8 @@ def describe_image(session: boto3.Session, uri: str) -> str:
 def verify_image_exists(session: boto3.Session, uri: str) -> None:
     """Raise KrError unless the image tag in `uri` exists in its ECR repository. Real errors
     (no permission, wrong Region, network) are reported as such, not read as "tag missing"."""
+    from botocore.exceptions import ClientError
+
     repo_uri, _, tag = uri.rpartition(":")
     try:
         repo = repo_uri.split("/", 1)[1]
@@ -391,6 +393,8 @@ WAIT_TIMEOUT_SECONDS = 3600  # the slowest deploys take well under 15 minutes; t
 
 def _retry_call(call: Callable[[], Any], tries: int = 4) -> Any:
     """call(), retrying throttling and network drops (the same policy as _poll_build)."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
     for attempt in range(tries):
         try:
             return call()
@@ -593,6 +597,8 @@ def steering_digest(hashes: dict[str, str]) -> str:
 
 def _poll_build(codebuild, build_id: str, tries: int = 4) -> dict:
     """The build's current state, retrying throttling and network drops."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
     for attempt in range(tries):
         try:
             return codebuild.batch_get_builds(ids=[build_id])["builds"][0]
@@ -605,6 +611,8 @@ def _poll_build(codebuild, build_id: str, tries: int = 4) -> dict:
 
 def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None,
                       allow_dirty: bool = False, team_steering: str | None = None) -> int:
+    from botocore.exceptions import BotoCoreError, ClientError
+
     validate_prefix(prefix)
     src = _find_image_source(source)
     team = resolve_team_steering(team_steering)
@@ -691,6 +699,8 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
 def _record_published_image(session: boto3.Session, prefix: str, uri: str) -> None:
     """The CodeBuild project writes the parameter itself after its last push. This is the fallback for a
     project from an older base stack. It never moves the parameter to an older build than the one it holds."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
     ssm = session.client("ssm")
     name = image_parameter(prefix)
     try:
@@ -989,6 +999,8 @@ def check_runtime_name_is_free(session: boto3.Session, names: Names) -> None:
     prefix kr-a with developer b and prefix kr with developer a-b both give kr_a_b. Names of existing
     stacks can't change, so a new clash is reported instead. Best effort: without list access the
     deploy itself still fails on the duplicate name."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
     if _stack_status(session.client("cloudformation"), names.stack):
         return  # this stack's own runtime
     control = session.client("bedrock-agentcore-control")
@@ -1033,6 +1045,8 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
                 monthly_budget: float | None = None, budget_email: str | None = None) -> int:
     """memory, idle_timeout and aws_access may be None: an existing stack keeps its value, a new one
     gets the template default."""
+    from botocore.exceptions import ClientError
+
     low, high = IDLE_TIMEOUT_RANGE
     if idle_timeout is not None and not low <= idle_timeout <= high:
         raise KrError(f"--idle-timeout must be between {low} and {high} seconds.")
@@ -1146,6 +1160,8 @@ def pinned_image_uri(latest: str, tag: str) -> str:
 def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None = None,
                 monthly_budget: float | None = None, budget_email: str | None = None,
                 image_tag: str | None = None, wait: bool = True) -> int:
+    from botocore.exceptions import ClientError
+
     cfg = Config.load()
     session = make_session(profile or cfg.profile, region or cfg.region)
     names = Names(cfg.prefix, cfg.developer)

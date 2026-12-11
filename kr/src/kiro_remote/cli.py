@@ -10,8 +10,6 @@ import re
 import shlex
 import sys
 
-from botocore.exceptions import BotoCoreError, ClientError
-
 from . import __version__
 from .aws import login_hint
 from .config import ENGINES, IDLE_TIMEOUT_RANGE, Config, KrError, default_engine, save_engine, strip_urls
@@ -415,9 +413,19 @@ def _dispatch(args: argparse.Namespace) -> int:
         # stdout carries only the JSON. Progress normally goes to stdout on Windows (see
         # progress_stream), which would mix notes into the JSON there.
         os.environ["KR_PROGRESS"] = "stderr"
-    from . import commands as c
-    from . import provisioning as p
 
+    if args.command in ("onboard", "keys", "upgrade", "offboard", "admin"):
+        from . import provisioning as p
+
+        return _dispatch_provisioning(args, p)
+    if args.command == "doctor":
+        from .doctor import run_doctor
+
+        return run_doctor(args.quick, args.profile, args.region)
+    return _dispatch_rest(args)
+
+
+def _dispatch_provisioning(args: argparse.Namespace, p) -> int:
     if args.command == "onboard":
         return p.cmd_onboard(args.profile, args.region, args.prefix, args.name, args.memory, args.idle_timeout,
                              not args.no_smoke_test, args.takeover, args.aws_access,
@@ -433,11 +441,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         if args.admin_command == "deploy-base":
             return p.admin_deploy_base(args.profile, args.region, args.prefix)
         return p.admin_build_image(args.profile, args.region, args.prefix, args.source, args.allow_dirty, args.team_steering)
-    if args.command == "doctor":
-        from .doctor import run_doctor
+    raise KrError(f"Unknown command: {args.command}")  # unreachable: the caller picked these five
 
-        return run_doctor(args.quick, args.profile, args.region)
 
+def _dispatch_rest(args: argparse.Namespace) -> int:
     if args.command == "flow":
         from .flow import cmd_flow
 
@@ -469,6 +476,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             raise KrError("--timeout only applies together with --stop-when-done.")
         if args.timeout <= 0:
             raise KrError("--timeout must be more than 0 minutes.")
+
+    from . import commands as c
 
     ctx = c.Context(args.profile, args.region)
     if args.command in ("run", "fan"):
@@ -551,6 +560,8 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 def _aws_message(error: BaseException) -> str:
     """One line for an AWS error: the code once, then the service's message and a next step."""
+    from botocore.exceptions import ClientError
+
     if not isinstance(error, ClientError):
         return f"AWS error: {error}"
     info = error.response.get("Error", {})
@@ -605,6 +616,8 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:  # noqa: BLE001, S110 - only a hint; an unreadable config must not hide the real error
                 pass
         hint = login_hint(error, profile)
+        from botocore.exceptions import BotoCoreError, ClientError
+
         if hint is None and isinstance(error, (ClientError, BotoCoreError)):
             if os.environ.get("KR_DEBUG"):
                 raise

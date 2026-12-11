@@ -17,6 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
+from .aws import parallel_map
 from .config import KrError, State, atomic_write, config_dir, file_lock
 from .output import say
 from .remote import new_session_id
@@ -113,24 +114,33 @@ def is_busy(ctx: Context, session_id: str, jobs=None) -> bool:
     """True while a job kr recorded on this session has no exit code (and a heartbeat is not stale).
     jobs is the job list to look at; the default is the one saved on disk right now, not the list this
     process loaded at start (another kr process may have recorded a job since).
+    The jobs are checked in parallel; one already seen finished is skipped.
     Errors reading S3 count as busy: taking a busy session would slow two jobs down."""
     from . import commands as c
 
     if jobs is None:
         jobs = State.load().jobs
-    states = None
-    for job in jobs:
-        if job.session != session_id:
-            continue
-        try:
-            if c._exit_code(ctx, job.id) is None:
-                if states is None:  # ask the live session at most once, and only when S3 is silent
-                    states = c.SessionStates(ctx.remote(session_id))
-                if not c.looks_dead(ctx, states, job.id, job.started):
-                    return True
-        except Exception:  # noqa: BLE001
-            return True
-    return False
+    finished = ctx.__dict__.setdefault("_finished_jobs", set())  # seen with an exit code: no second S3 read
+    mine = [job for job in jobs if job.session == session_id and job.id not in finished]
+    if not mine:
+        return False
+    lock = threading.Lock()
+    box: list = []
+
+    def states():  # ask the live session at most once, and only when S3 is silent
+        with lock:
+            if not box:
+                box.append(c.SessionStates(ctx.remote(session_id)))
+            return box[0]
+
+    def running(job) -> bool:
+        if c._exit_code(ctx, job.id) is not None:
+            finished.add(job.id)
+            return False
+        return not c.looks_dead(ctx, states(), job.id, job.started)
+
+    # parallel_map returns an exception in the job's slot: an error counts as busy
+    return any(result is not False for result in parallel_map(running, mine))
 
 
 def busy_sessions(ctx: Context, state: State, idle_timeout: int, now: float) -> frozenset[str]:
@@ -165,11 +175,34 @@ def keep_claimed(session_id: str, every: float = CLAIM_SECONDS / 3):
         thread.join()
 
 
-def claim_many(ctx: Context, count: int, mode: str = "exec", repo: str | None = None) -> list[str]:
+_HELD: dict[str, contextlib.ExitStack] = {}
+_HELD_LOCK = threading.Lock()
+
+
+def hold(session_id: str) -> None:
+    """Keep a claimed session claimed (its lease is renewed) until release_hold: from the claim until the job is recorded."""
+    with _HELD_LOCK:
+        if session_id not in _HELD:
+            stack = contextlib.ExitStack()
+            stack.enter_context(keep_claimed(session_id))
+            _HELD[session_id] = stack
+
+
+def release_hold(session_id: str | None = None) -> None:
+    """End the hold of one session (or of all when none is named). Never raises."""
+    with _HELD_LOCK:
+        ids = list(_HELD) if session_id is None else [session_id]
+        stacks = [_HELD.pop(i) for i in ids if i in _HELD]
+    for stack in stacks:
+        with contextlib.suppress(Exception):
+            stack.close()
+
+
+def claim_many(ctx: Context, count: int, mode: str = "exec", repo: str | None = None, keep: bool = False) -> list[str]:
     """Claim up to count idle pool sessions (fewer when fewer are idle). Never raises."""
     sessions: list[str] = []
     while len(sessions) < count:
-        session = claim(ctx, mode, repo)
+        session = claim(ctx, mode, repo, keep)
         if session is None or session in sessions:
             break
         sessions.append(session)
@@ -188,17 +221,18 @@ def fan_groups(ctx: Context, count: int, repo: str | None = None) -> list[tuple[
             return []
     except Exception:  # noqa: BLE001
         return []
-    sessions = claim_many(ctx, min(count, -(-count // FAN_JOBS_PER_VM)), "fan", repo)
+    sessions = claim_many(ctx, min(count, -(-count // FAN_JOBS_PER_VM)), "fan", repo, keep=True)
     groups = [(session, []) for session in sessions]
     for index in range(count if sessions else 0):
         groups[index % len(groups)][1].append(index)
     return groups
 
 
-def claim(ctx: Context, mode: str = "exec", repo: str | None = None) -> str | None:
+def claim(ctx: Context, mode: str = "exec", repo: str | None = None, keep: bool = False) -> str | None:
     """Take an idle, probably alive pool session, or None. Never raises: a pool problem means a cold start.
     With repo (a slug), sessions warmed for that repository come first, then ones with no recorded
-    repository, then ones warmed for another repository."""
+    repository, then ones warmed for another repository. With keep, the claim stays held (renewed) until
+    release_hold(session) or until a job is recorded on the session: call it once the start is over."""
     try:
         members, repos = _read()
         if not members:
@@ -210,12 +244,16 @@ def claim(ctx: Context, mode: str = "exec", repo: str | None = None) -> str | No
             warmed = repos.get(item[0])
             return (0 if not repo or warmed == repo else 1 if warmed is None else 2, item[1])
 
+        candidates = []
         for session_id, claimed in sorted(members.items(), key=rank):
             record = records.get(session_id)
-            if record is None or now - claimed < CLAIM_SECONDS:
+            if record is None or now - claimed < CLAIM_SECONDS or not probably_alive(record, ctx.cfg.idle_timeout, now):
                 continue
-            busy = is_busy(ctx, session_id, state.jobs)
-            if busy or not probably_alive(record, ctx.cfg.idle_timeout, now):
+            candidates.append(session_id)
+        # One round of S3 reads for all candidates together instead of one after the other.
+        busy = parallel_map(lambda sid: is_busy(ctx, sid, state.jobs), candidates)
+        for session_id, is_b in zip(candidates, busy):
+            if is_b is not False:  # True, or an error while reading: busy
                 continue
             taken: list[bool] = []
 
@@ -226,6 +264,8 @@ def claim(ctx: Context, mode: str = "exec", repo: str | None = None) -> str | No
             _update(take)
             if taken:
                 ctx.state.track_session(session_id, mode)
+                if keep:
+                    hold(session_id)
                 return session_id
     except Exception as error:  # noqa: BLE001
         say(f"Couldn't use the warm pool ({error}); starting a cold session.")

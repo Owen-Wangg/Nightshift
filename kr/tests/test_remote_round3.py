@@ -245,9 +245,14 @@ def test_a_run_job_records_its_workdir_before_the_worktree_exists(kr_remote, tmp
 
 def test_a_fork_that_cannot_be_reached_says_why(kr_remote, tmp_path, monkeypatch):
     monkeypatch.setattr(kr_remote, "ensure_cache", lambda *a: tmp_path)
-    monkeypatch.setattr(kr_remote, "fetch", lambda *a, **k: True)
-    monkeypatch.setattr(kr_remote, "git",
-                        lambda *a, **k: subprocess.CompletedProcess(a, 128, "", "fatal: repository not found"))
+
+    def fetch(cache, remote, log, required=True, error=None, fork=""):
+        if remote == "origin":  # the origin fetch is the reachability check now (no separate ls-remote)
+            error.append("fatal: repository not found")
+            return False
+        return True
+
+    monkeypatch.setattr(kr_remote, "fetch", fetch)
     spec = {"mode": "run", "prompt": "p", "repo": {"slug": "a/b", "upstream": "u", "fork": "f"}}
     with pytest.raises(kr_remote.JobError, match="repository not found") as raised:
         kr_remote.prepare("job-f", spec, lambda m: None)

@@ -27,7 +27,7 @@ packages = ["src/kiro_remote"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # Parallel by default. Opt out with `-n0` (one process, for a debugger or `-s`); `-n 4` sets the count.
-addopts = "-n auto"
+addopts = "-n auto --dist worksteal"
 # Our own deprecations and leaked files/sockets fail the run; third-party warnings (pydantic) do not.
 filterwarnings = [
     "error::ResourceWarning",

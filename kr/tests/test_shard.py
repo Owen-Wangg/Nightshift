@@ -437,6 +437,10 @@ POOLED = "kr-dev-" + "p" * 32
 @pytest.fixture
 def pooled_world(world, monkeypatch):
     world.released, world.forgotten, world.refreshed = [], [], []
+    # Run's `poll=POLL_SECONDS` default was bound at import, so the world fixture's patch of shard.POLL_SECONDS
+    # never reaches it. A dead job is only confirmed on the second look, one poll later: a real 5 s wait.
+    real_run = shard.Run
+    monkeypatch.setattr(shard, "Run", lambda *a, **k: real_run(*a, **{**k, "poll": 0.0}))
     registry_ids = iter([POOLED])
     monkeypatch.setattr(shard, "pool_ids", lambda: {POOLED})
     monkeypatch.setattr(shard, "claim", lambda ctx, mode="exec", repo=None: next(registry_ids, None))

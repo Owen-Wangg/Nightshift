@@ -3,24 +3,45 @@
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
-import boto3
-import botocore.session
-from botocore.config import Config as BotoConfig
+if TYPE_CHECKING:
+    import boto3
+    from botocore.config import Config as BotoConfig
 
 # botocore's defaults (60 s connect, 60 s read, several retries) can leave kr silent for
 # many minutes on a bad connection. Fail within about a minute instead and say why.
 # https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html
-CLIENT_CONFIG = BotoConfig(connect_timeout=5, read_timeout=60,
-                           retries={"mode": "standard", "total_max_attempts": 3})
+# boto3 is imported on first use: `kr --help` and the other commands that never touch AWS do not pay for it.
+_client_config: BotoConfig | None = None
+
+
+def client_config() -> BotoConfig:
+    """The shared client config, built on first use."""
+    global _client_config
+    if _client_config is None:
+        from botocore.config import Config as BotoConfig
+
+        _client_config = BotoConfig(connect_timeout=5, read_timeout=60,
+                                    retries={"mode": "standard", "total_max_attempts": 3})
+    return _client_config
+
+
+def __getattr__(name: str):  # aws.CLIENT_CONFIG keeps working, built on first access
+    if name == "CLIENT_CONFIG":
+        return client_config()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def make_session(profile: str | None, region: str | None) -> boto3.Session:
     """A boto3 session. AWS_PROFILE in the environment wins over the configured profile."""
+    import boto3
+    import botocore.session
+
     profile = os.environ.get("AWS_PROFILE") or profile
     core = botocore.session.Session(profile=profile)
     # Every client merges its own config (if any) over this one.
-    core.set_default_client_config(CLIENT_CONFIG)
+    core.set_default_client_config(client_config())
     return boto3.Session(botocore_session=core, region_name=region)
 
 

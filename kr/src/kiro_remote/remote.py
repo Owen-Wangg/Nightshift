@@ -13,14 +13,13 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-
-import boto3
-import botocore.exceptions as boto_errors
-from botocore.config import Config as BotoConfig
-from botocore.exceptions import ClientError
+from typing import TYPE_CHECKING
 
 from .aws import NETWORK_HINT
 from .config import KrError
+
+if TYPE_CHECKING:
+    import boto3
 
 
 # The shell is a terminal: everything before the begin marker (prompt, command echo,
@@ -94,6 +93,10 @@ RUN_CONNECT_ATTEMPTS = 3
 # A boto3 Session is not thread safe: creating clients from one session in several threads at once
 # (kr stop --all) can fail at random. Client creation goes through this lock; the clients themselves are safe.
 _CLIENT_LOCK = threading.Lock()
+
+
+# The shell SDK is imported in _run_script, in the calling thread. Do not import it (or boto3) on a background
+# thread: two threads importing boto3 at once can see a half-initialized module ("no attribute Session").
 
 
 async def _within(awaitable, what: str, timeout: float | None = None, phase: str = "open"):
@@ -310,12 +313,16 @@ _TRANSIENT_CODES = frozenset({"ThrottlingException", "ServiceUnavailableExceptio
 
 def _unreachable(error: BaseException) -> bool:
     """True when no connection to AWS could be made (offline, DNS, connect timeout), unlike a slow answer."""
+    import botocore.exceptions as boto_errors
+
     return isinstance(error, boto_errors.ConnectionError) and not isinstance(error, boto_errors.ReadTimeoutError)
 
 
 def _transient(error: BaseException) -> bool:
     """A failure a reconnecting caller (kr logs --follow) should retry. Login and config errors are not."""
-    if isinstance(error, ClientError):
+    import botocore.exceptions as boto_errors
+
+    if isinstance(error, boto_errors.ClientError):
         meta = error.response.get("ResponseMetadata", {})
         return (error.response.get("Error", {}).get("Code") in _TRANSIENT_CODES
                 or meta.get("HTTPStatusCode", 0) >= 500)
@@ -334,6 +341,7 @@ class Remote:
         self._woken = False
         self._shells = 0
         self._script_sent = False
+        self._http = None
 
     def wake(self, deadline: float | None = None) -> None:
         """Start (or wake) the microVM over HTTP. Opening the shell on a cold session can time out.
@@ -341,6 +349,8 @@ class Remote:
         deadline (time.monotonic) is the end of the caller's whole budget; without one, WAKE_RETRY_SECONDS from now."""
         if self._woken:
             return
+        from botocore.exceptions import ClientError
+
         client = self._http_client()
         start = time.monotonic()
         deadline = start + WAKE_RETRY_SECONDS if deadline is None else min(deadline, start + WAKE_RETRY_SECONDS)
@@ -367,8 +377,12 @@ class Remote:
     def _http_client(self):
         # A cold start can take a minute or two; the session-wide default read timeout is shorter.
         with _CLIENT_LOCK:
-            return self.boto.client("bedrock-agentcore", config=BotoConfig(
-                connect_timeout=5, read_timeout=180, retries={"total_max_attempts": 2, "mode": "standard"}))
+            if self._http is None:  # clients are thread safe; one per Remote is enough
+                from botocore.config import Config as BotoConfig
+
+                self._http = self.boto.client("bedrock-agentcore", config=BotoConfig(
+                    connect_timeout=5, read_timeout=180, retries={"total_max_attempts": 2, "mode": "standard"}))
+            return self._http
 
     def stop(self) -> bool:
         """End the microVM. Returns False if the session had already ended."""

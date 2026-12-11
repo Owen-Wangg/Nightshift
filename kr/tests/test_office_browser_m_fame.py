@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import time
-
 from test_office_browser import (  # noqa: F401 - the fixtures are used by name
     base,
     browser,
@@ -13,15 +11,17 @@ from test_office_browser import (  # noqa: F401 - the fixtures are used by name
     open_demo,
     pytestmark,
     s3,
+    wait_frame,
 )
 
 
 def test_hall_draws_in_its_room_and_the_page_stays_quiet(browser, base):
     open_demo(browser, base)
-    time.sleep(1.0)
+    browser.wait("krOffice.modules().find(m => m.name === 'fame').state === 'ok'")
+    wait_frame(browser, 30)
     keep_shot(browser, "fame-demo.png")
     browser.js("(() => { krOffice.api('fame').camera.zoomTo({ x: 1208, y: 8, w: 184, h: 116 }, 0); return 1; })()")
-    time.sleep(0.8)
+    wait_frame(browser, 5)
     keep_shot(browser, "fame-zoom.png")
     browser.js("(() => { krOffice.api('fame').camera.reset(0); return 1; })()")
     assert browser.js("krOffice.modules().find(m => m.name === 'fame').state") == "ok"

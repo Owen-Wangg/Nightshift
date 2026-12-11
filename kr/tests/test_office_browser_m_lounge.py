@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import time
-
 from test_office_browser import (  # the fixtures are used by name
     base,
     browser,
@@ -12,6 +10,7 @@ from test_office_browser import (  # the fixtures are used by name
     open_demo,
     pytestmark,
     s3,
+    wait_frame,
 )
 
 __all__ = ["base", "browser", "pytestmark", "s3"]
@@ -19,10 +18,11 @@ __all__ = ["base", "browser", "pytestmark", "s3"]
 
 def test_lounge_draws_in_its_room_and_the_page_stays_quiet(browser, base):
     open_demo(browser, base)
-    time.sleep(1.0)
+    browser.wait("krOffice.modules().find(m => m.name === 'lounge').state === 'ok'")
+    wait_frame(browser, 30)
     keep_shot(browser, "lounge-demo.png")
     browser.js("(() => { krOffice.api('lounge').camera.zoomTo({ x: 808, y: 232, w: 232, h: 116 }, 0); return 1; })()")
-    time.sleep(0.8)
+    wait_frame(browser, 5)
     keep_shot(browser, "lounge-zoom.png")
     browser.js("(() => { krOffice.api('lounge').camera.reset(0); return 1; })()")
     assert browser.js("krOffice.modules().find(m => m.name === 'lounge').state") == "ok"

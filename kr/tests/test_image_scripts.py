@@ -682,10 +682,22 @@ def _run_retry(helper: Path):
 @posix_only
 def test_helper_ignores_a_huge_retry_base_from_the_caller(tmp_path):
     helper = _retry_helper(tmp_path, 99, "NoCredentialsError")
+    # The real back-off is 0.5+1+2+4 s (times 0.5..1.5). Record the delays instead of sleeping them.
+    delays = tmp_path / "delays"
+    (tmp_path / "stub" / "sitecustomize.py").write_text(
+        "import time\n"
+        f"def _sleep(s):\n    open(r'{delays}', 'a').write(repr(s) + '\\n')\n"
+        "time.sleep = _sleep\n",
+        encoding="utf-8",
+    )
     env = {"PATH": os.environ["PATH"], "KR_TV_RETRY_BASE": "100000"}
     result = subprocess.run(["bash", str(helper), "get"], input=_REQUEST, capture_output=True, text=True,
                             env=env, check=False, timeout=30)
     assert result.returncode == 1
+    waits = [float(x) for x in delays.read_text(encoding="utf-8").split()]
+    assert len(waits) == 4  # five tries, a wait between each
+    # The base was clamped to 0.5: attempt n waits at most 0.5 * n * 1.5 s, never the caller's 100000.
+    assert all(0 < w <= 0.5 * n * 1.5 for n, w in enumerate(waits, 1)), waits
 
 
 @posix_only

@@ -7,7 +7,6 @@ Opt in with KR_BROWSER_TESTS=1 (see test_office_browser.py); KR_BROWSER_SHOTS=<f
 from __future__ import annotations
 
 import json
-import time
 
 from test_office_browser import (  # noqa: F401
     base,
@@ -18,6 +17,7 @@ from test_office_browser import (  # noqa: F401
     pin_day,
     pytestmark,
     s3,
+    wait_frame,
 )
 
 KEEP_DOWNLOADS = """(() => { window.__saved = []; const o = URL.createObjectURL.bind(URL);
@@ -97,7 +97,7 @@ def test_konami_code_starts_and_ends_party_mode_and_the_pref_switches_it_off(bro
     press_code(browser)
     browser.wait("document.querySelector('[role=status][aria-live=polite].sr') && "
                  "Array.from(document.querySelectorAll('.sr')).some(e => e.textContent === 'Party mode on.')")
-    time.sleep(1)
+    wait_frame(browser, 60)
     keep_shot(browser, "share-party.png")
     during = strip_sum(browser)
     assert during != before
@@ -106,7 +106,7 @@ def test_konami_code_starts_and_ends_party_mode_and_the_pref_switches_it_off(bro
     # with the easter eggs off, the code does nothing
     browser.js("(() => { krOffice.api('share').prefs.set('share-eggs', false); return 1; })()")
     press_code(browser)
-    time.sleep(1)
+    wait_frame(browser, 60)
     assert browser.js("Array.from(document.querySelectorAll('.sr')).some(e => e.textContent === 'Party mode on.')") is False
     assert console_errors(browser) == 0
 
@@ -120,7 +120,7 @@ def test_december_lights_show_and_the_pref_hides_them(browser, base):
     lit = browser.js(top)
     keep_shot(browser, "share-lights.png")
     browser.js("(() => { krOffice.api('share').prefs.set('share-eggs', false); return 1; })()")
-    time.sleep(1)
+    wait_frame(browser, 60)
     dark = browser.js(top)
     assert lit > dark + 3  # the bulbs add colours to the top edge
     assert console_errors(browser) == 0

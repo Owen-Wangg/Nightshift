@@ -381,25 +381,55 @@ def ensure_cache(slug: str, remotes: Dict[str, str], log) -> Path:
                 git("remote", "set-url", name, url, cwd=cache)
             else:
                 git("remote", "add", name, url, cwd=cache)
+            if name == "upstream":  # git >= 2.48: every fetch also records the default branch (see default_branch)
+                git("config", "remote.upstream.followRemoteHEAD", "always", cwd=cache, check=False)
         if remotes:  # kr run: the agent should see exactly these remotes
             for extra in existing - set(remotes):
                 git("remote", "remove", extra, cwd=cache, check=False)
     return cache
 
 
-def fetch(cache: Path, remote: str, log, required: bool = True) -> bool:
-    """Fetch is idempotent, so a transient failure is retried with backoff before it counts."""
+def fetch_failure_is_permanent(stderr: str) -> bool:
+    """True for HTTP 401, 404, repository not found, authentication failed and 403 with write access not granted.
+    A 403 about a rate limit or abuse detection, a throttled credential helper or Token Vault, a timeout, a 5xx or
+    a connection reset stays retryable (so does any text this does not know)."""
+    text = stderr.lower()
+    if any(word in text for word in ("rate limit", "abuse", "throttl", "token vault", "timed out", "reset by peer",
+                                     "connection reset")) or re.search(r"\b5\d\d\b", text):
+        return False
+    if "repository not found" in text or "authentication failed" in text:
+        return True
+    if re.search(r"\b40[134]\b", text):
+        return not re.search(r"\b403\b", text) or ("write access" in text and "not granted" in text)
+    return False
+
+
+def fetch(cache: Path, remote: str, log, required: bool = True, error: Optional[list] = None,
+          fork: str = "") -> bool:
+    """Fetch is idempotent, so a transient failure is retried with backoff before it counts. A permanent failure
+    (see fetch_failure_is_permanent) is not retried. error, when given, receives the final stderr text; fork is the
+    job's fork, used to hint at a repository the token may not reach."""
     log(f"fetching {remote}")
     result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
     for attempt, wait in enumerate(FETCH_BACKOFF_SECONDS, start=1):
         if result.returncode == 0:
             break
+        if fetch_failure_is_permanent(result.stderr):
+            log(f"fetch of {remote} failed permanently; not retrying")
+            break
         log(f"fetch of {remote} failed; retry {attempt} of {len(FETCH_BACKOFF_SECONDS)} in {wait}s")
         time.sleep(wait)
         result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
+    if error is not None and result.returncode != 0:
+        error.append(result.stderr)
     if result.returncode != 0 and required:
+        hint = ""
+        if remote == "upstream" and re.search(r"\b40[34]\b", result.stderr):
+            hint = (" Your GitHub token may only reach your fork" + (f" {fork}" if fork else "")
+                    + "; name the fork with kr run --repo OWNER/NAME.")
         raise JobError(f"could not fetch {remote}: {result.stderr.strip()}. Check that the repository exists "
                        "and that your GitHub token can read it (kr doctor shows the token)."
+                       + hint
                        + (f" Likely cause: {ALLOW_LIST_ERROR}." if ALLOW_LIST_ERROR else ""),
                        reason="fetch-failed")
     return result.returncode == 0
@@ -443,13 +473,17 @@ def _recent_job_results() -> str:
 def _drop_stale_branches_locked(cache: Path, log) -> None:
     heads = git("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/", cwd=cache, check=False)
     busy = checked_out_branches(cache)
-    recent = _recent_job_results()
+    recent: Optional[str] = None  # computed on the first branch that needs it
     for line in heads.stdout.splitlines():
         name, _, sha = line.partition(" ")
-        if not name or name in busy or json.dumps(name) in recent:
+        if not name or name in busy:
             continue
         if git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{name}", cwd=cache, check=False).returncode == 0:
             continue  # still on origin: a normal continuation of earlier work
+        if recent is None:
+            recent = _recent_job_results()
+        if json.dumps(name) in recent:
+            continue
         unpushed = git("rev-list", "--count", sha, "--not", "--remotes", cwd=cache, check=False).stdout.strip()
         if unpushed not in ("", "0"):
             saved = f"refs/kr/saved/{name}-{sha[:12]}"
@@ -462,6 +496,11 @@ def _drop_stale_branches_locked(cache: Path, log) -> None:
 
 
 def default_branch(cache: Path, remote: str) -> str:
+    # The fetch of the remote records its default branch (followRemoteHEAD, see ensure_cache): no network needed.
+    head = git("symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD", cwd=cache, check=False)
+    prefix = f"refs/remotes/{remote}/"
+    if head.returncode == 0 and head.stdout.strip().startswith(prefix) and head.stdout.strip() != prefix:
+        return head.stdout.strip()[len(prefix):]
     out = git("ls-remote", "--symref", remote, "HEAD", cwd=cache).stdout
     match = re.search(r"^ref: refs/heads/(\S+)\s+HEAD", out, re.MULTILINE)
     return match.group(1) if match else "main"
@@ -512,18 +551,21 @@ def cmd_import_bundle(job_id: str) -> int:
         raise JobError("remote URLs must be https://github.com/<owner>/<repo> URLs")  # also blocks option and ext:: injection
     allow_job_repos(remotes, log)
     cache = ensure_cache(spec["repo"]["slug"], {}, log)
-    # Fetch by URL into hidden refs rather than adding remotes: the cache is shared with
-    # `kr run` worktrees, where the agent should only see "origin" and "upstream".
-    for i, url in enumerate(remotes):
-        log(f"fetching {url}")
-        git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False, log=log)
-
     check_job_id(job_id)
     tmp_dir = Path(tempfile.mkdtemp(prefix="kr-bundle-"))  # mode 0700, unpredictable name
     local = tmp_dir / "job.bundle"
     try:
         s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
         verify = git("bundle", "verify", str(local), cwd=cache, check=False)
+        if verify.returncode != 0 and "prerequisite" in (verify.stderr + verify.stdout).lower():
+            # Only a bundle that builds on commits the cache lacks needs the GitHub remotes. Fetch by URL into
+            # hidden refs rather than adding remotes: the cache is shared with `kr run` worktrees, where the agent
+            # should only see "origin" and "upstream".
+            for i, url in enumerate(remotes):
+                log(f"fetching {url}")
+                git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False,
+                    log=log)
+            verify = git("bundle", "verify", str(local), cwd=cache, check=False)
         if verify.returncode != 0:
             missing = "prerequisite" in (verify.stderr + verify.stdout).lower()
             print(json.dumps({"ok": False, "reason": "missing-prerequisites" if missing else "invalid-bundle",
@@ -982,18 +1024,18 @@ def prepare(job_id: str, spec: dict, log):
     if mode == "run":
         remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
         cache = ensure_cache(repo["slug"], remotes, log)
-        fetch(cache, "upstream", log)
-        if repo.get("fork"):
-            check = git("ls-remote", "--heads", "origin", cwd=cache, check=False)
-            if check.returncode != 0:
-                detail = (check.stderr.strip() or check.stdout.strip())[-300:]
-                raise JobError(f"can't reach your fork {repo['fork']} ({detail or 'no reason from git'}). Fork "
-                               f"{repo['slug']} on GitHub and make sure your GitHub token can access the fork.",
-                               reason="fork-unreachable")
+        fetch(cache, "upstream", log, fork=repo.get("fork") or "")
         # Refresh origin with --prune so remote-tracking refs of branches deleted on the fork are gone, then drop
-        # local branches an earlier job left behind (see drop_stale_branches).
-        if fetch(cache, "origin", log, required=bool(repo.get("fork"))):
+        # local branches an earlier job left behind (see drop_stale_branches). This fetch also tells whether the
+        # fork can be reached, so there is no separate ls-remote.
+        origin_errors: list = []
+        if fetch(cache, "origin", log, required=False, error=origin_errors):
             drop_stale_branches(cache, log)
+        elif repo.get("fork"):
+            detail = (origin_errors[-1].strip() if origin_errors else "")[-300:]
+            raise JobError(f"can't reach your fork {repo['fork']} ({detail or 'no reason from git'}). Fork "
+                           f"{repo['slug']} on GitHub and make sure your GitHub token can access the fork.",
+                           reason="fork-unreachable")
         base = spec.get("base") or default_branch(cache, "upstream")
         source = "upstream"
         found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{base}^{{commit}}", cwd=cache,
@@ -1444,7 +1486,7 @@ def restore_workspace(previous: str, workdir: Path, spec: dict, log) -> None:
     result = read_result(previous)
     remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
     cache = ensure_cache(repo["slug"], remotes, log)
-    fetch(cache, "upstream", log)
+    fetch(cache, "upstream", log, fork=repo.get("fork") or "")
     if repo.get("fork"):
         fetch(cache, "origin", log, required=False)
     saved = f"the work saved on {result['branch']}" if result.get("branch") else "the saved work"

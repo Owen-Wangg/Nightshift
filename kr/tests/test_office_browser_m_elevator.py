@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import time
-
 from test_office_browser import (  # the fixtures are used by name
     base,
     browser,
@@ -12,6 +10,7 @@ from test_office_browser import (  # the fixtures are used by name
     open_demo,
     pytestmark,
     s3,
+    wait_frame,
 )
 
 __all__ = ["base", "browser", "pytestmark", "s3"]
@@ -27,10 +26,10 @@ def test_elevator_shows_three_floors_inside_its_room(browser, base):
     open_demo(browser, base, "#still=1&debug=rooms")
     browser.js(WANT)
     browser.wait(SESSIONS_READ)
-    time.sleep(0.5)
+    wait_frame(browser, 5)
     keep_shot(browser, "elevator-demo.png")
     browser.js("(() => { krOffice.api('elevator').camera.zoomTo({ x: 1208, y: 260, w: 184, h: 116 }, 0); return 1; })()")
-    time.sleep(0.8)
+    wait_frame(browser, 5)
     keep_shot(browser, "elevator-zoom.png")
     browser.js("(() => { krOffice.api('elevator').camera.reset(0); return 1; })()")
     assert browser.js("krOffice.modules().find(m => m.name === 'elevator').state") == "ok"
@@ -67,7 +66,7 @@ def test_a_job_on_another_session_rides_the_elevator(browser, base):
     browser.js("(() => { const a = krOffice.api('elevator'); a.demo.step(); a.refresh(); return 1; })()")  # job e3c3 (session e2) finishes
     browser.wait("krOffice.api('elevator').jobs().some(j => j.short === 'e3c3' && j.state === 'finished')")
     browser.wait("document.querySelector(\"#regions button[aria-label^=Elevator]\") !== null")
-    time.sleep(3.0)
+    wait_frame(browser, 180)
     keep_shot(browser, "elevator-ride.png")
     browser.js("(() => { const b = document.querySelector('#regions button[aria-label^=\"Elevator\"]'); b.click(); return 1; })()")
     browser.wait("!!document.querySelector('.kro-dialog')")
