@@ -638,6 +638,8 @@ class FakeS3:
     def head_object(self, Bucket, Key):
         if self.error_code:
             self._fail("HeadObject")
+        if self.objects and Key not in self.objects and Key not in self.sizes:  # like S3: a missing key is a 404
+            raise ClientError({"Error": {"Code": "404", "Message": "x"}}, "HeadObject")
         return {"ContentLength": self.sizes.get(Key, 1)}
 
     def get_paginator(self, name):

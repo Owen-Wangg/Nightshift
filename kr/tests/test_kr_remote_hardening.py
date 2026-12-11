@@ -143,6 +143,9 @@ def test_unpushed_work_unknown_ancestor_fetches_then_reports(rem, tmp_path, monk
     run("checkout", "-q", "-b", "agent/x", "origin/agent/x", cwd=other)
     run("commit", "-q", "--allow-empty", "-m", "later", cwd=other)
     run("push", "-q", "origin", "agent/x", cwd=other)
+    # The push left refs/remotes/origin/agent/x at the tip, and unpushed_work trusts that without asking origin
+    # (see test_job_path_speed.py). Remove it so this test still covers the ls-remote path.
+    run("update-ref", "-d", "refs/remotes/origin/agent/x", cwd=ws)
     logs = []
     calls = []
     real = rem.git_read

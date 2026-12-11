@@ -44,3 +44,16 @@ def pytest_collection_modifyitems(config, items):
     message = browser_guard_message([str(i.path) for i in items], os.environ)
     if message:
         raise pytest.UsageError(message)
+
+
+@pytest.fixture(autouse=True)
+def clean_tree_fast_path_off(monkeypatch):
+    """kr exec's clean-tree shortcut (commit id, no bundle) reads the real git state of the directory the test
+    runs in, so switch it off; tests/test_git_calls.py puts the real function back. Also forget the per-process
+    git caches between tests."""
+    from kiro_remote import commands, gitlocal
+
+    gitlocal.clear_caches()
+    monkeypatch.setattr(commands, "_clean_commit", lambda root, history, find_repo: (None, find_repo()))
+    yield
+    gitlocal.clear_caches()

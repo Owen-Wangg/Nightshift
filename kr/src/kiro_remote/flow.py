@@ -36,7 +36,14 @@ from .config import ENGINES, KrError
 DEFAULT_MAX_JOBS = 8
 DEFAULT_FIX_ROUNDS = 2
 HARD_MAX_FIX_ROUNDS = 5
-POLL_SECONDS = 15.0
+POLL_SECONDS = 15.0  # longest wait between polls while more than FEW_JOBS jobs run
+POLL_FEW_SECONDS = 6.0  # longest wait while at most FEW_JOBS jobs run
+FEW_JOBS = 4
+
+
+def poll_seconds(running: int) -> float:
+    """The longest wait between polls: short while few jobs run (cheap to read), longer above."""
+    return POLL_FEW_SECONDS if running <= FEW_JOBS else POLL_SECONDS
 BATCH_TIMEOUT_SECONDS = 5 * 3600.0
 LOG_KEEP_CHARS = 200_000
 LOG_HEAD_CHARS = 50_000
@@ -1255,7 +1262,7 @@ class Reader(Protocol):
 
 def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started], reader: Reader,
                    sleep: Callable[[float], None], monotonic: Callable[[], float],
-                   poll: float, timeout: float) -> dict[str, JobResult]:
+                   poll: float | None, timeout: float) -> dict[str, JobResult]:
     results: dict[str, JobResult] = {}
     waiting: dict[str, str] = {}
     for request in requests:
@@ -1288,7 +1295,8 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
             for key, job_id in waiting.items():
                 results[key] = JobResult(job_id, None, "", f"no exit code after {timeout / 60:g} minutes")
             break
-        sleep(min(poll, poll_delay(polls, poll)))
+        cap = poll_seconds(len(waiting)) if poll is None else poll
+        sleep(min(cap, poll_delay(polls, cap)))
         polls += 1
     return results
 
@@ -1310,7 +1318,7 @@ class _Pipeline:
     listed in the summary and counted as started."""
 
     def __init__(self, starter: Starter, reader: Reader, sleep: Callable[[float], None],
-                 monotonic: Callable[[], float], poll: float, timeout: float,
+                 monotonic: Callable[[], float], poll: float | None, timeout: float,
                  on_finish: Callable[[str], None] | None = None):
         self.starter, self.reader, self.sleep, self.monotonic = starter, reader, sleep, monotonic
         self.poll, self.timeout, self.on_finish = poll, timeout, on_finish
@@ -1438,7 +1446,11 @@ class _Pipeline:
                         self.results[key] = JobResult(self.jobs[key][1].job_id, None, "",
                                                       f"no exit code after {self.timeout / 60:g} minutes")
                 break
-            self.sleep(min(self.poll, poll_delay(polls, self.poll)))
+            cap = self.poll
+            if cap is None:
+                cap = poll_seconds(sum(1 for key, (_, info) in self.jobs.items()
+                                       if key not in self.results and info.job_id is not None))
+            self.sleep(min(cap, poll_delay(polls, cap)))
             polls += 1
         return {key: self.results[key] for key in keys}
 
@@ -1452,7 +1464,7 @@ class _Pipeline:
 
 
 def run_flow(manifest: Manifest, max_jobs: int, starter: Starter, reader: Reader,
-             on_state: Callable[[FlowState], None] | None = None, poll: float = POLL_SECONDS,
+             on_state: Callable[[FlowState], None] | None = None, poll: float | None = None,
              timeout: float = BATCH_TIMEOUT_SECONDS, sleep: Callable[[float], None] = time.sleep,
              monotonic: Callable[[], float] = time.monotonic, fetch_from: str = "origin",
              resolve: bool = False, on_finish: Callable[[str], None] | None = None) -> FlowState:
@@ -1527,7 +1539,11 @@ class S3Reader:
             final = _final_log(self.s3, self.bucket, prefix)
         except (BotoCoreError, ClientError):
             final = None
-        log = final[0] if final and final[1] is None else self._get(prefix + "output.log") or ""
+        complete = bool(final and final[1] is None)
+        log = final[0] if complete else self._get(prefix + "output.log") or ""
+        if complete:
+            # The runtime puts output-final.log before the exit code, so a whole copy needs no wait.
+            return JobResult(job_id, exit_code, condense_log(log))
         # exit_code is written before the last log line, and the S3 copy can lag. Wait a few polls for the
         # runner's final line so the markers the agent printed last are not cut off.
         if f"[kr] finished with exit code {exit_code}" not in log[-2000:]:

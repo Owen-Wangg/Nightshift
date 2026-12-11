@@ -241,6 +241,7 @@ def test_a_missing_base_branch_gets_a_plain_error(kr_remote, tmp_path, monkeypat
     cache = tmp_path / "cache"
     monkeypatch.setattr(kr_remote, "ensure_cache", lambda *a: cache)
     monkeypatch.setattr(kr_remote, "fetch", lambda *a, **k: True)
+    monkeypatch.setattr(kr_remote, "drop_stale_branches", lambda *a, **k: None)  # takes the cache flock (none on Windows)
     monkeypatch.setattr(kr_remote, "git", lambda *a, **k: types.SimpleNamespace(returncode=1, stdout="", stderr="x"))
     spec = {"mode": "run", "base": "no-such", "prompt": "p", "repo": {"slug": "a/b", "upstream": "u", "fork": None}}
     with pytest.raises(kr_remote.JobError, match="branch 'no-such' doesn't exist"):
