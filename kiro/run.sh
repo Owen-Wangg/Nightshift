@@ -26,6 +26,15 @@
 # ============================================================
 set -euo pipefail
 
+# Phase timing: when kr-remote sets KR_PHASE_FILE, append "name epoch_ms" lines to it. Never fails the job.
+kr_phase() {
+  if [ -n "${KR_PHASE_FILE:-}" ]; then
+    printf '%s %s\n' "$1" "$(date +%s%3N)" >>"$KR_PHASE_FILE" 2>/dev/null || true
+  fi
+  return 0
+}
+kr_phase start
+
 # Inherit runtime env vars from PID 1 (the container entrypoint) when not already
 # set. Shells opened through the runtime shell API don't get them otherwise.
 for VAR in AWS_REGION GITHUB_USERNAME GIT_USER_NAME GIT_USER_EMAIL \
@@ -37,6 +46,7 @@ for VAR in AWS_REGION GITHUB_USERNAME GIT_USER_NAME GIT_USER_EMAIL \
   fi
 done
 unset VAR VALUE
+kr_phase env_loaded
 export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-${AWS_REGION:-us-west-2}}"
 export AWS_REGION="${AWS_REGION:-$AWS_DEFAULT_REGION}"
 export HOME="/home/agent"
@@ -460,9 +470,11 @@ kiro_login() {
 
 claude_run() {
   install_claude_guard
+  kr_phase guard_installed
   STEER="$(mktemp)"
   claude_steering "$STEER"
   claude_project_notes "$STEER"
+  kr_phase steering_written
   export CLAUDE_CODE_USE_BEDROCK=1 AWS_REGION="$KR_BEDROCK_REGION" AWS_DEFAULT_REGION="$KR_BEDROCK_REGION"
   export ANTHROPIC_MODEL="$CLAUDE_MODEL_ID"
   export ANTHROPIC_DEFAULT_SONNET_MODEL="$KR_CLAUDE_SONNET" ANTHROPIC_DEFAULT_HAIKU_MODEL="$KR_CLAUDE_HAIKU" \
@@ -479,6 +491,7 @@ claude_run() {
     if [ -n "$SESSION_ID" ]; then RESUME_ARGS=(--resume "$SESSION_ID"); else RESUME_ARGS=(--continue); fi
   fi
   rc=0
+  kr_phase exec
   run_claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} -p --output-format stream-json --verbose \
     --permission-mode bypassPermissions --model "$CLAUDE_MODEL_ID" --append-system-prompt-file "$STEER" \
     --setting-sources user --strict-mcp-config --max-budget-usd "$CLAUDE_BUDGET" --max-turns "$KR_CLAUDE_MAX_TURNS" \
@@ -488,7 +501,7 @@ claude_run() {
 }
 
 # exec kiro-cli with the key in its own environment only, not in this shell's exported environment.
-kiro_exec() { exec env ${KIRO_API_KEY:+KIRO_API_KEY="$KIRO_API_KEY"} kiro-cli "$@"; }
+kiro_exec() { kr_phase exec; exec env ${KIRO_API_KEY:+KIRO_API_KEY="$KIRO_API_KEY"} kiro-cli "$@"; }
 
 kiro_run() {
   case "$ACTION" in
@@ -508,12 +521,14 @@ kiro_run() {
       ;;
     chat)
       install_guard
+      kr_phase guard_installed
       kiro_exec chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent kr-guard --no-interactive --trust-all-tools -- "$PROMPT"
       ;;
     resume)
       # Continue the most recent conversation of this directory. kr-remote restored the saved conversation
       # files from the job folder (shared storage) before calling this, so it also works on a fresh session.
       install_guard
+      kr_phase guard_installed
       kiro_exec chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent kr-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
       ;;
     *)
@@ -620,6 +635,7 @@ esac
 
 # ── Engine authentication (every action except an explicit login) ──
 "$ENGINE_AUTH"
+kr_phase key_fetched
 
 # kr sets KIRO_WORKDIR to the job's git worktree; Kiro keeps conversations per directory.
 cd "${KIRO_WORKDIR:-$HOME}" || { echo "[args] cannot enter ${KIRO_WORKDIR:-$HOME}" >&2; exit 2; }
@@ -642,12 +658,24 @@ fi
 rm -f "$HOME/.git-credentials"
 # Only jobs that use git need a valid token; an interactive shell or a passthrough command
 # must not fail (or wait for api.github.com) because of it.
-if [ -n "${GH_PID:-}" ]; then
+if [ -n "${GH_PID:-}" ] && [ "${KR_GITHUB_FETCH_OK:-}" = 1 ] && kill -0 "$GH_PID" 2>/dev/null; then
+  # kr-remote's git fetch from github.com with this same credential just succeeded, so the token works and the
+  # check cannot find a 401: do not hold the engine back for it (about 0.6 s). It keeps running and its lines,
+  # including the expiry warning, are printed as soon as it ends.
+  (
+    while kill -0 "$GH_PID" 2>/dev/null; do sleep 0.1; done
+    cat "$GH_OUT"
+    cat "$GH_ERR" >&2
+    rm -f "$GH_OUT" "$GH_ERR"
+  ) &
+  kr_phase github_joined
+elif [ -n "${GH_PID:-}" ]; then
   gh_rc=0
   wait "$GH_PID" || gh_rc=$?
   cat "$GH_OUT"
   cat "$GH_ERR" >&2
   rm -f "$GH_OUT" "$GH_ERR"
+  kr_phase github_joined
   [ "$gh_rc" -eq 0 ] || exit "$gh_rc"
 fi
 

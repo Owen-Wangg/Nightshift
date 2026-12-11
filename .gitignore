@@ -27,3 +27,6 @@ kiro/team-steering/
 
 # kr's lock files, copied here for the image build (CI, kr admin build-image)
 kiro/kr-lock/
+
+# Second virtualenv for the Python 3.10 test run (tools/check.sh)
+.venv-py310/

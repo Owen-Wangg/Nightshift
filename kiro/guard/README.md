@@ -12,7 +12,7 @@ Tested with kiro-cli 3.8.1 (v3 engine, selected by `--trust-all-tools`) in the `
 | `hooks/run-guard.sh` | Fail-closed wrapper: runs `guard.py` under `timeout 8`, maps every result except exit 0 to exit 2. |
 | `hooks/guard.py` | The rules (python3 standard library only, runs on the image's 3.9). |
 | `agents/general-task-execution.json` | Same hook for the sub-agent of that name (see finding 6). |
-| `test-guard.sh` | `./test-guard.sh` runs about 1000 hook cases in default and strict mode (deterministic, seconds; a hook crash counts as a failure, not as a block). `./test-guard.sh e2e` adds 7 real `kiro-cli` runs (strict mode) and one steering check. Prints PASS/FAIL per case and cleans up its `/tmp` dir. |
+| `test-guard.sh` | `./test-guard.sh` runs about 1000 hook cases in default and strict mode (deterministic, about 30 s on 8 cores: cases run in a worker pool of `nproc` jobs, `KR_GUARD_TEST_JOBS=N` overrides it, and cases that change repo state run in order; output stays in file order; a hook crash counts as a failure, not as a block). `./test-guard.sh e2e` adds 7 real `kiro-cli` runs (strict mode) and one steering check. Prints PASS/FAIL per case and cleans up its `/tmp` dir. |
 
 ## Modes
 

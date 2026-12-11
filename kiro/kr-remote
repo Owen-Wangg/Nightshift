@@ -16,6 +16,7 @@ Commands:
   kr-remote start <job-id>               spec JSON on stdin; returns immediately
   kr-remote start-many                   JSON list of {"job", "spec"} on stdin; per-job results
   kr-remote import-bundle <job-id>       spec JSON on stdin; imports a kr exec bundle
+  kr-remote exec-run <job-id>            import-bundle + start + logs --framed --follow in one process
   kr-remote logs <job-id> [--follow] [--from N]
   kr-remote status
   kr-remote fetch <job-id> <s3-key> <path>...
@@ -59,11 +60,13 @@ HEARTBEAT_LIVE_SECONDS = 60  # how often the heartbeat-live object is put straig
 OUTPUT_FINAL_MAX_BYTES = 8 * 1024 * 1024  # largest output-final.log put through the S3 API (else the tail)
 LOG_TAIL_LIVE_BYTES = 64 * 1024  # the last bytes of output.log that log-tail-live holds (see heartbeat_live)
 SWEEP_GRACE_SECONDS = 2  # escaped job processes get this long after SIGTERM, then SIGKILL
+STATUS_THREADS = 16  # parallel folder reads in `status`
 STATUS_LIMIT = 50  # `status` reads at most this many of the newest job folders
 FETCH_BACKOFF_SECONDS = (1, 3, 9)  # waits before retries 1, 2 and 3 of a failed fetch
 BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
 EXIT_NOT_PUSHED = 5  # the agent left commits that are not on origin
-KILL_GRACE_SECONDS = 5  # a timed-out or terminated job gets this long to exit after SIGTERM, then SIGKILL
+LEFTOVER_GRACE_SECONDS = 0.5  # what a job left running after its engine exited gets after SIGTERM, then SIGKILL
+KILL_GRACE_SECONDS = 5 # a timed-out or terminated job gets this long to exit after SIGTERM, then SIGKILL
 WORKSPACE_OWNER_FILE = ".kr-job"  # in an exec workspace: the job that last used it
 STALE_START_DIR_DAYS = 1  # half-built `.start-*` folders left by a crashed `start` are removed after this
 JOB_KEEP_DAYS = 30  # finished jobs older than this are deleted from the shared storage
@@ -381,28 +384,94 @@ def ensure_cache(slug: str, remotes: Dict[str, str], log) -> Path:
                 git("remote", "set-url", name, url, cwd=cache)
             else:
                 git("remote", "add", name, url, cwd=cache)
+            if name == "upstream":  # git >= 2.48: every fetch also records the default branch (see default_branch)
+                git("config", "remote.upstream.followRemoteHEAD", "always", cwd=cache, check=False)
         if remotes:  # kr run: the agent should see exactly these remotes
             for extra in existing - set(remotes):
                 git("remote", "remove", extra, cwd=cache, check=False)
     return cache
 
 
-def fetch(cache: Path, remote: str, log, required: bool = True) -> bool:
-    """Fetch is idempotent, so a transient failure is retried with backoff before it counts."""
+def fetch_failure_is_permanent(stderr: str) -> bool:
+    """True for HTTP 401, 404, repository not found, authentication failed and 403 with write access not granted.
+    A 403 about a rate limit or abuse detection, a throttled credential helper or Token Vault, a timeout, a 5xx or
+    a connection reset stays retryable (so does any text this does not know)."""
+    text = stderr.lower()
+    if any(word in text for word in ("rate limit", "abuse", "throttl", "token vault", "timed out", "reset by peer",
+                                     "connection reset")) or re.search(r"\b5\d\d\b", text):
+        return False
+    if "repository not found" in text or "authentication failed" in text:
+        return True
+    if re.search(r"\b40[134]\b", text):
+        return not re.search(r"\b403\b", text) or ("write access" in text and "not granted" in text)
+    return False
+
+
+def fetch(cache: Path, remote: str, log, required: bool = True, error: Optional[list] = None,
+          fork: str = "", refspecs: tuple = ()) -> bool:
+    """Fetch is idempotent, so a transient failure is retried with backoff before it counts. A permanent failure
+    (see fetch_failure_is_permanent) is not retried. error, when given, receives the final stderr text; fork is the
+    job's fork, used to hint at a repository the token may not reach. refspecs, when given, replace the remote's
+    own fetch refspecs (see fetch_both)."""
     log(f"fetching {remote}")
-    result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
+    result = git("fetch", "--quiet", "--prune", remote, *refspecs, cwd=cache, check=False, log=log)
     for attempt, wait in enumerate(FETCH_BACKOFF_SECONDS, start=1):
         if result.returncode == 0:
             break
+        if fetch_failure_is_permanent(result.stderr):
+            log(f"fetch of {remote} failed permanently; not retrying")
+            break
         log(f"fetch of {remote} failed; retry {attempt} of {len(FETCH_BACKOFF_SECONDS)} in {wait}s")
         time.sleep(wait)
-        result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
+        result = git("fetch", "--quiet", "--prune", remote, *refspecs, cwd=cache, check=False, log=log)
+    if error is not None and result.returncode != 0:
+        error.append(result.stderr)
     if result.returncode != 0 and required:
+        hint = ""
+        if remote == "upstream" and re.search(r"\b40[34]\b", result.stderr):
+            hint = (" Your GitHub token may only reach your fork" + (f" {fork}" if fork else "")
+                    + "; name the fork with kr run --repo OWNER/NAME.")
         raise JobError(f"could not fetch {remote}: {result.stderr.strip()}. Check that the repository exists "
                        "and that your GitHub token can read it (kr doctor shows the token)."
+                       + hint
                        + (f" Likely cause: {ALLOW_LIST_ERROR}." if ALLOW_LIST_ERROR else ""),
                        reason="fetch-failed")
     return result.returncode == 0
+
+
+def fetch_both(cache: Path, remotes: dict, log, fork: str = "") -> tuple:
+    """Fetch upstream and origin for kr run. Returns (origin_fetched, origin_errors).
+
+    Different URLs: the two fetches run at the same time (two threads; each one is a git process waiting for the
+    network). Their errors are raised in the old order afterwards: upstream's JobError first. The same URL (no
+    fork): one network fetch fills both refs/remotes/upstream/* and refs/remotes/origin/*."""
+    origin_errors: list = []
+    if remotes["upstream"] == remotes["origin"]:
+        both = ("+refs/heads/*:refs/remotes/upstream/*", "+refs/heads/*:refs/remotes/origin/*")
+        fetch(cache, "upstream", log, fork=fork, refspecs=both)
+        phase_mark("fetch_upstream")
+        log("origin has the same URL as upstream: fetched together")
+        phase_mark("fetch_origin")
+        return True, origin_errors
+    outcome: dict = {}
+
+    def run_upstream() -> None:
+        try:
+            outcome["upstream"] = fetch(cache, "upstream", log, fork=fork)
+        except BaseException as error:  # noqa: BLE001 - re-raised below, in the old order
+            outcome["upstream_error"] = error
+
+    thread = threading.Thread(target=run_upstream, name="fetch-upstream", daemon=True)
+    thread.start()
+    try:
+        origin_fetched = fetch(cache, "origin", log, required=False, error=origin_errors)
+    finally:
+        thread.join()
+    phase_mark("fetch_upstream")
+    if "upstream_error" in outcome:
+        raise outcome["upstream_error"]
+    phase_mark("fetch_origin")
+    return origin_fetched, origin_errors
 
 
 def checked_out_branches(cache: Path) -> set:
@@ -443,13 +512,17 @@ def _recent_job_results() -> str:
 def _drop_stale_branches_locked(cache: Path, log) -> None:
     heads = git("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/", cwd=cache, check=False)
     busy = checked_out_branches(cache)
-    recent = _recent_job_results()
+    recent: Optional[str] = None  # computed on the first branch that needs it
     for line in heads.stdout.splitlines():
         name, _, sha = line.partition(" ")
-        if not name or name in busy or json.dumps(name) in recent:
+        if not name or name in busy:
             continue
         if git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{name}", cwd=cache, check=False).returncode == 0:
             continue  # still on origin: a normal continuation of earlier work
+        if recent is None:
+            recent = _recent_job_results()
+        if json.dumps(name) in recent:
+            continue
         unpushed = git("rev-list", "--count", sha, "--not", "--remotes", cwd=cache, check=False).stdout.strip()
         if unpushed not in ("", "0"):
             saved = f"refs/kr/saved/{name}-{sha[:12]}"
@@ -462,6 +535,11 @@ def _drop_stale_branches_locked(cache: Path, log) -> None:
 
 
 def default_branch(cache: Path, remote: str) -> str:
+    # The fetch of the remote records its default branch (followRemoteHEAD, see ensure_cache): no network needed.
+    head = git("symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD", cwd=cache, check=False)
+    prefix = f"refs/remotes/{remote}/"
+    if head.returncode == 0 and head.stdout.strip().startswith(prefix) and head.stdout.strip() != prefix:
+        return head.stdout.strip()[len(prefix):]
     out = git("ls-remote", "--symref", remote, "HEAD", cwd=cache).stdout
     match = re.search(r"^ref: refs/heads/(\S+)\s+HEAD", out, re.MULTILINE)
     return match.group(1) if match else "main"
@@ -473,10 +551,19 @@ def add_worktree(cache: Path, path: Path, commit: str) -> None:
     git("worktree", "add", "--detach", "--force", str(path), commit, cwd=cache)
 
 
-def s3_client():
-    import boto3  # imported lazily so `status` and `logs` stay fast
+_S3_CLIENTS: dict = {}
 
-    return boto3.client("s3", region_name=os.environ.get("AWS_REGION"))
+
+def s3_client():
+    """One S3 client per region for the whole process (boto3 clients are thread safe): the heartbeat, the final
+    puts and the bundle download share it instead of each building a new one."""
+    region = os.environ.get("AWS_REGION")
+    client = _S3_CLIENTS.get(region)
+    if client is None:
+        import boto3  # imported lazily so `status` and `logs` stay fast
+
+        client = _S3_CLIENTS[region] = boto3.client("s3", region_name=region)
+    return client
 
 
 def exchange_prefix() -> str:
@@ -496,12 +583,182 @@ def cmd_import_bundle(job_id: str) -> int:
     full bundle when the cache is missing the commits the bundle builds on.
     """
     load_runtime_env()
-    if job_dir(job_id).exists():  # the import below would overwrite refs/kr/jobs/<id> of that job
-        raise JobError(f"job {job_id} already exists")
+    refuse_existing_job(job_id)
+    print(json.dumps(import_bundle(job_id, json.load(sys.stdin))))
+    return 0
+
+
+def cmd_exec_run(job_id: str) -> int:
+    """import-bundle, start and logs --framed --follow in one process (one shell instead of three).
+
+    stdin: {"repo": ..., "bundle": ..., "job": <start spec>, "follow": true}. Prints the import-bundle JSON
+    line; when the import fails that is all (the client tries the next bundle kind). Otherwise it starts the
+    job, prints the start JSON line, and streams the framed log exactly like `logs --framed --follow`
+    (no stream when "follow" is false).
+    """
+    load_runtime_env()
+    refuse_existing_job(job_id)
     spec = json.load(sys.stdin)
+    if not isinstance(spec, dict) or not isinstance(spec.get("job"), dict):
+        raise JobError('exec-run expects {"repo": ..., "bundle": ..., "job": {...}}')
+    result = import_bundle(job_id, spec)
+    print(json.dumps(result), flush=True)
+    if not result.get("ok"):
+        return 0
+    start_job(job_id, spec["job"])
+    spawn_housekeeping()
+    print(json.dumps({"ok": True, "job": job_id}), flush=True)
+    if spec.get("follow", True):
+        return cmd_logs_framed(job_id, True, 0)
+    return 0
+
+
+def refuse_existing_job(job_id: str) -> None:
+    if job_dir(job_id).exists():  # the import would overwrite refs/kr/jobs/<id> of that job
+        raise JobError(f"job {job_id} already exists")
+
+
+COMMIT_ID_PATTERN = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def import_commit(job_id: str, spec: dict, log, messages: List[str]) -> dict:
+    """A spec without a bundle: {"commit": "<id>"} is a commit already on GitHub (the local tree was clean).
+
+    Fetches the job repositories if the cache lacks it, then points refs/kr/jobs/<job-id> at it. When the
+    commit can't be found the result says so, and the client sends a bundle instead."""
+    commit = spec["bundle"].get("commit")
+    cache, failure = _fetch_commit(job_id, spec, commit, log, messages)
+    if failure is not None:
+        return failure
+    git("update-ref", f"refs/kr/jobs/{job_id}", commit, cwd=cache)
+    return {"ok": True, "commit": commit, "log": messages}
+
+
+def _fetch_commit(job_id: str, spec: dict, commit, log, messages: List[str]):
+    """For import_commit and import_patch: validate, then make the cache hold `commit` (fetching the job
+    repositories if needed). Returns (cache, None), or (None, <failure result>) when the commit isn't found."""
+    if not isinstance(commit, str) or not COMMIT_ID_PATTERN.match(commit):
+        raise JobError(f"bundle commit must be a full lowercase hex commit id, got {commit!r}")
+    remotes = spec["repo"].get("remotes") or []
+    if not all(isinstance(url, str) and GITHUB_HTTPS_URL.match(url) for url in remotes):
+        raise JobError("remote URLs must be https://github.com/<owner>/<repo> URLs")
+    allow_job_repos(remotes, log)
+    cache = ensure_cache(spec["repo"]["slug"], {}, log)
+    check_job_id(job_id)
+
+    def have() -> bool:
+        return git("cat-file", "-e", f"{commit}^{{commit}}", cwd=cache, check=False).returncode == 0
+
+    if not have():
+        for i, url in enumerate(remotes):
+            log(f"fetching {url}")
+            git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False, log=log)
+            if have():
+                break
+    if not have():
+        return None, {"ok": False, "reason": "missing-commit", "detail": f"commit {commit} is not on GitHub",
+                      "log": messages}
+    return cache, None
+
+
+PATCH_MAX_FILES = 100000
+PATCH_FILE_MODES = {"100644", "100755", "120000"}
+
+
+def _git_bytes(args: List[str], cwd: Path, data: bytes = b"", env: Optional[dict] = None, check: bool = True):
+    result = subprocess.run(["git", *args], cwd=str(cwd), input=data, capture_output=True, check=False,
+                            env=env, timeout=GIT_PREP_TIMEOUT_SECONDS)
+    if check and result.returncode != 0:
+        raise JobError(f"git {args[0]} failed: {result.stderr.decode('utf-8', 'replace').strip()}")
+    return result
+
+
+def import_patch(job_id: str, spec: dict, log, messages: List[str]) -> dict:
+    """{"key": ..., "ref": ..., "patch_base": "<commit id>"}: a commit already on GitHub plus a tar of your
+    uncommitted changes (patch.diff from `git diff --binary`, manifest.json and files/<n> for the untracked files).
+
+    Builds the snapshot commit on a temporary index (the cache's own index and files are not touched) and points
+    refs/kr/jobs/<job-id> at it. A failure result makes the client send a bundle instead."""
+    bundle = spec["bundle"]
+    if not isinstance(bundle.get("key"), str) or not bundle["key"].startswith(exchange_prefix()):
+        raise JobError("bundle key is outside this developer's exchange prefix")
+    base = bundle.get("patch_base")
+    cache, failure = _fetch_commit(job_id, spec, base, log, messages)
+    if failure is not None:
+        return failure
+
+    def invalid(detail: str) -> dict:
+        return {"ok": False, "reason": "invalid-patch", "detail": detail[-500:], "log": messages}
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="kr-patch-"))
+    try:
+        local = tmp_dir / "job.tar"
+        s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
+        count = 0
+        patch = b""
+        manifest: object = []
+        try:
+            with tarfile.open(str(local), "r:") as archive:
+                for member in archive:
+                    if not member.isfile():
+                        return invalid(f"unexpected entry {member.name!r}")
+                    data = archive.extractfile(member).read()
+                    if member.name == "patch.diff":
+                        patch = data
+                    elif member.name == "manifest.json":
+                        manifest = json.loads(data)
+                    elif re.fullmatch(r"files/[0-9]{1,6}", member.name):
+                        (tmp_dir / member.name.replace("/", "-")).write_bytes(data)
+                        count += 1
+                    else:
+                        return invalid(f"unexpected entry {member.name!r}")
+        except (tarfile.TarError, ValueError, OSError) as error:
+            return invalid(f"not a patch archive: {error}")
+        if not isinstance(manifest, list) or len(manifest) > PATCH_MAX_FILES or len(manifest) != count:
+            return invalid("manifest does not match the files")
+        entries = []
+        for i, item in enumerate(manifest):
+            path = item.get("path") if isinstance(item, dict) else None
+            if (not isinstance(path, str) or item.get("mode") not in PATCH_FILE_MODES or "\0" in path
+                    or "\n" in path or any(part in ("", ".", "..", ".git") for part in path.split("/"))
+                    or not (tmp_dir / f"files-{i}").is_file()):
+                return invalid("bad manifest entry")
+            entries.append((item["mode"], path, tmp_dir / f"files-{i}"))
+        env = dict(os.environ, GIT_INDEX_FILE=str(tmp_dir / "index"), GIT_AUTHOR_NAME="kr",
+                   GIT_AUTHOR_EMAIL="kr@localhost", GIT_COMMITTER_NAME="kr", GIT_COMMITTER_EMAIL="kr@localhost")
+        _git_bytes(["read-tree", base], cache, env=env)
+        if patch.strip():
+            (tmp_dir / "changes.diff").write_bytes(patch)
+            applied = _git_bytes(["apply", "--cached", "--binary", "--whitespace=nowarn",
+                                  str(tmp_dir / "changes.diff")], cache, env=env, check=False)
+            if applied.returncode != 0:
+                return invalid(applied.stderr.decode("utf-8", "replace"))
+        if entries:
+            listing = "".join(f"{tmp}\n" for _, _, tmp in entries).encode()
+            hashed = _git_bytes(["hash-object", "-w", "--no-filters", "--stdin-paths"], cache, listing, env=env)
+            ids = hashed.stdout.decode().split()
+            if len(ids) != len(entries):
+                return invalid("could not store the untracked files")
+            info = b"".join(f"{mode} {oid}\t{path}\0".encode() for (mode, path, _), oid in zip(entries, ids))
+            _git_bytes(["update-index", "--add", "-z", "--index-info"], cache, info, env=env)
+        tree = _git_bytes(["write-tree"], cache, env=env).stdout.decode().strip()
+        commit = _git_bytes(["commit-tree", "--no-gpg-sign", tree, "-p", base, "-m", "kr exec snapshot"], cache,
+                            env=env).stdout.decode().strip()
+        git("update-ref", f"refs/kr/jobs/{job_id}", commit, cwd=cache)
+    finally:
+        shutil.rmtree(str(tmp_dir), ignore_errors=True)
+    return {"ok": True, "commit": commit, "log": messages}
+
+
+def import_bundle(job_id: str, spec: dict) -> dict:
+    """The work of import-bundle: the JSON result to print ({"ok": true, "commit": ...} or the failure reason)."""
     messages: List[str] = []
     log = messages.append
     bundle = spec["bundle"]
+    if "patch_base" in bundle:
+        return import_patch(job_id, spec, log, messages)
+    if "commit" in bundle:
+        return import_commit(job_id, spec, log, messages)
     if not isinstance(bundle.get("ref"), str) or not BUNDLE_REF_PATTERN.match(bundle["ref"]) \
             or ".." in bundle["ref"] or bundle["ref"].endswith((".lock", "/", ".")):
         raise JobError(f"bundle ref must be a refs/kr/ name of letters, digits and ._/- only, got {bundle.get('ref')!r}")
@@ -512,35 +769,35 @@ def cmd_import_bundle(job_id: str) -> int:
         raise JobError("remote URLs must be https://github.com/<owner>/<repo> URLs")  # also blocks option and ext:: injection
     allow_job_repos(remotes, log)
     cache = ensure_cache(spec["repo"]["slug"], {}, log)
-    # Fetch by URL into hidden refs rather than adding remotes: the cache is shared with
-    # `kr run` worktrees, where the agent should only see "origin" and "upstream".
-    for i, url in enumerate(remotes):
-        log(f"fetching {url}")
-        git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False, log=log)
-
     check_job_id(job_id)
     tmp_dir = Path(tempfile.mkdtemp(prefix="kr-bundle-"))  # mode 0700, unpredictable name
     local = tmp_dir / "job.bundle"
     try:
         s3_client().download_file(os.environ["KR_BUCKET"], bundle["key"], str(local))
         verify = git("bundle", "verify", str(local), cwd=cache, check=False)
+        if verify.returncode != 0 and "prerequisite" in (verify.stderr + verify.stdout).lower():
+            # Only a bundle that builds on commits the cache lacks needs the GitHub remotes. Fetch by URL into
+            # hidden refs rather than adding remotes: the cache is shared with `kr run` worktrees, where the agent
+            # should only see "origin" and "upstream".
+            for i, url in enumerate(remotes):
+                log(f"fetching {url}")
+                git("fetch", "--quiet", url, f"+refs/heads/*:refs/kr/fetched/{i}/*", cwd=cache, check=False,
+                    log=log)
+            verify = git("bundle", "verify", str(local), cwd=cache, check=False)
         if verify.returncode != 0:
             missing = "prerequisite" in (verify.stderr + verify.stdout).lower()
-            print(json.dumps({"ok": False, "reason": "missing-prerequisites" if missing else "invalid-bundle",
-                              "detail": verify.stderr.strip()[-500:], "log": messages}))
-            return 0
+            return {"ok": False, "reason": "missing-prerequisites" if missing else "invalid-bundle",
+                    "detail": verify.stderr.strip()[-500:], "log": messages}
         # A bundle can pass verify and still be incomplete (for example, made from a shallow clone).
         imported = git("fetch", "--quiet", str(local), f"+{bundle['ref']}:refs/kr/jobs/{job_id}", cwd=cache,
                        check=False)
         if imported.returncode != 0:
-            print(json.dumps({"ok": False, "reason": "invalid-bundle", "detail": imported.stderr.strip()[-500:],
-                              "log": messages}))
-            return 0
+            return {"ok": False, "reason": "invalid-bundle", "detail": imported.stderr.strip()[-500:],
+                    "log": messages}
         commit = git("rev-parse", f"refs/kr/jobs/{job_id}", cwd=cache).stdout.strip()
     finally:
         shutil.rmtree(str(tmp_dir), ignore_errors=True)
-    print(json.dumps({"ok": True, "commit": commit, "log": messages}))
-    return 0
+    return {"ok": True, "commit": commit, "log": messages}
 
 
 # ------------------------------------------------------------------ start / run
@@ -944,6 +1201,70 @@ def run_context(spec: dict, workdir: Path, base: str, commit: str, remote: str =
     return "\n".join(lines) + "\n\nTask:\n" + spec["prompt"]
 
 
+PHASE_FILE = "phases"  # in the job folder: the lines `name epoch_ms` that run.sh appends (KR_PHASE_FILE)
+PHASE_SH_PREFIX = "sh_"  # run.sh phase names carry it in result.json, so they never collide with kr-remote's own
+
+
+class PhaseTimer:
+    """Seconds since the job started for each phase of its lifecycle (time.monotonic stamps). A later stamp
+    with the same name replaces the earlier one (an engine retry runs the engine phases again)."""
+
+    def __init__(self) -> None:
+        self.mono0 = time.monotonic()
+        self.wall0 = time.time()
+        self.marks: dict = {}
+
+    def mark(self, name: str) -> None:
+        self.marks[name] = round(time.monotonic() - self.mono0, 3)
+
+    def merge_file(self, path: Path) -> None:
+        """Add the run.sh stamps. A missing file (an older image's run.sh) or a bad line adds nothing."""
+        for line in read_text(path).splitlines():
+            parts = line.split()
+            if len(parts) != 2 or not re.fullmatch(r"[a-z_]{1,40}", parts[0]):
+                continue
+            try:
+                seconds = int(parts[1]) / 1000.0 - self.wall0
+            except ValueError:
+                continue
+            self.marks[PHASE_SH_PREFIX + parts[0]] = round(max(seconds, 0.0), 3)
+
+    def summary(self) -> str:
+        """`prepare 2.1s, boot 3.4s, engine 7.4s, finish 5.2s` from the stamps that exist; a part whose stamps
+        are missing is left out."""
+        m = self.marks
+        sh_exec = m.get(PHASE_SH_PREFIX + "exec")
+        parts = []
+        if "worktree" in m:
+            parts.append(("prepare", m["worktree"] - m.get("accepted", 0.0)))
+        if "engine_start" in m and sh_exec is not None:
+            parts.append(("boot", sh_exec - m["engine_start"]))
+        if "engine_end" in m:
+            began = sh_exec if sh_exec is not None else m.get("engine_start", m["engine_end"])
+            parts.append(("engine", m["engine_end"] - began))
+            parts.append(("finish", max(m.values()) - m["engine_end"]))
+        return ", ".join(f"{name} {max(value, 0.0):.1f}s" for name, value in parts)
+
+
+_phases: Optional[PhaseTimer] = None  # set by cmd_run for the job it runs
+
+
+def phase_mark(name: str) -> None:
+    if _phases is not None:
+        _phases.mark(name)
+
+
+GITHUB_FETCH_OK = False  # set by prepare when kr run's fetches from github.com just worked (see run.sh)
+
+
+def _note_github_fetch(remotes: dict, origin_fetched: bool) -> None:
+    """Remember that git just fetched from GitHub with the job's credential, so run.sh need not wait for its own
+    check (KR_GITHUB_FETCH_OK; the check still runs and still prints the expiry warning)."""
+    global GITHUB_FETCH_OK
+    GITHUB_FETCH_OK = bool(origin_fetched) and all(
+        str(url).startswith("https://github.com/") for url in remotes.values())
+
+
 def prepare(job_id: str, spec: dict, log):
     """Set up the job's workspace. Returns (workdir, lock); keep the lock open until the job ends."""
     mode = spec["mode"]
@@ -982,18 +1303,19 @@ def prepare(job_id: str, spec: dict, log):
     if mode == "run":
         remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
         cache = ensure_cache(repo["slug"], remotes, log)
-        fetch(cache, "upstream", log)
-        if repo.get("fork"):
-            check = git("ls-remote", "--heads", "origin", cwd=cache, check=False)
-            if check.returncode != 0:
-                detail = (check.stderr.strip() or check.stdout.strip())[-300:]
-                raise JobError(f"can't reach your fork {repo['fork']} ({detail or 'no reason from git'}). Fork "
-                               f"{repo['slug']} on GitHub and make sure your GitHub token can access the fork.",
-                               reason="fork-unreachable")
-        # Refresh origin with --prune so remote-tracking refs of branches deleted on the fork are gone, then drop
-        # local branches an earlier job left behind (see drop_stale_branches).
-        if fetch(cache, "origin", log, required=bool(repo.get("fork"))):
+        phase_mark("cache")
+        # Origin is refreshed with --prune so remote-tracking refs of branches deleted on the fork are gone, then
+        # local branches an earlier job left behind are dropped (see drop_stale_branches). Its fetch also tells
+        # whether the fork can be reached, so there is no separate ls-remote. Both fetches run at once.
+        origin_fetched, origin_errors = fetch_both(cache, remotes, log, fork=repo.get("fork") or "")
+        _note_github_fetch(remotes, origin_fetched)
+        if origin_fetched:
             drop_stale_branches(cache, log)
+        elif repo.get("fork"):
+            detail = (origin_errors[-1].strip() if origin_errors else "")[-300:]
+            raise JobError(f"can't reach your fork {repo['fork']} ({detail or 'no reason from git'}). Fork "
+                           f"{repo['slug']} on GitHub and make sure your GitHub token can access the fork.",
+                           reason="fork-unreachable")
         base = spec.get("base") or default_branch(cache, "upstream")
         source = "upstream"
         found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{base}^{{commit}}", cwd=cache,
@@ -1001,6 +1323,7 @@ def prepare(job_id: str, spec: dict, log):
         if found.returncode != 0 and repo.get("fork"):
             # A base such as agent/<name> from an earlier job exists only on the fork.
             fetch(cache, "origin", log)
+            phase_mark("fetch_base")
             source = "origin"
             found = git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base}^{{commit}}", cwd=cache,
                         check=False)
@@ -1011,6 +1334,7 @@ def prepare(job_id: str, spec: dict, log):
         commit = found.stdout.strip()
         workdir = WORK_ROOT / job_id
         add_worktree(cache, workdir, commit)
+        phase_mark("worktree_add")
         spec["_context"] = run_context(spec, workdir, base, commit, source)
         log(f"workspace {workdir} at {source}/{base} {commit[:12]}")
         return workdir, None
@@ -1444,7 +1768,7 @@ def restore_workspace(previous: str, workdir: Path, spec: dict, log) -> None:
     result = read_result(previous)
     remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
     cache = ensure_cache(repo["slug"], remotes, log)
-    fetch(cache, "upstream", log)
+    fetch(cache, "upstream", log, fork=repo.get("fork") or "")
     if repo.get("fork"):
         fetch(cache, "origin", log, required=False)
     saved = f"the work saved on {result['branch']}" if result.get("branch") else "the saved work"
@@ -2277,8 +2601,30 @@ def git_read(*args: str, cwd: Path, input: Optional[str] = None) -> subprocess.C
     return git_safe(*args, cwd=cwd, timeout=GIT_TIMEOUT_SECONDS, input=input)
 
 
-def kill_process_group(proc: subprocess.Popen) -> None:
-    """SIGTERM the job's whole process group, wait up to KILL_GRACE_SECONDS, then SIGKILL what is left."""
+def group_has_only_zombies(pgid: int) -> bool:
+    """True when every process still in group pgid is a zombie (dead, waiting for its parent to reap it; PID 1
+    does that only every few seconds), so waiting longer changes nothing. Unreadable /proc: False."""
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+            state, group = fields[0], int(fields[2])
+        except (OSError, IndexError, ValueError):
+            continue  # gone, or unreadable
+        if group == pgid and state not in ("Z", "X"):
+            return False
+    return True
+
+
+def kill_process_group(proc: subprocess.Popen, grace: float = KILL_GRACE_SECONDS) -> None:
+    """SIGTERM the job's whole process group, wait up to `grace` seconds, then SIGKILL what is left. A group
+    with only zombies left counts as empty."""
     saved = {}
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         try:
@@ -2290,7 +2636,7 @@ def kill_process_group(proc: subprocess.Popen) -> None:
             os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
             pass
-        deadline = time.monotonic() + KILL_GRACE_SECONDS
+        deadline = time.monotonic() + grace
         group_empty = False
         while time.monotonic() < deadline:
             proc.poll()  # reaps the leader, otherwise its zombie keeps the group alive
@@ -2298,6 +2644,9 @@ def kill_process_group(proc: subprocess.Popen) -> None:
                 os.killpg(proc.pid, 0)
             except OSError:
                 group_empty = True  # nobody left in the group
+                break
+            if group_has_only_zombies(proc.pid):
+                group_empty = True  # only dead processes waiting to be reaped
                 break
             time.sleep(0.05)
         if not group_empty:  # an empty group's id may already belong to another process
@@ -2377,7 +2726,7 @@ def run_job_process(cmd: List[str], timeout: float, job_id: Optional[str] = None
     except OSError:
         pass
     else:
-        kill_process_group(proc)
+        kill_process_group(proc, LEFTOVER_GRACE_SECONDS)
     if job_id:  # then what escaped the group (setsid, double fork), found by the KR_JOB_ID marker or the session
         sweep_job_processes(job_id, proc.pid)
     return code
@@ -2458,6 +2807,20 @@ def unpushed_work(workdir: Path, start: str, log) -> List[str]:
         if not count.isdigit() or int(count) > 0:  # unknown counts as ahead: never hide work
             ahead[name] = sha
     if not ahead:
+        return problems
+    # The agent's own push updated refs/remotes/origin/<branch> in this shared repository. An agent/* branch
+    # whose tracking ref is exactly its tip was pushed: GitHub need not be asked (about 0.7 s). Every other
+    # branch, and a tracking ref that differs or is missing, still goes through ls-remote below.
+    tracking = {}
+    for line in git_read("for-each-ref", "--format=%(refname:strip=3) %(objectname)", "refs/remotes/origin/",
+                         cwd=workdir).stdout.splitlines():
+        name, _, sha = line.rpartition(" ")
+        if name:
+            tracking[name] = sha
+    for name in [n for n, sha in ahead.items() if n.startswith("agent/") and tracking.get(n) == sha]:
+        del ahead[name]
+    if not ahead:
+        log("push check: the agent's branch matches its remote-tracking ref; origin not asked")
         return problems
     remote = git_read("ls-remote", "origin", cwd=workdir)
     if remote.returncode != 0:
@@ -2556,6 +2919,7 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
                 log(f"couldn't check for a push: {error!r}")
         record = dict(preserve_work(workdir, job_id, problems, log), job=job_id, mode=spec.get("mode"),
                       exit_code=code, start_commit=start_commit)
+        phase_mark("safety_snapshot")
         summary = diff_summary(workdir, start_commit)
         if summary:
             record["diff"] = summary
@@ -2573,6 +2937,9 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
     counts = log_counts(d / "output.log")  # whole-log counters; kr office falls back to its log tail without them
     if counts:
         record["counts"] = counts
+    if _phases is not None:  # phases so far; finish_phases adds the last ones when the job has ended
+        _phases.merge_file(d / PHASE_FILE)
+        record["phases"] = dict(_phases.marks)
     try:
         write_atomic(d / RESULT_FILE, json.dumps(record, indent=1, sort_keys=True))
     except OSError as error:
@@ -2586,10 +2953,48 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
         count = save_kiro_state(d, began, log, baseline, carried)
         if count:
             log(f"saved {count} Kiro conversation files for kr resume")
+    phase_mark("conversation_save")
+    if _phases is not None:
+        line = _phases.summary()
+        if line:
+            log(f"timing: {line}")
+
+
+def finish_phases(d: Path, log) -> None:
+    """After the final puts: bring the phases in result.json up to date (conversation_save, final_puts, end). Never raises."""
+    if _phases is None:
+        return
+    try:
+        record = json.loads(read_text(d / RESULT_FILE) or "{}")
+        if not isinstance(record, dict) or not isinstance(record.get("phases"), dict):
+            return
+        _phases.mark("end")
+        record["phases"].update(_phases.marks)  # adds conversation_save, final_puts and end
+        write_atomic(d / RESULT_FILE, json.dumps(record, indent=1, sort_keys=True))
+    except Exception as error:  # noqa: BLE001 - timing must never affect the job
+        try:
+            log(f"couldn't add the end phases to {RESULT_FILE}: {error!r}")
+        except OSError:
+            pass
 
 
 SCRUB_ENV_NAMES = ("KIRO_API_KEY", "GITHUB_TOKEN", "GH_TOKEN")
-_SCRUB_RE = re.compile(SAFETY_TOKEN_RE.pattern + rb"|(?<![A-Za-z0-9_])ksk_[A-Za-z0-9_-]{8,}")
+_KSK_PATTERN = rb"(?<![A-Za-z0-9_])ksk_[A-Za-z0-9_-]{8,}"
+_SCRUB_RE = re.compile(SAFETY_TOKEN_RE.pattern + b"|" + _KSK_PATTERN)
+# Literal bytes every match of a pattern must contain. scrub_bytes runs the regexes only when one of these is in
+# the data (a plain search is far faster than 8 regex alternatives over a large log). Keyed by the pattern, so a
+# test fails when a pattern is added without anchors.
+SCRUB_ANCHORS = {
+    SAFETY_TOKEN_PATTERNS[0]: (b"PRIVATE KEY",),
+    SAFETY_TOKEN_PATTERNS[1]: (b"AKIA", b"ASIA"),
+    SAFETY_TOKEN_PATTERNS[2]: (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"),
+    SAFETY_TOKEN_PATTERNS[3]: (b"xox",),
+    SAFETY_TOKEN_PATTERNS[4]: (b"sk_live_",),
+    SAFETY_TOKEN_PATTERNS[5]: (b"AIza",),
+    SAFETY_TOKEN_PATTERNS[6]: (b"glpat-",),
+    _KSK_PATTERN: (b"ksk_",),
+}
+_SCRUB_ANCHOR_RE = re.compile(b"|".join(re.escape(a) for anchors in SCRUB_ANCHORS.values() for a in anchors))
 
 
 def scrub_bytes(data: bytes) -> bytes:
@@ -2600,6 +3005,8 @@ def scrub_bytes(data: bytes) -> bytes:
         value = os.environ.get(name, "")
         if len(value) >= 8:
             data = data.replace(value.encode(), b"[redacted]")
+    if _SCRUB_ANCHOR_RE.search(data) is None:  # no literal start of any pattern: nothing to redact
+        return data
     return _SCRUB_RE.sub(b"[redacted]", data)
 
 
@@ -2637,8 +3044,15 @@ def handoff_prompt(spec: dict, workdir) -> str:
 
 
 def cmd_run(job_id: str) -> int:
+    global _phases
     load_runtime_env()
     d = job_dir(job_id)
+    _phases = PhaseTimer()
+    _phases.mark("accepted")
+    try:
+        (d / PHASE_FILE).unlink()
+    except OSError:
+        pass
     stop = threading.Event()
     spec: dict = {}
     code = 1
@@ -2656,7 +3070,17 @@ def cmd_run(job_id: str) -> int:
             out.write(f"[kr] {message}\n".encode())
 
         threading.Thread(target=heartbeat, args=(d / "heartbeat", stop, log), daemon=True).start()
-        threading.Thread(target=heartbeat_live, args=(job_id, stop, log), daemon=True).start()
+        # The live thread's warnings must never land after the "finished with exit code" line (clients and
+        # tests read it as the end of the log): it logs only while the job runs, under the lock that also
+        # covers the final line and the stop signal.
+        end_lock = threading.Lock()
+
+        def live_log(message: str) -> None:
+            with end_lock:
+                if not stop.is_set():
+                    log(message)
+
+        threading.Thread(target=heartbeat_live, args=(job_id, stop, live_log), daemon=True).start()
 
         try:
             # The first statement of the try that ends in the exit_code write: a SIGTERM or SIGHUP from here on
@@ -2679,6 +3103,7 @@ def cmd_run(job_id: str) -> int:
                 except OSError:
                     pass
             workdir, lock = prepare(job_id, spec, log)
+            phase_mark("worktree")
             write_atomic(d / "workdir", str(workdir))
             if spec["mode"] == "exec":
                 record_workspace_owner(workdir, job_id)
@@ -2691,6 +3116,10 @@ def cmd_run(job_id: str) -> int:
                 else:
                     log(f"folder {subdir!r} isn't in the workspace; running at its root")
             env = dict(os.environ, KIRO_WORKDIR=str(start_dir), KR_JOB_ID=job_id)  # the marker sweep_job_processes looks for
+            env.pop("KR_GITHUB_FETCH_OK", None)
+            if GITHUB_FETCH_OK and spec["mode"] == "run":
+                env["KR_GITHUB_FETCH_OK"] = "1"  # run.sh need not wait for its GitHub check
+            env["KR_PHASE_FILE"] = str(d / PHASE_FILE)  # run.sh appends `name epoch_ms` lines (an older run.sh ignores it)
             # Only an explicit boolean true from the spec turns the guard's test-file rule on.
             env.pop("KR_GUARD_PROTECT_TESTS", None)
             if spec.get("protect_tests") is True:
@@ -2742,6 +3171,7 @@ def cmd_run(job_id: str) -> int:
             if spec["mode"] in ("run", "resume"):
                 start_commit = git_read("rev-parse", "HEAD", cwd=workdir).stdout.strip()
             job_started = time.monotonic()
+            phase_mark("engine_start")
             job_timeout = capped_job_timeout(log)
             max_retries = throttle_retries() if spec["mode"] in ("run", "resume") else 0
             while True:
@@ -2754,6 +3184,7 @@ def cmd_run(job_id: str) -> int:
                 except subprocess.TimeoutExpired:
                     log(f"error: the job ran longer than {timeout_text(job_timeout)} and was stopped")
                     code = 124
+                phase_mark("engine_end")
                 if not max_retries:
                     break
                 if engine == "claude":
@@ -2797,6 +3228,7 @@ def cmd_run(job_id: str) -> int:
                         code = EXIT_NOT_PUSHED  # reflog-only commits are saved to safety branches, not failed
                 except Exception as error:  # the check must never hide the agent's own result
                     log(f"couldn't check for a push: {error!r}")
+                phase_mark("push_check")
         except Terminated as error:
             code = 128 + error.signum  # first: a second signal during the log write must not lose it
             log(f"error: {error}")
@@ -2849,11 +3281,12 @@ def cmd_run(job_id: str) -> int:
                 except OSError:
                     pass
             # The last log line goes in before the final tail put (stop.set) and before the exit code.
-            try:
-                log(f"finished with exit code {code}")
-            except OSError:
-                pass
-            stop.set()
+            with end_lock:
+                try:
+                    log(f"finished with exit code {code}")
+                except OSError:
+                    pass
+                stop.set()
             # Atomic: a reader that saw "1" of "124" would report the job as finished with the wrong code.
             # Written first: nothing after it may keep the job from being recorded as finished.
             try:
@@ -2863,6 +3296,8 @@ def cmd_run(job_id: str) -> int:
                 # The log is complete: later problems go to stderr so its last line stays the exit code.
                 put_output_final_live(job_id, late_log)
                 put_exit_code_live(job_id, code, late_log)
+                phase_mark("final_puts")
+                finish_phases(d, late_log)
             finally:
                 if lock is not None:
                     lock.close()
@@ -2956,18 +3391,16 @@ def cmd_status(limit: int = STATUS_LIMIT) -> int:
         names = sorted((n for n in os.listdir(JOBS_DIR) if JOB_ID_PATTERN.match(n)), reverse=True)
     except OSError:
         names = []
-    for name in names:
-        if len(jobs) >= limit:
-            break
+    def read_job(name: str) -> Optional[dict]:
         d = JOBS_DIR / name
         try:
             spec = json.loads((d / "spec.json").read_text())
         except (OSError, ValueError):
-            continue
+            return None
         if not isinstance(spec, dict):
-            continue
+            return None
         repo = spec.get("repo")
-        jobs.append({
+        return {
             "id": d.name,
             "mode": spec.get("mode"),
             "repo": repo.get("slug") if isinstance(repo, dict) else None,
@@ -2975,7 +3408,19 @@ def cmd_status(limit: int = STATUS_LIMIT) -> int:
             "started_at": read_text(d / "started_at"),
             "state": job_state(d.name),
             "workdir_here": Path(read_text(d / "workdir") or "/nonexistent").is_dir(),
-        })
+        }
+
+    # Each folder costs several small reads on the S3 Files mount, each a network round trip: read the folders
+    # in parallel, `limit` at a time in newest-first order (a folder without a readable spec is skipped, so
+    # another chunk may be needed), and keep the same order and result as reading them one by one.
+    from concurrent.futures import ThreadPoolExecutor
+
+    position = 0
+    with ThreadPoolExecutor(max_workers=STATUS_THREADS) as pool:
+        while len(jobs) < limit and position < len(names):
+            chunk = names[position:position + (limit - len(jobs))]
+            position += len(chunk)
+            jobs.extend(job for job in pool.map(read_job, chunk) if job is not None)
     jobs.sort(key=lambda job: job["started_at"], reverse=True)
     print(json.dumps(jobs[:limit]))
     return 0
@@ -3161,7 +3606,7 @@ def cmd_doctor() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="kr-remote")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("start", "import-bundle", "_run", "workdir"):
+    for name in ("start", "import-bundle", "exec-run", "_run", "workdir"):
         sub.add_parser(name).add_argument("job")
     logs = sub.add_parser("logs")
     logs.add_argument("job")
@@ -3187,6 +3632,8 @@ def main() -> int:
             return 0
         if args.command == "import-bundle":
             return cmd_import_bundle(args.job)
+        if args.command == "exec-run":
+            return cmd_exec_run(args.job)
         if args.command == "_run":
             return cmd_run(args.job)
         if args.command == "logs":

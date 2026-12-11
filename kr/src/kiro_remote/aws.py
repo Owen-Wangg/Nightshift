@@ -3,24 +3,74 @@
 from __future__ import annotations
 
 import os
+import threading
+from typing import TYPE_CHECKING
 
-import boto3
-import botocore.session
-from botocore.config import Config as BotoConfig
+if TYPE_CHECKING:
+    import boto3
+    from botocore.config import Config as BotoConfig
+
+# boto3, botocore and the AgentCore SDK are imported on first use. Two threads that import them for the first time
+# at once can deadlock on each other's module locks (bedrock_agentcore imports boto3), and Python then hands one of
+# them a half-initialized module ("module 'boto3' has no attribute 'Session'"). Every first import goes through
+# load_sdk, which does the whole chain under one lock.
+_SDK_LOCK = threading.RLock()
+_sdk_loaded: set[str] = set()
+
+
+def load_sdk(runtime: bool = False) -> None:
+    """Import boto3 and botocore (and with runtime, the AgentCore runtime and shell SDK) once, under one lock."""
+    want = "runtime" if runtime else "core"
+    if want in _sdk_loaded:
+        return
+    with _SDK_LOCK:
+        import boto3  # noqa: F401
+        import botocore.config
+        import botocore.exceptions
+        import botocore.session  # noqa: F401
+
+        _sdk_loaded.add("core")
+        if runtime:
+            import bedrock_agentcore.runtime
+            import bedrock_agentcore.runtime.shell  # noqa: F401
+
+            _sdk_loaded.add("runtime")
 
 # botocore's defaults (60 s connect, 60 s read, several retries) can leave kr silent for
 # many minutes on a bad connection. Fail within about a minute instead and say why.
 # https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html
-CLIENT_CONFIG = BotoConfig(connect_timeout=5, read_timeout=60,
-                           retries={"mode": "standard", "total_max_attempts": 3})
+# boto3 is imported on first use: `kr --help` and the other commands that never touch AWS do not pay for it.
+_client_config: BotoConfig | None = None
+
+
+def client_config() -> BotoConfig:
+    """The shared client config, built on first use."""
+    global _client_config
+    if _client_config is None:
+        load_sdk()
+        from botocore.config import Config as BotoConfig
+
+        _client_config = BotoConfig(connect_timeout=5, read_timeout=60,
+                                    retries={"mode": "standard", "total_max_attempts": 3})
+    return _client_config
+
+
+def __getattr__(name: str):  # aws.CLIENT_CONFIG keeps working, built on first access
+    if name == "CLIENT_CONFIG":
+        return client_config()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def make_session(profile: str | None, region: str | None) -> boto3.Session:
     """A boto3 session. AWS_PROFILE in the environment wins over the configured profile."""
+    load_sdk()
+    import boto3
+    import botocore.session
+
     profile = os.environ.get("AWS_PROFILE") or profile
     core = botocore.session.Session(profile=profile)
     # Every client merges its own config (if any) over this one.
-    core.set_default_client_config(CLIENT_CONFIG)
+    core.set_default_client_config(client_config())
     return boto3.Session(botocore_session=core, region_name=region)
 
 

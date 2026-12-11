@@ -3,6 +3,7 @@
 *
 !Dockerfile
 !healthcheck.py
+!warmup.py
 !pip-constraints.txt
 !run.sh
 !kr-remote

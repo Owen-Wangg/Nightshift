@@ -12,6 +12,8 @@ https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-long-run.h
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import subprocess  # nosec B404 - runs the fixed warm-up script
+import sys
 import threading
 import time
 from urllib.parse import urlsplit
@@ -19,6 +21,9 @@ from urllib.parse import urlsplit
 MARKER_DIR = "/tmp/agent-jobs"  # nosec B108 - microVM-local job markers
 PROC_DIR = "/proc"
 REAP_INTERVAL_SECONDS = 5
+WARMUP_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Warmup-Type"
+WARMUP_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "warmup.py")
+WARMUP_TIMEOUT_SECONDS = 100  # warmup.py keeps its own 90 s budget; the memory and disk calls share 120 s
 MARKER_GRACE_SECONDS = 30  # a job marker is written before its _run process exists
 
 _lock = threading.Lock()
@@ -100,6 +105,19 @@ def current_status() -> dict:
         return {"status": _state["status"], "time_of_last_update": _state["changed_at"]}
 
 
+def run_warmup(kind: str) -> None:
+    """Build warmup hook. "memory" (before the snapshot) does nothing, so no socket or random state is
+    kept. "disk" (on a test restore) reads what jobs use so new sessions find it already loaded. Never
+    raises: the hook must answer 200 even when a step fails or the budget runs out."""
+    if kind != "disk":
+        return
+    try:
+        subprocess.run([sys.executable, "-s", "-E", WARMUP_SCRIPT], stdin=subprocess.DEVNULL,  # nosec B603
+                       stdout=subprocess.DEVNULL, timeout=WARMUP_TIMEOUT_SECONDS, check=False)  # stderr = the log
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"[warmup] script failed: {error}", file=sys.stderr, flush=True)
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 10  # a client that sends half a request must not hold a thread forever
 
@@ -123,6 +141,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if urlsplit(self.path).path == "/invocations":
             self._send_json({"message": "Use WebSocket PTY or InvokeAgentRuntimeCommand to interact with Kiro"})
+        elif urlsplit(self.path).path == "/warmup":
+            # Runs in this request's own thread (ThreadingHTTPServer), so /ping stays fast meanwhile.
+            run_warmup(self.headers.get(WARMUP_HEADER, "").strip().lower())
+            self._send_json({"status": "ok"})
         else:
             self.send_response(404)
             self.end_headers()

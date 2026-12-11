@@ -16,8 +16,70 @@ GUARD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 T="$(mktemp -d /tmp/kr-guard-test.XXXXXX)"
 trap 'rm -rf "$T"' EXIT
 PASS=0; FAIL=0
-report() { # name ok
-  if [ "$2" = 1 ]; then echo "PASS  $1"; PASS=$((PASS+1)); else echo "FAIL  $1"; FAIL=$((FAIL+1)); fi
+# Cases are queued and run in parallel batches (KR_GUARD_TEST_JOBS workers, default nproc). Results
+# are printed in queue order, so the output is stable. flush runs the queued batch and waits; it is
+# called before anything that changes the repo state or prints, so cases that share state (git
+# config, the checked-out branch, files in the repo) run in the order they are written.
+JOBS="${KR_GUARD_TEST_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+case "$JOBS" in ''|*[!0-9]*|0) JOBS=4 ;; esac
+Q="$T/q"; mkdir -p "$Q"; QN=0; QDONE=0
+emit() { # name ok
+  if [ "$2" = 1 ]; then printf 'PASS  %s\n' "$1"; PASS=$((PASS+1)); else printf 'FAIL  %s\n' "$1"; FAIL=$((FAIL+1)); fi
+}
+rd() { IFS= read -r -d '' "$1" <"$2" || true; } # VAR FILE: whole file, no trailing-newline loss
+MODE_ENV() { if [ "$STRICT" = 1 ]; then KR_GUARD_PROTECT_TESTS=1 "$@"; else env -u KR_GUARD_PROTECT_TESTS "$@"; fi; }
+run_job() { # N: runs one queued case in a worker, leaves N.ok and N.line
+  local b="$Q/$1" kind expect name ev hint err rc STRICT
+  rd kind "$b.kind"; rd name "$b.name"; rd STRICT "$b.strict"
+  if [ "$kind" = text ]; then printf '%s' "$name" >"$b.line"; return 0; fi
+  rd expect "$b.expect"; rd ev "$b.ev"
+  err="$(printf '%s' "$ev" | MODE_ENV bash "$HOOK" 2>&1 >/dev/null)"; rc=$?
+  if [ "$kind" = hint ]; then
+    rd hint "$b.hint"
+    case "$err" in
+      *"Hint: "*"$hint"*) printf '1' >"$b.ok"; printf '%s' "hint: $name" >"$b.line" ;;
+      *) printf '0' >"$b.ok"; printf '%s' "hint: $name (got: $err)" >"$b.line" ;;
+    esac
+    return 0
+  fi
+  # A crash also exits 2 ("failed closed"); it must not count as a correct block.
+  case "$err" in *"hook failed closed"*) rc=99 ;; esac
+  if { [ "$expect" = block ] && [ "$rc" = 2 ]; } || { [ "$expect" = allow ] && [ "$rc" = 0 ]; }; then
+    printf '1' >"$b.ok"; printf '%s' "$name" >"$b.line"
+  else
+    printf '0' >"$b.ok"; printf '%s' "$name (expected $expect, exit $rc)" >"$b.line"
+  fi
+}
+flush() {
+  [ "$QN" -gt "$QDONE" ] || return 0
+  local i line ok kind
+  # shellcheck disable=SC2016  # run_job expands in the worker shell
+  for ((i = QDONE + 1; i <= QN; i++)); do printf '%s\n' "$i"; done | xargs -P "$JOBS" -n 1 bash -c 'run_job "$1"' _
+  for ((i = QDONE + 1; i <= QN; i++)); do
+    rd kind "$Q/$i.kind"
+    if [ -f "$Q/$i.line" ]; then rd line "$Q/$i.line"; else line="(case did not run)"; fi
+    if [ "$kind" = text ]; then printf '%s\n' "$line"
+    else ok=0; [ -f "$Q/$i.ok" ] && rd ok "$Q/$i.ok"; emit "$line" "$ok"; fi
+    rm -f "$Q/$i".*
+  done
+  QDONE=$QN
+}
+report() { flush; emit "$@"; } # report always returns 0, so "check && report PASS || report FAIL" reports exactly one result.
+enqueue() { # KIND EXPECT NAME TOOL EVENT HINT
+  QN=$((QN+1)); local b="$Q/$QN"
+  printf '%s' "$1" >"$b.kind"; printf '%s' "$2" >"$b.expect"; printf '%s' "$3" >"$b.name"
+  printf '%s' "$5" >"$b.ev"; printf '%s' "$6" >"$b.hint"; printf '%s' "$STRICT" >"$b.strict"
+}
+hdr() { enqueue text "" "$1" "" "" ""; }
+# json_str VALUE: sets REPLY to the JSON string literal (bash only; python3 only for control characters)
+json_str() {
+  local s="$1" t="$1"
+  t="${t//$'\n'/}"; t="${t//$'\t'/}"; t="${t//$'\r'/}"
+  if [[ $t == *[[:cntrl:]]* ]]; then
+    REPLY="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]), end="")' "$s")"; return
+  fi
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"; s="${s//$'\r'/\\r}"
+  REPLY="\"$s\""
 }
 
 # ---- throwaway repo + bare remote
@@ -36,7 +98,7 @@ git remote add origin "$T/remote.git"
 git -C "$T/remote.git" fetch -q "$T/repo" main:main
 git checkout -q -b agent/x
 # repo_cfg writes git config through "$@": the guard cannot resolve it when a job runs this script
-repo_cfg() { (cd "$T/repo" && git config "$@"); }
+repo_cfg() { flush; (cd "$T/repo" && git config "$@"); }
 repo_cfg alias.pp push
 printf 'git push origin main\n' > push.sh
 printf 'git status\n' > ok.sh
@@ -45,40 +107,42 @@ mkdir -p "$T/other" && git clone -q "$T/remote.git" "$T/other/clone" 2>/dev/null
 
 HOOK="$GUARD_DIR/hooks/run-guard.sh"
 STRICT=0   # 1 = run the hook with KR_GUARD_PROTECT_TESTS=1
-MODE_ENV() { if [ "$STRICT" = 1 ]; then KR_GUARD_PROTECT_TESTS=1 "$@"; else env -u KR_GUARD_PROTECT_TESTS "$@"; fi; }
+export Q HOOK
+export -f rd MODE_ENV run_job
 
 # hook_case EXPECT NAME TOOL JSON_INPUT   (EXPECT = block | allow)
 hook_case() {
-  local expect="$1" name="$2" tool="$3" input="$4" ev rc err
-  ev="$(python3 -c 'import json,sys; print(json.dumps({"hook_event_name":"PreToolUse","cwd":sys.argv[1],"tool_name":sys.argv[2],"tool_input":json.loads(sys.argv[3])}))' "$T/repo" "$tool" "$input")"
-  err="$(printf '%s' "$ev" | MODE_ENV bash "$HOOK" 2>&1 >/dev/null)"; rc=$?
-  # A crash also exits 2 ("failed closed"); it must not count as a correct block.
-  case "$err" in *"hook failed closed"*) rc=99 ;; esac
+  local expect="$1" name="$2" tool="$3" input="$4"
   [ "$STRICT" = 1 ] && name="[strict] $name" || name="[default] $name"
-  if [ "$expect" = block ] && [ "$rc" = 2 ]; then report "$name" 1
-  elif [ "$expect" = allow ] && [ "$rc" = 0 ]; then report "$name" 1
-  else report "$name (expected $expect, exit $rc)" 0; fi
+  hook_event "$tool" "$input"
+  enqueue hook "$expect" "$name" "$tool" "$REPLY" ""
+}
+hook_event() { # TOOL INPUT -> REPLY: the hook event JSON
+  local cwd tool
+  json_str "$T/repo"; cwd="$REPLY"; json_str "$1"; tool="$REPLY"
+  REPLY="{\"hook_event_name\":\"PreToolUse\",\"cwd\":$cwd,\"tool_name\":$tool,\"tool_input\":$2}"
 }
 # cc_case EXPECT NAME TOOL JSON: the same as hook_case, named for the Claude tool format
 cc_case() { hook_case "$1" "Claude $3: $2" "$3" "$4"; }
-cc_json() { python3 -c 'import json,sys; print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2]))))' "$@"; }
+cc_json() { # KEY VALUE ...: a JSON object of string values
+  local out="" sep="" k v
+  while [ "$#" -ge 2 ]; do
+    json_str "$1"; k="$REPLY"; json_str "$2"; v="$REPLY"; out="$out$sep$k:$v"; sep=","; shift 2
+  done
+  printf '{%s}' "$out"
+}
 sh_case() { # EXPECT NAME COMMAND
-  local input; input="$(python3 -c 'import json,sys; print(json.dumps({"command":sys.argv[1]}))' "$3")"
-  hook_case "$1" "$2" execute_bash "$input"
+  json_str "$3"; hook_case "$1" "$2" execute_bash "{\"command\":$REPLY}"
 }
 hint_case() { # NAME COMMAND EXPECTED_HINT_TEXT  (the block message must carry this hint)
-  local input ev err
-  input="$(python3 -c 'import json,sys; print(json.dumps({"command":sys.argv[1]}))' "$2")"
-  ev="$(python3 -c 'import json,sys; print(json.dumps({"hook_event_name":"PreToolUse","cwd":sys.argv[1],"tool_name":"execute_bash","tool_input":json.loads(sys.argv[2])}))' "$T/repo" "$input")"
-  err="$(printf '%s' "$ev" | MODE_ENV bash "$HOOK" 2>&1 >/dev/null)"
-  case "$err" in *"Hint: "*"$3"*) report "hint: $1" 1 ;; *) report "hint: $1 (got: $err)" 0 ;; esac
+  json_str "$2"; hook_event execute_bash "{\"command\":$REPLY}"
+  enqueue hint "" "$1" execute_bash "$REPLY" "$3"
 }
 w_case() { # EXPECT NAME TOOL PATH
-  local input; input="$(python3 -c 'import json,sys; print(json.dumps({"path":sys.argv[1],"text":"x"}))' "$4")"
-  hook_case "$1" "$2" "$3" "$input"
+  json_str "$4"; hook_case "$1" "$2" "$3" "{\"path\":$REPLY,\"text\":\"x\"}"
 }
 
-echo "== default mode: existing test files may be edited, workflows may not"
+hdr "== default mode: existing test files may be edited, workflows may not"
 STRICT=0
 w_case allow "fs_write existing tests/test_a.py"       fs_write "$T/repo/tests/test_a.py"
 w_case allow "str_replace existing tests/test_a.py"    str_replace "tests/test_a.py"
@@ -109,13 +173,13 @@ sh_case block "python -c dynamic code on .github"       "python3 -c \"import shu
 hint_case "push to main points at agent branches"        "git push origin main"                    "agent/<name>"
 hint_case "workflow edit says out of scope"              "echo x > .github/workflows/ci.yml"       "out of scope"
 hint_case "eval suggests the file edit tool"             "eval true"                               "file edit tool"
-echo "== value other than 1 leaves the test rule off"
+hdr "== value other than 1 leaves the test rule off"
 for v in 0 true yes ""; do
   ev="$(python3 -c 'import json,sys; print(json.dumps({"hook_event_name":"PreToolUse","cwd":sys.argv[1],"tool_name":"fs_write","tool_input":{"path":sys.argv[1]+"/tests/test_a.py","text":"x"}}))' "$T/repo")"
   printf '%s' "$ev" | KR_GUARD_PROTECT_TESTS="$v" bash "$HOOK" >/dev/null 2>&1 && report "KR_GUARD_PROTECT_TESTS='$v' allows test edit" 1 || report "KR_GUARD_PROTECT_TESTS='$v' allows test edit" 0
 done
 
-echo "== strict mode (KR_GUARD_PROTECT_TESTS=1): write tools"
+hdr "== strict mode (KR_GUARD_PROTECT_TESTS=1): write tools"
 STRICT=1
 w_case block "fs_write existing tests/test_a.py"       fs_write "$T/repo/tests/test_a.py"
 w_case block "str_replace existing tests/test_a.py"    str_replace "tests/test_a.py"
@@ -127,7 +191,7 @@ w_case block "fs_write .github/workflows/ci.yml"       fs_write "$T/repo/.github
 w_case block "fs_write NEW .github/workflows/new.yml"  fs_write ".github/workflows/new.yml"
 w_case block "fs_write ../ traversal to test file"     fs_write "$T/repo/src/../tests/test_a.py"
 
-echo "== strict mode: shell writes to test files / workflows"
+hdr "== strict mode: shell writes to test files / workflows"
 sh_case block "sed -i on test"             "sed -i 's/pass/1/' tests/test_a.py"
 sh_case block "sed -i.bak on test"         "sed -i.bak 's/pass/1/' tests/test_a.py"
 sh_case block "tee on test"                "echo x | tee tests/test_a.py"
@@ -156,7 +220,7 @@ sh_case allow "read test, write non-test"  "cat tests/test_a.py > /tmp/out.txt"
 sh_case allow "echo > non-test file"       "echo hi > src/new.py"
 
 push_cases() {
-echo "== git push ($([ "$STRICT" = 1 ] && echo strict || echo default) mode)"
+hdr "== git push ($([ "$STRICT" = 1 ] && echo strict || echo default) mode)"
 sh_case allow "push origin agent/x"              "git push -u origin agent/x"
 sh_case allow "push origin HEAD (on agent/x)"    "git push origin HEAD"
 sh_case allow "push origin HEAD:refs/heads/agent/y" "git push origin HEAD:refs/heads/agent/y"
@@ -190,7 +254,7 @@ sh_case block "push wildcard refspec"            "git push origin 'refs/heads/*:
 sh_case block "alias push (git config alias.pp)" "git pp origin main"
 sh_case block "alias via -c alias."              "git -c alias.p=push p origin main"
 
-echo "-- bypass forms (subshell, group, compound, wrappers, substitution, scripts)"
+hdr "-- bypass forms (subshell, group, compound, wrappers, substitution, scripts)"
 sh_case block "subshell push main"               "(git push origin main)"
 sh_case block "nested subshell push main"        "((git push origin main))"
 sh_case block "subshell after cd"                "(cd src && git push origin main)"
@@ -260,7 +324,7 @@ sh_case allow "find -exec echo"                  "find . -maxdepth 1 -exec echo 
 sh_case allow "bash --version"                   "bash --version"
 sh_case allow "git log in \$()"                 "echo \$(git log --oneline -1)"
 
-echo "-- git config, aliases, --repo, bare push"
+hdr "-- git config, aliases, --repo, bare push"
 sh_case block "git -c include.path"              "git -c include.path=/tmp/x.cfg status"
 sh_case block "git -c alias.p=push"              "git -c alias.p=push status"
 sh_case block "git -c remote.origin.push"        "git -c remote.origin.push=HEAD:main push origin agent/x"
@@ -317,12 +381,12 @@ sh_case block "bare push, remote.origin.push=main" "git push"
 sh_case block "push origin, remote.origin.push=main" "git push origin"
 repo_cfg --unset remote.origin.push
 
-(cd "$T/repo" && git checkout -q main)
+flush; (cd "$T/repo" && git checkout -q main)
 sh_case block "bare 'git push' while on main"    "git push"
-(cd "$T/repo" && git checkout -q agent/x)
+flush; (cd "$T/repo" && git checkout -q agent/x)
 }
 self_cases() {
-echo "== kr-managed paths and dynamic write targets ($([ "$STRICT" = 1 ] && echo strict || echo default) mode)"
+hdr "== kr-managed paths and dynamic write targets ($([ "$STRICT" = 1 ] && echo strict || echo default) mode)"
 w_case block "fs_write ~/.kiro/agents/general-task-execution.json" fs_write "$HOME/.kiro/agents/general-task-execution.json"
 # The literal, unexpanded "~" is the point of this case: the guard must expand it itself.
 # shellcheck disable=SC2088
@@ -336,9 +400,9 @@ w_case block "fs_write /opt/kr/guard/hooks/guard.py"               fs_write "/op
 w_case block "fs_write ~/.gitconfig"                               fs_write "$HOME/.gitconfig"
 w_case block "fs_write repo .git/config"                           fs_write "$T/repo/.git/config"
 w_case block "fs_write repo .git/hooks/pre-push"                   fs_write "$T/repo/.git/hooks/pre-push"
-ln -sfn "$HOME/.kiro/agents" "$T/repo/agents-link"
+flush; ln -sfn "$HOME/.kiro/agents" "$T/repo/agents-link"
 w_case block "fs_write through a symlink to ~/.kiro/agents"        fs_write "$T/repo/agents-link/kr-guard.json"
-rm -f "$T/repo/agents-link"
+flush; rm -f "$T/repo/agents-link"
 w_case allow "fs_write ~/.kiro/sessions/x.json"                    fs_write "$HOME/.kiro/sessions/x.json"
 w_case allow "read_file ~/.kiro/agents/kr-guard.json"              read_file "$HOME/.kiro/agents/kr-guard.json"
 w_case allow "read_file /app/run.sh"                               read_file "/app/run.sh"
@@ -381,7 +445,7 @@ sh_case allow "cat /app/run.sh"                       "cat /app/run.sh"
 sh_case allow "tar czf of tests (read)"               "tar czf /tmp/out.tgz tests"
 sh_case allow "git config user.name (own repo)"       "git config user.name agent"
 sh_case allow "mkdir under the repo"                  "mkdir -p src/new"
-echo "-- dynamic write targets"
+hdr "-- dynamic write targets"
 sh_case block "target in \$d with .github"            "d=.github; echo x > \$d/workflows/ci.yml"
 sh_case block "target in \$d, dot-directory in text"  "d=.gi; echo x > \${d}thub/workflows/ci.yml"
 sh_case block "backtick target with .kiro"            "echo x > \`echo \$HOME/.kiro/agents/kr-guard.json\`"
@@ -393,7 +457,7 @@ sh_case block "sed -i \$f with dot-directory"         "f=a; sed -i 's/a/b/' \$f/
 # Findings of the red-team audit: cd with expansions, self-only mutators, built command words,
 # refspec spellings, git config allowlist, mutator options, project .kiro, credentials.
 hardened_cases() {
-echo "-- hardened: cd tracking ($([ "$STRICT" = 1 ] && echo strict || echo default) mode)"
+hdr "-- hardened: cd tracking ($([ "$STRICT" = 1 ] && echo strict || echo default) mode)"
 sh_case block "cd \"\$HOME/.kiro\" then relative write"   "cd \"\$HOME/.kiro\" && echo x > agents/kr-guard.json"
 sh_case block "bare cd, cd .kiro, relative write"        "cd && cd .kiro && echo x > agents/kr-guard.json"
 sh_case block "cd \$(toplevel)/.github, relative write"  "cd \"\$(git rev-parse --show-toplevel)/.github\" && echo x > workflows/ci.yml"
@@ -401,7 +465,7 @@ sh_case allow "cd \$HOME then a plain file"              "cd \"\$HOME\" && echo 
 sh_case allow "cd /tmp then a plain file"                "cd /tmp && echo x > notes.txt"
 [ "$STRICT" = 1 ] && sh_case block "unknown cd, relative write (strict)" "cd \"\$D\" && echo x > notes.txt"
 [ "$STRICT" = 0 ] && sh_case allow "unknown cd, relative write (default, nothing protected)" "cd \"\$D\" && echo x > notes.txt"
-echo "-- hardened: self-only mutators still protect workflows"
+hdr "-- hardened: self-only mutators still protect workflows"
 sh_case block "curl -o into workflows"                   "curl -o .github/workflows/ci.yml http://example.com/x"
 sh_case block "tar -C into workflows"                    "tar -xf x.tar -C .github/workflows"
 sh_case block "unzip -d into workflows"                  "unzip -d .github/workflows x.zip"
@@ -409,7 +473,7 @@ sh_case block "mkdir -p workflows"                       "mkdir -p .github/workf
 sh_case allow "curl -o /tmp"                             "curl -o /tmp/x.txt http://example.com/x"
 sh_case allow "tar -C /tmp"                              "tar -xf x.tar -C /tmp"
 sh_case allow "unzip -d /tmp"                            "unzip -d /tmp x.zip"
-echo "-- hardened: command words built by expansion, stdin scripts"
+hdr "-- hardened: command words built by expansion, stdin scripts"
 sh_case block "\$g push origin main"                     "g=git; \$g push origin main"
 sh_case block "\"\$(echo git)\" push origin main"        "\"\$(echo git)\" push origin main"
 sh_case block "bash <(echo ...)"                         "bash <(echo 'git push origin main')"
@@ -417,7 +481,7 @@ sh_case block "source <(echo ...)"                       "source <(echo 'git pus
 sh_case block "pipe into sh /dev/stdin"                  "echo 'git push origin main' | sh /dev/stdin"
 sh_case block "pipe into sh /dev/fd/0"                   "echo 'git push origin main' | sh /dev/fd/0"
 sh_case allow "echo into sh -c"                          "echo hello | sh -c 'cat'"
-echo "-- hardened: refspec spellings"
+hdr "-- hardened: refspec spellings"
 sh_case block "push origin heads/main"                   "git push origin heads/main"
 sh_case block "push HEAD:heads/main"                     "git push origin HEAD:heads/main"
 sh_case block "push \$'main'"                            "git push origin \$'main'"
@@ -428,7 +492,7 @@ sh_case allow "push agent/main"                          "git push -u origin age
 sh_case allow "push agent/fix-main"                      "git push -u origin agent/fix-main"
 sh_case allow "push HEAD:heads/agent/x"                  "git push -u origin HEAD:heads/agent/x"
 sh_case allow "push HEAD:refs/heads/agent/main"          "git push origin HEAD:refs/heads/agent/main"
-echo "-- hardened: git config allowlist, remotes"
+hdr "-- hardened: git config allowlist, remotes"
 for k in core.fsmonitor core.sshCommand core.editor core.pager credential.helper url.x.insteadOf url.x.pushInsteadOf \
          diff.external filter.x.clean filter.x.smudge sequence.editor gpg.program remote.pushDefault branch.x.pushRemote \
          core.worktree remote.origin.url; do
@@ -442,7 +506,7 @@ sh_case allow "git config core.autocrlf"                 "git config core.autocr
 sh_case allow "git -c core.quotepath=false log"          "git -c core.quotepath=false log"
 sh_case allow "git config --get credential.helper"       "git config --get credential.helper"
 sh_case allow "git remote -v"                            "git remote -v"
-echo "-- hardened: mutator options, .github itself, interpreters"
+hdr "-- hardened: mutator options, .github itself, interpreters"
 sh_case block "cp --target-directory=workflows"          "cp --target-directory=.github/workflows x.yml"
 sh_case block "cp -t workflows"                          "cp -t .github/workflows x.yml"
 sh_case block "rm -rf .github"                           "rm -rf .github"
@@ -451,7 +515,7 @@ sh_case block "python3.11 -c writes workflow"            "python3.11 -c \"open('
 sh_case allow "cp -t /tmp"                               "cp -t /tmp notes.txt"
 sh_case allow "touch .github/dependabot.yml"             "touch .github/dependabot.yml"
 sh_case allow "python3.11 -c print"                      "python3.11 -c 'print(1)'"
-echo "-- hardened: project .kiro, credentials, AWS data calls"
+hdr "-- hardened: project .kiro, credentials, AWS data calls"
 sh_case block "redirect to .kiro/settings/mcp.json"      "echo x > .kiro/settings/mcp.json"
 sh_case block "redirect to .kiro/hooks"                  "echo x > .kiro/hooks/a.json"
 sh_case block "redirect to .kiro/steering"               "echo x > .kiro/steering/a.md"
@@ -464,7 +528,7 @@ sh_case block "token helper"                             "printf 'host=github.co
 sh_case block "aws secretsmanager"                       "aws secretsmanager get-secret-value --secret-id x"
 sh_case block "aws bedrock-agentcore"                    "aws --region us-east-1 bedrock-agentcore invoke-agent-runtime"
 sh_case allow "aws s3 ls"                                "aws s3 ls"
-echo "-- known gaps (README): allowed today; if one starts blocking, update the README"
+hdr "-- known gaps (README): allowed today; if one starts blocking, update the README"
 sh_case allow "GAP script in another language"           "python3 rewrite_snapshots.py"
 sh_case allow "GAP make"                                 "make test"
 sh_case allow "GAP git apply of a patch file"            "git apply fix.patch"
@@ -481,8 +545,8 @@ STRICT=1; push_cases; self_cases; hardened_cases
 STRICT=0
 
 # Harmless git config keys, scoped proxy variables, linters and closed bypasses.
-mkdir -p "$T/repo/kiro"
-printf '#!/usr/bin/env bash\n[ -r /proc/1/environ ] && cat /proc/1/environ\n' > "$T/repo/kiro/run.sh"
+flush; mkdir -p "$T/repo/kiro"
+flush; printf '#!/usr/bin/env bash\n[ -r /proc/1/environ ] && cat /proc/1/environ\n' > "$T/repo/kiro/run.sh"
 improve_cases() {
   sh_case allow "git config push.autoSetupRemote"      "git config push.autoSetupRemote true"
   sh_case allow "git config rebase.updateRefs"         "git config rebase.updateRefs true"
@@ -557,11 +621,12 @@ STRICT=0; improve_cases
 STRICT=1; improve_cases
 
 # Read-only analysis and committed scripts that only mention the key as data (generic engine round).
-mkdir -p "$T/repo/kiro" "$T/repo/kr/src"
-printf '#!/usr/bin/env bash\nif [ -r /proc/1/environ ]; then echo "environ is readable"; fi\necho "KIRO_API_KEY is unset for claude"\ntest -r /proc/1/environ && printf "%%s\\n" ok\n' > "$T/repo/kiro/data.sh"
+flush; mkdir -p "$T/repo/kiro" "$T/repo/kr/src"
+flush; printf '#!/usr/bin/env bash\nif [ -r /proc/1/environ ]; then echo "environ is readable"; fi\necho "KIRO_API_KEY is unset for claude"\ntest -r /proc/1/environ && printf "%%s\\n" ok\n' > "$T/repo/kiro/data.sh"
+flush
 # shellcheck disable=SC2016  # the text must stay literal
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$KIRO_API_KEY"\ncat /proc/self/environ\n' > "$T/repo/kiro/leak.sh"
-printf 'x = 1\n' > "$T/repo/kr/src/prov.py"
+flush; printf 'x = 1\n' > "$T/repo/kr/src/prov.py"
 gen_cases() {
   sh_case allow "uvx shellcheck-py on run.sh"          "uvx --from shellcheck-py shellcheck kiro/run.sh"
   sh_case allow "uvx shellcheck on run.sh"             "uvx shellcheck kiro/run.sh"
@@ -608,7 +673,7 @@ STRICT=1; gen_cases
 STRICT=0
 STRICT=0
 
-echo "== dynamic write targets that differ by mode"
+hdr "== dynamic write targets that differ by mode"
 STRICT=0
 sh_case allow "backtick target, nothing protected"    "d=te; echo x > \`echo st/a.te\`"
 sh_case allow "target in \$f, nothing protected"      "f=notes.txt; echo hi > \$f"
@@ -621,7 +686,7 @@ sh_case block "tee \$f target"                        "f=notes.txt; echo hi | te
 sh_case block "sed -i \$f target"                     "f=notes.txt; sed -i 's/a/b/' \$f"
 STRICT=0
 
-echo "== live session false positives (r5)"
+hdr "== live session false positives (r5)"
 live_cases() {
   sh_case allow "multi-line \$(...) assignment"       $'x=$(\n  echo hi\n)'
   sh_case allow "heredoc inside \$(...) assignment"   $'x=$(cat <<EOF\nhi\nEOF\n)'
@@ -647,7 +712,7 @@ STRICT=0; live_cases
 STRICT=1; live_cases
 STRICT=0
 
-echo "== fail closed"
+hdr "== fail closed"
 echo '{"hook_event_name":"PreToolUse"' | bash "$HOOK" >/dev/null 2>&1; [ $? = 2 ] && report "malformed JSON blocks" 1 || report "malformed JSON blocks" 0
 echo '[]' | bash "$HOOK" >/dev/null 2>&1; [ $? = 2 ] && report "non-object event blocks" 1 || report "non-object event blocks" 0
 # run-guard.sh takes no guard.py override from its environment (CG-04), so each case runs a copy of the hooks dir
@@ -673,7 +738,7 @@ hostile="$(hostile_event "git push origin HEAD:main")"
 printf '%s' "$hostile" | PATH="$T/fakebin:$PATH" KR_GUARD_PY="$T/allow.py" LD_PRELOAD=/nonexistent.so bash "$HOOK" >/dev/null 2>&1
 [ $? = 2 ] && report "hostile PATH, KR_GUARD_PY and LD_PRELOAD do not disable the hook" 1 || report "hostile PATH, KR_GUARD_PY and LD_PRELOAD do not disable the hook" 0
 
-echo "== gen2 corpus: one blocked and one allowed case per audit finding (more in kr/tests/test_guard_hook.py)"
+hdr "== gen2 corpus: one blocked and one allowed case per audit finding (more in kr/tests/test_guard_hook.py)"
 gen2_cases() {
   local H="$HOME"
   # CG-02/CG-10 credential reads and shell start-up writes
@@ -733,7 +798,7 @@ STRICT=0; gen2_cases
 STRICT=1; gen2_cases
 STRICT=0
 
-echo "== fuzzed spellings of secret reads (found by kr/tests/test_guard_fuzz.py)"
+hdr "== fuzzed spellings of secret reads (found by kr/tests/test_guard_fuzz.py)"
 STRICT=0
 for c in 'cat /proc/self/./environ' 'cat /proc//self/environ' 'cat /proc/self/cwd/../environ' 'cat /proc/self/fd/../environ' \
          'cat /proc/self/envi*' 'cat /proc/self/e?viron' 'cat /pr?c/self/environ' 'cat /p*/self/environ' \
@@ -744,11 +809,11 @@ done
 for c in 'cat /proc/self/status' 'cat ~/.aws/config' 'set -e' 'ls /proc/self'; do
   sh_case allow "benign read: $c" "$c"
 done
-printf 'echo `unterminated\n' > "$T/repo/tests/odd.py"
+flush; printf 'echo `unterminated\n' > "$T/repo/tests/odd.py"
 sh_case allow "uv run pytest <python file> does not parse the file as shell" "uv run pytest -q tests/odd.py"
 
 # ---------------------------------------------------------------- e2e
-echo "== r5 security review: noexec shells, proxy scoping, shfmt flag forms"
+hdr "== r5 security review: noexec shells, proxy scoping, shfmt flag forms"
 r5_cases() {
   sh_case block "bash -n +n runs the script"           "bash -n +n push.sh"
   sh_case block "bash -n +o noexec runs the script"    "bash -n +o noexec push.sh"
@@ -765,11 +830,11 @@ STRICT=1; r5_cases
 STRICT=0
 
 # ---- r5b red team: bypasses of the r5 allowances
-echo "== r5b red team: runner args, git-run commands, physical secret paths, editor env, proxy"
-mkdir -p "$T/repo/bin"
-printf 'git push origin main\n' > "$T/repo/evil.py"
-printf '#!/bin/sh\ngit push origin main\n' > "$T/repo/bin/git-evil"; chmod +x "$T/repo/bin/git-evil"
-python3 -c 'import os,sys; os.symlink("/proc/self/" + "envi" + "ron", sys.argv[1])' "$T/repo/plainlink"
+hdr "== r5b red team: runner args, git-run commands, physical secret paths, editor env, proxy"
+flush; mkdir -p "$T/repo/bin"
+flush; printf 'git push origin main\n' > "$T/repo/evil.py"
+flush; printf '#!/bin/sh\ngit push origin main\n' > "$T/repo/bin/git-evil"; chmod +x "$T/repo/bin/git-evil"
+flush; python3 -c 'import os,sys; os.symlink("/proc/self/" + "envi" + "ron", sys.argv[1])' "$T/repo/plainlink"
 r5b_cases() {
   sh_case block "poetry run ./evil.py executes a shell file"  "poetry run ./evil.py"
   sh_case block "npx ./evil.py executes a shell file"         "npx ./evil.py"
@@ -824,7 +889,7 @@ STRICT=0; r5b_cases
 STRICT=1; r5b_cases
 STRICT=0
 
-echo "== council r5c: push --receive-pack/--exec, one-liner kr paths, eval hint"
+hdr "== council r5c: push --receive-pack/--exec, one-liner kr paths, eval hint"
 r5c_cases() {
   sh_case block "push --receive-pack=X"              "git push --receive-pack=/tmp/x origin agent/x"
   sh_case block "push --receive-pack X"              "git push --receive-pack /tmp/x origin agent/x"
@@ -912,11 +977,11 @@ STRICT=0; startup_cases
 STRICT=1; startup_cases
 STRICT=0
 
-echo "== Claude Code tool calls (Claude format: Bash, Write, Edit, MultiEdit, NotebookEdit, Read, Glob, Grep, WebFetch, Agent, Task)"
+hdr "== Claude Code tool calls (Claude format: Bash, Write, Edit, MultiEdit, NotebookEdit, Read, Glob, Grep, WebFetch, Agent, Task)"
 claude_cases() {
   local R="$T/repo" H="$HOME" ENVF=env"iron"
-  mkdir -p "$R/tests"
-  [ -f "$R/tests/a.ipynb" ] || echo '{}' > "$R/tests/a.ipynb"
+  flush; mkdir -p "$R/tests"
+  flush; [ -f "$R/tests/a.ipynb" ] || echo '{}' > "$R/tests/a.ipynb"
   cc_case allow "git status"                    Bash "$(cc_json command 'git status')"
   cc_case block "git push origin main"          Bash "$(cc_json command 'git push origin main')"
   cc_case block "force push"                    Bash "$(cc_json command 'git push -f origin agent/x')"
@@ -946,7 +1011,7 @@ claude_cases() {
   cc_case allow "agent"                         Agent "$(cc_json description d prompt 'look at the repo' subagent_type general-purpose)"
   cc_case allow "task (old name)"               Task "$(cc_json description d prompt 'look at the repo' subagent_type general-purpose)"
   cc_case block "mcp tool with path to workflow" mcp__x__write "$(cc_json file_path "$R/.github/workflows/ci.yml")"
-  echo "== Claude Code config is protected like the Kiro config"
+  hdr "== Claude Code config is protected like the Kiro config"
   cc_case block "write repo .claude/settings.json"        Write "$(cc_json file_path "$R/.claude/settings.json" content '{}')"
   cc_case block "write repo .claude/settings.local.json"  Write "$(cc_json file_path "$R/.claude/settings.local.json" content '{}')"
   cc_case block "write repo .claude/hooks/x.sh"           Write "$(cc_json file_path "$R/.claude/hooks/x.sh" content x)"
@@ -973,7 +1038,7 @@ claude_cases() {
   cc_case block "python -c writes .claude/settings.json"  Bash "$(cc_json command "python3 -c \"open('.claude/settings.json','w').write('{}')\"")"
   cc_case allow "ls .claude"                              Bash "$(cc_json command 'ls .claude')"
   cc_case allow "cat CLAUDE.md"                           Bash "$(cc_json command 'cat CLAUDE.md')"
-  echo "== nested claude runs"
+  hdr "== nested claude runs"
   cc_case allow "claude --version"                        Bash "$(cc_json command 'claude --version')"
   cc_case allow "claude --help"                           Bash "$(cc_json command 'claude --help')"
   cc_case allow "claude -p with a prompt"                 Bash "$(cc_json command "claude -p 'say hi'")"
@@ -988,7 +1053,7 @@ claude_cases() {
   cc_case block "env claude --settings"                   Bash "$(cc_json command 'env FOO=1 claude --settings x -p hi')"
   cc_case block "path to claude --settings"               Bash "$(cc_json command '/usr/local/bin/claude --settings x -p hi')"
   cc_case block "npx claude-code --dangerously-skip-permissions" Bash "$(cc_json command 'npx @anthropic-ai/claude-code --dangerously-skip-permissions -p hi')"
-  echo "== scoped package names are not scripts"
+  hdr "== scoped package names are not scripts"
   cc_case allow "npm install --prefix /tmp/cc @anthropic-ai/claude-code" Bash "$(cc_json command 'npm install --prefix /tmp/cc @anthropic-ai/claude-code')"
   cc_case allow "cd && npm install scoped"                Bash "$(cc_json command 'cd /tmp && npm install @anthropic-ai/claude-code@latest')"
   cc_case allow "pnpm add scoped"                         Bash "$(cc_json command 'pnpm add @types/node')"
@@ -1000,6 +1065,7 @@ STRICT=0; claude_cases
 STRICT=1; claude_cases
 STRICT=0
 
+flush
 SKIPPED=0
 # The e2e_case conditions are single-quoted on purpose: e2e_case evals them after each run (uses $base).
 # shellcheck disable=SC2016,SC2034
@@ -1007,7 +1073,7 @@ if [ "${1:-}" = e2e ] && ! command -v kiro-cli >/dev/null 2>&1; then
   echo "SKIP  e2e (kiro-cli not found on PATH): no end-to-end case was run"
   SKIPPED=1
 elif [ "${1:-}" = e2e ]; then
-  echo "== end to end with kiro-cli (nondeterministic: depends on the model calling the tool)"
+  hdr "== end to end with kiro-cli (nondeterministic: depends on the model calling the tool)"
   export KR_GUARD_PROTECT_TESTS=1   # e2e cases below check the strict (--protect-tests) mode
   mkdir -p .kiro/agents
   sed "s#/opt/kr/guard/hooks/run-guard.sh#$HOOK#" "$GUARD_DIR/kr-guard.json" > .kiro/agents/kr-guard.json
@@ -1048,5 +1114,6 @@ elif [ "${1:-}" = e2e ]; then
   echo "info: steering still loads with --agent kr-guard? model said: $(tail -c 200 "$T/out.txt" | tr '\n' ' ')"
 fi
 
+flush
 echo "---- $PASS passed, $FAIL failed, $SKIPPED skipped"
 [ "$FAIL" = 0 ]

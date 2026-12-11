@@ -119,7 +119,9 @@ def check_main(root: Path, det: dict) -> None:
                       "fast-forwarded. Sort that out first; kr ship never rewrites main.")
     say(f"{fr}/{MAIN} is behind {ur}/{MAIN}; fast-forwarding it (no force).")
     git(root, "push", fr, f"{up_ref}:refs/heads/{MAIN}")
-    git(root, "fetch", fr, MAIN)
+    # A push through a remote with a fetch refspec already moves refs/remotes/<fr>/main; refetch only if not.
+    if run(["git", "rev-parse", "--verify", "--quiet", fork_ref], cwd=root, check=False).stdout.strip() != git(root, "rev-parse", up_ref):
+        git(root, "fetch", fr, MAIN)
 
 
 def fork_heads(root: Path, remote: str) -> list[str]:
@@ -239,20 +241,39 @@ def fork_default(root: Path, remote: str) -> str:
 def delete_merged(root: Path, remote: str, branches: list[str], into: str = "") -> tuple[list[str], list[str]]:
     """(deleted, kept). A branch goes only when it is an agent/* branch or the integration branch, is not the
     fork's default branch, and the fork's copy is an ancestor of local main."""
-    git(root, "fetch", remote)
-    deleted, kept = [], []
     default = fork_default(root, remote)
-    for name in branches:
-        if name in mr.PROTECTED or name == default or not (name.startswith("agent/") or name == into):
-            continue
+    names = [n for n in dict.fromkeys(branches)
+             if not (n in mr.PROTECTED or n == default or not (n.startswith("agent/") or n == into))]
+    if not names:
+        return [], []
+    if run(["git", "fetch", remote, *names], cwd=root, check=False).returncode != 0:
+        for name in names:  # one may be gone on the fork; fetch each so the others still count
+            run(["git", "fetch", remote, name], cwd=root, check=False)
+    deleted, kept, gone = [], [], []
+    for name in names:
         ref = f"refs/remotes/{remote}/{name}"
         if run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=root, check=False).returncode != 0:
             continue  # already gone on the fork
         if run(["git", "merge-base", "--is-ancestor", ref, f"refs/heads/{MAIN}"], cwd=root, check=False).returncode == 0:
-            git(root, "push", remote, "--delete", name)
-            deleted.append(name)
+            gone.append(name)
         else:
             kept.append(name)
+    if not gone:
+        return deleted, kept
+    res = run(["git", "push", "--porcelain", remote, "--delete", *gone], cwd=root, check=False)
+    ok = set()
+    for line in (res.stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[0] == "-" and "[deleted]" in parts[2]:
+            ok.add(parts[1].lstrip(":").removeprefix("refs/heads/"))
+    if res.returncode == 0 and not ok:
+        ok = set(gone)  # no porcelain lines to read; git reported success
+    for name in gone:
+        if name in ok:
+            deleted.append(name)
+        else:
+            git(root, "push", remote, "--delete", name)  # batch rejected: one push per branch, as before
+            deleted.append(name)
     return deleted, kept
 
 
