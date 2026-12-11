@@ -382,6 +382,13 @@ Resources:
       PlatformVersion: V2
       ResourceConfigurations:
         - MinimumMemoryInMiB: !Ref MemoryMiB
+      HooksConfiguration:
+        Build:
+          Warmup:
+            Action:
+              HttpPost:
+                Path: /warmup
+                Port: 8080
       LifecycleConfiguration:
         IdleRuntimeSessionTimeout: !Ref IdleTimeoutSeconds
         MaxLifetime: !Ref MaxLifetimeSeconds

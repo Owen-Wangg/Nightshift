@@ -64,7 +64,8 @@ STATUS_LIMIT = 50  # `status` reads at most this many of the newest job folders
 FETCH_BACKOFF_SECONDS = (1, 3, 9)  # waits before retries 1, 2 and 3 of a failed fetch
 BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
 EXIT_NOT_PUSHED = 5  # the agent left commits that are not on origin
-KILL_GRACE_SECONDS = 5  # a timed-out or terminated job gets this long to exit after SIGTERM, then SIGKILL
+LEFTOVER_GRACE_SECONDS = 0.5  # what a job left running after its engine exited gets after SIGTERM, then SIGKILL
+KILL_GRACE_SECONDS = 5 # a timed-out or terminated job gets this long to exit after SIGTERM, then SIGKILL
 WORKSPACE_OWNER_FILE = ".kr-job"  # in an exec workspace: the job that last used it
 STALE_START_DIR_DAYS = 1  # half-built `.start-*` folders left by a crashed `start` are removed after this
 JOB_KEEP_DAYS = 30  # finished jobs older than this are deleted from the shared storage
@@ -406,12 +407,13 @@ def fetch_failure_is_permanent(stderr: str) -> bool:
 
 
 def fetch(cache: Path, remote: str, log, required: bool = True, error: Optional[list] = None,
-          fork: str = "") -> bool:
+          fork: str = "", refspecs: tuple = ()) -> bool:
     """Fetch is idempotent, so a transient failure is retried with backoff before it counts. A permanent failure
     (see fetch_failure_is_permanent) is not retried. error, when given, receives the final stderr text; fork is the
-    job's fork, used to hint at a repository the token may not reach."""
+    job's fork, used to hint at a repository the token may not reach. refspecs, when given, replace the remote's
+    own fetch refspecs (see fetch_both)."""
     log(f"fetching {remote}")
-    result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
+    result = git("fetch", "--quiet", "--prune", remote, *refspecs, cwd=cache, check=False, log=log)
     for attempt, wait in enumerate(FETCH_BACKOFF_SECONDS, start=1):
         if result.returncode == 0:
             break
@@ -420,7 +422,7 @@ def fetch(cache: Path, remote: str, log, required: bool = True, error: Optional[
             break
         log(f"fetch of {remote} failed; retry {attempt} of {len(FETCH_BACKOFF_SECONDS)} in {wait}s")
         time.sleep(wait)
-        result = git("fetch", "--quiet", "--prune", remote, cwd=cache, check=False, log=log)
+        result = git("fetch", "--quiet", "--prune", remote, *refspecs, cwd=cache, check=False, log=log)
     if error is not None and result.returncode != 0:
         error.append(result.stderr)
     if result.returncode != 0 and required:
@@ -434,6 +436,41 @@ def fetch(cache: Path, remote: str, log, required: bool = True, error: Optional[
                        + (f" Likely cause: {ALLOW_LIST_ERROR}." if ALLOW_LIST_ERROR else ""),
                        reason="fetch-failed")
     return result.returncode == 0
+
+
+def fetch_both(cache: Path, remotes: dict, log, fork: str = "") -> tuple:
+    """Fetch upstream and origin for kr run. Returns (origin_fetched, origin_errors).
+
+    Different URLs: the two fetches run at the same time (two threads; each one is a git process waiting for the
+    network). Their errors are raised in the old order afterwards: upstream's JobError first. The same URL (no
+    fork): one network fetch fills both refs/remotes/upstream/* and refs/remotes/origin/*."""
+    origin_errors: list = []
+    if remotes["upstream"] == remotes["origin"]:
+        both = ("+refs/heads/*:refs/remotes/upstream/*", "+refs/heads/*:refs/remotes/origin/*")
+        fetch(cache, "upstream", log, fork=fork, refspecs=both)
+        phase_mark("fetch_upstream")
+        log("origin has the same URL as upstream: fetched together")
+        phase_mark("fetch_origin")
+        return True, origin_errors
+    outcome: dict = {}
+
+    def run_upstream() -> None:
+        try:
+            outcome["upstream"] = fetch(cache, "upstream", log, fork=fork)
+        except BaseException as error:  # noqa: BLE001 - re-raised below, in the old order
+            outcome["upstream_error"] = error
+
+    thread = threading.Thread(target=run_upstream, name="fetch-upstream", daemon=True)
+    thread.start()
+    try:
+        origin_fetched = fetch(cache, "origin", log, required=False, error=origin_errors)
+    finally:
+        thread.join()
+    phase_mark("fetch_upstream")
+    if "upstream_error" in outcome:
+        raise outcome["upstream_error"]
+    phase_mark("fetch_origin")
+    return origin_fetched, origin_errors
 
 
 def checked_out_branches(cache: Path) -> set:
@@ -513,10 +550,19 @@ def add_worktree(cache: Path, path: Path, commit: str) -> None:
     git("worktree", "add", "--detach", "--force", str(path), commit, cwd=cache)
 
 
-def s3_client():
-    import boto3  # imported lazily so `status` and `logs` stay fast
+_S3_CLIENTS: dict = {}
 
-    return boto3.client("s3", region_name=os.environ.get("AWS_REGION"))
+
+def s3_client():
+    """One S3 client per region for the whole process (boto3 clients are thread safe): the heartbeat, the final
+    puts and the bundle download share it instead of each building a new one."""
+    region = os.environ.get("AWS_REGION")
+    client = _S3_CLIENTS.get(region)
+    if client is None:
+        import boto3  # imported lazily so `status` and `logs` stay fast
+
+        client = _S3_CLIENTS[region] = boto3.client("s3", region_name=region)
+    return client
 
 
 def exchange_prefix() -> str:
@@ -1071,6 +1117,17 @@ def phase_mark(name: str) -> None:
         _phases.mark(name)
 
 
+GITHUB_FETCH_OK = False  # set by prepare when kr run's fetches from github.com just worked (see run.sh)
+
+
+def _note_github_fetch(remotes: dict, origin_fetched: bool) -> None:
+    """Remember that git just fetched from GitHub with the job's credential, so run.sh need not wait for its own
+    check (KR_GITHUB_FETCH_OK; the check still runs and still prints the expiry warning)."""
+    global GITHUB_FETCH_OK
+    GITHUB_FETCH_OK = bool(origin_fetched) and all(
+        str(url).startswith("https://github.com/") for url in remotes.values())
+
+
 def prepare(job_id: str, spec: dict, log):
     """Set up the job's workspace. Returns (workdir, lock); keep the lock open until the job ends."""
     mode = spec["mode"]
@@ -1110,14 +1167,11 @@ def prepare(job_id: str, spec: dict, log):
         remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
         cache = ensure_cache(repo["slug"], remotes, log)
         phase_mark("cache")
-        fetch(cache, "upstream", log, fork=repo.get("fork") or "")
-        phase_mark("fetch_upstream")
-        # Refresh origin with --prune so remote-tracking refs of branches deleted on the fork are gone, then drop
-        # local branches an earlier job left behind (see drop_stale_branches). This fetch also tells whether the
-        # fork can be reached, so there is no separate ls-remote.
-        origin_errors: list = []
-        origin_fetched = fetch(cache, "origin", log, required=False, error=origin_errors)
-        phase_mark("fetch_origin")
+        # Origin is refreshed with --prune so remote-tracking refs of branches deleted on the fork are gone, then
+        # local branches an earlier job left behind are dropped (see drop_stale_branches). Its fetch also tells
+        # whether the fork can be reached, so there is no separate ls-remote. Both fetches run at once.
+        origin_fetched, origin_errors = fetch_both(cache, remotes, log, fork=repo.get("fork") or "")
+        _note_github_fetch(remotes, origin_fetched)
         if origin_fetched:
             drop_stale_branches(cache, log)
         elif repo.get("fork"):
@@ -2410,8 +2464,30 @@ def git_read(*args: str, cwd: Path, input: Optional[str] = None) -> subprocess.C
     return git_safe(*args, cwd=cwd, timeout=GIT_TIMEOUT_SECONDS, input=input)
 
 
-def kill_process_group(proc: subprocess.Popen) -> None:
-    """SIGTERM the job's whole process group, wait up to KILL_GRACE_SECONDS, then SIGKILL what is left."""
+def group_has_only_zombies(pgid: int) -> bool:
+    """True when every process still in group pgid is a zombie (dead, waiting for its parent to reap it; PID 1
+    does that only every few seconds), so waiting longer changes nothing. Unreadable /proc: False."""
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+            state, group = fields[0], int(fields[2])
+        except (OSError, IndexError, ValueError):
+            continue  # gone, or unreadable
+        if group == pgid and state not in ("Z", "X"):
+            return False
+    return True
+
+
+def kill_process_group(proc: subprocess.Popen, grace: float = KILL_GRACE_SECONDS) -> None:
+    """SIGTERM the job's whole process group, wait up to `grace` seconds, then SIGKILL what is left. A group
+    with only zombies left counts as empty."""
     saved = {}
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         try:
@@ -2423,7 +2499,7 @@ def kill_process_group(proc: subprocess.Popen) -> None:
             os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
             pass
-        deadline = time.monotonic() + KILL_GRACE_SECONDS
+        deadline = time.monotonic() + grace
         group_empty = False
         while time.monotonic() < deadline:
             proc.poll()  # reaps the leader, otherwise its zombie keeps the group alive
@@ -2431,6 +2507,9 @@ def kill_process_group(proc: subprocess.Popen) -> None:
                 os.killpg(proc.pid, 0)
             except OSError:
                 group_empty = True  # nobody left in the group
+                break
+            if group_has_only_zombies(proc.pid):
+                group_empty = True  # only dead processes waiting to be reaped
                 break
             time.sleep(0.05)
         if not group_empty:  # an empty group's id may already belong to another process
@@ -2510,7 +2589,7 @@ def run_job_process(cmd: List[str], timeout: float, job_id: Optional[str] = None
     except OSError:
         pass
     else:
-        kill_process_group(proc)
+        kill_process_group(proc, LEFTOVER_GRACE_SECONDS)
     if job_id:  # then what escaped the group (setsid, double fork), found by the KR_JOB_ID marker or the session
         sweep_job_processes(job_id, proc.pid)
     return code
@@ -2591,6 +2670,20 @@ def unpushed_work(workdir: Path, start: str, log) -> List[str]:
         if not count.isdigit() or int(count) > 0:  # unknown counts as ahead: never hide work
             ahead[name] = sha
     if not ahead:
+        return problems
+    # The agent's own push updated refs/remotes/origin/<branch> in this shared repository. An agent/* branch
+    # whose tracking ref is exactly its tip was pushed: GitHub need not be asked (about 0.7 s). Every other
+    # branch, and a tracking ref that differs or is missing, still goes through ls-remote below.
+    tracking = {}
+    for line in git_read("for-each-ref", "--format=%(refname:strip=3) %(objectname)", "refs/remotes/origin/",
+                         cwd=workdir).stdout.splitlines():
+        name, _, sha = line.rpartition(" ")
+        if name:
+            tracking[name] = sha
+    for name in [n for n, sha in ahead.items() if n.startswith("agent/") and tracking.get(n) == sha]:
+        del ahead[name]
+    if not ahead:
+        log("push check: the agent's branch matches its remote-tracking ref; origin not asked")
         return problems
     remote = git_read("ls-remote", "origin", cwd=workdir)
     if remote.returncode != 0:
@@ -2749,7 +2842,22 @@ def finish_phases(d: Path, log) -> None:
 
 
 SCRUB_ENV_NAMES = ("KIRO_API_KEY", "GITHUB_TOKEN", "GH_TOKEN")
-_SCRUB_RE = re.compile(SAFETY_TOKEN_RE.pattern + rb"|(?<![A-Za-z0-9_])ksk_[A-Za-z0-9_-]{8,}")
+_KSK_PATTERN = rb"(?<![A-Za-z0-9_])ksk_[A-Za-z0-9_-]{8,}"
+_SCRUB_RE = re.compile(SAFETY_TOKEN_RE.pattern + b"|" + _KSK_PATTERN)
+# Literal bytes every match of a pattern must contain. scrub_bytes runs the regexes only when one of these is in
+# the data (a plain search is far faster than 8 regex alternatives over a large log). Keyed by the pattern, so a
+# test fails when a pattern is added without anchors.
+SCRUB_ANCHORS = {
+    SAFETY_TOKEN_PATTERNS[0]: (b"PRIVATE KEY",),
+    SAFETY_TOKEN_PATTERNS[1]: (b"AKIA", b"ASIA"),
+    SAFETY_TOKEN_PATTERNS[2]: (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"),
+    SAFETY_TOKEN_PATTERNS[3]: (b"xox",),
+    SAFETY_TOKEN_PATTERNS[4]: (b"sk_live_",),
+    SAFETY_TOKEN_PATTERNS[5]: (b"AIza",),
+    SAFETY_TOKEN_PATTERNS[6]: (b"glpat-",),
+    _KSK_PATTERN: (b"ksk_",),
+}
+_SCRUB_ANCHOR_RE = re.compile(b"|".join(re.escape(a) for anchors in SCRUB_ANCHORS.values() for a in anchors))
 
 
 def scrub_bytes(data: bytes) -> bytes:
@@ -2760,6 +2868,8 @@ def scrub_bytes(data: bytes) -> bytes:
         value = os.environ.get(name, "")
         if len(value) >= 8:
             data = data.replace(value.encode(), b"[redacted]")
+    if _SCRUB_ANCHOR_RE.search(data) is None:  # no literal start of any pattern: nothing to redact
+        return data
     return _SCRUB_RE.sub(b"[redacted]", data)
 
 
@@ -2869,6 +2979,9 @@ def cmd_run(job_id: str) -> int:
                 else:
                     log(f"folder {subdir!r} isn't in the workspace; running at its root")
             env = dict(os.environ, KIRO_WORKDIR=str(start_dir), KR_JOB_ID=job_id)  # the marker sweep_job_processes looks for
+            env.pop("KR_GITHUB_FETCH_OK", None)
+            if GITHUB_FETCH_OK and spec["mode"] == "run":
+                env["KR_GITHUB_FETCH_OK"] = "1"  # run.sh need not wait for its GitHub check
             env["KR_PHASE_FILE"] = str(d / PHASE_FILE)  # run.sh appends `name epoch_ms` lines (an older run.sh ignores it)
             # Only an explicit boolean true from the spec turns the guard's test-file rule on.
             env.pop("KR_GUARD_PROTECT_TESTS", None)

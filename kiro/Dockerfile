@@ -169,6 +169,7 @@ COPY --chown=root:root --chmod=0755 run.sh /app/run.sh
 COPY --chown=root:root --chmod=0755 kr-remote /app/kr-remote
 COPY --chown=root:root --chmod=0755 git-credential-tokenvault /app/git-credential-tokenvault
 COPY --chown=root:root --chmod=0644 healthcheck.py /app/healthcheck.py
+COPY --chown=root:root --chmod=0644 warmup.py /app/warmup.py
 RUN sed -i 's/\r$//' /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
     && chmod 0755 /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
     && git config --system credential.helper /app/git-credential-tokenvault \

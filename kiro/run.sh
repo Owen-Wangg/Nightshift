@@ -658,7 +658,18 @@ fi
 rm -f "$HOME/.git-credentials"
 # Only jobs that use git need a valid token; an interactive shell or a passthrough command
 # must not fail (or wait for api.github.com) because of it.
-if [ -n "${GH_PID:-}" ]; then
+if [ -n "${GH_PID:-}" ] && [ "${KR_GITHUB_FETCH_OK:-}" = 1 ] && kill -0 "$GH_PID" 2>/dev/null; then
+  # kr-remote's git fetch from github.com with this same credential just succeeded, so the token works and the
+  # check cannot find a 401: do not hold the engine back for it (about 0.6 s). It keeps running and its lines,
+  # including the expiry warning, are printed as soon as it ends.
+  (
+    while kill -0 "$GH_PID" 2>/dev/null; do sleep 0.1; done
+    cat "$GH_OUT"
+    cat "$GH_ERR" >&2
+    rm -f "$GH_OUT" "$GH_ERR"
+  ) &
+  kr_phase github_joined
+elif [ -n "${GH_PID:-}" ]; then
   gh_rc=0
   wait "$GH_PID" || gh_rc=$?
   cat "$GH_OUT"
