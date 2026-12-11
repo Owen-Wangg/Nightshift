@@ -154,7 +154,7 @@ def test_warmup_command_timeout_is_capped_by_the_budget(monkeypatch):
 
 
 def test_template_declares_the_warmup_hook_on_the_serving_port():
-    text = TEMPLATE.read_text()
+    text = TEMPLATE.read_text(encoding="utf-8")
     assert "HooksConfiguration:" in text and "HttpPost:" in text
     assert "Path: /warmup" in text and "Port: 8080" in text
     assert "KR_HEALTH_PORT" not in text and '"8080"' in (KIRO / "healthcheck.py").read_text()

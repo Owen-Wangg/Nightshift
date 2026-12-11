@@ -117,7 +117,7 @@ def test_github_fetch_flag_needs_github_urls_and_a_reachable_origin(kr_remote):
 # ── (2) run.sh does not hold the engine back for the check ───
 
 def test_run_sh_defers_the_github_check_only_after_a_good_fetch():
-    text = RUN_SH.read_text()
+    text = RUN_SH.read_text(encoding="utf-8")
     assert 'KR_GITHUB_FETCH_OK:-}" = 1' in text
     # the old blocking join stays for every other case, with its exit code
     assert 'wait "$GH_PID" || gh_rc=$?' in text and 'exit "$gh_rc"' in text
@@ -298,6 +298,7 @@ def test_final_puts_share_one_s3_client(kr_remote, monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "boto3", FakeBoto3)
     monkeypatch.setattr(kr_remote, "_S3_CLIENTS", {})
     monkeypatch.setenv("KR_BUCKET", "b")
+    monkeypatch.setenv("KR_DEVELOPER", "dev")  # the live keys need it; CI runners do not set it
     monkeypatch.setenv("AWS_REGION", "ca-central-1")
     monkeypatch.setattr(kr_remote, "read_log_tail", lambda job, limit: (b"hello", 5))
     assert kr_remote.put_output_final_live("j1") is True

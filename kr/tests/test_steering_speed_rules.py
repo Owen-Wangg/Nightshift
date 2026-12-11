@@ -1,6 +1,6 @@
 from pathlib import Path
 
-TEXT = (Path(__file__).resolve().parents[2] / "kiro/steering/agent.md").read_text()
+TEXT = (Path(__file__).resolve().parents[2] / "kiro/steering/agent.md").read_text(encoding="utf-8")
 
 
 def test_git_and_guard_headings_kept():
@@ -21,5 +21,5 @@ def test_speed_rules_present():
 
 
 def test_blank_line_before_python_projects():
-    t = (Path(__file__).resolve().parents[2] / "kiro/steering/agent-tools.md").read_text()
+    t = (Path(__file__).resolve().parents[2] / "kiro/steering/agent-tools.md").read_text(encoding="utf-8")
     assert "\n\n## Python Projects" in t

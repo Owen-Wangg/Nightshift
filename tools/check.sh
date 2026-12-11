@@ -21,9 +21,9 @@ STEPS=(
   shellcheck
 )
 
-cmd_pytest-default() { (cd kr && env -u KR_BUCKET uv run --frozen pytest -q -n "$NDEFAULT"); }
+cmd_pytest-default() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER uv run --frozen pytest -q -n "$NDEFAULT"); }
 # Own virtualenv so the two pytest runs do not rebuild each other's environment.
-cmd_pytest-py310() { (cd kr && env -u KR_BUCKET UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 pytest -q -n "$N310"); }
+cmd_pytest-py310() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 pytest -q -n "$N310"); }
 cmd_ruff-kr() { (cd kr && uv run --frozen ruff check .); }
 cmd_ruff-kiro() { (cd kr && uv run --frozen ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py); }
 cmd_cfn-lint() { uv run --frozen --project ci cfn-lint kr/src/kiro_remote/templates/*.yaml; }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -29,6 +30,7 @@ EXPECTED = [
 ]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="bash on Windows may be WSL, which can't read a Windows path")
 def test_valid_bash():
     r = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
@@ -36,11 +38,11 @@ def test_valid_bash():
 
 @pytest.mark.parametrize("fragment", EXPECTED)
 def test_lists_step(fragment):
-    assert fragment in SCRIPT.read_text()
+    assert fragment in SCRIPT.read_text(encoding="utf-8")
 
 
 def test_separate_py310_venv_and_bucket_unset():
-    text = SCRIPT.read_text()
+    text = SCRIPT.read_text(encoding="utf-8")
     assert ".venv-py310" in text
     assert text.count("env -u KR_BUCKET") == 2
 

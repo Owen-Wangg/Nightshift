@@ -30,7 +30,7 @@ SAMPLES = [
 
 def _bash_json(value: str) -> str:
     # extract only the json_str function so the script itself is not run
-    src = SCRIPT.read_text()
+    src = SCRIPT.read_text(encoding="utf-8")
     start = src.index("json_str() {")
     end = src.index("\n}\n", start) + 3
     code = src[start:end] + '\njson_str "$1"; printf %s "$REPLY"\n'
@@ -44,7 +44,7 @@ def test_json_str_matches_json_dumps(value):
 
 
 def test_script_runs_cases_in_a_pool_and_keeps_summary_line():
-    src = SCRIPT.read_text()
+    src = SCRIPT.read_text(encoding="utf-8")
     assert "xargs -P" in src
     assert 'echo "---- $PASS passed, $FAIL failed, $SKIPPED skipped"' in src
     assert src.rstrip().endswith('[ "$FAIL" = 0 ]')
