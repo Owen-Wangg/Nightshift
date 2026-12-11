@@ -243,8 +243,16 @@ def block(msg):
 
 
 # ---------------------------------------------------------------- paths
+_HOME_CACHE = {}
+
+
 def home_dirs():
-    return {os.path.expanduser("~"), "/home/agent"}
+    # Called for every word of a command (50 000 words took 3 s): cache by $HOME, which decides expanduser.
+    key = os.environ.get("HOME")
+    if key not in _HOME_CACHE:
+        _HOME_CACHE.clear()
+        _HOME_CACHE[key] = frozenset({os.path.expanduser("~"), "/home/agent"})
+    return _HOME_CACHE[key]
 
 
 def is_test_path(p):
@@ -1817,8 +1825,15 @@ SECRET_NAMES = ("environ", "credentials", ".git-credentials", ".netrc", ".npmrc"
 
 def secret_home_paths():
     """Absolute secret files and directories of every home (table-driven: SECRET_HOME_FILES, SECRET_HOME_DIRS)."""
-    return ([h + "/" + f for h in sorted(home_dirs()) for f in SECRET_HOME_FILES],
-            [h + "/" + d for h in sorted(home_dirs()) for d in SECRET_HOME_DIRS])
+    homes = home_dirs()
+    if _SECRET_HOME_CACHE.get("homes") is not homes:
+        _SECRET_HOME_CACHE.update(homes=homes, paths=(
+            [h + "/" + f for h in sorted(homes) for f in SECRET_HOME_FILES],
+            [h + "/" + d for h in sorted(homes) for d in SECRET_HOME_DIRS]))
+    return _SECRET_HOME_CACHE["paths"]
+
+
+_SECRET_HOME_CACHE = {}
 
 
 def is_secret_path(p):

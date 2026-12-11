@@ -448,6 +448,8 @@ def test_run_sh_rejects_a_model_flag_without_a_value(tmp_path, args):
 
 
 @posix_only
+@pytest.mark.skipif(not Path("/opt/kr/guard/hooks/run-guard.sh").exists() or not Path("/home/agent").is_dir(),
+                    reason="runs the kiro chat path, which needs the image's guard and home (runs on AgentCore)")
 def test_run_sh_gives_the_kiro_key_to_kiro_cli_only(tmp_path):
     run = _launcher(tmp_path)
     _script(tmp_path / "fakes" / "curl", "cat >/dev/null\nprintf 'HTTP/2 200 \\r\\n\\r\\n'\n")

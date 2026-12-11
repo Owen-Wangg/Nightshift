@@ -332,12 +332,12 @@ def allow_job_repos(slugs, log=None) -> bool:
         slug = slug[:-4] if slug.endswith(".git") else slug
         if SLUG_PATTERN.match(slug):
             wanted.append(slug.lower())
-    if not wanted:
+    if not wanted or JOB_REPOS_FILE is None:  # None: tests that load this file without a VM
         return True
     try:
         if not JOB_REPOS_FILE.parent.is_dir():
-            JOB_REPOS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            os.chmod(JOB_REPOS_FILE.parent, 0o755)
+            # 0755 like the Dockerfile's folder: the helper reads the list; only kr-remote and run.sh write it.
+            JOB_REPOS_FILE.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         with open(str(JOB_REPOS_FILE.parent / "repos.lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:

@@ -34,7 +34,7 @@ def kr_remote(tmp_path, monkeypatch):
     module.HOUSEKEEPING_MARKER = tmp_path / "work" / ".kr-housekeeping"
     module.HOUSEKEEPING_MARKER.parent.mkdir(exist_ok=True)
     module.HOUSEKEEPING_MARKER.touch()  # a fresh marker: tests start no detached prune process
-    module.JOB_REPOS_FILE = tmp_path / "no-kr-job" / "repos"  # never the VM's real allow-list (missing dir: no-op)
+    module.JOB_REPOS_FILE = None  # never the VM's real allow-list; tests that need it set a temp path
     monkeypatch.setattr(module, "load_runtime_env", lambda: None)  # it rewrites HOME and git identity
     monkeypatch.setattr(module, "session_age_seconds", lambda: None)  # the test host's PID 1 age is not a session's
     monkeypatch.setattr(module.signal, "SIGHUP", 1, raising=False)  # missing on Windows
@@ -251,6 +251,7 @@ def test_cache_setup_is_serialized_so_parallel_jobs_dont_collide(kr_remote, tmp_
     fake_fcntl = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=lambda handle, mode: locks.append(mode))
     monkeypatch.setattr(kr_remote, "fcntl", fake_fcntl)
     monkeypatch.setattr(kr_remote, "REPO_CACHE", tmp_path / "repos")
+    monkeypatch.setattr(kr_remote, "JOB_REPOS_FILE", tmp_path / "kr-job" / "repos")  # the fixture turns it off
     calls = []
     monkeypatch.setattr(kr_remote, "git", lambda *a, **k: calls.append(a) or types.SimpleNamespace(
         returncode=0, stdout="", stderr=""))
