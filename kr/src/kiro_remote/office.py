@@ -40,7 +40,7 @@ LIVE_TAIL_NAME = "log-tail-live"  # put to S3 by kr-remote every 60 s while a jo
 LIVE_GRACE_SECONDS = 300  # after the exit code, the live tail still fills in for a log the mount has not exported
 RESULT_NAME = "result.json"
 RESULT_RETRY_SECONDS = 600  # a missing result.json is looked for until the job ended this long ago
-RESULT_MAX_TRIES = 12
+RESULT_MAX_TRIES = 100  # only when the job's end time is unknown; otherwise the time limit above decides
 RESULT_TEXT_CHARS = 300
 BATCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,59}$")  # a spec's "batch" label (kr fan, kr flow)
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
@@ -244,7 +244,11 @@ def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | 
             meta["result"]["counts"] = counts  # absent from results of older runtimes
         return meta["result"]
     exit_at = meta.get("exit_at")
-    if tries >= RESULT_MAX_TRIES or (exit_at and now - exit_at > RESULT_RETRY_SECONDS):
+    if exit_at is None:
+        gone = tries >= RESULT_MAX_TRIES
+    else:
+        gone = now - exit_at > RESULT_RETRY_SECONDS
+    if gone:
         meta["result_gone"] = True  # an older runtime wrote none, or the file never arrived
     return None
 
@@ -733,15 +737,15 @@ class OfficeData:
         else:
             code_text, exit_at = _exit_code_object(self.s3, self.bucket, prefix + "exit_code")
         finished = bool(code_text) and (exit_at is None or time.time() - exit_at >= LOG_SETTLE_SECONDS)
+        byte_range = f"bytes=-{TAIL_BYTES}" if offset == -1 else f"bytes={offset}-{offset + MAX_LOG_BYTES - 1}"
         if offset == -1:
-            data, start, total = _ranged(self.s3, self.bucket, key, f"bytes=-{TAIL_BYTES}")
+            data, start, total = _ranged(self.s3, self.bucket, key, byte_range)
             skip = 0
             while skip < min(len(data), 3) and data[skip] & 0xC0 == 0x80:  # started inside a UTF-8 character
                 skip += 1
             data, start = data[skip:], start + skip
         else:
-            data, start, total = _ranged(self.s3, self.bucket, key, f"bytes={offset}-{offset + MAX_LOG_BYTES - 1}",
-                                         empty_total=offset)
+            data, start, total = _ranged(self.s3, self.bucket, key, byte_range, empty_total=offset)
         live = None
         if not code_text or exit_at is None or time.time() - exit_at < LIVE_GRACE_SECONDS:
             live = read_live_tail(self.s3, self.bucket, prefix + LIVE_TAIL_NAME, self._live.setdefault(job_id, {}),
@@ -767,6 +771,17 @@ class OfficeData:
             if offset != -1 and offset < tail_start:
                 text = "\n[... output skipped: the live copy of the log holds only its last part ...]\n" + text
             return {"text": text, "offset": start + len(data), "done": False, "live": True}
+        if finished and start + len(data) >= total:
+            # The mounted log can still lag a job that ended: the runtime puts the whole log to S3 as
+            # output-final.log, so read that when it is longer than what the mount exported.
+            final = _ranged(self.s3, self.bucket, prefix + "output-final.log", byte_range, empty_total=offset)
+            if final[2] > total:
+                data, start, total = final
+                if offset == -1:
+                    skip = 0
+                    while skip < min(len(data), 3) and data[skip] & 0xC0 == 0x80:
+                        skip += 1
+                    data, start = data[skip:], start + skip
         end = start + len(data)
         at_end = end >= total
         if not (at_end and finished):

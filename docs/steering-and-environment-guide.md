@@ -13,7 +13,7 @@ Amazon Bedrock AgentCore provides the runtime environment where Kiro can execute
 
 Together, these components create a consistent, secure, and reliable development environment.
 
-> **Engines.** This guide is written around Kiro, one of the two engines `kr` runs. The other, Claude Code on Amazon Bedrock (the default), receives the same steering instructions (always-on files in its system prompt, manual files listed for it to read on demand) and needs no API key, because it signs in with the runtime's IAM role. See [Choosing an engine](user-guide.md#choosing-an-engine).
+> **Engines.** This guide is written around Kiro, one of the two engines `kr` runs. The other, Claude Code on Amazon Bedrock (the default), receives the same steering instructions (always-on files in its system prompt, manual files listed for it to read on demand) and needs no API key, because it signs in with the runtime's IAM role. Only Kiro reads a repository's own steering folder and Kiro settings; Claude Code jobs ignore the repository's Kiro and Claude settings and MCP servers and get only its `CLAUDE.md`, as project notes. Per-project context for a Claude job goes in `CLAUDE.md` or the prompt. See [Choosing an engine](user-guide.md#choosing-an-engine).
 
 > **How this repository (`kr`) does it.** The sections on environment variables are general background. In `kr`, you do not set `GITHUB_TOKEN`, `KIRO_API_KEY` or `AWS_PROFILE` in the runtime. `kr onboard` and `kr keys` store the GitHub token (and the Kiro key, if you use Kiro) in AgentCore Token Vault, and the runtime fetches them on demand with its IAM role. The runtime's AWS permissions come from that role (`--aws-access none|view`), not from a profile. The runtime's own settings (`AWS_REGION`, `GITHUB_USERNAME`, `KR_BUCKET` and similar) come from `developer.yaml`. See the [Security Guide](security-guide.md) and the [Architecture Deep Dive](architecture-deep-dive.md).
 
@@ -111,7 +111,7 @@ So headless, `auto` loads the file every turn and `fileMatch` did not fire. The 
 
 # **3\. Recommended Steering File Structure**
 
-A recommended project structure:
+A recommended project structure (for the Kiro engine; for Claude put the same content in the repository's `CLAUDE.md`):
 
 .kiro/  
 └── steering/  

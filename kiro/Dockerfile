@@ -171,7 +171,9 @@ COPY --chown=root:root --chmod=0755 git-credential-tokenvault /app/git-credentia
 COPY --chown=root:root --chmod=0644 healthcheck.py /app/healthcheck.py
 RUN sed -i 's/\r$//' /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
     && chmod 0755 /app/run.sh /app/kr-remote /app/git-credential-tokenvault \
-    && git config --system credential.helper /app/git-credential-tokenvault
+    && git config --system credential.helper /app/git-credential-tokenvault \
+    && git config --system credential.https://github.com.useHttpPath true \
+    && install -d -m 0755 -o agent -g agent /run/kr-job
 
 # Guard layer for `kr run` jobs (see guard/README.md). Root-owned and not writable by the agent
 # user, so a job cannot edit its own hook. run.sh copies the agent JSON files into ~/.kiro/agents at

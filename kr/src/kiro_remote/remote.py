@@ -19,6 +19,7 @@ import botocore.exceptions as boto_errors
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
+from .aws import NETWORK_HINT
 from .config import KrError
 
 
@@ -85,6 +86,9 @@ RECONNECT_WINDOW = 300
 # AgentCore answers "Session operation in progress, please retry" when several kr commands wake the
 # same cold session at once (for example three kr exec --bg in a row). They all get through if they retry.
 WAKE_RETRY_SECONDS = 150
+# When AWS cannot even be reached (no connection, DNS failure), give up after this long instead of retrying
+# for WAKE_RETRY_SECONDS: a laptop that is offline will not come back while we wait.
+WAKE_OFFLINE_SECONDS = 20
 # A WebSocket that fails before any of the command was sent is opened again this many times in total.
 RUN_CONNECT_ATTEMPTS = 3
 # A boto3 Session is not thread safe: creating clients from one session in several threads at once
@@ -304,6 +308,11 @@ _TRANSIENT_CODES = frozenset({"ThrottlingException", "ServiceUnavailableExceptio
                               "RetryableConflictException", "ThrottledException", "RequestTimeout"})
 
 
+def _unreachable(error: BaseException) -> bool:
+    """True when no connection to AWS could be made (offline, DNS, connect timeout), unlike a slow answer."""
+    return isinstance(error, boto_errors.ConnectionError) and not isinstance(error, boto_errors.ReadTimeoutError)
+
+
 def _transient(error: BaseException) -> bool:
     """A failure a reconnecting caller (kr logs --follow) should retry. Login and config errors are not."""
     if isinstance(error, ClientError):
@@ -326,12 +335,15 @@ class Remote:
         self._shells = 0
         self._script_sent = False
 
-    def wake(self) -> None:
-        """Start (or wake) the microVM over HTTP. Opening the shell on a cold session can time out."""
+    def wake(self, deadline: float | None = None) -> None:
+        """Start (or wake) the microVM over HTTP. Opening the shell on a cold session can time out.
+
+        deadline (time.monotonic) is the end of the caller's whole budget; without one, WAKE_RETRY_SECONDS from now."""
         if self._woken:
             return
         client = self._http_client()
-        deadline = time.monotonic() + WAKE_RETRY_SECONDS
+        start = time.monotonic()
+        deadline = start + WAKE_RETRY_SECONDS if deadline is None else min(deadline, start + WAKE_RETRY_SECONDS)
         delay = 1.0
         while True:
             try:
@@ -344,6 +356,8 @@ class Remote:
                 else:  # ReadTimeout, ConnectionError and similar: the same backoff and deadline
                     busy = _transient(error) and not isinstance(error, KrError)
                 pause = delay + random.random()  # jitter, so parallel commands don't retry in step
+                if _unreachable(error):  # never got an answer from AWS: fail fast
+                    deadline = min(deadline, start + WAKE_OFFLINE_SECONDS)
                 if not busy or time.monotonic() + pause > deadline:
                     raise
                 time.sleep(pause)
@@ -354,7 +368,7 @@ class Remote:
         # A cold start can take a minute or two; the session-wide default read timeout is shorter.
         with _CLIENT_LOCK:
             return self.boto.client("bedrock-agentcore", config=BotoConfig(
-                read_timeout=180, retries={"total_max_attempts": 2, "mode": "standard"}))
+                connect_timeout=5, read_timeout=180, retries={"total_max_attempts": 2, "mode": "standard"}))
 
     def stop(self) -> bool:
         """End the microVM. Returns False if the session had already ended."""
@@ -385,8 +399,10 @@ class Remote:
                           "Shorten the prompt or put the details in a file in the repository.")
         flt = OutputFilter(on_text)
         script = build_script(command, flt.token, stdin, tty_stdin)
+        # One budget for the wake and the WebSocket tries together, so the two waits do not add up.
+        budget_end = time.monotonic() + WAKE_RETRY_SECONDS
         try:
-            self.wake()
+            self.wake(budget_end)
             for attempt in range(RUN_CONNECT_ATTEMPTS):
                 self._script_sent = False
                 try:
@@ -395,13 +411,16 @@ class Remote:
                 except Exception as error:
                     # Only a failure before the first piece of the script went out is safe to retry:
                     # after that the command may already be running.
+                    pause = 1.0 + random.random()
                     if (self._script_sent or isinstance(error, KrError) or not _transient(error)
-                            or attempt + 1 >= RUN_CONNECT_ATTEMPTS):
+                            or attempt + 1 >= RUN_CONNECT_ATTEMPTS or time.monotonic() + pause > budget_end):
                         raise
-                    time.sleep(1.0 + random.random())
+                    time.sleep(pause)
         except Exception as error:
             if isinstance(error, KrError) or not _transient(error):
                 raise
+            if _unreachable(error):  # offline: the plain hint, without the long endpoint URL
+                raise KrError(NETWORK_HINT.format(error=type(error).__name__)) from error
             raise KrError(f"The connection to the runtime failed ({type(error).__name__}: {error}).") from error
         if flt.rc is None:
             raise KrError("The connection to the runtime closed before the command finished. "

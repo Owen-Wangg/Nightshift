@@ -269,8 +269,8 @@ def test_doctor_kiro_engine_without_key_fails_naming_the_engine(env, remote, cap
 def test_doctor_claude_access_denied_fails_and_names_the_engine(env, remote, capsys):  # noqa: F811
     code, out = doctor_out(env, remote, capsys, ["claude"], claude_access=False, claude_access_error="AccessDeniedException")
     assert code == 1
-    assert "[FAIL] Claude engine access: Bedrock profile us.anthropic.claude-sonnet-5-5 not usable (AccessDeniedException)" in out
-    assert "Claude engine:" in out and "Kiro jobs are not affected" in out
+    assert "[FAIL] Claude engine access: Bedrock profile us.anthropic.claude-sonnet-5-5 in ca-central-1 not usable (AccessDeniedException)" in out
+    assert "enable the Anthropic model" in out and "Kiro jobs are not affected" in out
 
 
 def test_doctor_kiro_only_developer_gets_info_for_a_missing_claude(env, remote, capsys):  # noqa: F811
@@ -293,3 +293,26 @@ def test_doctor_old_config_checks_both_engines(env, remote, capsys):  # noqa: F8
     out = capsys.readouterr().out
     assert "[FAIL] Claude engine: Claude Code is not installed" in out
     assert "[ok  ] Kiro engine: API key in Token Vault" in out
+
+
+# ------------------------------------------------------------------ gen2: one engine set up is the default
+
+
+def test_the_only_engine_set_up_is_the_default(cfgdir, capsys):
+    write_config(cfgdir, engines=["kiro"], engine_notice_shown=True)
+    assert config.resolve_engine(None) == "kiro"
+    assert config.default_engine()[0] == "kiro"
+    write_config(cfgdir, engines=["kiro", "claude"])
+    assert config.default_engine() == ("claude", "built-in default")
+    write_config(cfgdir, engines=["kiro"], engine="claude")
+    assert config.default_engine()[0] == "claude"  # a saved choice still wins
+    write_config(cfgdir, engines=["kiro"])
+    assert config.default_engine()[0] == "kiro"
+    capsys.readouterr()
+
+
+def test_the_flag_and_env_still_override_the_only_engine(cfgdir, monkeypatch):
+    write_config(cfgdir, engines=["kiro"])
+    assert config.resolve_engine("claude") == "claude"
+    monkeypatch.setenv("KR_ENGINE", "claude")
+    assert config.resolve_engine(None) == "claude"

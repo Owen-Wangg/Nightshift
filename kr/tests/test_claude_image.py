@@ -50,5 +50,6 @@ def test_managed_settings_env_and_lockdown():
         assert env[name] == "1"
     assert SETTINGS["allowManagedHooksOnly"] is True
     assert SETTINGS["disableAllHooks"] is False
+    assert SETTINGS["enableAllProjectMcpServers"] is False
     assert "model" not in SETTINGS
     assert not any(k.startswith("ANTHROPIC_") for k in env)

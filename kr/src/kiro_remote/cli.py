@@ -14,7 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from . import __version__
 from .aws import login_hint
-from .config import ENGINES, IDLE_TIMEOUT_RANGE, Config, KrError, default_engine, save_engine
+from .config import ENGINES, IDLE_TIMEOUT_RANGE, Config, KrError, default_engine, save_engine, strip_urls
 
 ROLE_CHOICES = ("ceo", "board", "dev", "qa", "research", "ops", "judge")  # same as commands.ROLE_CHOICES
 
@@ -56,6 +56,16 @@ def _budget(text: str) -> float:
         raise argparse.ArgumentTypeError(f"invalid amount: {text!r}") from None
     if not math.isfinite(value) or value < 0:
         raise argparse.ArgumentTypeError(f"must be a finite amount of 0 or more, got {text!r}")
+    return value
+
+
+def _positive_usd(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid amount: {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a number above 0, got {text!r}")
     return value
 
 
@@ -135,6 +145,9 @@ def _parser() -> argparse.ArgumentParser:
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
     p.add_argument("--role", choices=ROLE_CHOICES, help="Office role of the job: ceo, board, dev, qa, research, ops or judge "
                    "(judge is stored as board). Shown by kr office")
+    p.add_argument("--max-usd", type=_positive_usd, metavar="N",
+                   help="claude only: stop the job when its estimated model spend reaches N US dollars "
+                   "(default: the stack's JobMaxUsd, 20)")
 
     p = sub.add_parser("fan", parents=[common], help="Start one background kr run per line of a prompt file")
     p.add_argument("prompt_file", metavar="PROMPT_FILE", help="One prompt per line ('-' reads standard input)")
@@ -151,6 +164,9 @@ def _parser() -> argparse.ArgumentParser:
                    "(default: 480, a little over the 7 h 30 min job limit)")
     p.add_argument("--allow-overlap", action="store_true",
                    help="Start even when lines declare overlapping [files: ...] (default: refuse)")
+    p.add_argument("--max-usd", type=_positive_usd, metavar="N",
+                   help="claude only: stop the job when its estimated model spend reaches N US dollars "
+                   "(default: the stack's JobMaxUsd, 20)")
     p.add_argument("--new-session", action="store_true", help="Use a separate microVM")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
@@ -165,6 +181,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="Check the manifest and print the plan; start nothing")
     p.add_argument("--resolve", action="store_true",
                    help="Integrate with an agent job that may resolve conflicts (default: the deterministic kr merge script)")
+    p.add_argument("--engine", choices=ENGINES, help="Engine of every agent job; replaces the manifest's top-level "
+                   "engine (an engine on a task, planner or reviewer still wins)")
+    p.add_argument("--model", help="Model of every agent job (claude: sonnet, haiku or opus)")
+    p.add_argument("--protect-tests", action="store_true",
+                   help="Also block edits to existing test files in every agent job")
 
     p = sub.add_parser("merge", parents=[common], help="Merge many agent/* branches into one tested integration branch")
     p.add_argument("branches", nargs="+", metavar="BRANCH_OR_GLOB", help="Branches of your fork; globs like 'agent/office-*' work")
@@ -178,7 +199,8 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ship", parents=[common], help="kr merge, then PR, merge, update main and delete merged branches")
     p.add_argument("branches", nargs="+", metavar="BRANCH_OR_GLOB", help="Branches of your fork; globs like 'agent/office-*' work")
     p.add_argument("--into", required=True, metavar="integration/NAME", help="Integration branch: agent/integration-NAME or integration/NAME")
-    p.add_argument("--test", metavar="CMD", help="Command to run on the merged branch; nothing ships if it fails")
+    p.add_argument("--test", metavar="CMD", help="Command to run on the merged branch; nothing ships if it fails (required unless --no-test)")
+    p.add_argument("--no-test", action="store_true", help="Ship without running tests (warns; the PR body says so). Excludes --test")
     p.add_argument("--title", metavar="T", help="Title of the pull request (default: Merge <integration branch>)")
     p.add_argument("--upstream", metavar="OWNER/NAME", help="Upstream repository (default: the parent of the fork, from gh)")
     p.add_argument("--dry-run", action="store_true", help="Print the steps; change nothing")
@@ -188,7 +210,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("args", nargs="*", metavar="[JOB] PROMPT")
     p.add_argument("--model", help="claude: sonnet, haiku or opus; kiro: a Kiro model id such as claude-sonnet-4-5 (default: auto)")
     p.add_argument("--engine", choices=ENGINES, help="Agent engine: kiro or claude (default: the engine of the job being resumed; "
-                   "the other engine hands the task over: kr resume JOB --engine OTHER [PROMPT], fresh conversation, same branch)")
+                   "the other engine hands the task over: kr resume JOB --engine OTHER [PROMPT], fresh conversation, same branch; "
+                   "the handoff keeps the old job's --protect-tests and --role)")
+    p.add_argument("--max-usd", type=_positive_usd, metavar="N",
+                   help="claude only: stop the job when its estimated model spend reaches N US dollars "
+                   "(default: the stack's JobMaxUsd, 20)")
     p.add_argument("--bg", action="store_true", help="Start and return; watch later with kr logs")
     p.add_argument("--protect-tests", action="store_true",
                    help="Also block edits to existing test files (safety net, not a permission boundary)")
@@ -213,7 +239,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-sessions", action="store_true", help="Don't stop the sessions afterwards (they keep billing)")
     p.add_argument("shard_command", nargs="+", metavar="COMMAND", help="After --: the pytest command (or one quoted string)")
 
-    p = sub.add_parser("logs", parents=[common], help="Follow a job's output (default: the latest job)")
+    p = sub.add_parser("logs", parents=[common], help="Follow a job's output (default: the latest job)",
+                       description="Follow a job's output (default: the latest job). Exit code: the job's own "
+                       "(128+n for a signal), 125 when the job was stopped before it finished (its session ended), "
+                       "2 on a kr error.")
     p.add_argument("job", nargs="?")
     p.add_argument("--no-follow", action="store_true", help="Print what's there and return")
 
@@ -222,7 +251,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--failed", action="store_true", help="Only jobs that failed or were stopped")
     p.add_argument("--json", action="store_true", help="Print a JSON array on stdout")
 
-    p = sub.add_parser("wait", parents=[common], help="Wait until jobs end; exit 0 only if all exited 0")
+    p = sub.add_parser("wait", parents=[common], help="Wait until jobs end; exit 0 only if all exited 0",
+                       description="Wait until jobs end. Exit code: 0 all ended jobs exited 0, 1 a job failed, "
+                       "125 no job failed but one was stopped (its session ended), 124 timeout, 130 Ctrl+C, "
+                       "2 kr error (for example an expired AWS login).")
     p.add_argument("jobs", nargs="*", metavar="JOB", help="Job IDs or their last 4 characters")
     p.add_argument("--all-running", action="store_true", help="Also wait for every job that is running now")
     p.add_argument("--any", action="store_true", help="Return as soon as one job has ended")
@@ -359,8 +391,11 @@ def _is_job_ref(ctx, text: str) -> bool:
 
 
 def _engine(args: argparse.Namespace) -> dict:
-    """--engine as a keyword argument, left out when not given."""
-    return {"engine": args.engine} if args.engine else {}
+    """--engine and --max-usd as keyword arguments, left out when not given."""
+    options: dict = {"engine": args.engine} if args.engine else {}
+    if getattr(args, "max_usd", None) is not None:
+        options["max_usd"] = args.max_usd
+    return options
 
 
 def _wait_options(args: argparse.Namespace) -> dict:
@@ -407,7 +442,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         from .flow import cmd_flow
 
         return cmd_flow(args.profile, args.region, args.manifest, args.repo, args.max_jobs, args.dry_run,
-                        **({"resolve": True} if args.resolve else {}))
+                        **({"resolve": True} if args.resolve else {}),
+                        **{k: v for k, v in (("engine", args.engine), ("model", args.model),
+                                             ("protect_tests", args.protect_tests)) if v})
 
     if args.command == "completion":
         from .extras import completion_script
@@ -476,7 +513,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "ship":
         from .ship import cmd_ship
 
-        return cmd_ship(ctx, args.branches, args.into, args.test, args.title, args.upstream, args.dry_run, args.new_session)
+        return cmd_ship(ctx, args.branches, args.into, args.test, args.title, args.upstream, args.dry_run, args.new_session, args.no_test)
     if args.command == "logs":
         return c.cmd_logs(ctx, args.job, not args.no_follow)
     if args.command == "status":
@@ -581,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
             print("kr: if this looks like a bug, report it at https://github.com/UBC-CIC/Kiro-AgentCore/issues "
                   "with the KR_DEBUG=1 output.", file=sys.stderr)
             return 2
-        print(f"kr: {hint}", file=sys.stderr)
+        print(f"kr: {strip_urls(hint)}", file=sys.stderr)
         return 2
 
 

@@ -12,7 +12,7 @@ The agent's behavior is controlled by `kiro/steering/agent.md`. Key rules:
 
 `agent.md` uses the placeholders `<FORK_OWNER>` and `<UPSTREAM_OWNER>`. For `kr run` and `kr resume` jobs, `kr` fills them in: each task starts with a block named "Context for this task (from kr)" that names the repository, the upstream and fork remotes and the working directory. You do not need to edit `agent.md` for that.
 
-`kiro/steering/project.example.md` is a template for your own defaults (repository, build and test commands). `project.md` and `project.example.md` are **not** copied into the image: `kiro/.dockerignore` and `kr admin build-image` leave them out, so the agent never sees them. Put project defaults in the prompt or in the repository's own `.kiro/steering/` instead. A team's own standards go in through the [team steering bundle](#team-steering-bundle), not by copying files into `kiro/steering/`: the image build no longer picks up git-ignored files there.
+`kiro/steering/project.example.md` is a template for your own defaults (repository, build and test commands). `project.md` and `project.example.md` are **not** copied into the image: `kiro/.dockerignore` and `kr admin build-image` leave them out, so the agent never sees them. Put project defaults in the prompt, in the repository's `CLAUDE.md` (the Claude engine reads nothing else from the repository) or in the repository's own `.kiro/steering/` (only the Kiro engine reads it) instead. A team's own standards go in through the [team steering bundle](#team-steering-bundle), not by copying files into `kiro/steering/`: the image build no longer picks up git-ignored files there.
 
 ## Adding a tool to the image
 
@@ -61,7 +61,7 @@ Since S3 Files persists across sessions, the repo (and `node_modules`, build cac
 
 The steering file at `kiro/steering/agent.md` is the agent's permanent instruction set. Edit it to include project-specific context the agent should always know.
 
-> **Before you start writing your own steering files:** copy over the example steering docs first, then edit them, don't write `agent.md` from scratch. For standards that belong to your team rather than to one project, use the [team steering bundle](#team-steering-bundle). After editing, rebuild the image with `kr admin build-image` and run `kr upgrade` so the changes take effect.
+> **Before you edit:** change `agent.md` in your own fork and keep its existing rules (branch policy, restrictions); don't write it from scratch. Do not add other files to the steering folder (see section 4). For standards that belong to your team rather than to one project, use the [team steering bundle](#team-steering-bundle). After editing, rebuild the image with `kr admin build-image` and run `kr upgrade` so the changes take effect.
 
 **Add repo defaults:**
 
@@ -113,16 +113,22 @@ kr upgrade
 
 ### 4. Use multiple steering files for multi-repo setups
 
-If the agent works across several projects, add more steering files:
+If the agent works across several projects, give each project its own file. One rule: new files do not go into the image's own steering folder; they go in through the [team steering bundle](#team-steering-bundle).
 
 ```
-kiro/steering/
-├── agent.md              # Global rules (branch policy, restrictions)
+my-team-steering/         # a folder of your own, passed with --team-steering
 ├── my-app.md             # Project-specific context for my-app
 └── infrastructure.md     # Rules for infra/CDK changes
 ```
 
-No Dockerfile change is needed: it already copies the whole `kiro/steering/` directory into the image (`COPY --chown=agent:agent steering/ /home/agent/.kiro/steering/`). Rebuild the image after adding a file. Whether a file is loaded on every turn depends on its `inclusion:` front matter. The files kr ships itself (`agent.md`, `agent-tools.md`) keep what you wrote. A team file is handled by the rules of the [team steering bundle](#team-steering-bundle). Add a line to that list, or set `inclusion: always` for a short file that applies to every task. Always-on files cost context on every turn.
+```bash
+kr admin build-image --team-steering ./my-team-steering
+kr upgrade
+```
+
+The build puts each team file next to `agent.md` and sets its front matter: a file stays always-on only if it says `inclusion: always`; every other file becomes `inclusion: manual`, and the agent reads it when its name or first lines match the task. Always-on files cost context on every turn, so keep them short.
+
+If you add a file straight to the repository's steering folder anyway, it must start with front matter that says `inclusion: always` or `inclusion: manual`. The last steering step of `kiro/Dockerfile` fails the image build for any file without one of the two (a file with no front matter and one with `inclusion: auto` both fail). `kr admin build-image` does not check this before CodeBuild runs, so the failure shows up minutes later. Git-ignored files there are left out of the build, with a note.
 
 ### 5. Pass context at invocation time (no rebuild needed)
 
@@ -149,7 +155,7 @@ Run tests. Commit and push to branch agent/fastify-migration.
 | Repo in prompt | Ad-hoc tasks, different repos each time | No |
 | Pre-cloned on S3 Files | Frequently used repos, fast start | No |
 | Steering file | Permanent project rules and context | Yes |
-| Multiple steering files | Multi-project agent | Yes |
+| Multiple steering files (team bundle) | Multi-project agent | Yes |
 | Inline prompt context | One-off instructions, experiment | No |
 
 ## Team steering bundle

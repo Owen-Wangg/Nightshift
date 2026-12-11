@@ -48,13 +48,19 @@ def _days_until(expiry: str) -> int | None:
     return None
 
 
-def _check_stack(session, stack: str, runtime_image: str | None, result: _Result | None = None) -> None:
-    """Report the developer stack's state and the runtime's image against the stack's ImageUri parameter."""
+def _check_stack(session, stack: str, runtime_image: str | None, result: _Result | None = None) -> dict[str, str]:
+    """Report the developer stack's state and the runtime's image against the stack's ImageUri parameter.
+
+    Returns the stack's parameters ({} when it can't be read)."""
     try:
         found = session.client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
     except Exception as error:
-        _report("warn", f"Couldn't read stack {stack}: {error}")
-        return
+        if "does not exist" in str(error):
+            _report("FAIL", f"Stack {stack} not found", "Run `kr onboard` to create it.", result)
+        else:
+            _report("warn", f"Couldn't read stack {stack}: {error}")
+        return {}
+    values = {p["ParameterKey"]: p.get("ParameterValue", "") for p in found.get("Parameters", [])}
     status = found["StackStatus"]
     target = next((p.get("ParameterValue") for p in found.get("Parameters", [])
                    if p["ParameterKey"] == "ImageUri"), None)
@@ -75,6 +81,14 @@ def _check_stack(session, stack: str, runtime_image: str | None, result: _Result
         _report("warn", label, "The runtime isn't on the stack's image. Wait a minute, or run `kr upgrade`.")
     else:
         _report("ok", label)
+    try:
+        budget_off = float(values.get("MonthlyBudgetUsd", "0") or 0) == 0
+    except ValueError:
+        budget_off = False
+    if budget_off and "MonthlyBudgetUsd" in values:
+        _report("info", "No monthly budget alert is set (MonthlyBudgetUsd is 0)",
+                "Run `kr upgrade --monthly-budget <USD> --budget-email you@example.com`.")
+    return values
 
 
 def run_doctor(quick: bool, profile: str | None = None, region: str | None = None) -> int:
@@ -120,7 +134,7 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     except Exception as error:
         report("FAIL", "Runtime", login_hint(error, profile) or f"{error}. Run `kr onboard` again.")
 
-    _check_stack(session, cfg.stack, runtime_image, result)
+    stack_params = _check_stack(session, cfg.stack, runtime_image, result)
 
     try:
         latest = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
@@ -177,7 +191,7 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     report("ok", f"Session: {data.get('cpus')} vCPU, {data.get('memory_gb')} GB, "
                   f"{data.get('node')}, {data.get('kiro_cli')}")
     engines = developer_engines(cfg)
-    _report_claude(data, engines, report)
+    _report_claude(data, engines, report, stack_params)
     report("ok" if data.get("storage_mounted") else "FAIL", "Shared storage mounted at /mnt/s3files",
             None if data.get("storage_mounted") else "Check the developer stack's access point and runtime role.")
     _report_kiro_key(data, engines, report)
@@ -215,30 +229,64 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
 CLAUDE_DEFAULT_PROFILE = CLAUDE_MODELS["sonnet"]
 
 
-def _report_claude(data: dict, engines: tuple[str, ...], report) -> None:
+_RETRY_LATER = {"ThrottlingException", "TooManyRequestsException", "ServiceUnavailableException",
+                "ModelTimeoutException", "InternalServerException", "ModelNotReadyException"}
+_NETWORK = {"ReadTimeoutError", "ConnectTimeoutError", "EndpointConnectionError", "ConnectionError",
+            "ConnectionClosedError", "SSLError", "ProxyConnectionError"}
+
+
+def _bedrock_advice(code: str, profile: str, region: str) -> tuple[bool, str]:
+    """(transient, advice) for a Bedrock error code from the runtime's one-token request."""
+    if code in _RETRY_LATER:
+        return True, "Bedrock is throttling or busy. Run `kr doctor` again in a minute."
+    if code in _NETWORK:
+        return True, (f"The runtime couldn't reach Bedrock in {region} ({code}). Check the stack's network "
+                      "(NAT gateway) and run `kr doctor` again.")
+    if code in ("ResourceNotFoundException", "ValidationException"):
+        return False, (f"Model or inference profile {profile} wasn't found in {region}. An AWS admin should "
+                       "check that the Region has the model and the profile prefix is right (stack "
+                       "parameters BedrockRegion and BedrockProfilePrefix).")
+    if code.startswith("AccessDenied") or "Unauthorized" in code:
+        return False, ("Run `kr upgrade` for the runtime role's Bedrock permissions, and ask an AWS admin to "
+                       "enable the Anthropic model in this account. Kiro jobs are not affected.")
+    return False, (f"Unexpected Bedrock error ({code}). Run `kr doctor` again; if it repeats, ask an AWS admin "
+                   "to check model access. Kiro jobs are not affected.")
+
+
+def _report_claude(data: dict, engines: tuple[str, ...], report, stack_params: dict[str, str] | None = None) -> None:
     """The claude engine: binary, version and Bedrock access for the default profile (from kr-remote doctor).
 
-    FAIL only when claude is one of the developer's engines; otherwise an info line saying how to add it."""
+    FAIL only when claude is one of the developer's engines; otherwise an info line saying how to add it.
+    stack_params (the developer stack's parameters) give the Bedrock Region and profile prefix in use."""
     wanted = "claude" in engines
     bad = "FAIL" if wanted else "info"
+    stack_params = stack_params or {}
+    region = stack_params.get("BedrockRegion") or "ca-central-1"
+    prefix = stack_params.get("BedrockProfilePrefix")
     if "claude_version" not in data:
         # Images before build 47 don't report on claude at all.
         report(bad, "Claude engine: this runtime image doesn't report on Claude Code",
                "Run `kr upgrade` to get an image with the claude engine.")
         return
     if not data["claude_version"]:
-        report(bad, "Claude engine: Claude Code is not installed in the runtime image",
-               "Run `kr upgrade` to move to the latest image. Kiro jobs are not affected.")
+        if data.get("claude_version_error"):
+            report(bad, f"Claude engine: `claude --version` failed ({data['claude_version_error']})",
+                   "Run `kr doctor` again. If it repeats, run `kr upgrade` or ask for the runtime logs.")
+        else:
+            report(bad, "Claude engine: Claude Code is not installed in the runtime image",
+                   "Run `kr upgrade` to move to the latest image. Kiro jobs are not affected.")
         return
     report("ok", f"Claude engine: Claude Code {data['claude_version']}")
     profile = data.get("claude_profile") or CLAUDE_DEFAULT_PROFILE
+    if prefix and profile.partition(".")[0] != prefix and "." in profile:
+        profile = f"{prefix}.{profile.partition('.')[2]}"
     if data.get("claude_access"):
-        report("ok", f"Claude engine access: Bedrock profile {profile} answered a one-token request")
+        report("ok", f"Claude engine access: Bedrock profile {profile} in {region} answered a one-token request")
     else:
-        reason = data.get("claude_access_error") or "no answer"
-        report(bad, f"Claude engine access: Bedrock profile {profile} not usable ({reason})",
-               "Claude engine: run `kr upgrade` for the runtime role's Bedrock permissions, and ask an AWS "
-               "admin to enable the Anthropic model in this account. Kiro jobs are not affected.")
+        code = data.get("claude_access_error") or "no answer"
+        transient, advice = _bedrock_advice(code, profile, region)
+        report("warn" if transient else bad, f"Claude engine access: Bedrock profile {profile} in {region} "
+               f"not usable ({code})", advice)
 
 
 def _report_kiro_key(data: dict, engines: tuple[str, ...], report) -> None:

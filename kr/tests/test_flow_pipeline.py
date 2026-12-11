@@ -139,7 +139,7 @@ def test_an_early_job_never_passes_the_job_cap_and_ends_like_the_batch_flow():
         assert (state.outcome, state.started, state.fix_rounds) == (
             reference.outcome, reference.started, reference.fix_rounds), cap
     state, _, _ = run(durations, script=script, max_jobs=7)
-    assert state.outcome == "job-cap"
+    assert state.outcome == "unresolved" and state.started == 4
 
 
 def test_the_cap_also_limits_early_tests():

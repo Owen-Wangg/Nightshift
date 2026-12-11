@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -192,14 +193,35 @@ def sanitize_name(raw: str) -> str:
     return name
 
 
+# Regions the base template has Availability Zone IDs for (AgentCoreAZs in templates/base.yaml; a test keeps them in step).
+SUPPORTED_REGIONS = ("us-east-1", "us-east-2", "us-west-2", "eu-west-1", "eu-central-1", "ca-central-1")
+# Session names that change with every login: botocore's default, EC2 instance ids.
+_UNSTABLE_SESSION = re.compile(r"botocore-session-.*|i-[0-9a-f]{8,}", re.IGNORECASE)
+
+
+def check_region(region: str | None) -> None:
+    """Fail before any prompt or AWS write when the Region isn't one the base template supports."""
+    listed = ", ".join(SUPPORTED_REGIONS)
+    if not region:
+        raise KrError(f"No AWS Region set. Pass --region. Supported Regions: {listed}.")
+    if region not in SUPPORTED_REGIONS:
+        raise KrError(f"Region {region} isn't supported. Supported Regions: {listed}. Pass --region with one of them.")
+
+
 def identity_name(session: boto3.Session) -> str:
     """Who is running kr: the SSO/assumed-role session name, or the IAM user name."""
     return session.client("sts").get_caller_identity()["Arn"].rsplit("/", 1)[-1]
 
 
 def default_developer_name(session: boto3.Session) -> str:
-    """From the AWS identity (e.g. jane.doe -> jane-doe)."""
-    return sanitize_name(identity_name(session).split("@")[0])
+    """From the AWS identity (e.g. jane.doe -> jane-doe). Names that change between logins need --name."""
+    arn = session.client("sts").get_caller_identity()["Arn"]
+    raw = arn.rsplit("/", 1)[-1]
+    if arn.endswith(":root") or _UNSTABLE_SESSION.fullmatch(raw):
+        what = "the AWS root user" if arn.endswith(":root") else f"the session name '{raw}', which changes on every login"
+        raise KrError(f"Can't pick a stable developer name from {what}. Pass --name (for example --name jane) "
+                      "and use the same name every time.")
+    return sanitize_name(raw.split("@")[0])
 
 
 def _template(name: str) -> str:
@@ -426,6 +448,7 @@ def _admin_session(profile: str | None, region: str | None):
 def admin_deploy_base(profile: str | None, region: str | None, prefix: str) -> int:
     validate_prefix(prefix)
     session = _admin_session(profile, region)
+    check_region(session.region_name)
     say(f"Deploying the shared base ({base_stack(prefix)}) in {session.region_name}. This creates a VPC with a NAT "
         "gateway (a fixed monthly cost; see Amazon VPC pricing), an S3 bucket, shared storage, an image registry and a CodeBuild project.")
     account = session.client("sts").get_caller_identity()["Account"]
@@ -695,7 +718,13 @@ def check_github_token(token: str) -> tuple[str, str | None]:
         with urllib.request.urlopen(request, timeout=15) as response:  # nosec B310 - fixed https URL
             return json.load(response)["login"], response.headers.get("github-authentication-token-expiration")
     except urllib.error.HTTPError as error:
-        raise KrError(f"GitHub rejected that token (HTTP {error.code}). Check it and try again.") from None
+        if error.code == 401:
+            raise KrError("GitHub rejected that token (HTTP 401). Check it and try again.") from None
+        raise KrError(f"GitHub answered HTTP {error.code} (rate limit, an organization that requires SSO "
+                      "authorization, or an outage). Try again later or authorize the token.") from None
+    except (urllib.error.URLError, OSError) as error:  # URLError covers DNS failures; socket.timeout is an OSError
+        reason = getattr(error, "reason", error)
+        raise KrError(f"Couldn't reach github.com ({reason}). Check your network connection and try again.") from None
 
 
 def _ask_secret(prompt: str) -> str:
@@ -897,11 +926,39 @@ def cost_guardrail_params(monthly_budget: float | None, budget_email: str | None
     return {"MonthlyBudgetUsd": amount, "BudgetAlertEmail": email}
 
 
+SUGGESTED_MONTHLY_BUDGET_USD = 100
+
+
+def _ask_budget(existing: dict[str, str], default_email: str | None) -> dict[str, str]:
+    """Ask for MonthlyBudgetUsd and the alert email on a terminal. An existing value above 0 is kept
+    and never asked about; with no terminal nothing is asked (kr doctor shows the missing budget)."""
+    try:
+        if float(existing.get("MonthlyBudgetUsd") or 0) > 0:
+            return {}
+    except ValueError:
+        return {}
+    if not sys.stdin.isatty():
+        say("No monthly budget alert is set. Pass --monthly-budget and --budget-email, or run `kr upgrade` with them.")
+        return {}
+    say("Cost guardrails email you when spend passes a monthly budget (they don't stop the runtime).")
+    raw = input(f"Monthly budget in USD [{SUGGESTED_MONTHLY_BUDGET_USD}, 0 = no alerts]: ").strip()
+    try:
+        amount = float(raw) if raw else float(SUGGESTED_MONTHLY_BUDGET_USD)
+    except ValueError:
+        raise KrError(f"'{raw}' isn't a number. Run `kr onboard` again.") from None
+    if amount == 0:
+        return {}
+    shown = f" [{default_email}]" if default_email else ""
+    email = input(f"Email for the alerts{shown}: ").strip() or (default_email or "")
+    return cost_guardrail_params(amount, email, existing)
+
+
 def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, str],
                       wait: bool = True) -> DeployResult:
     keep = ["Prefix", "DeveloperName", "RuntimeName", "GitHubUsername", "GitUserName", "GitUserEmail", "ImageUri",
             "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess", "MonthlyBudgetUsd",
-            "BudgetAlertEmail", "ActivityAlarmGbHours", "ActivityAlarmHourlyGbHours", "JobTimeoutSeconds"]
+            "BudgetAlertEmail", "ActivityAlarmGbHours", "ActivityAlarmHourlyGbHours", "JobTimeoutSeconds",
+            "BedrockRegion", "BedrockProfilePrefix", "JobMaxUsd"]
     params: dict[str, str | None] = {k: None for k in keep}
     params.update(changes)
     # Stack updates replace all tags, so carry the existing ones (including who owns the stack).
@@ -982,14 +1039,20 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
     validate_prefix(prefix)
     guardrails = cost_guardrail_params(monthly_budget, budget_email)  # reject bad input before any AWS call
     session = make_session(profile, region)
-    if not session.region_name:
-        raise KrError("No AWS Region set. Pass --region (for example ca-central-1).")
+    check_region(session.region_name)  # before any prompt or key
     identity = session.client("sts").get_caller_identity()
     developer = sanitize_name(name) if name else default_developer_name(session)
     names = Names(prefix, developer)
     say(f"Setting up kr for '{developer}' in account {identity['Account']}, {session.region_name}.")
 
-    base = stack_outputs(session, base_stack(prefix))
+    try:
+        base = stack_outputs(session, base_stack(prefix))
+    except KrError as error:
+        if "doesn't exist" not in str(error):
+            raise
+        raise KrError(f"The shared base ({base_stack(prefix)}) isn't deployed in account {identity['Account']}, "
+                      f"{session.region_name}. If you are the admin: run `kr admin deploy-base`, then "
+                      "`kr admin build-image` (from a clone of the repository). Otherwise ask your lead.") from None
     check_name_is_yours(session, names, takeover)  # before anything is stored or overwritten
     check_runtime_name_is_free(session, names)
     ssm = session.client("ssm")
@@ -1003,6 +1066,8 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
     except ClientError:
         existing = {}
     check_lifetime(existing.get("MaxLifetimeSeconds"), existing.get("JobTimeoutSeconds"))
+    if not guardrails:  # flags win; an existing budget is kept
+        guardrails = _ask_budget(existing, _git_config("user.email"))
 
     before = _saved_config_or_none()
     same = before is not None and before.developer == developer and before.prefix == prefix
@@ -1033,6 +1098,8 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
             # None keeps an existing stack's values; omitting them would reset a re-onboarded stack to the defaults.
             "MaxLifetimeSeconds": None, "MonthlyBudgetUsd": None, "BudgetAlertEmail": None,
             "ActivityAlarmGbHours": None, "ActivityAlarmHourlyGbHours": None, "JobTimeoutSeconds": None,
+            # Existing values are kept; a new stack gets the template defaults.
+            "BedrockRegion": None, "BedrockProfilePrefix": None, "JobMaxUsd": None,
             **guardrails,
         }, {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
     except (KeyboardInterrupt, KrError):

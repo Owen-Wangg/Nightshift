@@ -1,11 +1,11 @@
 # kr: coding agents on AgentCore
 
-Run coding-agent tasks, test suites and builds on Amazon Bedrock AgentCore instead of your laptop. Each developer gets their own cloud machine (a microVM with up to 8 vCPU and 32 GB) that keeps working when the laptop is closed. It is for developers and teams that want an agent to work on GitHub repositories, or want slow builds and tests off their own machines, without sharing keys.
+Run coding-agent tasks, test suites and builds on Amazon Bedrock AgentCore instead of your laptop. Each developer gets their own cloud machine (a microVM with 2 vCPU and 8 GB by default, bursting up to 8 vCPU and 32 GB) that keeps working when the laptop is closed. It is for developers and teams that want an agent to work on GitHub repositories, or want slow builds and tests off their own machines, without sharing keys.
 
-Two agent engines run the same way, with the same guard, branches, logs and `kr office`:
+Two agent engines run with the same guard, branches, logs and `kr office`:
 
-- **Claude Code on Amazon Bedrock** is the default. It uses the runtime's IAM role, so it needs no extra key. The usage is billed to your AWS account.
-- **Kiro** (kiro-cli) is an equal option. It needs a Kiro Pro+ subscription and a Kiro API key.
+- **Claude Code on Amazon Bedrock** is the default. It uses the runtime's IAM role, so it needs no extra key. The usage is billed to your AWS account, and each job has a spend cap (`--max-usd`, default 20 USD). It reads only the repository's `CLAUDE.md`; the repository's `.claude/` settings and MCP servers are ignored.
+- **Kiro** (kiro-cli) is the other option. It needs a Kiro Pro+ subscription and a Kiro API key. Only Kiro reads the repository's `.kiro/` configuration, and `kr attach` (a live tmux session) is Kiro only.
 
 The command is `kr` and the Python package is `kiro_remote`. Both names stay for now.
 
@@ -41,16 +41,16 @@ kr run "Explain what this repository does"         # runs on Claude by default (
 kr stop                                            # end the session so it stops billing
 ```
 
-Before you start, each engine needs:
+Before you start you need `uv`, `git` with read access to the repository, and the AWS CLI v2 for `aws sso login`. `kr ship` also needs `gh`. Supported Regions are `us-east-1`, `us-east-2`, `us-west-2`, `eu-west-1`, `eu-central-1` and `ca-central-1`. Each engine needs:
 
-- **Claude:** an AWS account where Anthropic models are enabled in Amazon Bedrock. kr calls Bedrock in `ca-central-1` through the `us.` cross-Region inference profiles for Sonnet, Haiku and Opus. `global.` profiles are denied.
+- **Claude:** an AWS account where Anthropic models are enabled in Amazon Bedrock. By default kr calls Bedrock in `ca-central-1` through the `us.` cross-Region inference profiles for Sonnet, Haiku and Opus (the stack parameters `BedrockRegion` and `BedrockProfilePrefix` change this). `global.` profiles are denied.
 - **Kiro:** a Kiro Pro+ subscription and a Kiro API key from [app.kiro.dev](https://app.kiro.dev).
 
 Both need a GitHub fine-grained token. Run `kr doctor` if anything fails. The [User Guide](docs/user-guide.md#first-15-minutes) explains each step, and [Choosing an engine](docs/user-guide.md#choosing-an-engine) covers switching.
 
 ## High-Level Architecture
 
-The following architecture diagram illustrates the AWS components used to deliver the solution. For an in-depth explanation of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md). The numbered badges in the diagram match the numbered steps of its walkthrough. Optional components (AWS Budgets, Amazon SNS and the CloudWatch activity alarm) exist only when `kr onboard --monthly-budget` is used.
+The following architecture diagram illustrates the AWS components used to deliver the solution. For an in-depth explanation of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md). The numbered badges in the diagram match the numbered steps of its walkthrough. Optional components (two AWS Budgets budgets, Amazon SNS and two CloudWatch activity alarms) exist only when a monthly budget above 0 and an alert email are both set: `kr onboard` asks for them, or you pass `--monthly-budget` and `--budget-email`.
 
 ![Architecture Diagram](./docs/media/architecture.png)
 
@@ -62,7 +62,7 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/OWNER/Kiro-AgentCore#subdirectory=kr"` (replace `OWNER` with the owner of the repository you use, or you get that repository's code), then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. `kr engine kiro` or `kr run --engine kiro` runs jobs with Kiro instead of Claude; `KR_ENGINE` does the same from the environment. If an engine stops a job (no credits, throttling, no model access), kr prints the command that continues on the other engine. It never switches by itself. See [Choosing an engine](docs/user-guide.md#choosing-an-engine) and the [data residency table](docs/security-guide.md#claude-engine-data-residency-iam-and-guard). `kr status --json` and `kr sessions --json` print a JSON array on stdout for scripts. `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. `kr merge` merges many `agent/*` branches into one tested integration branch with a script, no AI ([docs/merge.md](docs/merge.md)). The guide also lists what works on AgentCore and its limits.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/OWNER/Kiro-AgentCore#subdirectory=kr"` (replace `OWNER` with the owner of the repository you use, or you get that repository's code), then use `kr exec`, `kr run`, `kr logs` and `kr stop` from inside a git repository. `kr engine kiro` or `kr run --engine kiro` runs jobs with Kiro instead of Claude; `KR_ENGINE` does the same from the environment. If an engine stops a job (no credits, throttling, no model access), kr prints the command that continues on the other engine. It never switches by itself. See [Choosing an engine](docs/user-guide.md#choosing-an-engine) and the [data residency table](docs/security-guide.md#claude-engine-data-residency-iam-and-guard). `kr status --json` and `kr sessions --json` print a JSON array on stdout for scripts. `kr office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. `kr merge` merges many `agent/*` branches into one tested integration branch with a script, no AI, and `kr ship` carries it through a PR (it needs `--test CMD` or `--no-test`) ([docs/merge.md](docs/merge.md)). The exit codes are in the [troubleshooting guide](docs/troubleshooting.md#kr-exit-codes). The guide also lists what works on AgentCore and its limits.
 
 ## Directories
 

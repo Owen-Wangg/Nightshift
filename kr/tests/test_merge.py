@@ -413,12 +413,19 @@ def test_refuses_main_and_an_existing_integration_branch(fork):
 def test_missing_empty_and_already_merged_branches_are_skipped(fork):
     fork.branch("agent/a", {"a.txt": b"a\n"})
     git(fork.seed, "push", "-q", "origin", "origin/main:refs/heads/agent/old")
-    code, out, result = fork.run("agent/a", "agent/old", "agent/ghost", "agent/zzz-*")
+    code, out, result = fork.run("agent/a", "agent/old", "agent/zzz-*")
     assert code == 0, out
     assert result["merged"] == ["agent/a"]
     reasons = {s["branch"]: s["reason"] for s in result["skipped"]}
-    assert reasons == {"agent/old": "already in main", "agent/ghost": "not found on the fork",
-                       "agent/zzz-*": "no branch matches this glob"}
+    assert reasons == {"agent/old": "already in main", "agent/zzz-*": "no branch matches this glob"}
+
+
+@posix_only
+def test_named_branch_missing_on_the_fork_fails_with_exit_2(fork):
+    fork.branch("agent/a", {"a.txt": b"a\n"})
+    code, _, result = fork.run("agent/a", "agent/ghost")
+    assert code == 2 and result["status"] == "error" and "agent/ghost" in result["error"]
+    assert result["pushed"] is False
 
 
 @posix_only
@@ -590,6 +597,12 @@ def test_cmd_merge_prints_the_report_and_returns_the_job_exit_code(monkeypatch, 
     spec = started["spec"]
     assert spec["mode"] == "exec" and "--remote https://github.com/me/r.git" in spec["command"]
     assert "--push-partial" not in spec["command"] and "--test 'make t'" in spec["command"]
+
+
+def test_cmd_merge_sends_the_fork_and_upstream_urls_in_the_allow_list(monkeypatch):
+    ctx, started = _fake_job(monkeypatch, "KR_MERGE_RESULT " + json.dumps(RESULT) + "\n")
+    m.cmd_merge(ctx, ["agent/*"], "main", "agent/integration-x", None, False, "o/r")
+    assert started["spec"]["repo"]["remotes"] == ["https://github.com/me/r.git", "https://github.com/o/r.git"]
 
 
 def test_cmd_merge_exposes_the_result_dict_and_keeps_the_exit_code(monkeypatch, capsys):

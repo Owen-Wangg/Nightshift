@@ -107,6 +107,19 @@ def test_log_filter_works_without_a_session_file(tmp_path):
     assert not (tmp_path / "claude-session-id").exists()
 
 
+def test_log_filter_redacts_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("KIRO_API_KEY", "kiro-key-value-12345")
+    monkeypatch.setenv("GITHUB_TOKEN", "tokvalue_Zq9Zq9Zq9")
+    leaks = ["AKIAABCDEFGHIJKLMNOP", "ASIAABCDEFGHIJKLMNOP", "ghp_" + "a" * 36, "github_pat_" + "B" * 40,
+             "kiro-key-value-12345", "tokvalue_Zq9Zq9Zq9", "AWS_SESSION_TOKEN=" + "Fw0" * 20]
+    event = {"type": "assistant", "message": {"content": [{"type": "text", "text": "x " + " ".join(leaks)},
+             {"type": "tool_use", "name": "Bash", "input": {"command": "echo " + leaks[2]}}]}}
+    out = _filter([event, "plain " + leaks[0]], tmp_path).stdout
+    for leak in leaks:
+        assert leak.split("=")[-1] not in out
+    assert "[redacted]" in out and "[tool] Bash: echo" in out
+
+
 # ── run.sh ──────────────────────────────────────────────────
 
 
@@ -124,7 +137,7 @@ def _launcher(tmp_path: Path, claude_body: str = 'echo "claude: $*"\n'):
     _script(fakes / "kiro-cli", 'echo "kiro-cli: $*"\n')
     python = _script(fakes / "py", "exit 1\n")  # the Kiro key fetch must never run for claude
     _script(fakes / "curl", "cat >/dev/null\nprintf 'HTTP/2 200 \\r\\n\\r\\n'\n")
-    helper = _script(fakes / "helper", "printf 'username=x\\npassword=ghp_x\\n'\n")
+    helper = _script(fakes / "helper", "cat >/dev/null\nprintf 'username=x\\npassword=ghp_x\\n'\n")
     logger = _script(fakes / "kr-claude-log", "cat\n")
     guard = tmp_path / "guard" / "hooks"
     guard.mkdir(parents=True)
@@ -163,7 +176,9 @@ def test_run_sh_claude_chat_builds_the_contract_command(tmp_path):
     result = run("--engine", "claude", "chat", "fix", "the", "bug")
     assert result.returncode == 0, result.stderr
     out = result.stdout
-    assert "claude: -p fix the bug --output-format stream-json --verbose --permission-mode bypassPermissions" in out
+    assert "claude: -p --output-format stream-json --verbose --permission-mode bypassPermissions" in out
+    assert next(line for line in out.splitlines() if line.startswith("claude:")).endswith("--max-turns 200 -- fix the bug")
+    assert "--setting-sources user --strict-mcp-config --max-budget-usd 20 " in out
     assert f"--model {SONNET}" in out and "--append-system-prompt-file" in out
     for line in (f"ANTHROPIC_MODEL={SONNET}", f"ANTHROPIC_DEFAULT_HAIKU_MODEL={HAIKU}",
                  f"ANTHROPIC_DEFAULT_SONNET_MODEL={SONNET}", f"ANTHROPIC_DEFAULT_OPUS_MODEL={OPUS}",
@@ -215,7 +230,7 @@ def test_run_sh_without_engine_is_the_kiro_engine(tmp_path):
 
 @posix_only
 def test_run_sh_claude_steering_has_always_on_files_only(tmp_path):
-    run = _launcher(tmp_path, 'f="${@: -1}"; cat "$f"\n')
+    run = _launcher(tmp_path, 'while [ $# -gt 0 ]; do [ "$1" = --append-system-prompt-file ] && f="$2"; shift; done; cat "$f"\n')
     result = run("--engine", "claude", "chat", "x")
     assert "ALWAYS-ON" in result.stdout
     assert "MANUAL-ONLY" not in result.stdout and "FILEMATCH-ONLY" not in result.stdout
@@ -227,9 +242,9 @@ def test_run_sh_claude_resume_uses_the_saved_session_id(tmp_path):
     run = _launcher(tmp_path)
     saved = tmp_path / "prev-session"
     saved.write_text("abc-123\n")
-    assert "claude: --resume abc-123 -p go on" in run(
+    assert "claude: --resume abc-123 -p --output-format" in run(
         "--engine", "claude", "resume", "go", "on", KR_CLAUDE_RESUME_FILE=str(saved)).stdout
-    assert "claude: --continue -p go on" in run("--engine", "claude", "resume", "go", "on").stdout
+    assert "claude: --continue -p --output-format" in run("--engine", "claude", "resume", "go", "on").stdout
 
 
 @posix_only
@@ -364,3 +379,79 @@ def test_claude_restore_skips_an_incomplete_save(kr_remote, tmp_path, monkeypatc
     messages = []
     assert kr_remote.restore_claude_state(job.name, Path("/w"), messages.append) == 0
     assert any("incomplete" in m for m in messages)
+
+
+@posix_only
+@pytest.mark.parametrize("value", ["0", "0.0", "-1", "abc", "1e3", "5; ls"])
+def test_run_sh_claude_rejects_a_budget_that_is_not_positive(tmp_path, value):
+    run = _launcher(tmp_path)
+    result = run("--engine", "claude", "chat", "go", KR_CLAUDE_MAX_USD=value)
+    assert result.returncode == 2 and "KR_CLAUDE_MAX_USD" in result.stderr
+    assert "claude:" not in result.stdout
+
+
+@posix_only
+@pytest.mark.parametrize("value,expected", [("", "20"), ("7.5", "7.5")])
+def test_run_sh_claude_passes_the_budget(tmp_path, value, expected):
+    run = _launcher(tmp_path)
+    result = run("--engine", "claude", "chat", "go", KR_CLAUDE_MAX_USD=value)
+    assert result.returncode == 0, result.stderr
+    assert f"--max-budget-usd {expected} " in result.stdout
+
+
+@posix_only
+def test_run_sh_claude_uses_bedrock_region_and_prefix(tmp_path):
+    run = _launcher(tmp_path, 'echo "claude: $*"\nenv | grep -E "^(ANTHROPIC_MODEL|AWS_REGION)="\n')
+    result = run("--engine", "claude", "--model", "haiku", "chat", "go",
+                 KR_BEDROCK_REGION="eu-west-1", KR_BEDROCK_PROFILE_PREFIX="eu")
+    assert result.returncode == 0, result.stderr
+    assert "--model eu.anthropic.claude-haiku-5-5" in result.stdout
+    assert "AWS_REGION=eu-west-1" in result.stdout.splitlines()
+    assert run("--engine", "claude", "chat", "go", KR_BEDROCK_PROFILE_PREFIX="x y").returncode == 2
+
+
+@posix_only
+def test_run_sh_claude_prompt_after_double_dash_and_repo_notes(tmp_path):
+    run = _launcher(tmp_path, 'echo "claude: $*"\nf=""; while [ $# -gt 0 ]; do [ "$1" = --append-system-prompt-file ] && f="$2"; shift; done\ncat "$f"\n')
+    work = Path(run.base_env["KIRO_WORKDIR"])
+    (work / "CLAUDE.md").write_text("USE-TABS-HERE\n")
+    result = run("--engine", "claude", "chat", "--help", "me")
+    assert result.returncode == 0, result.stderr
+    assert "-- --help me" in result.stdout
+    assert "USE-TABS-HERE" in result.stdout and "<repository-notes>" in result.stdout
+
+
+@posix_only
+def test_run_sh_claude_cleans_up_when_terminated(tmp_path):
+    tmpdir = tmp_path / "tmpdirs"
+    tmpdir.mkdir()
+    run = _launcher(tmp_path, 'echo $$ > "$KR_PIDFILE"\nexec sleep 30\n')
+    env = dict(run.base_env, KR_PIDFILE=str(tmp_path / "pid"), TMPDIR=str(tmpdir))
+    proc = subprocess.Popen(["bash", str(run.script), "--engine", "claude", "chat", "go"], env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        if (tmp_path / "pid").exists():
+            break
+        time.sleep(0.1)
+    proc.send_signal(signal.SIGTERM)
+    proc.wait(timeout=20)
+    assert not [p for p in tmpdir.iterdir() if p.is_dir()]  # the fifo directory is gone
+
+
+@linux_only
+def test_only_this_jobs_claude_conversations_are_saved(kr_remote, tmp_path, monkeypatch):
+    projects = _claude_home(kr_remote, tmp_path, monkeypatch)
+    mine, other = Path("/work/jobA"), Path("/work/jobB-other")
+    for workdir, name in ((mine, "a"), (other, "b")):
+        folder = projects / kr_remote.claude_project_name(workdir)
+        folder.mkdir(parents=True)
+        (folder / f"{name}.jsonl").write_text("{}\n")
+    job = kr_remote.JOBS_DIR / "j20261209-000004-aaaaa4"
+    job.mkdir(parents=True)
+    assert kr_remote.save_claude_state(job, time.time() - 10, lambda m: None, set(), mine) == 1
+    assert (job / "claude-state" / kr_remote.claude_project_name(mine) / "a.jsonl").exists()
+    assert not (job / "claude-state" / kr_remote.claude_project_name(other)).exists()
+    # without a workdir only the wanted session ids are saved
+    job2 = kr_remote.JOBS_DIR / "j20261209-000005-aaaaa5"
+    job2.mkdir(parents=True)
+    assert kr_remote.save_claude_state(job2, time.time() - 10, lambda m: None, {"b"}) == 1

@@ -492,3 +492,53 @@ def test_expired_github_token_fails(env, remote, capsys):
     out = capsys.readouterr().out
     assert "[FAIL] GitHub token (alice) expired" in out
     assert "kr keys" in out
+
+
+def _claude(data, params=None, engines=("claude",)):
+    lines = []
+    doctor._report_claude({"claude_profile": "us.anthropic.claude-sonnet-5-5", **data}, engines,
+                          lambda level, what, fix=None: lines.append((level, what, fix or "")), params)
+    return lines
+
+
+def test_a_failed_claude_version_shows_the_error_not_not_installed():
+    (level, what, _fix), = _claude({"claude_version": None, "claude_version_error": "TimeoutExpired"})
+    assert level == "FAIL" and "TimeoutExpired" in what and "not installed" not in what
+
+
+@pytest.mark.parametrize("code, level, words", [
+    ("ThrottlingException", "warn", "again in a minute"),
+    ("ReadTimeoutError", "warn", "NAT gateway"),
+    ("ValidationException", "FAIL", "BedrockProfilePrefix"),
+    ("AccessDeniedException", "FAIL", "enable the Anthropic model")])
+def test_bedrock_errors_get_the_right_advice(code, level, words):
+    _, (got, _what, fix) = _claude({"claude_version": "2.1", "claude_access": False, "claude_access_error": code})
+    assert got == level and words in fix
+
+
+def test_throttling_does_not_tell_you_to_upgrade():
+    _, (level, _, fix) = _claude({"claude_version": "2.1", "claude_access": False,
+                                  "claude_access_error": "ThrottlingException"})
+    assert level == "warn" and "upgrade" not in fix
+
+
+def test_claude_check_uses_the_stack_region_and_profile_prefix():
+    _, (_level, what, _) = _claude({"claude_version": "2.1", "claude_access": True},
+                                  {"BedrockRegion": "eu-west-1", "BedrockProfilePrefix": "eu"})
+    assert "eu.anthropic.claude-sonnet-5-5 in eu-west-1" in what
+
+
+def test_a_missing_developer_stack_fails_and_doctor_exits_nonzero(env, capsys):
+    env["clients"]["cloudformation"] = Stub(describe_stacks=Exception(
+        "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id kr-alice does not exist"))
+    assert run() == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] Stack kr-alice not found" in out and "kr onboard" in out
+
+
+def test_a_zero_monthly_budget_is_an_info_row(env, capsys):
+    reply = stack_reply()
+    reply["Stacks"][0]["Parameters"].append({"ParameterKey": "MonthlyBudgetUsd", "ParameterValue": "0"})
+    env["clients"]["cloudformation"] = Stub(describe_stacks=reply)
+    run()
+    assert "[info] No monthly budget alert is set" in capsys.readouterr().out

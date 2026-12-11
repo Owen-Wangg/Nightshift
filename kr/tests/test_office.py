@@ -1051,10 +1051,38 @@ def test_a_missing_result_json_is_looked_for_only_a_few_times(s3):
     finished_job(s3, J1, "0")
     prefix = f"agents/users/{DEV}/jobs/{J1}/"
     meta = office.read_meta(s3, BUCKET, prefix)
+    meta["exit_at"] = None  # end time unknown: only the cap on tries applies
     for _ in range(office.RESULT_MAX_TRIES + 5):
         office.read_job(s3, BUCKET, prefix, _time.time(), meta)
     assert meta["result_gone"] is True
     assert sum(1 for k, _ in s3.gets if k.endswith("result.json")) == office.RESULT_MAX_TRIES
+
+
+def test_a_missing_result_json_is_looked_for_by_time_not_by_polls(s3):
+    finished_job(s3, J1, "0")
+    prefix = f"agents/users/{DEV}/jobs/{J1}/"
+    meta = office.read_meta(s3, BUCKET, prefix)
+    meta["exit_at"] = 1000.0
+    for poll in range(office.RESULT_MAX_TRIES * 2):  # a poll every 5 s: far more tries than the old cap of 12
+        assert office.read_result(s3, BUCKET, prefix, meta, 1000.0 + poll) is None
+    assert "result_gone" not in meta
+    put_result(s3, J1, status="clean", ended_at=1_800_000_000)
+    assert office.read_result(s3, BUCKET, prefix, meta, 1000.0 + 300)["status"] == "clean"
+    meta2 = {"exit_at": 1000.0}
+    s3.objects.pop(key(J1, "result.json"))
+    office.read_result(s3, BUCKET, prefix, meta2, 1000.0 + office.RESULT_RETRY_SECONDS + 1)
+    assert meta2["result_gone"] is True
+
+
+def test_log_reads_output_final_log_when_the_mount_copy_is_short(s3):
+    finished_job(s3, J1, "0", log="abc\n")
+    s3.put(J1, "output-final.log", "abc\nlast lines\n")
+    data = office.OfficeData(s3, BUCKET, DEV)
+    first = data.log(J1, 0)
+    assert first["text"] == "abc\nlast lines\n" and first["done"] is True
+    assert first["offset"] == len("abc\nlast lines\n")
+    tail = data.log(J1, -1)
+    assert tail["text"].endswith("last lines\n") and tail["done"] is True
 
 
 def test_elapsed_time_comes_from_result_json_then_from_the_last_heartbeat(server, s3):

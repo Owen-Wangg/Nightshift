@@ -960,7 +960,7 @@ def test_cost_guardrails_are_off_by_default_and_need_budget_and_email():
     for resource in ("CostBudget", "CostAlertTopic", "RuntimeActivityAlarm"):
         block = text.split(f"  {resource}:\n")[1].split("\n\n")[0]
         assert "Condition: CostGuardrails" in block, resource
-    assert "AWS::Budgets::Budget" in text and "ComparisonOperator: GreaterThanThreshold" in text
+    assert "AWS::Budgets::Budget" in text and "ComparisonOperator: GreaterThanOrEqualToThreshold" in text
     assert "MemoryUsed-GBHours" in text and "AWS/Bedrock-AgentCore" in text
 
 
@@ -1742,3 +1742,115 @@ def test_a_failed_first_deploy_tells_the_user_to_run_onboard_again(onboarding, m
         p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
     captured = capsys.readouterr()
     assert "Run `kr onboard` again" in captured.out + captured.err
+
+
+# ---- onboarding: Region, base stack, identity, budget, Bedrock parameters, GitHub reachability
+
+
+def test_supported_regions_match_the_base_template():
+    text = (Path(p.__file__).parent / "templates" / "base.yaml").read_text()
+    block = text.split("AgentCoreAZs:")[1].split("Resources:")[0]
+    assert set(re.findall(r"^    ([a-z]+-[a-z]+-\d):", block, re.MULTILINE)) == set(p.SUPPORTED_REGIONS)
+
+
+def test_onboard_refuses_an_unsupported_region_before_any_prompt(onboarding, monkeypatch):
+    onboarding["session"].region_name = "ap-south-1"
+    monkeypatch.setattr(p, "_prompt_keys", lambda *a, **k: pytest.fail("prompted"))
+    with pytest.raises(KrError, match="ap-south-1.*eu-west-1.*ca-central-1"):
+        p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    assert onboarding["stored"] == []
+
+
+def test_deploy_base_checks_the_region_first(monkeypatch):
+    session = session_with()
+    session.region_name = "sa-east-1"
+    monkeypatch.setattr(p, "_admin_session", lambda *a: session)
+    with pytest.raises(KrError, match="sa-east-1 isn't supported"):
+        p.admin_deploy_base(None, None, "kr")
+
+
+def test_onboard_without_a_base_stack_says_what_to_do(onboarding, monkeypatch):
+    def missing(*a):
+        raise KrError("Stack kr-base doesn't exist in ca-central-1.")
+
+    monkeypatch.setattr(p, "stack_outputs", missing)
+    with pytest.raises(KrError, match="kr admin deploy-base.*kr admin build-image.*ask your lead"):
+        p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+
+
+@pytest.mark.parametrize("arn", ["arn:aws:sts::1:assumed-role/R/botocore-session-1712345678",
+                                 "arn:aws:sts::1:assumed-role/R/i-0123456789abcdef0",
+                                 "arn:aws:iam::111122223333:root"])
+def test_an_unstable_identity_needs_name(onboarding, arn):
+    onboarding["session"].client("sts").get_caller_identity.return_value["Arn"] = arn
+    with pytest.raises(KrError, match="--name"):
+        p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    assert onboarding["deploys"] == []
+    p.cmd_onboard(None, None, "kr", "jane", 1024, 600, False)  # an explicit name works
+    assert onboarding["deploys"][0][0] == "kr-dev-jane"
+
+
+def _terminal(monkeypatch, answers):
+    monkeypatch.setattr(p, "_choose_engines", lambda previous: ["claude"])
+    monkeypatch.setattr(p.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": answers.pop(0))
+
+
+def test_onboard_asks_for_a_budget_with_a_suggestion(onboarding, monkeypatch):
+    _terminal(monkeypatch, ["", "me@ubc.ca"])
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    params = onboarding["deploys"][0][1]
+    assert params["MonthlyBudgetUsd"] == "100" and params["BudgetAlertEmail"] == "me@ubc.ca"
+
+
+def test_onboard_never_asks_when_a_budget_exists(onboarding, monkeypatch):
+    _terminal(monkeypatch, [])  # any input() call would raise IndexError
+    monkeypatch.setattr(p, "_stack_status", lambda *a: "CREATE_COMPLETE")
+    monkeypatch.setattr(p, "_stack_tags", lambda *a: {p.IDENTITY_TAG: "jane-doe"})
+    monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"MonthlyBudgetUsd": "50", "BudgetAlertEmail": "a@b.ca"})
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    params = onboarding["deploys"][0][1]
+    assert params["MonthlyBudgetUsd"] is None and params["BudgetAlertEmail"] is None
+
+
+def test_onboard_keeps_and_never_resets_the_bedrock_parameters(onboarding):
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    params = onboarding["deploys"][0][1]
+    assert {k: params[k] for k in ("BedrockRegion", "BedrockProfilePrefix", "JobMaxUsd")} == \
+        {"BedrockRegion": None, "BedrockProfilePrefix": None, "JobMaxUsd": None}
+
+
+def test_upgrade_keeps_the_bedrock_parameters(monkeypatch):
+    seen = {}
+
+    class CF:
+        def __getattr__(self, name):
+            raise AssertionError(name)
+
+    monkeypatch.setattr(p, "_stack_tags", lambda *a: {})
+    monkeypatch.setattr(p, "identity_name", lambda s: "x")
+    monkeypatch.setattr(p, "deploy_stack", lambda s, st, t, params, tags, **kw: seen.update(params) or {"RuntimeArn": "a"})
+    monkeypatch.setattr(p, "ensure_log_retention", lambda *a: True)
+    p._deploy_developer(None, p.Names("kr", "jane"), {"ImageUri": "i"})
+    assert all(seen[k] is None for k in ("BedrockRegion", "BedrockProfilePrefix", "JobMaxUsd"))
+
+
+@pytest.mark.parametrize("failure", [
+    p.urllib.error.URLError(OSError(-2, "Name or service not known")), TimeoutError("timed out")])
+def test_github_check_reports_an_unreachable_network_in_one_line(monkeypatch, failure):
+    def boom(*a, **k):
+        raise failure
+
+    monkeypatch.setattr(p.urllib.request, "urlopen", boom)
+    with pytest.raises(KrError, match="Couldn't reach github.com.*network"):
+        p.check_github_token("t")
+
+
+def test_github_check_only_calls_401_a_rejected_token(monkeypatch):
+    def boom(*a, **k):
+        raise p.urllib.error.HTTPError("u", 403, "x", {}, None)
+
+    monkeypatch.setattr(p.urllib.request, "urlopen", boom)
+    with pytest.raises(KrError, match="HTTP 403") as caught:
+        p.check_github_token("t")
+    assert "rejected" not in str(caught.value)

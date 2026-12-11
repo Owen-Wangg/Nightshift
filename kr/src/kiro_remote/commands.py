@@ -27,6 +27,7 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from .aws import (
     HEARTBEAT_STALE_SECONDS,
+    NETWORK_HINT,
     job_prefix,
     login_hint,
     make_session,
@@ -35,7 +36,19 @@ from .aws import (
     read_beat,
     read_exit_code,
 )
-from .config import SESSION_MAX_SECONDS, Config, JobRecord, KrError, State, claude_model, resolve_engine
+from .config import (
+    SESSION_MAX_SECONDS,
+    STOPPED_EXIT,
+    Config,
+    JobRecord,
+    KrError,
+    State,
+    claude_model,
+    developer_engines,
+    require_engine_set_up,
+    resolve_engine,
+    strip_urls,
+)
 from .flow import files_overlap, normalize_entry
 from .gitlocal import (
     RepoSpec,
@@ -47,6 +60,7 @@ from .gitlocal import (
     snapshot_bundle,
 )
 from .output import say
+from .pool import FAN_JOBS_PER_VM, fan_groups
 from .remote import MAX_STDIN, Remote, new_session_id, parse_json_output
 from .sessions import rejected_session_id, session_ended, within_lifetime
 
@@ -55,6 +69,9 @@ BLOCK_MARKER = "__KR_BLK__"
 END_MARKER = "__KR_END__"
 KR_REMOTE = "/app/kr-remote"
 _MAX_RECONNECTS = 20
+_RECONNECT_BUDGET = 120.0  # seconds of failed reconnects in a row before follow gives up
+_DENIED_CODES = frozenset({"AccessDenied", "AccessDeniedException", "UnauthorizedException", "UnrecognizedClientException",
+                           "InvalidClientTokenId", "ExpiredToken", "ExpiredTokenException"})
 _BACKOFF_BASE = 0.25  # seconds before the first retry of a dropped log stream
 _BACKOFF_CAP = 8.0
 
@@ -112,7 +129,8 @@ class Context:
             yield temporary
         finally:
             try:
-                temporary.stop()
+                if temporary._woken:  # a session that never started has nothing to stop
+                    temporary.stop()
             except Exception as error:  # noqa: BLE001 - a failed stop must not hide the lookup's result
                 sid = temporary.session_id
                 say(f"Couldn't end the short-lived session ...{sid[-6:]}: {error}\n"
@@ -268,10 +286,37 @@ class FramedReader:
             self.noise += line + "\n"
 
 
+def _hopeless(error: BaseException | None, offline: bool = True) -> KrError | None:
+    """A KrError to stop with when retrying `error` (or what caused it) cannot succeed: no connection to AWS,
+    an expired login, access denied. None for anything a new connection may fix. offline False leaves out the
+    no-connection case (a stream that already delivered output may find the network back)."""
+    seen = 0
+    while error is not None and seen < 5:
+        if isinstance(error, ClientError):
+            if error.response.get("Error", {}).get("Code") in _DENIED_CODES:
+                return KrError(strip_urls(str(error)))
+        elif isinstance(error, BotoCoreError):
+            if isinstance(error, BotoConnectionError) and not isinstance(error, ReadTimeoutError):
+                if offline:
+                    return KrError(strip_urls(NETWORK_HINT.format(error=error)))
+            elif not isinstance(error, KrError):
+                hint = login_hint(error, None)
+                if hint and not isinstance(error, (HTTPClientError, ReadTimeoutError)):
+                    return KrError(strip_urls(hint))
+        elif not isinstance(error, KrError):
+            hint = login_hint(error, None)
+            if hint:
+                return KrError(strip_urls(hint))
+        error = error.__cause__
+        seen += 1
+    return None
+
+
 def follow(remote: Remote, job_id: str, keep_following: bool = True) -> str:
     """Stream a job's output until it ends. Returns its final state ("0", "1", "running", "stopped")."""
     reader = FramedReader()
     failures = 0
+    failing_since: float | None = None
     while True:
         # After a dropped connection or lost output, continue from the last verified byte.
         before = reader.position
@@ -287,6 +332,14 @@ def follow(remote: Remote, job_id: str, keep_following: bool = True) -> str:
         if "unrecognized arguments" in reader.noise:  # a runtime image from before framed logs
             return follow_legacy(remote, job_id, keep_following, reader.position)
         failures = 0 if reader.position > before else failures + 1
+        if reader.position > before:
+            failing_since = None
+        elif failing_since is None:
+            failing_since = time.monotonic()
+        if reader.position == before and (stop := _hopeless(problem, offline=reader.position == 0)):
+            raise stop from problem
+        if failing_since is not None and time.monotonic() - failing_since > _RECONNECT_BUDGET:
+            raise problem or KrError(f"Lost the output of job {job_id}. Check it with `kr logs {job_id}`.")
         if failures > _MAX_RECONNECTS:
             raise problem or KrError(f"Lost the output of job {job_id}. Check it with `kr logs {job_id}`.")
         if failures:
@@ -319,7 +372,10 @@ def follow_legacy(remote: Remote, job_id: str, keep_following: bool, start: int)
 
 
 def exit_status(state: str) -> int:
-    """Local exit code for a job state: its own code, 128+n for a negative (signal) code, else 1."""
+    """Local exit code for a job state: its own code, 128+n for a negative (signal) code, STOPPED_EXIT (125) for
+    a job whose session ended, else 1."""
+    if state == "stopped":
+        return STOPPED_EXIT
     try:
         code = int(state)
     except ValueError:
@@ -426,11 +482,28 @@ def normalize_role(role: str | None) -> str | None:
     return "board" if role == "judge" else role
 
 
-def engine_and_model(engine: str | None, model: str | None) -> tuple[str, str | None]:
+def engine_and_model(engine: str | None, model: str | None, cfg: Config | None = None) -> tuple[str, str | None]:
     """The engine to use (--engine, else KR_ENGINE, else the saved default) and --model checked for it.
-    For claude the model becomes the full id; for kiro it is passed on unchanged."""
+    For claude the model becomes the full id; for kiro it is passed on unchanged. With cfg, an engine the
+    developer did not set up is refused here, on the laptop."""
     engine = resolve_engine(engine)
+    if cfg is not None:
+        require_engine_set_up(cfg, engine)
     return engine, claude_model(model) if engine == "claude" else model
+
+
+DEFAULT_JOB_MAX_USD = 20  # the stack's JobMaxUsd default
+
+
+def _max_usd_key(max_usd: float | None, engine: str) -> dict:
+    """spec.json gets max_usd (the per-job Claude budget, KR_CLAUDE_MAX_USD in the runtime) only when asked for."""
+    if max_usd is None:
+        return {}
+    if engine != "claude":
+        raise KrError("--max-usd only applies to the claude engine (Claude Code has the budget flag; Kiro has none).")
+    if isinstance(max_usd, bool) or not isinstance(max_usd, (int, float)) or not math.isfinite(max_usd) or max_usd <= 0:
+        raise KrError(f"--max-usd must be a number above 0, got {max_usd!r}.")
+    return {"max_usd": max_usd}
 
 
 def _engine_key(engine: str) -> dict:
@@ -440,24 +513,25 @@ def _engine_key(engine: str) -> dict:
 
 def cmd_run(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
             background: bool, new_session: bool, protect_tests: bool = False, role: str | None = None,
-            engine: str | None = None) -> int:
+            engine: str | None = None, max_usd: float | None = None) -> int:
     return _run_job(ctx, prompt, repo_arg, base, model, background, new_session, protect_tests, role,
-                    engine=engine, offer=True)[0]
+                    engine=engine, offer=True, max_usd=max_usd)[0]
 
 
 def _run_job(ctx: Context, prompt: str, repo_arg: str | None, base: str | None, model: str | None,
              background: bool, new_session: bool, protect_tests: bool = False,
              role: str | None = None, batch: str | None = None, engine: str | None = None,
-             offer: bool = False) -> tuple[int, str]:
+             offer: bool = False, max_usd: float | None = None) -> tuple[int, str]:
     """cmd_run, also returning the id of the job it created (state.jobs[-1] can be another process's)."""
     require_prompt(prompt)
     role = normalize_role(role)
-    engine, model = engine_and_model(engine, model)
+    engine, model = engine_and_model(engine, model, ctx.cfg)
+    budget = _max_usd_key(max_usd, engine)
     repo = resolve_repo(ctx, repo_arg)
     remote = ctx.work_session(new_session)
     job_id = new_job_id()
     spec = {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base, "model": model,
-            "protect_tests": protect_tests, **_engine_key(engine)}
+            "protect_tests": protect_tests, **_engine_key(engine), **budget}
     if role:
         spec["role"] = role
     if batch:
@@ -597,8 +671,13 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             new_session: bool, max_jobs: int = DEFAULT_MAX_FAN_JOBS,
             protect_tests: bool = False, role: str | None = None, stop_when_done: bool = False,
             timeout_minutes: float | None = None, allow_overlap: bool = False,
-            engine: str | None = None) -> int:
+            engine: str | None = None, max_usd: float | None = None, _session: str | None = None,
+            _indexes: list[int] | None = None) -> int:
     """Start one background job per prompt line, all with the same repo and base.
+
+    With --new-session and idle warm pool sessions, the jobs are spread over them (round robin, at most
+    pool.FAN_JOBS_PER_VM per session) instead of all going to one microVM. _session and _indexes are the
+    spread's own calls: one pool session and the prompt lines it takes.
 
     Wakes the session once and starts every job in a single `kr-remote start-many` call. A runtime
     image without that command gets one `kr run` per prompt instead.
@@ -611,7 +690,8 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     if timeout_minutes is not None and not (math.isfinite(timeout_minutes) and timeout_minutes > 0):
         raise KrError("--timeout must be more than 0 minutes.")
     default_role = normalize_role(role)
-    engine, model = engine_and_model(engine, model)
+    engine, model = engine_and_model(engine, model, ctx.cfg)
+    budget = _max_usd_key(max_usd, engine)
     lines = read_fan_lines(prompt_file, max_jobs)
     overlaps = fan_overlaps(lines)
     if overlaps and not allow_overlap:
@@ -620,12 +700,31 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     entries = [(line_role or default_role, fan_prompt(prompt, files)) for line_role, files, prompt in lines]
     prompts = [prompt for _, prompt in entries]
     repo = resolve_repo(ctx, repo_arg)  # validate everything before anything starts
-    remote = ctx.work_session(new_session, "fan")
+    if engine == "claude" and _indexes is None:  # once, for the whole fan
+        cap = max_usd if max_usd is not None else DEFAULT_JOB_MAX_USD
+        say(f"Worst case: {len(entries)} jobs x ${cap:g} per job = ${len(entries) * cap:,.2f} of Claude spend"
+            + ("" if max_usd is not None else " (the stack's default cap, JobMaxUsd; lower it with --max-usd)") + ".")
+    if new_session and _session is None:
+        groups = fan_groups(ctx, len(entries), repo.slug)
+        if len(groups) > 1:
+            return _fan_spread(ctx, groups, {
+                "prompt_file": prompt_file, "repo_arg": repo_arg, "base": base, "model": model, "new_session": True,
+                "max_jobs": max_jobs, "protect_tests": protect_tests, "role": role, "stop_when_done": stop_when_done,
+                "timeout_minutes": timeout_minutes, "allow_overlap": allow_overlap, "engine": engine,
+                "max_usd": max_usd})
+        _session = groups[0][0] if groups else None
+    if _indexes is not None:
+        entries = [entries[i] for i in _indexes]
+        prompts = [prompt for _, prompt in entries]
+    if _session:
+        ctx.state.touch_session(_session, "fan")
+        ctx.state.save()
+    remote = ctx.remote(_session) if _session else ctx.work_session(new_session, "fan")
     ids = [new_job_id() for _ in entries]
     batch = f"fan {ids[0][-6:]}"  # kr office groups the jobs of one fan by this label
     jobs = [(job_id, {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base,
                       "model": model, "protect_tests": protect_tests, **({"role": job_role} if job_role else {}),
-                      "batch": batch, **_engine_key(engine)})
+                      "batch": batch, **_engine_key(engine), **budget})
             for job_id, (job_role, prompt) in zip(ids, entries)]
     started: list[str] = []
     failures: list[str] = []
@@ -676,7 +775,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                 # The session was opened above; the fallback jobs must not open another one.
                 try:
                     _, job_id = _run_job(ctx, prompt, repo_arg, base, model, True, False, protect_tests, job_role, batch,
-                                        engine)
+                                        engine, max_usd=max_usd)
                 except KrError as error:
                     failures.append(f"{prompt[:40]!r}: {error}")
                     continue
@@ -726,6 +825,21 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
         raise problem
     if failures:
         raise KrError(f"{len(failures)} of {len(prompts)} jobs did not start:\n  " + "\n  ".join(failures))
+    return code
+
+
+def _fan_spread(ctx: Context, groups: list[tuple[str, list[int]]], kwargs: dict) -> int:
+    """Run one fan per claimed pool session, each with its share of the prompt lines."""
+    say(f"Spreading {sum(len(i) for _, i in groups)} job(s) over {len(groups)} idle pool sessions "
+        f"(at most {FAN_JOBS_PER_VM} per session).")
+    code, problems = 0, []
+    for session, indexes in groups:
+        try:
+            code = max(code, cmd_fan(ctx, _session=session, _indexes=indexes, **kwargs))
+        except KrError as error:
+            problems.append(str(error))
+    if problems:
+        raise KrError("\n".join(problems))
     return code
 
 
@@ -817,14 +931,22 @@ def looks_dead(ctx: Context, states: SessionStates | None, job_id: str, started:
 
 def _grace_seconds(ctx: Context, job_ids: list[str]) -> float:
     """How long to wait before stopping: the log is synced separately from exit_code, so wait until
-    LOG_SETTLE_WINDOW after the newest exit_code (FAN_GRACE_SECONDS when S3 gives no time)."""
+    LOG_SETTLE_WINDOW after the newest exit_code (FAN_GRACE_SECONDS when S3 gives no time). A job with
+    output-final.log in S3 has its whole log there and needs no wait."""
     newest = 0.0
+    waiting = 0  # jobs whose final log is not in S3 yet
     try:
         s3, bucket = ctx.s3(), ctx.cfg.bucket
         for job_id in job_ids:
-            newest = max(newest, read_exit_code(lambda key: _s3_get(s3, bucket, key), job_prefix(ctx.cfg.developer, job_id))[1] or 0.0)
+            prefix = job_prefix(ctx.cfg.developer, job_id)
+            if _final_log(s3, bucket, prefix) is not None:
+                continue  # the runtime puts output-final.log before the exit code: this log is complete
+            waiting += 1
+            newest = max(newest, read_exit_code(lambda key: _s3_get(s3, bucket, key), prefix)[1] or 0.0)
     except (BotoCoreError, ClientError):
-        newest = 0.0
+        newest, waiting = 0.0, len(job_ids)
+    if not waiting:
+        return 0.0
     if not newest:
         return FAN_GRACE_SECONDS
     return min(max(LOG_SETTLE_WINDOW - (time.time() - newest), 0.0), LOG_SETTLE_WINDOW)
@@ -851,6 +973,14 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
     deadline = time.monotonic() + timeout_minutes * 60
     errors = 0
     polls = 0
+    hinted: set[str] = set()
+
+    def hint_unavailable() -> None:  # one hint per failed job whose engine stopped it, on every way out
+        for job_id in dict.fromkeys(failed_ids):
+            if job_id not in hinted and (record := engine_unavailable(ctx, job_id)):
+                hinted.add(job_id)
+                print_handoff_hint(job_id, record, ctx.cfg)
+
     say(f"Waiting for {len(pending)} job(s); checking S3 every 3 to {FAN_POLL_SECONDS} s, for up to "
         f"{timeout_minutes:g} min.")
     try:
@@ -890,12 +1020,14 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
                 errors += 1
                 say(f"Couldn't read job state from S3 ({error}).")
                 if errors >= FAN_MAX_READ_ERRORS:
+                    hint_unavailable()
                     _leave_running(sid, f"Gave up after {errors} failed reads.")
                     return 1
             if not pending:
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                hint_unavailable()
                 _leave_running(sid, f"Timed out after {timeout_minutes:g} min with {len(pending)} job(s) not finished.")
                 return 1
             time.sleep(min(poll_delay(polls, FAN_POLL_SECONDS), remaining))
@@ -913,20 +1045,21 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
             except (BotoCoreError, ClientError):
                 running.append(job.id)  # can't tell: assume it runs
         if running:
+            hint_unavailable()
             _leave_running(sid, f"Another job on this session may still be running ({', '.join(running[-3:])}).")
             return 1 if dead or failed else 0
         if dead:
+            hint_unavailable()
             _leave_running(sid, f"{len(dead)} job(s) look dead ({', '.join(job_id[-4:] for job_id in dead)}); "
                            "check them with `kr logs JOB`.")
             return 1
     except KeyboardInterrupt:
         say("")
+        hint_unavailable()
         _leave_running(sid, "Stopped waiting.")
         return 130
     say("All jobs finished." if not failed else f"All jobs finished; {len(failed)} failed: {', '.join(failed)}.")
-    for job_id in failed_ids:  # one hint per job whose engine stopped it; kr fan never prompts
-        if record := engine_unavailable(ctx, job_id):
-            print_handoff_hint(job_id, record)
+    hint_unavailable()  # kr fan never prompts
     try:
         ended = remote.stop()
     except KeyboardInterrupt:
@@ -958,8 +1091,31 @@ def job_workdir(remote: Remote, job_id: str) -> str:
     return text.splitlines()[-1]
 
 
+def _keep_old_guards(ctx: Context, old_job: str, protect_tests: bool, role: str | None) -> tuple[bool, str | None]:
+    """A handoff starts a new job: it keeps protect_tests and the role of the old job's spec.json (read from S3),
+    so the handoff is not less guarded than the job it continues. Flags given on the command line still apply."""
+    try:
+        text = _s3_text(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, old_job) + "spec.json")
+        old = json.loads(text) if text else {}
+    except Exception as error:  # noqa: BLE001 - S3 or a malformed spec: say so, the flags given still apply
+        say(f"Couldn't read job {old_job[-4:]}'s settings ({strip_urls(str(error))}); "
+            "pass --protect-tests and --role again if the job used them.")
+        return protect_tests, role
+    if not isinstance(old, dict):
+        return protect_tests, role
+    if old.get("protect_tests") is True and not protect_tests:
+        protect_tests = True
+        say("Keeping --protect-tests from the old job.")
+    old_role = old.get("role")
+    if not role and isinstance(old_role, str) and old_role in ROLES:
+        role = old_role
+        say(f"Keeping role {old_role} from the old job.")
+    return protect_tests, role
+
+
 def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None, background: bool,
-               protect_tests: bool = False, role: str | None = None, engine: str | None = None) -> int:
+               protect_tests: bool = False, role: str | None = None, engine: str | None = None,
+               max_usd: float | None = None) -> int:
     if not engine:
         require_prompt(prompt)  # with --engine the prompt is optional (a handoff), checked below
     previous = ctx.state.find_job(job_ref, modes=("run", "resume"))
@@ -969,12 +1125,15 @@ def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None
     role = normalize_role(role)
     if handoff:
         engine = resolve_engine(engine)  # a handoff: the other engine, a fresh conversation (formats differ)
+        require_engine_set_up(ctx.cfg, engine)
+        protect_tests, role = _keep_old_guards(ctx, previous.id, protect_tests, role)
     else:
         engine = previous.engine  # the saved default and $KR_ENGINE do not apply: the conversation belongs to its engine
     model = claude_model(model) if engine == "claude" else model
+    budget = _max_usd_key(max_usd, engine)
     job_id = new_job_id()
     spec = {"mode": "resume", "prompt": prompt, "resume_job": previous.id, "model": model,
-            "repo": {"slug": previous.repo}, "protect_tests": protect_tests, **_engine_key(engine)}
+            "repo": {"slug": previous.repo}, "protect_tests": protect_tests, **_engine_key(engine), **budget}
     if handoff:
         spec["engine"] = engine  # kiro too: the runtime must see an engine that differs from the old job's
         record = engine_unavailable(ctx, previous.id)
@@ -1031,10 +1190,17 @@ def handoff_hint(job_id: str, record: dict) -> str:
     return f"kr resume {job_id[-4:]} --engine {other_engine(record['engine'])}"
 
 
-def print_handoff_hint(job_id: str, record: dict) -> None:
-    """One hint line on stderr: what stopped the job and the command that continues it on the other engine."""
+def print_handoff_hint(job_id: str, record: dict, cfg: Config | None = None) -> None:
+    """One hint line on stderr: what stopped the job and the command that continues it on the other engine.
+    With cfg, an engine the developer did not set up is not offered; the line says how to add it."""
     message = str(record.get("message") or record["reason"])[:100]
-    print(f"Job {job_id[-4:]} stopped: {message}. Continue on {other_engine(record['engine'])}: "
+    other = other_engine(record["engine"])
+    if cfg is not None and other not in developer_engines(cfg):
+        fix = "kr keys" if other == "kiro" else "kr onboard"
+        print(f"Job {job_id[-4:]} stopped: {message}. The {other} engine isn't set up for you; `{fix}` adds it.",
+              file=sys.stderr, flush=True)
+        return
+    print(f"Job {job_id[-4:]} stopped: {message}. Continue on {other}: "
           f"{handoff_hint(job_id, record)}", file=sys.stderr, flush=True)
 
 
@@ -1049,6 +1215,9 @@ def _offer_handoff(ctx: Context, job_id: str) -> int | None:
     if record is None:
         return None
     other = other_engine(record["engine"])
+    if other not in developer_engines(ctx.cfg):  # no offer for an engine that would fail at the runtime
+        print_handoff_hint(job_id, record, ctx.cfg)
+        return None
     if _interactive():
         _print_stop_reason(job_id, record)
         try:
@@ -1056,10 +1225,10 @@ def _offer_handoff(ctx: Context, job_id: str) -> int | None:
         except (EOFError, KeyboardInterrupt):
             answer = ""
         if answer.strip().lower() in ("y", "yes"):
-            return cmd_resume(ctx, job_id, "", None, False, engine=other)
+            return cmd_resume(ctx, job_id, "", None, False, engine=other)  # keeps protect_tests and role
         say(f"Later: {handoff_hint(job_id, record)}")
         return None
-    print_handoff_hint(job_id, record)
+    print_handoff_hint(job_id, record, ctx.cfg)
     return None
 
 
@@ -1092,7 +1261,7 @@ def _after_start(ctx: Context, remote: Remote, job_id: str, background: bool, fo
         if handed is not None:
             return handed
         if not offer and (record := engine_unavailable(ctx, job_id)):
-            print_handoff_hint(job_id, record)
+            print_handoff_hint(job_id, record, ctx.cfg)
     return exit_status(state)
 
 
@@ -1266,6 +1435,15 @@ LOG_SETTLE_SECONDS = 3
 LOG_SETTLE_ROUNDS = 3
 
 
+def _s3_failed(ctx: Context, error: BaseException, what: str) -> None:
+    """An S3 read failed and the session is the fallback. Raises (so the hint is said once, by the caller of
+    main) when the session path would fail the same way: an expired login or no connection to AWS."""
+    hint = login_hint(error, ctx.cfg.profile)
+    if hint and not isinstance(error, ReadTimeoutError):
+        raise KrError(strip_urls(hint)) from error
+    say(f"Couldn't read {what} from S3 ({strip_urls(str(error))}); asking the session instead.")
+
+
 def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
     """Print a finished job's log straight from S3. None means: use the session path instead.
 
@@ -1290,11 +1468,7 @@ def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
                 if settled:
                     break
     except (BotoCoreError, ClientError) as error:
-        hint = login_hint(error, ctx.cfg.profile)
-        if hint and not isinstance(error, (BotoConnectionError, HTTPClientError, ReadTimeoutError)):
-            say(hint)  # expired or missing login: the fix, not the raw SSO error
-        else:
-            say(f"Couldn't read the log from S3 ({error}); asking the session instead.")
+        _s3_failed(ctx, error, "the log")
         return None
     if log is None:
         say("The log isn't in S3 yet; asking the session instead.")
@@ -1324,7 +1498,7 @@ def cmd_logs(ctx: Context, job_ref: str | None, keep_following: bool) -> int:
             sys.stdout.flush()
         say("\nThis job stopped before it finished: its session ended (maximum lifetime or `kr stop`). "
             "kr did not start a session to look." + ("" if log else " No log was saved in S3."))
-        return exit_status("stopped")
+        return STOPPED_EXIT
     with ctx.tool_session(job.session) as remote:
         try:
             state = follow(remote, job.id, keep_following=keep_following)
@@ -1417,7 +1591,7 @@ def _jobs_from_s3(ctx: Context, limit: int = 20) -> list[dict] | None:
                     break
         jobs = jobs[:limit]
     except (BotoCoreError, ClientError) as error:
-        say(f"Couldn't read job state from S3 ({error}); asking the session instead.")
+        _s3_failed(ctx, error, "job state")
         return None
     return sorted(jobs, key=lambda job: job["started_at"], reverse=True)
 
@@ -1575,7 +1749,15 @@ def _through_archived_link(member: tarfile.TarInfo, links: set[str]) -> bool:
     return any("/".join(parts[:i]) in links for i in range(1, len(parts)))
 
 
-_WINDOWS_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$", re.IGNORECASE)
+_WINDOWS_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$", re.IGNORECASE)
+# ":" names an NTFS stream (.git::$INDEX_ALLOCATION is the .git folder), the others are not allowed in Windows
+# names, and "git~1" is the 8.3 short name of .git.
+_WINDOWS_BAD_PART = re.compile(r'[:<>"|?*]|^git~\d+$', re.IGNORECASE)
+# On Linux and macOS these are legal names (a:b.py, test_x.py::test_a.ambr): only a Windows laptop refuses them.
+
+
+def _on_windows() -> bool:
+    return sys.platform == "win32"
 
 
 def _has_git(path: str) -> bool:
@@ -1592,7 +1774,8 @@ def _check_member(root: Path, member: tarfile.TarInfo, links: set[str]) -> None:
         _has_git(name) or ((member.issym() or member.islnk()) and _has_git(member.linkname))
         or name.startswith("/") or "\\" in name or "\0" in name or re.match(r"^[A-Za-z]:", name) is not None
         or ".." in parts
-        or any(_WINDOWS_RESERVED.match(part.rstrip(" .")) for part in parts)
+        or (_on_windows() and any(_WINDOWS_RESERVED.match(part.rstrip(" .")) or _WINDOWS_BAD_PART.search(part.rstrip(" ."))
+                                  for part in parts))
         or member.isdev()  # character/block devices and FIFOs
         or any("/".join(parts[:i]) in links for i in range(1, len(parts)))  # path through an archived link
     )

@@ -13,7 +13,7 @@ You do not need Docker, Node.js or CDK to work on `kr`. The agent image is built
 
 ## Check your change
 
-Run these from `kr/` before every commit. `ruff`, `pytest-cov` and `pytest-xdist` are in in the dev dependency group of `kr/pyproject.toml`, (`ruff` and `pytest-cov` are pinned), so `uv run` uses the same versions everywhere.
+Run these from `kr/` before every commit. `ruff`, `pytest-cov` and `pytest-xdist` are in the dev dependency group of `kr/pyproject.toml` (`ruff` and `pytest-cov` are pinned), so `uv run` uses the same versions everywhere.
 
 ```bash
 uv sync --frozen
@@ -21,7 +21,9 @@ uv run ruff check .
 uv run pytest -q --cov=kiro_remote --cov-report=term-missing:skip-covered
 ```
 
-The coverage floor (`fail_under` in `kr/pyproject.toml`) applies to that last command. Tests run in parallel by default (`addopts = "-n auto"` in `kr/pyproject.toml`, about 45 s on 8 cores instead of 200 s). Use `-n0` for one process, for example with a debugger or `-s`, and `-n 4` to set the worker count. Tests must not share temp paths, fixed ports or global state: use `tmp_path`, port 0 and `monkeypatch`.
+The coverage floor (`fail_under` in `kr/pyproject.toml`) applies to that last command. Tests run in parallel by default (`addopts = "-n auto"` in `kr/pyproject.toml`, about 40 to 75 s on 8 cores, the higher figure with coverage, instead of 200 s). Use `-n0` for one process, for example with a debugger or `-s`, and `-n 4` to set the worker count. Tests must not share temp paths, fixed ports or global state: use `tmp_path`, port 0 and `monkeypatch`.
+
+The run ends with some skipped tests. The Chromium tests (`KR_BROWSER_TESTS=1`) and the Node based office tests skip unless you enable them; CI enables them in the image. You need them only when you change `kr/src/kiro_remote/office_static/` (see the [Modification Guide](docs/modification-guide.md)). A docs-only change needs `uv run pytest -n0 tests/test_docs.py`. If `KR_BUCKET` is set in your shell, run the tests with `env -u KR_BUCKET`.
 
 If you change anything under `kiro/`, also run these from the repository root:
 
@@ -32,11 +34,11 @@ bash -n kiro/run.sh kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh
 (cd kr && uv run ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py)
 ```
 
-`test-guard.sh` needs only bash, python3, git and `/tmp`. The `kiro/` Python runs on Python 3.9, so use a 3.9 interpreter for `py_compile`; `kiro/ruff.toml` sets the lint target to `py39`.
+`test-guard.sh` needs only bash, python3, git and `/tmp`, and can take a couple of minutes. The `kiro/` Python runs on Python 3.9, so use a 3.9 interpreter for `py_compile`; `kiro/ruff.toml` sets the lint target to `py39`.
 
 CI also runs cfn-lint and Checkov on the templates, Bandit and Semgrep, `pip-audit`, gitleaks, and an image job (ShellCheck, Hadolint, a build and a Trivy scan). See [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
-The Windows and macOS test jobs run only in the upstream repository (the one named in the CI workflow's `if` condition, currently UBC-CIC/Kiro-AgentCore). A fork runs the two Linux test jobs, because GitHub bills a private fork's Windows minutes at 2x and macOS minutes at 10x against the fork owner's quota. Code with Windows or macOS paths is checked only after it reaches upstream, so keep such changes small.
+The Windows and macOS test jobs run only in the upstream repository (the one named in the CI workflow's `if` condition, currently UBC-CIC/Kiro-AgentCore). A fork (for example Owen-Wangg/Kiro-AgentCore) runs the two Linux test jobs, because GitHub bills a private fork's Windows minutes at 2x and macOS minutes at 10x against the fork owner's quota. Code with Windows or macOS paths is checked only after it reaches upstream, so keep such changes small.
 
 ## Code style
 

@@ -26,7 +26,7 @@ def test_job_cap_in_a_fix_round_still_lists_what_is_unresolved():
     state = dataclasses.replace(state, started=7)  # as if earlier rounds used the budget
     state = f.advance(state, {"test:a:0": f.JobResult("ta", 1, "FAILED"),
                               "test:b:0": f.JobResult("tb", 0, "KR_CHANGED_DONE")})
-    assert state.outcome == "job-cap" and state.fix_rounds == 0
+    assert state.outcome == "unresolved" and state.fix_rounds == 0
     assert any("[a]" in text and "tests exited 1" in text for text in state.unresolved)
 
 

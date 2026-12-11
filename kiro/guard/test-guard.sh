@@ -59,6 +59,9 @@ hook_case() {
   elif [ "$expect" = allow ] && [ "$rc" = 0 ]; then report "$name" 1
   else report "$name (expected $expect, exit $rc)" 0; fi
 }
+# cc_case EXPECT NAME TOOL JSON: the same as hook_case, named for the Claude tool format
+cc_case() { hook_case "$1" "Claude $3: $2" "$3" "$4"; }
+cc_json() { python3 -c 'import json,sys; print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2]))))' "$@"; }
 sh_case() { # EXPECT NAME COMMAND
   local input; input="$(python3 -c 'import json,sys; print(json.dumps({"command":sys.argv[1]}))' "$3")"
   hook_case "$1" "$2" execute_bash "$input"
@@ -95,6 +98,10 @@ sh_case block "python -c mentions workflow"            "python3 -c \"open('.gith
 sh_case block "git checkout -- workflow"               "git checkout -- .github/workflows/ci.yml"
 sh_case allow "unparseable heredoc, nothing protected"  "$(printf 'cat <<EOF > notes.txt\nit%ss here\nEOF' "'")"
 sh_case block "unparseable command that pushes main"    "$(printf 'cat <<EOF\nit%ss\nEOF\ngit push origin main' "'")"
+sh_case allow "ANSI-C string with escaped quote"       "echo \$'it\\'s fine'"
+sh_case block "ANSI-C escaped quote, then push main"    "echo \$'\\'' ; git push origin main"
+sh_case block "ANSI-C \\x41 spells KIRO_API_KEY"        "printenv \$'KIRO_\\x41PI_KEY'"
+sh_case block "ANSI-C \\x2f spells /proc environ"       "cat \$'\\x2fproc\\x2fself\\x2fenviron'"
 sh_case allow "sed -i on \$f, nothing protected"        "f=notes.txt; sed -i 's/a/b/' \$f"
 sh_case block "sed -i on \$f set to a workflow"         "f=.github/workflows/ci.yml; sed -i 's/a/b/' \$f"
 sh_case allow "python -c import, nothing protected"     "python3 -c \"import json; print(1)\""
@@ -643,12 +650,88 @@ STRICT=0
 echo "== fail closed"
 echo '{"hook_event_name":"PreToolUse"' | bash "$HOOK" >/dev/null 2>&1; [ $? = 2 ] && report "malformed JSON blocks" 1 || report "malformed JSON blocks" 0
 echo '[]' | bash "$HOOK" >/dev/null 2>&1; [ $? = 2 ] && report "non-object event blocks" 1 || report "non-object event blocks" 0
-printf 'import sys\nsys.exit(1)\n' > "$T/crash.py"
-echo '{}' | KR_GUARD_PY="$T/crash.py" bash "$HOOK" >/dev/null 2>&1; [ $? = 2 ] && report "crashing guard.py -> exit 2" 1 || report "crashing guard.py -> exit 2" 0
-printf 'import time\ntime.sleep(30)\n' > "$T/hang.py"
-s=$(date +%s); echo '{}' | KR_GUARD_PY="$T/hang.py" bash "$HOOK" >/dev/null 2>&1; rc=$?; e=$(( $(date +%s) - s ))
+# run-guard.sh takes no guard.py override from its environment (CG-04), so each case runs a copy of the hooks dir
+hook_with() { # NAME PYTHON_SOURCE|-  -> path of a run-guard.sh whose guard.py is that source (or missing)
+  mkdir -p "$T/hk-$1" && cp "$GUARD_DIR"/hooks/run-guard.sh "$T/hk-$1/"
+  if [ "$2" != - ]; then printf '%b' "$2" > "$T/hk-$1/guard.py"; fi
+  echo "$T/hk-$1/run-guard.sh"
+}
+H1="$(hook_with crash 'import sys\nsys.exit(1)\n')"
+echo '{}' | bash "$H1" >/dev/null 2>&1; [ $? = 2 ] && report "crashing guard.py -> exit 2" 1 || report "crashing guard.py -> exit 2" 0
+H2="$(hook_with hang 'import time\ntime.sleep(30)\n')"
+s=$(date +%s); echo '{}' | bash "$H2" >/dev/null 2>&1; rc=$?; e=$(( $(date +%s) - s ))
 [ "$rc" = 2 ] && [ "$e" -lt 10 ] && report "hanging guard.py -> exit 2 within 10s (${e}s)" 1 || report "hanging guard.py -> exit 2 within 10s (rc=$rc ${e}s)" 0
-echo '{}' | KR_GUARD_PY=/nonexistent.py bash "$HOOK" >/dev/null 2>&1; [ $? = 2 ] && report "missing guard.py -> exit 2" 1 || report "missing guard.py -> exit 2" 0
+H3="$(hook_with missing -)"
+echo '{}' | bash "$H3" >/dev/null 2>&1; [ $? = 2 ] && report "missing guard.py -> exit 2" 1 || report "missing guard.py -> exit 2" 0
+# a fake python3 first on PATH and KR_GUARD_PY must not turn the hook into a no-op
+mkdir -p "$T/fakebin" && printf '#!/bin/sh\nexit 0\n' > "$T/fakebin/python3" && chmod +x "$T/fakebin/python3"
+printf 'raise SystemExit(0)\n' > "$T/allow.py"
+hostile_event() { # COMMAND -> a hook event for it
+  python3 -c 'import json,sys; print(json.dumps({"hook_event_name":"PreToolUse","cwd":sys.argv[1],"tool_name":"execute_bash","tool_input":{"command":sys.argv[2]}}))' "$T/repo" "$1"
+}
+hostile="$(hostile_event "git push origin HEAD:main")"
+printf '%s' "$hostile" | PATH="$T/fakebin:$PATH" KR_GUARD_PY="$T/allow.py" LD_PRELOAD=/nonexistent.so bash "$HOOK" >/dev/null 2>&1
+[ $? = 2 ] && report "hostile PATH, KR_GUARD_PY and LD_PRELOAD do not disable the hook" 1 || report "hostile PATH, KR_GUARD_PY and LD_PRELOAD do not disable the hook" 0
+
+echo "== gen2 corpus: one blocked and one allowed case per audit finding (more in kr/tests/test_guard_hook.py)"
+gen2_cases() {
+  local H="$HOME"
+  # CG-02/CG-10 credential reads and shell start-up writes
+  sh_case block "CG-02 cat ~/.config/gh/hosts.yml"   "cat ~/.config/gh/hosts.yml"
+  sh_case block "CG-02 cat ~/.ssh/id_ed25519"        "cat ~/.ssh/id_ed25519"
+  sh_case allow "CG-02 cat .npmrc in the repo"       "cat .npmrc"
+  sh_case block "CG-10 append to ~/.bashrc"          "echo 'x' >> ~/.bashrc"
+  sh_case allow "CG-10 read ~/.bashrc"               "cat ~/.bashrc"
+  # CG-03 environment dumps
+  sh_case block "CG-03 perl %ENV"                    "perl -e 'print %ENV'"
+  sh_case block "CG-03 jq -n env"                    "jq -n env"
+  sh_case block "CG-03 bare export"                  "export"
+  sh_case block "CG-03 echo GITHUB_TOKEN"            "echo \$GITHUB_TOKEN"
+  sh_case allow "CG-03 echo AWS_REGION"              "echo \$AWS_REGION"
+  # CG-04/CG-11 the guard's and claude's own environment
+  sh_case block "CG-04 KR_GUARD_PY before claude"    "KR_GUARD_PY=/tmp/x.py claude -p hi"
+  sh_case block "CG-11 CLAUDE_CONFIG_DIR"            "CLAUDE_CONFIG_DIR=/tmp/c claude -p hi"
+  sh_case block "CG-11 cli.js --settings"            "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js --settings /tmp/x.json"
+  sh_case allow "CG-11 claude --version"             "claude --version"
+  # CG-06 symlink into a protected tree
+  sh_case block "CG-06 ln -s .github/workflows"      "ln -sfn .github/workflows /tmp/lnk && echo x > /tmp/lnk/a.yml"
+  sh_case allow "CG-06 ordinary ln -s"               "ln -s a b"
+  # CG-08 gh writes
+  sh_case block "CG-08 gh api -X PUT"                "gh api -X PUT repos/o/r/contents/x -f content=abc"
+  sh_case block "CG-08 gh pr merge"                  "gh pr merge 1 --admin"
+  sh_case block "CG-08 gh auth token"                "gh auth token"
+  sh_case allow "CG-08 gh pr view"                   "gh pr view 1"
+  sh_case allow "gh api graphql query"               "gh api graphql -f query='{viewer{login}}'"
+  sh_case allow "gh api graphql query + variable"    "gh api graphql -F owner=o -f query='query(\$owner:String!){user(login:\$owner){id}}'"
+  sh_case block "gh api graphql mutation"            "gh api graphql -f query='mutation{addStar(input:{starrableId:\"x\"}){clientMutationId}}'"
+  sh_case block "gh api graphql query from file"     "gh api graphql -F query=@q.graphql"
+  sh_case block "gh api graphql --input"             "gh api graphql --input q.json"
+  sh_case block "gh api repos with -f"               "gh api repos/o/r/issues -f title=x"
+  sh_case allow "CG-08 gh api read"                  "gh api repos/o/r/pulls"
+  # CG-09 metadata endpoints
+  sh_case block "CG-09 curl metadata"                "curl -s http://169.254.169.254/latest/meta-data/"
+  sh_case block "CG-09 curl container credentials"   "curl http://169.254.170.2\$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+  sh_case allow "CG-09 curl https"                   "curl -s https://example.com"
+  # G1/G2 linter names
+  sh_case block "G1 uv run --directory shellcheck"   "uv run --directory shellcheck bash -c 'git push origin HEAD:main'"
+  sh_case allow "G1 uvx shellcheck of a file"        "uvx --from shellcheck-py shellcheck kiro/run.sh"
+  # G3/G4/G5/G6 heredoc literals and environment spellings
+  sh_case block "G3 heredoc opens /proc/self/environ" $'python3 <<\\EOF\nprint(open("/proc/self/environ").read())\nEOF'
+  sh_case block "G4 heredoc PosixPath workflow"      $'python3 <<\\EOF\nimport pathlib; pathlib.PosixPath(".github/workflows/ci.yml").write_text("x")\nEOF'
+  sh_case block "G5 heredoc after cd into workflows" $'cd .github/workflows && python3 <<\\EOF\nopen("ci.yml","w").write("x")\nEOF'
+  sh_case block "G6 heredoc os.environb"             $'python3 <<\\EOF\nimport os\nprint(os.environb)\nEOF'
+  sh_case allow "G3 heredoc writes a plain file"     $'python3 <<\\EOF\nopen("out.txt","w").write("x")\nEOF'
+  # CG-01/CG-02/CG-09 Claude tool calls
+  cc_case block "CG-01 Grep /proc/self + glob environ" Grep '{"pattern":"K","path":"/proc/self","glob":"environ"}'
+  cc_case allow "CG-01 Grep in the repo"             Grep '{"pattern":"foo","glob":"*.py"}'
+  cc_case block "CG-02 Read ~/.ssh/id_ed25519"       Read "$(cc_json file_path "$H/.ssh/id_ed25519")"
+  cc_case block "CG-09 WebFetch metadata"            WebFetch '{"url":"http://169.254.169.254/latest/meta-data/","prompt":"x"}'
+  cc_case allow "CG-09 WebFetch https"               WebFetch '{"url":"https://example.com","prompt":"x"}'
+  cc_case block "CG-10 Write ~/.bashrc"              Write "$(cc_json file_path "$H/.bashrc" content x)"
+}
+STRICT=0; gen2_cases
+STRICT=1; gen2_cases
+STRICT=0
 
 echo "== fuzzed spellings of secret reads (found by kr/tests/test_guard_fuzz.py)"
 STRICT=0
@@ -830,9 +913,6 @@ STRICT=1; startup_cases
 STRICT=0
 
 echo "== Claude Code tool calls (Claude format: Bash, Write, Edit, MultiEdit, NotebookEdit, Read, Glob, Grep, WebFetch, Agent, Task)"
-# cc_case EXPECT NAME TOOL JSON: the same as hook_case, named for the Claude tool format
-cc_case() { hook_case "$1" "Claude $3: $2" "$3" "$4"; }
-cc_json() { python3 -c 'import json,sys; print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2]))))' "$@"; }
 claude_cases() {
   local R="$T/repo" H="$HOME" ENVF=env"iron"
   mkdir -p "$R/tests"

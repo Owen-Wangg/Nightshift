@@ -70,19 +70,56 @@ def render(tokens: list[str]) -> str:
     return " ".join(token if _is_operator(token) else shlex.quote(token) for token in tokens)
 
 
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_RUNNER_VALUE_OPTIONS = {"--with", "--python", "-p", "--group", "--extra", "--project", "--directory", "--from", "-w"}
+_PYTHON = re.compile(r"python[0-9.]*(\.exe)?")
+
+
+def _pytest_index(words: list[str], offset: int) -> int | None:
+    """Index (in the token list; offset is where words start) of pytest in one simple command, or None.
+    pytest counts only in command position: the first word, after `env`, `uv run`, `uvx`, `poetry run` and
+    `python -m`, behind NAME=value assignments. In `pip install pytest` it is an argument."""
+    i = 0
+    while i < len(words):
+        word, name = words[i], words[i].rsplit("/", 1)[-1]
+        if _ASSIGNMENT.match(word):
+            i += 1
+        elif name in PYTEST_NAMES:
+            return offset + i
+        elif name == "env":
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or _ASSIGNMENT.match(words[i])):
+                i += 1
+        elif name in ("uv", "poetry", "pipenv", "pdm", "hatch") and i + 1 < len(words) and words[i + 1] == "run":
+            i += 2
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in _RUNNER_VALUE_OPTIONS else 1
+        elif name == "uvx":
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in _RUNNER_VALUE_OPTIONS else 1
+        elif _PYTHON.fullmatch(name) and words[i + 1:i + 2] == ["-m"]:
+            return offset + i + 2 if words[i + 2:i + 3] == ["pytest"] else None
+        else:
+            return None
+    return None
+
+
 def locate_pytest(command: str) -> Located:
     tokens = tokenize(command)
     workdir = "."
-    for i, token in enumerate(tokens):
-        if token == "cd" and i + 2 < len(tokens) and tokens[i + 2] in ("&&", ";") and not _is_operator(tokens[i + 1]):
-            workdir = (Path(workdir) / tokens[i + 1]).as_posix()
-        name = token.rsplit("/", 1)[-1]
-        after_m = i > 0 and tokens[i - 1] == "-m"
-        if not ((name in PYTEST_NAMES and not token.startswith("-") and not after_m) or (name == "pytest" and after_m)):
+    start = 0  # first word of the simple command being read
+    for i, token in enumerate(tokens + [";"]):
+        if not _is_operator(token):
             continue
-        start = i
-        end = next((j for j in range(start + 1, len(tokens)) if _is_operator(tokens[j])), len(tokens))
-        return Located(tokens[:start + 1], tokens[start + 1:end], tokens[end:], workdir)
+        words = tokens[start:i]
+        if len(words) == 2 and words[0] == "cd" and token in ("&&", ";"):
+            workdir = (Path(workdir) / words[1]).as_posix()
+        found = _pytest_index(words, start)
+        if found is not None:
+            end = next((j for j in range(found + 1, len(tokens)) if _is_operator(tokens[j])), len(tokens))
+            return Located(tokens[:found + 1], tokens[found + 1:end], tokens[end:], workdir)
+        start = i + 1
     raise KrError("kr shard needs a pytest command, for example: kr shard --jobs 4 -- pytest -q tests")
 
 
@@ -334,6 +371,10 @@ class SessionRegistry:
             with contextlib.suppress(Exception):  # only a shorter claim window is lost
                 warm_pool.refresh(session)
 
+    def holding(self, session: str):
+        """Keep a pooled session's claim alive while its start step (import, upload) runs."""
+        return warm_pool.keep_claimed(session) if self.is_pooled(session) else contextlib.nullcontext()
+
     def stop(self, session: str, healthy: bool = True) -> None:
         """Release or stop a session this run used. A pooled session whose shard passed or failed goes back to
         the pool, free to claim at once. Any other pooled session is dropped from the pool and stopped: it may
@@ -402,10 +443,11 @@ def _start_shard(run: Run, result: ShardResult, command: str) -> None:
         result.session, result.job_id = session, c.new_job_id()
         try:
             remote = run.ctx.remote(session)
-            c._import_changes(run.ctx, remote, run.root, result.job_id, run.repo, run.history,
-                             shared=run.snapshots)
             spec = {"mode": "exec", "command": command, "repo": run.repo, "subdir": run.subdir}
-            c._start_recorded(run.ctx, remote, result.job_id, "exec", run.repo["slug"], command, spec)
+            with run.sessions.holding(session):  # a parallel claim must not take it while the import runs
+                c._import_changes(run.ctx, remote, run.root, result.job_id, run.repo, run.history,
+                                 shared=run.snapshots)
+                c._start_recorded(run.ctx, remote, result.job_id, "exec", run.repo["slug"], command, spec)
             run.sessions.recorded(session)
             return
         except Exception as error:  # noqa: BLE001 - any failure to start is retried, then reported

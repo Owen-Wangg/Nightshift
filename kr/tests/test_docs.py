@@ -268,10 +268,14 @@ def test_deployment_guide_has_no_dangling_references() -> None:
 
 
 def test_dockerfile_copies_the_whole_steering_directory() -> None:
-    """modification-guide.md says no Dockerfile change is needed for extra steering files."""
+    """The Dockerfile copies the whole folder but fails the build for a file without `inclusion: always|manual`;
+    modification-guide.md must say so instead of claiming that nothing is needed."""
     dockerfile = (ROOT / "kiro" / "Dockerfile").read_text(encoding="utf-8")
     assert re.search(r"^COPY .*\bsteering/ /home/agent/\.kiro/steering/", dockerfile, re.MULTILINE)
-    assert "No Dockerfile change is needed" in (ROOT / "docs" / "modification-guide.md").read_text(encoding="utf-8")
+    assert "inclusion: (always|manual)" in dockerfile
+    guide = (ROOT / "docs" / "modification-guide.md").read_text(encoding="utf-8")
+    assert "No Dockerfile change is needed" not in guide
+    assert "`inclusion: always` or `inclusion: manual`" in guide
 
 
 def test_steering_guide_does_not_describe_a_nonexistent_sdk() -> None:

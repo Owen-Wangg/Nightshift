@@ -9,7 +9,9 @@
 
 ## kr: setting up an account (leads)
 
-Once per AWS account and Region, from a clone of this repository (still no Docker or Node.js needed):
+Once per AWS account and Region, from a clone of this repository (still no Docker or Node.js needed).
+
+**Supported Regions.** `us-east-1`, `us-east-2`, `us-west-2`, `eu-west-1`, `eu-central-1` and `ca-central-1`. The base template maps AgentCore Availability Zone IDs for these six only, so any other Region (`ca-west-1` too) fails in CloudFormation. `kr onboard` checks the list before any prompt; `kr admin deploy-base` has no such check yet and fails in CloudFormation with `Unable to get mapping for AgentCoreAZs`, which rolls back an empty stack.
 
 ```bash
 uv tool install ./kr                                         # from the repository root (or use the git URL in the User Guide)
@@ -19,7 +21,7 @@ kr admin build-image --profile <PROFILE> --region <REGION>   # roughly 3 minutes
 # kr admin build-image --team-steering ./team-steering --profile <PROFILE> --region <REGION>
 ```
 
-**Engines.** Developers choose Claude Code on Amazon Bedrock (the default) or Kiro, or both, when they run `kr onboard`. For Claude, an admin must enable access to the Anthropic models (Sonnet, Haiku and Opus) in Amazon Bedrock in the account. kr calls Bedrock in `ca-central-1` through `us.` cross-Region inference profiles, so those profiles and their destination Regions must be allowed by your organization's policies; `global.` profiles are denied by the runtime role. See the [data residency table](security-guide.md#claude-engine-data-residency-iam-and-guard). For Kiro, each developer needs a Kiro Pro+ subscription and an API key.
+**Engines.** Developers choose Claude Code on Amazon Bedrock (the default) or Kiro, or both, when they run `kr onboard`. For Claude, an admin must enable access to the Anthropic models (Sonnet, Haiku and Opus) in Amazon Bedrock in the account. By default kr calls Bedrock in `ca-central-1` through `us.` cross-Region inference profiles, so those profiles and their destination Regions must be allowed by your organization's policies; `global.` profiles are denied by the runtime role. The developer stack parameters `BedrockRegion` (default `ca-central-1`) and `BedrockProfilePrefix` (`us`, `eu`, `apac` or `ca`; default `us`) change the Region and the profile geography; only the stack parameters set them, no `kr` option does, and `kr onboard` and `kr upgrade` keep them. The role may invoke `anthropic.claude-*` foundation models in any Region, but only through the three pinned inference profiles. See the [data residency table](security-guide.md#claude-engine-data-residency-iam-and-guard). For Kiro, each developer needs a Kiro Pro+ subscription and an API key.
 
 All durations in this guide and the User Guide ("about 6 minutes", "4 to 5 minutes") are approximate. They are rough figures from earlier runs, not measurements or guarantees, and vary with the Region and AWS load.
 
@@ -42,7 +44,7 @@ All durations in this guide and the User Guide ("about 6 minutes", "4 to 5 minut
 
 **Waiting for CloudFormation.** `kr admin deploy-base`, `kr onboard` and `kr upgrade` follow the stack events. A throttled or dropped status call is retried (4 tries, waits of 5 s, 10 s and 15 s) instead of aborting. After 60 minutes of waiting, kr stops with a message to check the stack in CloudFormation; the change itself keeps running.
 
-**Cost guardrails.** `kr onboard --monthly-budget <USD> --budget-email <address>` (off by default) sets the `MonthlyBudgetUsd` and `BudgetAlertEmail` parameters of the developer stack, which then also creates a monthly budget on the `Owner` tag, an SNS topic with the email subscription and a CloudWatch alarm on runtime memory use. `kr upgrade` changes them later (`--monthly-budget 0` removes them) and keeps the current values when the options are left out. The account needs the `Owner` cost allocation tag activated in the Billing console, and each address must confirm its SNS subscription. Details are in the [Security Guide](security-guide.md#cost-guardrails) and the [User Guide](user-guide.md#cost-guardrails).
+**Cost guardrails.** `kr onboard --monthly-budget <USD> --budget-email <address>` (off by default) sets the `MonthlyBudgetUsd` and `BudgetAlertEmail` parameters of the developer stack, which then also creates a monthly budget on the `Owner` tag, a second monthly budget of the same amount on Amazon Bedrock (account wide, because Bedrock spend carries no `Owner` tag), an SNS topic with the email subscription and two CloudWatch alarms on runtime memory use (daily, default 128 GB-hours; hourly, default 12 GB-hours). `BudgetAlertEmail` is the one address for all alerts. Without the options, `kr onboard` asks for the amount (suggested 100, `0` for none) and the email on a terminal, and never resets a budget that is already set. New stacks get the alarm defaults above; existing stacks keep theirs. `kr upgrade` changes them later (`--monthly-budget 0` removes them) and keeps the current values when the options are left out. The account needs the `Owner` cost allocation tag activated in the Billing console, and each address must confirm its SNS subscription. Details are in the [Security Guide](security-guide.md#cost-guardrails) and the [User Guide](user-guide.md#cost-guardrails).
 
 **AWS access in sessions.** `kr onboard --aws-access none|view` (default `none`) sets what the runtime role may do with AWS. `none` leaves the role with only what kr needs, so `aws` and `cdk` calls that reach AWS fail. `view` attaches the AWS managed policy `ViewOnlyAccess` plus a deny on listing other developers' folders in the shared bucket, so the agent can list and describe resources, never change them. It sets the `AwsAccess` parameter of the developer stack. `kr upgrade --aws-access <value>` changes it later, and `kr upgrade` without the option keeps the current value. Running sessions pick it up after `kr stop`. Details are in the [Security Guide](security-guide.md#aws-access-in-the-session) and the [User Guide](user-guide.md#aws-access-in-the-session).
 
@@ -90,9 +92,12 @@ The parameters of `<prefix>-dev-<name>` (`developer.yaml`), the `kr` option that
 | `MaxLifetimeSeconds` | 28800 | CloudFormation only | Kept | Kept |
 | `AwsAccess` | `none` | `--aws-access` | Kept, or changed with the option | Set from the option |
 | `MonthlyBudgetUsd`, `BudgetAlertEmail` | 0, empty | `--monthly-budget`, `--budget-email` | Kept, or changed with the options | Kept, or changed with the options |
-| `ActivityAlarmGbHours` | 192 | CloudFormation only | Kept | Kept |
-| `ActivityAlarmHourlyGbHours` | 32 | CloudFormation only | Kept | Kept |
+| `ActivityAlarmGbHours` | 128 | CloudFormation only | Kept | Kept |
+| `ActivityAlarmHourlyGbHours` | 12 | CloudFormation only | Kept | Kept |
 | `JobTimeoutSeconds` | 27000 (7 h 30 min), 60–28800 | CloudFormation only | Kept | Kept |
+| `JobMaxUsd` | 20 | CloudFormation only | Kept | Kept |
+| `BedrockBudgetUsd` | 0 (no Bedrock budget); above 0 makes an account-wide budget, needs `BudgetAlertEmail` | CloudFormation only | Kept | Kept |
+| `BedrockRegion`, `BedrockProfilePrefix` | `ca-central-1`, `us` (`us`, `eu`, `apac` or `ca`) | CloudFormation only | Kept | Kept |
 
 The two alarm thresholds assume an 8 GB session (`MemoryMiB` 8192). With a smaller `MemoryMiB`, a session needs proportionally more use before they fire, so lower them for a smaller runtime.
 
@@ -111,12 +116,16 @@ aws cloudformation update-stack --stack-name <STACK> --use-previous-template \
     ParameterKey=IdleTimeoutSeconds,UsePreviousValue=true ParameterKey=AwsAccess,UsePreviousValue=true \
     ParameterKey=MonthlyBudgetUsd,UsePreviousValue=true ParameterKey=BudgetAlertEmail,UsePreviousValue=true \
     ParameterKey=ActivityAlarmGbHours,UsePreviousValue=true \
-    ParameterKey=ActivityAlarmHourlyGbHours,UsePreviousValue=true ParameterKey=JobTimeoutSeconds,ParameterValue=12600
+    ParameterKey=ActivityAlarmHourlyGbHours,UsePreviousValue=true ParameterKey=JobTimeoutSeconds,ParameterValue=12600 \
+    ParameterKey=JobMaxUsd,UsePreviousValue=true ParameterKey=BedrockRegion,UsePreviousValue=true \
+    ParameterKey=BedrockProfilePrefix,UsePreviousValue=true ParameterKey=BedrockBudgetUsd,UsePreviousValue=true
 ```
 
 Every parameter of the stack must be listed (see `aws cloudformation describe-stacks`). CloudFormation resets any parameter you leave out to its template default. `kr onboard` and `kr upgrade` keep the new values.
 
 `JobTimeoutSeconds` (default 27000 s, 7 h 30 min) sets how long one job may run. Keep it at least 1800 s below `MaxLifetimeSeconds`, so the runner can save the work before the platform ends the session. That is why the example sets it to 12600 together with `MaxLifetimeSeconds=14400`. Only the stack parameters change these two values; no `kr` option does. A re-run of `kr onboard` or `kr upgrade` keeps both values, and both commands first check the stack's current values: if `MaxLifetimeSeconds` is lower than `JobTimeoutSeconds` + 1800 they stop with an error before changing anything (before `kr onboard` stores keys). Fix it by editing the two parameters in CloudFormation as above, then run the command again.
+
+`JobMaxUsd` (default 20, at least 0.01) is the spend cap of one Claude job in US dollars. The runtime gets it as `KR_CLAUDE_MAX_USD` and passes it to Claude Code as `--max-budget-usd`; `kr run --max-usd N` sets another cap for one job. The figure is estimated from tokens, so it is approximate. A job that reaches it stops, saves and pushes its work, and records `reason: budget-exceeded` in `result.json`. Change it with the same `update-stack` call as above (`ParameterKey=JobMaxUsd,ParameterValue=10`).
 
 Do not change the runtime with `aws bedrock-agentcore-control update-agent-runtime` on its own. That call replaces the whole runtime configuration, so it also needs the artifact and the role ARN, and anything you leave out (environment variables, network configuration, file system mount) can be reset. If you must use it, run `get-agent-runtime` first and repeat every existing value in the call. The next stack update then overwrites the change.
 
@@ -188,4 +197,5 @@ For what `kr doctor` prints, see the [Troubleshooting guide](troubleshooting.md)
 | `exec format error` during build | `docker run --rm --privileged multiarch/qemu-user-static --reset -p yes` |
 | `Your AWS login has expired` / `Token has expired` | `aws sso login --profile <PROFILE>`. |
 | `kr exec "..."` gets the command wrong on Windows | Windows PowerShell 5.1 mangles double quotes inside an argument to a native program. Use single quotes inside the command (`kr exec "echo 'a b'"`), or use PowerShell 7 or `cmd`. |
+| `Unable to get mapping for AgentCoreAZs` (CloudFormation) | `deploy-base` was run in a Region the base template does not support. Use one of the supported Regions listed above. The failed stack holds nothing; delete it and deploy again. |
 | Job shows "stopped" | The session ended (`maxLifetime`, or the microVM was replaced) before the job finished. Read its log with `kr logs`, then start a new task that continues on the same branch. |

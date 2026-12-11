@@ -508,3 +508,15 @@ def test_handoff_hints_only_for_failed_jobs_whose_engine_stopped_them(monkeypatc
     shard._print_handoff_hints(None, results)
     err = capsys.readouterr().err
     assert err.count("kr resume") == 1 and "kr resume aaaa --engine kiro" in err
+
+
+def test_locate_pytest_only_in_command_position():
+    cmd = shard.locate_pytest("pip install pytest && pytest -q tests")
+    assert cmd.before == ["&&"] or cmd.before[-1] == "pytest"
+    assert cmd.before[:3] == ["pip", "install", "pytest"] and cmd.args == ["-q", "tests"]
+    assert shard.locate_pytest("FOO=1 uv run --with x pytest -q a").args == ["-q", "a"]
+    assert shard.locate_pytest("env A=b python3 -m pytest t").args == ["t"]
+    assert shard.locate_pytest("uvx pytest t").args == ["t"]
+    for bad in ("pip install pytest", "echo pytest", "python -m pip install pytest", "uv add pytest"):
+        with pytest.raises(KrError):
+            shard.locate_pytest(bad)

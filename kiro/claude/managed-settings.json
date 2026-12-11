@@ -5,6 +5,7 @@
     "DISABLE_AUTOUPDATER": "1",
     "DISABLE_ERROR_REPORTING": "1"
   },
+  "enableAllProjectMcpServers": false,
   "disableAllHooks": false,
   "allowManagedHooksOnly": true,
   "hooks": {

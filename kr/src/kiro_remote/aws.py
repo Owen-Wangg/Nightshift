@@ -11,7 +11,7 @@ from botocore.config import Config as BotoConfig
 # botocore's defaults (60 s connect, 60 s read, several retries) can leave kr silent for
 # many minutes on a bad connection. Fail within about a minute instead and say why.
 # https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html
-CLIENT_CONFIG = BotoConfig(connect_timeout=10, read_timeout=60,
+CLIENT_CONFIG = BotoConfig(connect_timeout=5, read_timeout=60,
                            retries={"mode": "standard", "total_max_attempts": 3})
 
 
@@ -54,8 +54,14 @@ def parallel_map(fn, items: list) -> list:
         return [call(item) for item in items]
     from concurrent.futures import ThreadPoolExecutor
 
-    with ThreadPoolExecutor(min(POLL_WORKERS, len(items))) as pool:
-        return list(pool.map(call, items))
+    pool = ThreadPoolExecutor(min(POLL_WORKERS, len(items)))
+    try:
+        results = list(pool.map(call, items))
+    except BaseException:  # Ctrl+C: do not wait for reads that are still running, they end on their own
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
+    return results
 
 
 def read_exit_code(get, prefix: str) -> tuple[str, float | None]:
@@ -94,8 +100,9 @@ def job_prefix(developer: str, job_id: str | None = None) -> str:
     return f"{base}{job_id}/" if job_id else base
 
 
-NETWORK_HINT = ("Couldn't reach AWS: {error}. Check your internet connection and try again. "
-                "Jobs that already started keep running; check them with `kr status`.")
+NETWORK_HINT = ("You appear to be offline, or DNS is failing: couldn't reach AWS ({error}). Check your internet "
+                "connection and try again. Jobs that already started keep running; check them with `kr status`.")
+ONBOARD_HINT = "The kr stack or runtime was not found in this account and region. Run: kr onboard"
 
 
 def login_hint(error: BaseException, profile: str | None) -> str | None:
@@ -111,12 +118,20 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
                     be.SSOError, be.NoCredentialsError, be.LoginError)
     text = str(error).lower()
     code = ((getattr(error, "response", None) or {}).get("Error") or {}).get("Code", "")
-    if code in ("UnrecognizedClientException", "InvalidClientTokenId", "RequestExpired") or isinstance(
+    if code in ("UnrecognizedClientException", "InvalidClientTokenId", "RequestExpired", "InvalidAccessKeyId",
+                "SignatureDoesNotMatch", "InvalidSignatureException", "AuthFailure") or isinstance(
             error, (be.PartialCredentialsError, be.CredentialRetrievalError)):
         return (f"AWS rejected your credentials (profile '{profile}'). Sign in again "
                 f"(`aws sso login --profile {profile}` or `aws login`) or refresh your access keys.")
     if isinstance(error, login_errors) or "token has expired" in text or "expiredtoken" in text:
         return f"Your AWS login has expired or is missing (profile '{profile}'). Run: aws sso login --profile {profile}"
+    if isinstance(error, (be.InvalidRegionError, be.EndpointResolutionError, be.UnknownEndpointError)):
+        return (f"AWS region looks wrong ({error}). Set it with `kr onboard --region` or $AWS_DEFAULT_REGION.")
+    message = ((getattr(error, "response", None) or {}).get("Error") or {}).get("Message", "").lower()
+    if code == "ResourceNotFoundException" and "runtime" in message:
+        return ONBOARD_HINT
+    if code == "ValidationError" and "stack" in message and "does not exist" in message:
+        return ONBOARD_HINT
     if isinstance(error, be.ReadTimeoutError):
         return (f"AWS answered slowly or the runtime is still starting: {error}. "
                 "Retry in a minute, then run `kr doctor`.")

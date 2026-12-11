@@ -120,6 +120,9 @@ def claude_model(model: str | None) -> str | None:
                   f"({', '.join(CLAUDE_MODELS.values())}).")
 
 
+STOPPED_EXIT = 125  # kr logs, kr wait and kr run: no job failed but the job's session ended before it finished (failed: 1)
+
+
 def _check_engine(value: object, where: str) -> str:
     if not isinstance(value, str) or value.strip().lower() not in ENGINES:
         raise KrError(f"{where} is {value!r}; the engine must be one of: {', '.join(ENGINES)}.")
@@ -136,14 +139,30 @@ def saved_engine() -> str | None:
     return _check_engine(value, "The saved engine in config.json") if value is not None else None
 
 
+def _only_engine() -> str | None:
+    """The one engine a developer set up at onboard (config.json "engines" holds exactly one), else None."""
+    try:
+        data = json.loads((config_dir() / "config.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    engines = data.get("engines") if isinstance(data, dict) else None
+    if isinstance(engines, list) and len(engines) == 1 and engines[0] in ENGINES:
+        return engines[0]
+    return None
+
+
 def default_engine() -> tuple[str, str]:
-    """The engine used without --engine and where it comes from: KR_ENGINE, config.json or the built-in default."""
+    """The engine used without --engine and where it comes from: KR_ENGINE, config.json (the saved default, else
+    the only engine set up at onboard) or the built-in default."""
     env = os.environ.get("KR_ENGINE", "").strip()
     if env:
         return _check_engine(env, "$KR_ENGINE"), "$KR_ENGINE"
     saved = saved_engine()
     if saved:
         return saved, f"saved in {config_dir() / 'config.json'}"
+    only = _only_engine()
+    if only:
+        return only, "the only engine set up by kr onboard"
     return DEFAULT_ENGINE, "built-in default"
 
 
@@ -177,7 +196,28 @@ def _default_changed_notice() -> None:
 
 def developer_engines(cfg: Config) -> tuple[str, ...]:
     """The engines this developer set up. Settings from before the choice existed mean both."""
-    return tuple(cfg.engines) if cfg.engines else ENGINES
+    engines = getattr(cfg, "engines", None)
+    return tuple(engines) if engines else ENGINES
+
+
+_URL = re.compile(r"""["']?https?://[^\s"')]+["']?""")
+
+
+def strip_urls(text: str) -> str:
+    """text without raw endpoint URLs (bucket and key paths): they explain nothing to the reader."""
+    return _URL.sub("the AWS endpoint", text)
+
+
+def engine_not_set_up(engine: str) -> KrError:
+    """The error for an engine the developer did not set up at onboard, with the command that adds it."""
+    fix = "kr keys" if engine == "kiro" else "kr onboard"
+    return KrError(f"The {engine} engine isn't set up for you. Run `{fix}` to add it, "
+                   f"or use the other engine.")
+
+
+def require_engine_set_up(cfg: Config, engine: str) -> None:
+    if engine not in developer_engines(cfg):
+        raise engine_not_set_up(engine)
 
 
 def save_engine(engine: str) -> Path:
