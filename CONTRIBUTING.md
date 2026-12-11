@@ -25,6 +25,8 @@ The coverage floor (`fail_under` in `kr/pyproject.toml`) applies to that last co
 
 The run ends with some skipped tests. The Chromium tests (`KR_BROWSER_TESTS=1`) and the Node based office tests skip unless you enable them; CI enables them in the image. You need them only when you change `kr/src/kiro_remote/office_static/` (see the [Modification Guide](docs/modification-guide.md)). A docs-only change needs `uv run pytest -n0 tests/test_docs.py`. If `KR_BUCKET` is set in your shell, run the tests with `env -u KR_BUCKET`.
 
+To run every check below in parallel (about 90 s on an 8-core AgentCore microVM instead of about 290 s one after another), run `bash tools/check.sh` from the repository root. It runs pytest on the project's default Python and on 3.10 (the 3.10 run uses its own virtualenv `kr/.venv-py310`), ruff, cfn-lint, Bandit, `test-guard.sh` and ShellCheck, prints one line per step with its seconds and pass or fail, shows the tail of each failed step (full output in the temporary directory it prints) and exits non-zero if any step failed. Set `KR_CHECK_NDEFAULT` and `KR_CHECK_N310` (default 5 and 3) to change the pytest `-n` values. The 3.10 pytest run is the longest step.
+
 If you change anything under `kiro/`, also run these from the repository root:
 
 ```bash
@@ -34,7 +36,7 @@ bash -n kiro/run.sh kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh
 (cd kr && uv run ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py)
 ```
 
-`test-guard.sh` needs only bash, python3, git and `/tmp`, and can take a couple of minutes. The `kiro/` Python runs on Python 3.9, so use a 3.9 interpreter for `py_compile`; `kiro/ruff.toml` sets the lint target to `py39`.
+`test-guard.sh` needs only bash, python3, git and `/tmp`, and takes about 30 s on 8 cores (cases run in parallel; `KR_GUARD_TEST_JOBS=1` runs them one by one). The `kiro/` Python runs on Python 3.9, so use a 3.9 interpreter for `py_compile`; `kiro/ruff.toml` sets the lint target to `py39`.
 
 CI also runs cfn-lint and Checkov on the templates, Bandit and Semgrep, `pip-audit`, gitleaks, and an image job (ShellCheck, Hadolint, a build and a Trivy scan). See [.github/workflows/ci.yml](.github/workflows/ci.yml).
 

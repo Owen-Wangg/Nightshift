@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from .aws import NETWORK_HINT
+from .aws import NETWORK_HINT, load_sdk
 from .config import KrError
 
 if TYPE_CHECKING:
@@ -80,6 +80,9 @@ READY_TIMEOUT = 30
 READY_TIMEOUT_FIRST = 120
 SEND_TIMEOUT = 30
 BEGIN_TIMEOUT = 90
+# A session that was used a moment ago is up: open the shell without waking it first, with a short open timeout.
+# If that open fails (timeout, conflict, connection error), wake the session and open again as before.
+FAST_OPEN_TIMEOUT = 10
 # How long the SDK keeps trying to reattach after the connection drops (close code 1001 and others).
 RECONNECT_WINDOW = 300
 # AgentCore answers "Session operation in progress, please retry" when several kr commands wake the
@@ -313,6 +316,7 @@ _TRANSIENT_CODES = frozenset({"ThrottlingException", "ServiceUnavailableExceptio
 
 def _unreachable(error: BaseException) -> bool:
     """True when no connection to AWS could be made (offline, DNS, connect timeout), unlike a slow answer."""
+    load_sdk()
     import botocore.exceptions as boto_errors
 
     return isinstance(error, boto_errors.ConnectionError) and not isinstance(error, boto_errors.ReadTimeoutError)
@@ -320,6 +324,7 @@ def _unreachable(error: BaseException) -> bool:
 
 def _transient(error: BaseException) -> bool:
     """A failure a reconnecting caller (kr logs --follow) should retry. Login and config errors are not."""
+    load_sdk()
     import botocore.exceptions as boto_errors
 
     if isinstance(error, boto_errors.ClientError):
@@ -334,7 +339,11 @@ def _transient(error: BaseException) -> bool:
 class Remote:
     """One developer runtime session (one microVM)."""
 
-    def __init__(self, session: boto3.Session, runtime_arn: str, session_id: str):
+    _known_up = False  # class defaults, so a Remote built without __init__ (tests) still works
+    _open_failed = False
+
+    def __init__(self, session: boto3.Session, runtime_arn: str, session_id: str, known_up: bool = False):
+        self._known_up = known_up  # the caller's hint: the session was used recently, so its microVM is up
         self.boto = session
         self.runtime_arn = runtime_arn
         self.session_id = session_id
@@ -349,6 +358,7 @@ class Remote:
         deadline (time.monotonic) is the end of the caller's whole budget; without one, WAKE_RETRY_SECONDS from now."""
         if self._woken:
             return
+        load_sdk()
         from botocore.exceptions import ClientError
 
         client = self._http_client()
@@ -396,6 +406,7 @@ class Remote:
             self._woken = False  # the next command has to wake the session again
 
     def _client(self):
+        load_sdk(runtime=True)
         from bedrock_agentcore.runtime import AgentCoreRuntimeClient
 
         return AgentCoreRuntimeClient(region=self.boto.region_name, session=self.boto)
@@ -416,13 +427,27 @@ class Remote:
         # One budget for the wake and the WebSocket tries together, so the two waits do not add up.
         budget_end = time.monotonic() + WAKE_RETRY_SECONDS
         try:
-            self.wake(budget_end)
-            for attempt in range(RUN_CONNECT_ATTEMPTS):
+            fast = self._known_up and not self._woken
+            if not fast:
+                self.wake(budget_end)
+            attempt = 0
+            while attempt < RUN_CONNECT_ATTEMPTS:
                 self._script_sent = False
+                self._open_failed = False
                 try:
-                    asyncio.run(self._run_script(script, flt))
+                    if fast:
+                        asyncio.run(self._run_script(script, flt, FAST_OPEN_TIMEOUT))
+                    else:
+                        asyncio.run(self._run_script(script, flt))
                     break
                 except Exception as error:
+                    if fast and self._open_failed and not self._script_sent:
+                        # The hint was wrong (the session ended) or the runtime is busy: wake it, then retry as before.
+                        fast = False
+                        self._known_up = False
+                        self.wake(budget_end)
+                        continue
+                    attempt += 1
                     # Only a failure before the first piece of the script went out is safe to retry:
                     # after that the command may already be running.
                     pause = 1.0 + random.random()
@@ -441,7 +466,8 @@ class Remote:
                           "If it was a job, it is still running: check `kr status`.")
         return flt.rc, flt.text
 
-    async def _run_script(self, script: str, flt: OutputFilter) -> None:
+    async def _run_script(self, script: str, flt: OutputFilter, open_timeout: float | None = None) -> None:
+        load_sdk(runtime=True)
         from bedrock_agentcore.runtime.shell import ShellChannel
 
         guard = ReplayGuard()
@@ -454,21 +480,33 @@ class Remote:
         except ImportError:  # older SDK: a close code 1001 then ends the command
             pass
         first = self._shells == 0
-        self._shells += 1
         shell_cm = self._client().open_shell(runtime_arn=self.runtime_arn, session_id=self.session_id,
                                              shell_id=str(uuid.uuid4()), **options)
-        shell = await _within(shell_cm.__aenter__(), "open a shell on the runtime", SHELL_TIMEOUT, "open")
+        try:
+            shell = await _within(shell_cm.__aenter__(), "open a shell on the runtime",
+                                  SHELL_TIMEOUT if open_timeout is None else open_timeout, "open")
+        except BaseException:
+            self._open_failed = True
+            raise
+        self._shells += 1  # only a shell that opened counts: a failed fast open leaves the next one "first"
         ready, begun = asyncio.Event(), asyncio.Event()
         reader = asyncio.create_task(self._read(shell, flt, guard, ready, begun, ShellChannel))
         try:
             # 1. Wait until the shell is alive, using a tiny probe, before sending anything big.
-            await _within(shell.send(_ready_cmd(flt.token) + "\n"), "send the ready check to the runtime",
-                          SEND_TIMEOUT, "send")
+            # Later shells of this process send the probe and the first piece together: the session is up,
+            # so a big frame cannot stall a starting shell (the reason the first shell goes one step at a time).
+            pieces = split_script(script)
+            probe = _ready_cmd(flt.token) + "\n"
+            if not first and pieces:
+                self._script_sent = True
+                await _within(shell.send(probe + pieces.pop(0)), "send the ready check to the runtime",
+                              SEND_TIMEOUT, "send")
+            else:
+                await _within(shell.send(probe), "send the ready check to the runtime", SEND_TIMEOUT, "send")
             if not await _wait_for_event(ready, reader, READY_TIMEOUT_FIRST if first else READY_TIMEOUT,
                                          "get a reply from the shell on the runtime", "ready"):
                 return
             # 2. Send the script in small pieces. The reader task keeps draining output meanwhile.
-            pieces = split_script(script)
             for piece in pieces:
                 self._script_sent = True
                 await _within(shell.send(piece), "send the command to the runtime", SEND_TIMEOUT, "send")

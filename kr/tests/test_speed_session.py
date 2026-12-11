@@ -480,12 +480,14 @@ def fan_env(monkeypatch, tmp_path, groups, lines):
     return ctx, str(path)
 
 
-def test_fan_new_session_with_no_idle_pool_session_says_how_many_jobs_share_a_vm(monkeypatch, tmp_path, capsys):
+def test_fan_new_session_with_no_idle_pool_session_starts_new_microvms_for_the_missing_groups(monkeypatch, tmp_path, capsys):
     ctx, path = fan_env(monkeypatch, tmp_path, [], [f"task {n}" for n in range(7)])
     with pytest.raises(KrError):
         c.cmd_fan(ctx, path, None, None, None, True)
     err = capsys.readouterr().err
-    assert "7 jobs will share one microVM" in err and "kr pool start 3" in err
+    # Behaviour change (kr fan new microVMs): the jobs no longer share one microVM; each group gets its own.
+    assert "share one microVM" not in err
+    assert "3 of 3 microVMs start cold" in err and "kr pool start 3" in err
 
 
 def test_fan_says_nothing_when_enough_pool_sessions_are_idle(monkeypatch, tmp_path, capsys):

@@ -67,3 +67,35 @@ def test_no_background_thread_imports_the_shell_sdk():
     from kiro_remote import remote
 
     assert not hasattr(remote, "prefetch_shell")  # a racing import of boto3 broke a shell test
+
+
+RACE = """
+import threading
+from kiro_remote import aws, remote
+errors = []
+def first(i):
+    try:
+        if i % 3 == 0:
+            aws.load_sdk(runtime=True)
+            import bedrock_agentcore.runtime.shell as s
+            assert s.ShellChannel
+        elif i % 3 == 1:
+            aws.make_session(None, "ca-central-1")
+        else:
+            remote._transient(RuntimeError("x"))
+        import boto3
+        assert boto3.Session
+    except BaseException as error:
+        errors.append(repr(error))
+threads = [threading.Thread(target=first, args=(i,)) for i in range(9)]
+for t in threads: t.start()
+for t in threads: t.join()
+print("ERRORS", errors)
+"""
+
+
+def test_first_sdk_imports_from_many_threads_at_once_see_whole_modules():
+    for _ in range(3):  # a fresh interpreter each time: the race is in the first import only
+        result = subprocess.run([sys.executable, "-c", RACE], capture_output=True, text=True, timeout=120, check=False)
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert "ERRORS []" in result.stdout, result.stdout[-2000:]

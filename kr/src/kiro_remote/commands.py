@@ -7,6 +7,7 @@ import calendar
 import codecs
 import concurrent.futures
 import contextlib
+import contextvars
 import json
 import math
 import random
@@ -94,9 +95,14 @@ class Context:
         self.boto = make_session(profile or self.cfg.profile, region or self.cfg.region)
         self.state = State.load()
         self._s3 = None
+        # Decided before this command touches the state: a session it creates or claims now is not "known up"
+        # (touch_session would make it look fresh, and the fast open would wait FAST_OPEN_TIMEOUT before waking).
+        fresh = self.state.session_is_fresh(self.cfg.idle_timeout)
+        self._known_up = self.state.session if fresh else None
 
     def remote(self, session_id: str) -> Remote:
-        return Remote(self.boto, self.cfg.runtime_arn, session_id)
+        known_up = getattr(self, "_known_up", None)  # tests build a Context without __init__
+        return Remote(self.boto, self.cfg.runtime_arn, session_id, bool(known_up) and session_id == known_up)
 
     def work_session(self, new: bool = False, mode: str = "run", repo: str | None = None,
                      hold: bool = False) -> Remote:
@@ -342,9 +348,16 @@ def _hopeless(error: BaseException | None, offline: bool = True) -> KrError | No
     return None
 
 
-def follow(remote: Remote, job_id: str, keep_following: bool = True) -> str:
-    """Stream a job's output until it ends. Returns its final state ("0", "1", "running", "stopped")."""
-    reader = FramedReader()
+def follow(remote: Remote, job_id: str, keep_following: bool = True, reader: FramedReader | None = None) -> str:
+    """Stream a job's output until it ends. Returns its final state ("0", "1", "running", "stopped").
+
+    A reader that already holds the first part of the output (from exec-run) continues from its position."""
+    if reader is None:
+        reader = FramedReader()
+    elif reader.exit is not None:
+        return reader.exit
+    else:
+        reader.restart()
     failures = 0
     failing_since: float | None = None
     while True:
@@ -469,16 +482,21 @@ def _start_recorded(ctx: Context, remote: Remote, job_id: str, mode: str, repo: 
     ctx.record(job_id, remote.session_id, mode, repo, summary, engine)
     try:
         remote.run_json(f"{KR_REMOTE} start {job_id}", stdin=json.dumps(spec).encode())
-    except Exception as error:
-        state = _job_states(ctx, remote, [job_id])[job_id]
-        if state == "started":
-            say(f"The start call failed ({error}), but job {job_id} is running.")
-            return
-        if state == "absent":
-            ctx.state.discard_job(job_id)
-            raise
-        raise KrError(f"{_why(ctx, error)}\nCouldn't tell whether job {job_id} started; it stays in `kr status` "
-                      f"and `kr logs {job_id[-4:]}` shows whether it exists.") from error
+    except Exception as error:  # noqa: BLE001 - _recover_start re-raises what it cannot excuse
+        _recover_start(ctx, remote, job_id, error)
+
+
+def _recover_start(ctx: Context, remote: Remote, job_id: str, error: Exception) -> None:
+    """The start call of a recorded job failed: return if the job exists anyway, else raise `error`."""
+    state = _job_states(ctx, remote, [job_id])[job_id]
+    if state == "started":
+        say(f"The start call failed ({error}), but job {job_id} is running.")
+        return
+    if state == "absent":
+        ctx.state.discard_job(job_id)
+        raise error
+    raise KrError(f"{_why(ctx, error)}\nCouldn't tell whether job {job_id} started; it stays in `kr status` "
+                  f"and `kr logs {job_id[-4:]}` shows whether it exists.") from error
 
 
 # ------------------------------------------------------------------ run / resume
@@ -711,12 +729,14 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             protect_tests: bool = False, role: str | None = None, stop_when_done: bool = False,
             timeout_minutes: float | None = None, allow_overlap: bool = False,
             engine: str | None = None, max_usd: float | None = None, _session: str | None = None,
-            _indexes: list[int] | None = None) -> int:
+            _indexes: list[int] | None = None, _ready: threading.Event | None = None) -> int:
     """Start one background job per prompt line, all with the same repo and base.
 
     With --new-session and idle warm pool sessions, the jobs are spread over them (round robin, at most
-    pool.FAN_JOBS_PER_VM per session) instead of all going to one microVM. _session and _indexes are the
-    spread's own calls: one pool session and the prompt lines it takes.
+    pool.FAN_JOBS_PER_VM per session) instead of all going to one microVM; groups without an idle pool
+    session get a new session id, so every group has its own microVM and the cold starts run in parallel.
+    _session and _indexes are the spread's own calls: one session and the prompt lines it takes. _ready is
+    set once the jobs are started (before any --stop-when-done wait).
 
     Wakes the session once and starts every job in a single `kr-remote start-many` call. A runtime
     image without that command gets one `kr run` per prompt instead.
@@ -745,6 +765,9 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             + ("" if max_usd is not None else " (the stack's default cap, JobMaxUsd; lower it with --max-usd)") + ".")
     if new_session and _session is None:
         groups = fan_groups(ctx, len(entries), repo.slug)
+        needed = -(-len(entries) // FAN_JOBS_PER_VM)
+        if needed > 1 and len(groups) < needed:
+            groups = _fan_fill(ctx, groups, len(entries), needed)
         if len(groups) > 1:
             return _fan_spread(ctx, groups, {
                 "prompt_file": prompt_file, "repo_arg": repo_arg, "base": base, "model": model, "new_session": True,
@@ -752,18 +775,17 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                 "timeout_minutes": timeout_minutes, "allow_overlap": allow_overlap, "engine": engine,
                 "max_usd": max_usd})
         _session = groups[0][0] if groups else None
-        needed = -(-len(entries) // FAN_JOBS_PER_VM)
-        if len(entries) > 1 and len(groups) < needed:
-            share = -(-len(entries) // max(len(groups), 1))
-            say(f"{share} jobs will share one microVM (idle pool sessions: {len(groups)}, wanted {needed}). "
-                f"`kr pool start {needed - len(groups)}` spreads them.")
     if _indexes is not None:
         entries = [entries[i] for i in _indexes]
         prompts = [prompt for _, prompt in entries]
     if _session:
         ctx.state.touch_session(_session, "fan")
         ctx.state.save()
-    remote = ctx.remote(_session) if _session else ctx.work_session(new_session, "fan", repo.slug, hold=True)
+    if _session:
+        with _REMOTE_LOCK:  # the spread's threads share one boto session
+            remote = ctx.remote(_session)
+    else:
+        remote = ctx.work_session(new_session, "fan", repo.slug, hold=True)
     ids = [new_job_id() for _ in entries]
     batch = f"fan {ids[0][-6:]}"  # kr office groups the jobs of one fan by this label
     jobs = [(job_id, {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base,
@@ -851,6 +873,8 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                 say("kr waits for these jobs and then stops the session (Ctrl+C stops waiting; the session keeps running).")
             else:
                 say("These jobs keep the session running (and billing). When they finish: kr stop")
+    if _ready is not None:
+        _ready.set()
     if interrupted:
         say("Jobs that did start keep running (check `kr status`). End the session with: "
             f"kr stop --session {remote.session_id}")
@@ -873,23 +897,91 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     return code
 
 
+_REMOTE_LOCK = threading.Lock()
+
+
+def _fan_fill(ctx: Context, groups: list[tuple[str, list[int]]], count: int, needed: int) -> list[tuple[str, list[int]]]:
+    """Groups for count jobs over `needed` microVMs: the claimed pool sessions first, a new session id for
+    every missing one (its cold start runs in parallel with the others). Round robin over the jobs."""
+    sessions = [session for session, _ in groups]
+    sessions += [new_session_id(ctx.cfg.developer) for _ in range(needed - len(sessions))]
+    say(f"{needed - len(groups)} of {needed} microVMs start cold (idle pool sessions: {len(groups)}); "
+        f"they start in parallel. `kr pool start {needed - len(groups)}` makes the next fan faster.")
+    result: list[tuple[str, list[int]]] = [(session, []) for session in sessions]
+    for index in range(count):
+        result[index % needed][1].append(index)
+    return result
+
+
+class _LockedState:
+    """ctx.state for the spread's threads: every method (add_job, touch_session, save, ...) runs under one
+    lock, so a save never overlaps another thread's change and no thread's records are lost."""
+
+    def __init__(self, state):
+        object.__setattr__(self, "_state", state)
+        object.__setattr__(self, "_lock", threading.RLock())
+
+    def __getattr__(self, name):
+        value = getattr(self._state, name)
+        if not callable(value):
+            return value
+        lock = self._lock
+
+        def locked(*args, **kwargs):
+            with lock:
+                return value(*args, **kwargs)
+        return locked
+
+    def __setattr__(self, name, value):
+        with self._lock:
+            setattr(self._state, name, value)
+
+
 def _fan_spread(ctx: Context, groups: list[tuple[str, list[int]]], kwargs: dict) -> int:
-    """Run one fan per claimed pool session, each with its share of the prompt lines."""
-    say(f"Spreading {sum(len(i) for _, i in groups)} job(s) over {len(groups)} idle pool sessions "
+    """Run one fan per session in parallel threads, each with its share of the prompt lines."""
+    say(f"Spreading {sum(len(i) for _, i in groups)} job(s) over {len(groups)} sessions, one microVM each "
         f"(at most {FAN_JOBS_PER_VM} per session).")
-    code, problems = 0, []
+    results: list[tuple[int, str | None]] = [(0, None)] * len(groups)
+    ready = [threading.Event() for _ in groups]
+
+    def run(slot: int) -> None:
+        session, indexes = groups[slot]
+        try:
+            results[slot] = (cmd_fan(ctx, _session=session, _indexes=indexes, _ready=ready[slot], **kwargs), None)
+        except KrError as error:
+            results[slot] = (0, str(error))
+        except BaseException as error:  # noqa: BLE001 - a thread must report, not vanish
+            results[slot] = (0, f"{type(error).__name__}: {error}")
+        finally:
+            ready[slot].set()
+
+    real_state = ctx.state
+    ctx.state = _LockedState(real_state)
+    threads = [threading.Thread(target=run, args=(slot,), daemon=True) for slot in range(len(groups))]
+    interrupted = False
     try:
-        for session, indexes in groups:
-            try:
-                code = max(code, cmd_fan(ctx, _session=session, _indexes=indexes, **kwargs))
-            except KrError as error:
-                problems.append(str(error))
+        for thread in threads:
+            thread.start()
+        try:
+            for thread in threads:
+                while thread.is_alive():
+                    thread.join(0.2)
+        except KeyboardInterrupt:
+            interrupted = True
+            say("\nInterrupted. Waiting for the jobs being started to be recorded (Ctrl+C again to give up).")
+            for event in ready:  # the start phase only: a --stop-when-done wait is abandoned
+                while not event.wait(0.2):
+                    pass
     finally:
+        ctx.state = real_state
         for session, _ in groups:  # a group that never ran (Ctrl+C) must not stay claimed
             _release_hold(session)
+    if interrupted:
+        return 130
+    problems = [problem for _, problem in results if problem]
     if problems:
         raise KrError("\n".join(problems))
-    return code
+    return max(code for code, _ in results)
 
 
 def _record_started_after_interrupt(ctx: Context, remote: Remote, slug: str, jobs: list[tuple[str, dict]],
@@ -1411,6 +1503,73 @@ def _stop_woken(ctx: Context, remote: Remote, waker: _BackgroundWake) -> None:
             f"It ends after the idle timeout, or run: kr stop --session {remote.session_id}")
 
 
+_ONESHELL: contextvars.ContextVar[_OneShell | None] = contextvars.ContextVar("kr_oneshell", default=None)
+_NO_EXEC_RUN: set[str] = set()  # sessions whose runtime image has no `exec-run` yet (older image)
+
+
+class _OneShell:
+    """`kr-remote exec-run`: import, start and the first part of the log in one shell.
+
+    The runtime prints the import-bundle JSON line, then (if the import worked) the start JSON line, then
+    the framed log. This reads that stream line by line. `record` runs once the import worked, before the job
+    can start on the runtime, so a dropped connection never leaves an unrecorded job.
+    """
+
+    def __init__(self, ctx: Context, remote: Remote, job_id: str, mode: str, repo: str, summary: str,
+                 spec: dict, background: bool):
+        self.ctx, self.remote, self.job_id = ctx, remote, job_id
+        self.record_args = (mode, repo, summary)
+        self.spec, self.background = spec, background
+        self.reader = FramedReader()
+        self.imported: dict | None = None
+        self.start: dict | None = None
+        self.recorded = False
+        self.announced = False
+        self.interrupted = False
+        self.noise = ""
+        self._buffer = ""
+
+    def reset(self) -> None:
+        self.imported, self.noise, self._buffer = None, "", ""
+
+    def feed(self, text: str) -> None:
+        self._buffer += text
+        while (newline := self._buffer.find("\n")) >= 0:
+            line, self._buffer = self._buffer[:newline], self._buffer[newline + 1:]
+            self._line(line.rstrip("\r") + "\n")
+
+    def _line(self, line: str) -> None:
+        if self.start is None and line.startswith("{"):
+            data = parse_json_output(line)
+            if isinstance(data, dict):
+                if self.imported is None:
+                    self.imported = data
+                    if data.get("ok"):
+                        self.ctx.record(self.job_id, self.remote.session_id, *self.record_args)
+                        self.recorded = True
+                else:
+                    self.start = data
+                    if data.get("ok"):
+                        say(f"Job {self.job_id}: {self.record_args[2]}")
+                        self.announced = True
+                return
+        if self.start is not None and self.start.get("ok"):
+            self.reader.feed(line)
+        elif len(self.noise) < 2000:
+            self.noise += line
+
+    def command(self) -> str:
+        return f"{KR_REMOTE} exec-run {self.job_id}"
+
+    def stdin(self, repo: dict, bundle: dict) -> bytes:
+        return json.dumps({"repo": repo, "bundle": bundle, "job": self.spec, "follow": not self.background}).encode()
+
+    def unsupported(self, out: str) -> bool:
+        """True when the runtime answered with an argparse error: it has no exec-run."""
+        text = self.noise + out
+        return self.imported is None and ("invalid choice" in text or "unrecognized arguments" in text)
+
+
 def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo: dict, history: bool,
                     shared: SharedSnapshots | None = None, ready=None) -> None:
     """Get the working tree onto the runtime, falling back to bigger, self-contained bundles.
@@ -1418,7 +1577,11 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
     1. Just your changes; the runtime fetches the rest from GitHub (fails for repos it can't read).
     2. Full history (fails for shallow clones).
     3. The files alone, as one commit without history (always works).
+
+    When cmd_exec has set `_ONESHELL`, each attempt is one `exec-run` shell that also starts the job and streams its log; a
+    runtime without exec-run is detected and the three-shell path is used instead (check `oneshell.start`).
     """
+    oneshell = _ONESHELL.get()
     key = f"exchange/{ctx.cfg.developer}/{job_id}/changes.bundle"
     order = ["history", "files"] if history else ["changes", "history", "files"]
     tried: set[str] = set()
@@ -1437,10 +1600,18 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
             ready()  # the wake started in the background must be over before the first command
             ready = None
         # Not run_json: it raises on ok:false, and the reason is what picks the next bundle.
-        rc, out = remote.run(f"{KR_REMOTE} import-bundle {job_id}", stdin=spec)
-        result = parse_json_output(out.strip())
-        if not isinstance(result, dict):
-            raise KrError(f"Unexpected output from the runtime (exit {rc}):\n{out.strip()[-2000:]}")
+        if oneshell is not None and remote.session_id not in _NO_EXEC_RUN:
+            result = _exec_run_attempt(ctx, remote, oneshell, repo, {"key": use_key, "ref": ref})
+            if result is None:  # an older image: this and every later attempt use import-bundle
+                _NO_EXEC_RUN.add(remote.session_id)
+                oneshell.reset()
+        else:
+            result = None
+        if result is None:
+            rc, out = remote.run(f"{KR_REMOTE} import-bundle {job_id}", stdin=spec)
+            result = parse_json_output(out.strip())
+            if not isinstance(result, dict):
+                raise KrError(f"Unexpected output from the runtime (exit {rc}):\n{out.strip()[-2000:]}")
         if result.get("ok"):
             return
         if snap_kind == "files" or result.get("reason") not in ("missing-prerequisites", "invalid-bundle"):
@@ -1449,6 +1620,36 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
                   if result.get("reason") == "missing-prerequisites" else "couldn't use that bundle")
         say(f"The runtime {reason}; trying a self-contained one.")
     raise KrError(f"The runtime couldn't import your changes: {result.get('detail') or result.get('error') or result.get('reason')}")
+
+
+def _exec_run_attempt(ctx: Context, remote: Remote, shell: _OneShell, repo: dict, bundle: dict) -> dict | None:
+    """One `exec-run` shell. Returns the import result (not ok: the caller tries the next bundle), or None
+    when the runtime has no exec-run. On an ok result the job is started (or recovered) and shell.reader
+    holds the log so far; shell.interrupted says the user pressed Ctrl-C while watching."""
+    shell.reset()
+    try:
+        rc, out = remote.run(shell.command(), stdin=shell.stdin(repo, bundle), on_text=shell.feed)
+    except KeyboardInterrupt:
+        if not shell.recorded or not (shell.start or {}).get("ok"):
+            raise
+        shell.interrupted = True
+        return {"ok": True}
+    except Exception as error:
+        if shell.imported is None or not shell.imported.get("ok"):
+            raise
+        if shell.start is None:  # the answer to the start was lost: did it go through?
+            _recover_start(ctx, remote, shell.job_id, error)
+        return {"ok": True}  # started; the log is picked up again by follow()
+    if shell.unsupported(out):
+        return None
+    if shell.imported is None:
+        raise KrError(f"Unexpected output from the runtime (exit {rc}):\n{(shell.noise or out).strip()[-2000:]}")
+    if not shell.imported.get("ok"):
+        return shell.imported
+    if shell.start is None or not shell.start.get("ok"):
+        message = (shell.start or {}).get("error") or f"The runtime command failed (exit {rc})."
+        _recover_start(ctx, remote, shell.job_id, KrError(message))
+    return {"ok": True}
 
 
 def _subdir(root: Path) -> str | None:
@@ -1473,26 +1674,36 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
     waker = None if was_fresh and remote.session_id == current else _BackgroundWake(remote)
     try:
         job_id = new_job_id()
+        spec = {"mode": "exec", "command": command, "repo": repo, "subdir": _subdir(root)}
+        shell = _OneShell(ctx, remote, job_id, "exec", repo["slug"], command, spec, background)
         try:
             extra = (None, waker.join) if waker else ()  # (shared, ready)
-            _import_changes(ctx, remote, root, job_id, repo, history, *extra)
+            token = _ONESHELL.set(shell)
+            try:
+                _import_changes(ctx, remote, root, job_id, repo, history, *extra)
+            finally:
+                _ONESHELL.reset(token)
         except BaseException:
-            if waker is not None:
+            if waker is not None and not shell.recorded:
                 _stop_woken(ctx, remote, waker)  # a session woken for nothing would idle and bill
             raise
-        spec = {"mode": "exec", "command": command, "repo": repo, "subdir": _subdir(root)}
-        _start_recorded(ctx, remote, job_id, "exec", repo["slug"], command, spec)
+        if not shell.recorded:  # a runtime without exec-run: import-bundle ran, now start and follow
+            _start_recorded(ctx, remote, job_id, "exec", repo["slug"], command, spec)
     finally:
         _release_hold(remote.session_id)
-    say(f"Job {job_id}: {command}")
+    if not shell.announced:
+        say(f"Job {job_id}: {command}")
     if background:
         say(f"Running in the background. Watch it with: kr logs {job_id[-4:]}")
         if fetch_paths:
             say(f"Download files when it's done: kr fetch {' '.join(shlex.quote(p) for p in fetch_paths)} "
                 f"--job {job_id[-4:]}")
         return 0
+    if shell.interrupted:
+        say(f"\nStopped watching. The command is still running: kr logs {job_id[-4:]}")
+        return 130
     try:
-        state = follow(remote, job_id)
+        state = follow(remote, job_id, reader=shell.reader) if shell.recorded else follow(remote, job_id)
     except KeyboardInterrupt:
         say(f"\nStopped watching. The command is still running: kr logs {job_id[-4:]}")
         return 130

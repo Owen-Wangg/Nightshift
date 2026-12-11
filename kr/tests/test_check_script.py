@@ -1,0 +1,50 @@
+"""tools/check.sh: valid bash and lists every project check step."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "check.sh"
+
+pytestmark = pytest.mark.skipif(
+    not SCRIPT.exists() or shutil.which("bash") is None, reason="needs repo checkout and bash"
+)
+
+EXPECTED = [
+    "pytest -q",
+    "--python 3.10",
+    "ruff check .",
+    "--config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py",
+    "--project ci cfn-lint kr/src/kiro_remote/templates/*.yaml",
+    "--project ci bandit -q -r kr/src kiro kiro/kr-remote -ll",
+    "bash kiro/guard/test-guard.sh",
+    (
+        "shellcheck kiro/run.sh kiro/git-credential-tokenvault "
+        "kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh"
+    ),
+]
+
+
+def test_valid_bash():
+    r = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("fragment", EXPECTED)
+def test_lists_step(fragment):
+    assert fragment in SCRIPT.read_text()
+
+
+def test_separate_py310_venv_and_bucket_unset():
+    text = SCRIPT.read_text()
+    assert ".venv-py310" in text
+    assert text.count("env -u KR_BUCKET") == 2
+
+
+def test_gitignore_has_py310_venv():
+    gi = (SCRIPT.parents[1] / ".gitignore").read_text()
+    assert ".venv-py310/" in gi

@@ -16,6 +16,7 @@ Commands:
   kr-remote start <job-id>               spec JSON on stdin; returns immediately
   kr-remote start-many                   JSON list of {"job", "spec"} on stdin; per-job results
   kr-remote import-bundle <job-id>       spec JSON on stdin; imports a kr exec bundle
+  kr-remote exec-run <job-id>            import-bundle + start + logs --framed --follow in one process
   kr-remote logs <job-id> [--follow] [--from N]
   kr-remote status
   kr-remote fetch <job-id> <s3-key> <path>...
@@ -535,9 +536,43 @@ def cmd_import_bundle(job_id: str) -> int:
     full bundle when the cache is missing the commits the bundle builds on.
     """
     load_runtime_env()
-    if job_dir(job_id).exists():  # the import below would overwrite refs/kr/jobs/<id> of that job
-        raise JobError(f"job {job_id} already exists")
+    refuse_existing_job(job_id)
+    print(json.dumps(import_bundle(job_id, json.load(sys.stdin))))
+    return 0
+
+
+def cmd_exec_run(job_id: str) -> int:
+    """import-bundle, start and logs --framed --follow in one process (one shell instead of three).
+
+    stdin: {"repo": ..., "bundle": ..., "job": <start spec>, "follow": true}. Prints the import-bundle JSON
+    line; when the import fails that is all (the client tries the next bundle kind). Otherwise it starts the
+    job, prints the start JSON line, and streams the framed log exactly like `logs --framed --follow`
+    (no stream when "follow" is false).
+    """
+    load_runtime_env()
+    refuse_existing_job(job_id)
     spec = json.load(sys.stdin)
+    if not isinstance(spec, dict) or not isinstance(spec.get("job"), dict):
+        raise JobError('exec-run expects {"repo": ..., "bundle": ..., "job": {...}}')
+    result = import_bundle(job_id, spec)
+    print(json.dumps(result), flush=True)
+    if not result.get("ok"):
+        return 0
+    start_job(job_id, spec["job"])
+    spawn_housekeeping()
+    print(json.dumps({"ok": True, "job": job_id}), flush=True)
+    if spec.get("follow", True):
+        return cmd_logs_framed(job_id, True, 0)
+    return 0
+
+
+def refuse_existing_job(job_id: str) -> None:
+    if job_dir(job_id).exists():  # the import would overwrite refs/kr/jobs/<id> of that job
+        raise JobError(f"job {job_id} already exists")
+
+
+def import_bundle(job_id: str, spec: dict) -> dict:
+    """The work of import-bundle: the JSON result to print ({"ok": true, "commit": ...} or the failure reason)."""
     messages: List[str] = []
     log = messages.append
     bundle = spec["bundle"]
@@ -568,21 +603,18 @@ def cmd_import_bundle(job_id: str) -> int:
             verify = git("bundle", "verify", str(local), cwd=cache, check=False)
         if verify.returncode != 0:
             missing = "prerequisite" in (verify.stderr + verify.stdout).lower()
-            print(json.dumps({"ok": False, "reason": "missing-prerequisites" if missing else "invalid-bundle",
-                              "detail": verify.stderr.strip()[-500:], "log": messages}))
-            return 0
+            return {"ok": False, "reason": "missing-prerequisites" if missing else "invalid-bundle",
+                    "detail": verify.stderr.strip()[-500:], "log": messages}
         # A bundle can pass verify and still be incomplete (for example, made from a shallow clone).
         imported = git("fetch", "--quiet", str(local), f"+{bundle['ref']}:refs/kr/jobs/{job_id}", cwd=cache,
                        check=False)
         if imported.returncode != 0:
-            print(json.dumps({"ok": False, "reason": "invalid-bundle", "detail": imported.stderr.strip()[-500:],
-                              "log": messages}))
-            return 0
+            return {"ok": False, "reason": "invalid-bundle", "detail": imported.stderr.strip()[-500:],
+                    "log": messages}
         commit = git("rev-parse", f"refs/kr/jobs/{job_id}", cwd=cache).stdout.strip()
     finally:
         shutil.rmtree(str(tmp_dir), ignore_errors=True)
-    print(json.dumps({"ok": True, "commit": commit, "log": messages}))
-    return 0
+    return {"ok": True, "commit": commit, "log": messages}
 
 
 # ------------------------------------------------------------------ start / run
@@ -3314,7 +3346,7 @@ def cmd_doctor() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="kr-remote")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("start", "import-bundle", "_run", "workdir"):
+    for name in ("start", "import-bundle", "exec-run", "_run", "workdir"):
         sub.add_parser(name).add_argument("job")
     logs = sub.add_parser("logs")
     logs.add_argument("job")
@@ -3340,6 +3372,8 @@ def main() -> int:
             return 0
         if args.command == "import-bundle":
             return cmd_import_bundle(args.job)
+        if args.command == "exec-run":
+            return cmd_exec_run(args.job)
         if args.command == "_run":
             return cmd_run(args.job)
         if args.command == "logs":
