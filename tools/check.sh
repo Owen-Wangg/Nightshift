@@ -4,6 +4,9 @@
 # Steps whose inputs did not change are skipped (and listed). Changed paths come
 # from git diff against the merge base with upstream/main (then origin/main).
 # --all, CI=true or KR_CHECK_ALL=1 runs every step in full; so does no merge base.
+# Order: the fast lint steps run first (in parallel), then the pytest runs (and the
+# guard test), so lint failures show up early and the pytest runs get the cores.
+# A docs-only diff (every changed path under docs/ or *.md) skips pytest-default.
 # Tuning: KR_CHECK_NDEFAULT / KR_CHECK_N310 set the pytest -n values (default: the
 # cores split about 5:3 so the two pytest runs do not oversubscribe).
 set -u
@@ -44,8 +47,17 @@ PY310_FILES=()
 add_step() { STEPS+=("$1"); }
 skip_step() { SKIPPED+=("$1: $2"); }
 
-# Longest steps first so they overlap the short ones.
-add_step pytest-default
+# Docs-only diff: nothing changed that the default test suite reads.
+DOCS_ONLY=0
+if [ "$RUN_ALL" -eq 0 ] && [ -n "$CHANGED" ] && ! printf '%s\n' "$CHANGED" | grep -Evq '^docs/|\.md$'; then
+  DOCS_ONLY=1
+fi
+
+if [ "$DOCS_ONLY" -eq 1 ]; then
+  skip_step pytest-default "docs-only change (--all runs it)"
+else
+  add_step pytest-default
+fi
 
 if changed '^kr/(tests/(conftest\.py|__init__\.py)|pyproject\.toml|uv\.lock)$'; then
   add_step pytest-py310
@@ -68,14 +80,16 @@ add_step ruff-kiro
 if changed '^kiro/(run\.sh|git-credential-tokenvault|guard/hooks/run-guard\.sh|guard/test-guard\.sh)$'; then add_step shellcheck; else skip_step shellcheck "none of the checked shell scripts changed"; fi
 
 # Split the cores between the two pytest runs (about 5:3), unless overridden.
-N310_DEF=0
-case " ${STEPS[*]} " in
-  *" pytest-py310 "*)
-    N310_DEF=$(( CORES * 3 / 8 )); [ "$N310_DEF" -lt 1 ] && N310_DEF=1
-    if [ "${#PY310_FILES[@]}" -gt 0 ] && [ "$N310_DEF" -gt "${#PY310_FILES[@]}" ]; then N310_DEF="${#PY310_FILES[@]}"; fi
-    ;;
-esac
-ND_DEF=$(( CORES - N310_DEF )); [ "$ND_DEF" -lt 1 ] && ND_DEF=1
+# A pytest run that is alone gets every core.
+HAVE_DEFAULT=0; HAVE_310=0
+case " ${STEPS[*]} " in *" pytest-default "*) HAVE_DEFAULT=1 ;; esac
+case " ${STEPS[*]} " in *" pytest-py310 "*) HAVE_310=1 ;; esac
+N310_DEF=$CORES
+if [ "$HAVE_310" -eq 1 ] && [ "$HAVE_DEFAULT" -eq 1 ]; then N310_DEF=$(( CORES * 3 / 8 )); fi
+[ "$N310_DEF" -lt 1 ] && N310_DEF=1
+if [ "${#PY310_FILES[@]}" -gt 0 ] && [ "$N310_DEF" -gt "${#PY310_FILES[@]}" ]; then N310_DEF="${#PY310_FILES[@]}"; fi
+ND_DEF=$(( CORES - N310_DEF )); [ "$HAVE_310" -eq 0 ] && ND_DEF=$CORES
+[ "$ND_DEF" -lt 1 ] && ND_DEF=1
 NDEFAULT="${KR_CHECK_NDEFAULT:-$ND_DEF}"
 N310="${KR_CHECK_N310:-$N310_DEF}"
 [ "$N310" -lt 1 ] && N310=1
@@ -100,10 +114,14 @@ run_step() {
 
 total_start=$(date +%s)
 for sk in ${SKIPPED[@]+"${SKIPPED[@]}"}; do printf 'skipped %s\n' "$sk"; done
-for s in "${STEPS[@]}"; do
-  run_step "$s" &
+# Phase 1: fast lint steps. Phase 2: pytest runs and the guard test.
+for phase in lint slow; do
+  for s in "${STEPS[@]}"; do
+    case "$s" in pytest-*|test-guard) [ "$phase" = slow ] || continue ;; *) [ "$phase" = lint ] || continue ;; esac
+    run_step "$s" &
+  done
+  wait
 done
-wait
 
 failed=0
 for s in "${STEPS[@]}"; do

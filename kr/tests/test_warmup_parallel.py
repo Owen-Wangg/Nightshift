@@ -114,3 +114,54 @@ def test_tool_preread_reads_then_runs_the_binary(monkeypatch):
     monkeypatch.setattr(wu, "run", lambda args, **k: ran.append(args) or True)
     assert wu.warm_tool("jq", "--version") is True
     assert ran == [[sys.executable, "--version"]]
+
+
+def test_chromium_and_node_tools_are_last_and_missing_tools_are_skipped(monkeypatch, tmp_path):
+    wu = _load()
+    _stub_tools(wu, monkeypatch)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
+    monkeypatch.setattr(wu.os.path, "expanduser", lambda p: str(tmp_path / "home"))
+    assert wu.find_chromium() == "" and wu.warm_chromium() is False
+    assert wu.warm_node_tools() is False
+
+
+def test_chromium_reads_tree_then_runs_headless_on_about_blank(monkeypatch, tmp_path):
+    wu = _load()
+    tree = tmp_path / "chromium-1" / "chrome-linux"
+    tree.mkdir(parents=True)
+    (tree / "chrome").write_bytes(b"x")
+    (tree / "icudtl.dat").write_bytes(b"y")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(wu, "run", lambda args, **kw: calls.append((args, kw)) or True)
+    assert wu.warm_chromium() is True
+    assert calls[0][0][0] == str(tree / "chrome") and "--headless" in calls[0][0] and calls[0][0][-1] == "about:blank"
+    assert calls[0][1] == {"strict": True}
+
+
+def test_no_warmup_command_starts_after_the_deadline(monkeypatch, tmp_path):
+    wu = _load()
+    tree = tmp_path / "chromium-1"
+    tree.mkdir()
+    (tree / "chrome").write_bytes(b"x")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
+    monkeypatch.setattr(wu.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(wu, "_deadline", wu.time.monotonic() - 1)
+    started = []
+    monkeypatch.setattr(wu.subprocess, "run", lambda *a, **k: started.append(a))
+    assert wu.warm_chromium() is False and wu.warm_node_tools() is False
+    assert started == []
+
+
+def test_strict_run_caps_the_timeout_at_what_is_left(monkeypatch):
+    wu = _load()
+    seen = {}
+    monkeypatch.setattr(wu.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(wu, "_deadline", wu.time.monotonic() + 5)
+
+    def fake(args, **kw):
+        seen["t"] = kw["timeout"]
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(wu.subprocess, "run", fake)
+    assert wu.run(["x"], strict=True) is True and seen["t"] <= 5

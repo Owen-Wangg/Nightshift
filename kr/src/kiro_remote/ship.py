@@ -230,7 +230,9 @@ def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str, t
         url = out.splitlines()[-1].strip() if out else ""
         if not url:
             raise KrError("gh pr create printed no PR URL.")
-    if existing and existing[0].get("headRefOid"):  # the list already told base (checked above) and head
+    if not existing:  # created above with --base main from the tested branch; `--match-head-commit` guards the merge
+        pr_head = head
+    elif existing[0].get("headRefOid"):  # the list already told base (checked above) and head
         pr_head = str(existing[0]["headRefOid"])
     else:
         pr_head = check_pr(root, det, url)
@@ -244,14 +246,17 @@ def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str, t
     return url
 
 
-def fast_forward_main(root: Path, det: dict) -> None:
+def fast_forward_main(root: Path, det: dict, push: bool = True) -> None:
+    """Move local main to the upstream's. `push=False` leaves the push of main to `delete_merged(push_main=True)`,
+    so main and the branch deletes go in one `git push`."""
     ur, fr = det["upstream_remote"], det["fork_remote"]
     if git(root, "rev-parse", "--abbrev-ref", "HEAD") == MAIN:
         git(root, "fetch", ur, MAIN)
         git(root, "merge", "--ff-only", f"refs/remotes/{ur}/{MAIN}")
     else:
         git(root, "fetch", ur, f"{MAIN}:{MAIN}")  # git refuses this unless it is a fast-forward
-    git(root, "push", fr, f"{MAIN}:{MAIN}")
+    if push:
+        git(root, "push", fr, f"{MAIN}:{MAIN}")
 
 
 def fork_default(root: Path, remote: str) -> str:
@@ -263,17 +268,59 @@ def fork_default(root: Path, remote: str) -> str:
     return ""
 
 
-def delete_merged(root: Path, remote: str, branches: list[str], into: str = "") -> tuple[list[str], list[str]]:
-    """(deleted, kept). A branch goes only when it is an agent/* branch or the integration branch, is not the
-    fork's default branch, and the fork's copy is an ancestor of local main."""
-    default = fork_default(root, remote)
-    names = [n for n in dict.fromkeys(branches)
-             if not (n in mr.PROTECTED or n == default or not (n.startswith("agent/") or n == into))]
-    if not names:
-        return [], []
-    if run(["git", "fetch", remote, *names], cwd=root, check=False).returncode != 0:
+def candidate_names(branches: list[str], into: str, default: str) -> list[str]:
+    """The branches that may be deleted: agent/* or the integration branch, never protected or the fork's default."""
+    return [n for n in dict.fromkeys(branches)
+            if not (n in mr.PROTECTED or n == default or not (n.startswith("agent/") or n == into))]
+
+
+def fetch_branches(root: Path, remote: str, names: list[str]) -> None:
+    if names and run(["git", "fetch", remote, *names], cwd=root, check=False).returncode != 0:
         for name in names:  # one may be gone on the fork; fetch each so the others still count
             run(["git", "fetch", remote, name], cwd=root, check=False)
+
+
+def prefetch_deletable(root: Path, remote: str, branches: list[str], into: str) -> tuple[str, list[str]]:
+    """(default branch, candidate names), with the candidates fetched. Reads only, so it can run in a thread
+    while the PR is merged."""
+    default = fork_default(root, remote)
+    names = candidate_names(branches, into, default)
+    fetch_branches(root, remote, names)
+    return default, names
+
+
+def _push_main(root: Path, remote: str, gone: list[str]) -> set[str]:
+    """One `git push` that sends main and deletes `gone`. Returns the deleted names. A main that did not go
+    raises the same error `git push remote main:main` did."""
+    args = ["git", "push", "--porcelain", remote, f"{MAIN}:{MAIN}"] + [f":refs/heads/{n}" for n in gone]  # `:ref` deletes; --delete would hit main too
+    res = run(args, cwd=root, check=False)
+    ok, main_ok = set(), res.returncode == 0
+    for line in (res.stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        if parts[0] == "-" and "[deleted]" in parts[2]:
+            ok.add(parts[1].lstrip(":").removeprefix("refs/heads/"))
+        elif parts[1].startswith(f"refs/heads/{MAIN}:"):
+            main_ok = parts[0] in (" ", "*", "=", "+")
+    if not main_ok:
+        raise KrError(f"git push {remote} {MAIN}:{MAIN} failed: {(res.stderr or res.stdout).strip()}")
+    if res.returncode == 0 and not ok:
+        ok = set(gone)  # no porcelain lines to read; git reported success
+    return ok
+
+
+def delete_merged(root: Path, remote: str, branches: list[str], into: str = "",
+                  prefetched: tuple[str, list[str]] | None = None,
+                  push_main: bool = False) -> tuple[list[str], list[str]]:
+    """(deleted, kept). A branch goes only when it is an agent/* branch or the integration branch, is not the
+    fork's default branch, and the fork's copy is an ancestor of local main.
+
+    `prefetched` is the result of prefetch_deletable. With `push_main`, main is pushed in the same `git push`
+    as the deletes (one push, one connection); it is pushed even when nothing is deleted."""
+    if prefetched is None:
+        prefetched = prefetch_deletable(root, remote, branches, into)
+    _default, names = prefetched
     deleted, kept, gone = [], [], []
     for name in names:
         ref = f"refs/remotes/{remote}/{name}"
@@ -283,16 +330,19 @@ def delete_merged(root: Path, remote: str, branches: list[str], into: str = "") 
             gone.append(name)
         else:
             kept.append(name)
-    if not gone:
-        return deleted, kept
-    res = run(["git", "push", "--porcelain", remote, "--delete", *gone], cwd=root, check=False)
-    ok = set()
-    for line in (res.stdout or "").splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 3 and parts[0] == "-" and "[deleted]" in parts[2]:
-            ok.add(parts[1].lstrip(":").removeprefix("refs/heads/"))
-    if res.returncode == 0 and not ok:
-        ok = set(gone)  # no porcelain lines to read; git reported success
+    if push_main:
+        ok = _push_main(root, remote, gone)
+    elif gone:
+        res = run(["git", "push", "--porcelain", remote, "--delete", *gone], cwd=root, check=False)
+        ok = set()
+        for line in (res.stdout or "").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[0] == "-" and "[deleted]" in parts[2]:
+                ok.add(parts[1].lstrip(":").removeprefix("refs/heads/"))
+        if res.returncode == 0 and not ok:
+            ok = set(gone)
+    else:
+        ok = set()
     for name in gone:
         if name in ok:
             deleted.append(name)
@@ -374,15 +424,22 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
         say(f"kr merge exited {code}; nothing was shipped.")
         return code
     head = tested_head(root, det, into, result)
-    url = open_and_merge_pr(root, det, into, title, head, result.get("test_exit"), no_test)
+    fr, ur = det["fork_remote"], det["upstream_remote"]
+    # Reads the clean-up needs (the fork's default branch, the branches to delete) run while the PR is merged.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        early = pool.submit(prefetch_deletable, root, fr, [*result.get("merged", []), into], into)
+        try:
+            url = open_and_merge_pr(root, det, into, title, head, result.get("test_exit"), no_test)
+        finally:
+            early.exception()  # never leave the fetch running into the next git call
     # Tests count as passed only if they ran, exited 0, and ran on the head that was merged (checked above).
     tested_sha = str(result.get("head") or "")
     passed = bool(test) and result.get("test_exit") == 0 and tested_sha == head
     say(f"Merged {url}")
-    fr, ur = det["fork_remote"], det["upstream_remote"]
     try:
-        fast_forward_main(root, det)
-        deleted, kept = delete_merged(root, fr, [*result.get("merged", []), into], into)
+        fast_forward_main(root, det, push=False)
+        deleted, kept = delete_merged(root, fr, [*result.get("merged", []), into], into,
+                                      prefetched=early.result(), push_main=True)
     except KrError as err:
         say(f"The PR {url} is already merged; only the local clean-up failed: {err}")
         say("Recover with:")

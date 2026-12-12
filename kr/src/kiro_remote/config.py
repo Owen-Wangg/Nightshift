@@ -33,6 +33,11 @@ def progress_stream():
     return sys.stdout if choice == "stdout" else sys.stderr
 
 
+def pool_topup_enabled() -> bool:
+    """The pool refills itself after a claim unless KR_POOL_TOPUP is 0, false, no or off."""
+    return os.environ.get("KR_POOL_TOPUP", "").strip().lower() not in ("0", "false", "no", "off")
+
+
 def config_dir() -> Path:
     return Path(os.environ.get("KR_CONFIG_DIR") or Path.home() / ".kiro-remote")
 

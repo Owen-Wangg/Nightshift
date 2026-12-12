@@ -730,7 +730,8 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             protect_tests: bool = False, role: str | None = None, stop_when_done: bool = False,
             timeout_minutes: float | None = None, allow_overlap: bool = False,
             engine: str | None = None, max_usd: float | None = None, _session: str | None = None,
-            _indexes: list[int] | None = None, _ready: threading.Event | None = None) -> int:
+            _indexes: list[int] | None = None, _ready: threading.Event | None = None,
+            wait: bool = False, report: bool = False, tail: int = 20) -> int:
     """Start one background job per prompt line, all with the same repo and base.
 
     With --new-session and idle warm pool sessions, the jobs are spread over them (round robin, at most
@@ -745,7 +746,9 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     With stop_when_done, waits for the jobs it started (exit_code files in S3, no session needed) and
     then stops the session, unless another job of yours still runs on it.
     """
-    if timeout_minutes is not None and not stop_when_done:
+    if wait and stop_when_done:
+        raise KrError("--wait and --stop-when-done both wait for the jobs; use one (--stop-when-done also stops the session).")
+    if timeout_minutes is not None and not stop_when_done and not wait:
         raise KrError("--timeout only applies together with --stop-when-done.")
     if timeout_minutes is not None and not (math.isfinite(timeout_minutes) and timeout_minutes > 0):
         raise KrError("--timeout must be more than 0 minutes.")
@@ -774,7 +777,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                 "prompt_file": prompt_file, "repo_arg": repo_arg, "base": base, "model": model, "new_session": True,
                 "max_jobs": max_jobs, "protect_tests": protect_tests, "role": role, "stop_when_done": stop_when_done,
                 "timeout_minutes": timeout_minutes, "allow_overlap": allow_overlap, "engine": engine,
-                "max_usd": max_usd})
+                "max_usd": max_usd, "wait": wait, "report": report, "tail": tail})
         _session = groups[0][0] if groups else None
     if _indexes is not None:
         entries = [entries[i] for i in _indexes]
@@ -891,6 +894,10 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
         else:
             code = _stop_when_done(ctx, remote, started,
                                    FAN_TIMEOUT_MINUTES if timeout_minutes is None else timeout_minutes)
+    if wait and started:
+        from .wait import cmd_wait
+
+        code = cmd_wait(ctx, started, timeout_minutes, report=report, tail=tail)
     if problem:
         raise problem
     if failures:

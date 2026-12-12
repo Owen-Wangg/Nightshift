@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 from .aws import parallel_map
-from .config import KrError, State, atomic_write, config_dir, file_lock
+from .config import KrError, State, atomic_write, config_dir, file_lock, pool_topup_enabled
 from .output import say
 from .remote import new_session_id
 from .sessions import _refuse_unreadable, duration, probably_alive, rejected_session_id
@@ -45,6 +48,18 @@ def _read() -> tuple[dict[str, float], dict[str, str]]:
     repos = data.get("repos")
     repos = {str(k): str(v) for k, v in repos.items() if v} if isinstance(repos, dict) else {}
     return sessions, repos
+
+
+def _size_path():
+    return config_dir() / "pool-size.json"
+
+
+def pool_size() -> int:
+    """The size the pool is refilled to after a claim (set by `kr pool start`); 0 when unknown."""
+    try:
+        return max(int(json.loads(_size_path().read_text(encoding="utf-8-sig"))["size"]), 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
 
 
 def _load() -> dict[str, float]:
@@ -266,10 +281,62 @@ def claim(ctx: Context, mode: str = "exec", repo: str | None = None, keep: bool 
                 ctx.state.track_session(session_id, mode)
                 if keep:
                     hold(session_id)
+                topup(ctx)
                 return session_id
     except Exception as error:  # noqa: BLE001
         say(f"Couldn't use the warm pool ({error}); starting a cold session.")
     return None
+
+
+TOPUP_WINDOW = 300  # seconds a requested top-up counts as still warming
+TOPUP_ENV = "KR_POOL_TOPUP_CHILD"  # set on the detached `kr pool start`: it must not change the pool size
+
+
+def _spawn_topup(ctx: Context, count: int) -> None:
+    """Start `kr pool start count` detached, so the sessions warm while the claimed job runs."""
+    argv = [sys.executable, "-m", "kiro_remote.cli"]
+    for flag in ("profile", "region"):
+        value = getattr(ctx.cfg, flag, None)
+        if isinstance(value, str) and value:
+            argv += [f"--{flag}", value]
+    argv += ["pool", "start", str(count)]
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     env={**os.environ, TOPUP_ENV: "1"}, **kwargs)
+
+
+def topup(ctx: Context) -> int:
+    """After a claim: start one detached background warm that refills the pool to its size. Never raises.
+    Free sessions plus warm-ups already requested in the last TOPUP_WINDOW seconds count; the pool cap holds.
+    Off with KR_POOL_TOPUP=0. Returns how many sessions were requested."""
+    try:
+        size = pool_size()
+        if size <= 0 or not pool_topup_enabled():
+            return 0
+        stamp = _path().with_name("pool-topup.json")
+        with file_lock(_path().with_suffix(".lock")):
+            members, _ = _read()
+            now = time.time()
+            free = sum(1 for claimed in members.values() if now - claimed >= CLAIM_SECONDS)
+            since, pending = now, 0
+            try:
+                data = json.loads(stamp.read_text(encoding="utf-8-sig"))
+                if now - float(data["t"]) < TOPUP_WINDOW:
+                    since, pending = float(data["t"]), int(data["n"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            count = min(size - free - pending, MAX_POOL - len(members) - pending)
+            if count <= 0:
+                return 0
+            atomic_write(stamp, json.dumps({"t": since, "n": pending + count}))
+        _spawn_topup(ctx, count)
+        return count
+    except Exception:  # noqa: BLE001 - a missing refill only costs a cold start later
+        return 0
 
 
 def is_pooled(session_id: str) -> bool:
@@ -279,13 +346,21 @@ def is_pooled(session_id: str) -> bool:
 # ------------------------------------------------------------------ commands
 
 
-def _warm(ctx: Context, session_id: str, root, repo: dict, subdir) -> None:
-    """Run a trivial job that creates the exec workspace and syncs kr/.venv, and wait for it."""
+def _warm(ctx: Context, session_id: str, root, repo: dict, subdir, shared=None) -> None:
+    """Run a trivial job that creates the exec workspace and syncs kr/.venv, and wait for it.
+    The microVM boots in the background while the snapshot is built and uploaded (shared: one snapshot for
+    all the sessions of one `kr pool start`)."""
     from . import commands as c
 
     remote = ctx.remote(session_id)
     job_id = c.new_job_id()
-    c._import_changes(ctx, remote, root, job_id, repo, False)
+    waker = c._BackgroundWake(remote)
+    try:
+        c._import_changes(ctx, remote, root, job_id, repo, False, shared, waker.join)
+        waker.join()  # a no-op when _import_changes already joined (its error is raised once)
+    except BaseException:
+        waker.thread.join()  # no wake may race the stop cmd_pool_start does for a failed warm-up
+        raise
     spec = {"mode": "exec", "command": WARM_COMMAND, "repo": repo, "subdir": None}
     c._start_recorded(ctx, remote, job_id, "exec", repo["slug"], "kr pool warm-up", spec)
     state = c.follow(remote, job_id)
@@ -324,6 +399,10 @@ def cmd_pool_start(ctx: Context, count: int) -> int:
     for session_id in ids:
         ctx.state.track_session(session_id, "exec")
     ctx.state.save()
+    if not os.environ.get(TOPUP_ENV):  # a top-up refills the pool; it does not resize it
+        with contextlib.suppress(OSError):
+            atomic_write(_size_path(), json.dumps({"size": min(len(live) + count, MAX_POOL)}))
+    shared = c.SharedSnapshots(ctx, root, f"pool-{c.new_job_id()}")  # one snapshot for every session
     ctx.s3()  # create the client before the threads share the AWS session
     say(f"Starting and warming {count} session(s) in parallel (about 25 s each, longer for the first uv sync).")
 
@@ -334,7 +413,7 @@ def cmd_pool_start(ctx: Context, count: int) -> int:
     def one(session_id: str):
         """(warm-up error, stop error): both None when the session is in the pool."""
         try:
-            _warm(ctx, session_id, root, repo, None)
+            _warm(ctx, session_id, root, repo, None, shared)
             with lock:
                 if interrupted.is_set():
                     raise KrError("interrupted")
@@ -446,6 +525,8 @@ def cmd_pool_stop(ctx: Context) -> int:
         if readable:
             ctx.state.forget_session(session_id)
         forget([session_id])
+    with contextlib.suppress(OSError):
+        _size_path().unlink(missing_ok=True)
     if readable:
         ctx.state.save()
     return 1 if failed else 0

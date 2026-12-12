@@ -2499,6 +2499,22 @@ def heartbeat_live(job_id: str, stop: threading.Event, log=None, interval: float
             return
 
 
+def _foreign_id(ident: int) -> bool:
+    """True when ident may be signalled as a process group or session id of a job: at least 2 (0 is our own
+    group, 1 is init, negatives are other calls' conventions) and not our own pid, group or session."""
+    try:
+        ident = int(ident)
+    except (TypeError, ValueError):
+        return False
+    if ident < 2:
+        return False
+    try:
+        own = {os.getpid(), os.getpgrp(), os.getsid(0)}
+    except (OSError, AttributeError):
+        own = {os.getpid()}
+    return ident not in own
+
+
 def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE_SECONDS) -> int:
     """Stop processes the job left behind that left its process group (setsid, double fork).
 
@@ -2509,8 +2525,14 @@ def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE
     session. Returns how many processes were signalled."""
     if not sys.platform.startswith("linux"):
         return 0
+    if not _foreign_id(leader_pid):
+        return 0  # session 0, 1 or our own would match processes outside the job
     marker = f"KR_JOB_ID={job_id}".encode()
     me = os.getpid()
+    try:
+        mine_groups = {os.getpgrp(), os.getsid(0)}
+    except (OSError, AttributeError):
+        mine_groups = set()
 
     def find() -> List[int]:
         found = []
@@ -2519,7 +2541,7 @@ def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE
         except OSError:
             return found
         for name in names:
-            if not name.isdigit() or int(name) == me:
+            if not name.isdigit() or int(name) < 2 or int(name) == me:
                 continue
             pid = int(name)
             try:
@@ -2528,6 +2550,8 @@ def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE
                 fields = stat[stat.rindex(b")") + 2:].split()
                 if fields[0] == b"Z":
                     continue  # already dead; only waiting to be reaped
+                if int(fields[2]) in mine_groups or int(fields[3]) in mine_groups:
+                    continue  # shares our group or session: not the job's, whatever its environment says
                 mine = int(fields[3]) == leader_pid
             except (OSError, ValueError, IndexError):
                 continue
@@ -2627,6 +2651,8 @@ def kill_process_group(proc: subprocess.Popen, grace: Optional[float] = None) ->
     with only zombies left counts as empty."""
     if grace is None:
         grace = KILL_GRACE_SECONDS  # read at call time so tests can shorten it
+    if not _foreign_id(proc.pid):
+        return  # never signal group 0/1 or our own group or session
     saved = {}
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         try:
@@ -2687,9 +2713,9 @@ def _kill_new_sessions_of_ours() -> None:
             ppid, sid = int(fields[1]), int(fields[3])
         except (OSError, IndexError, ValueError):
             continue
-        if ppid != me:
+        if ppid != me or int(entry) < 2:
             continue
-        if sid == int(entry):
+        if sid == int(entry) and _foreign_id(int(entry)):
             try:
                 os.killpg(int(entry), signal.SIGKILL)
             except OSError:
@@ -2724,6 +2750,8 @@ def run_job_process(cmd: List[str], timeout: float, job_id: Optional[str] = None
         raise
     # The job exited by itself: stop what it left running in the group (background servers, watchers).
     try:
+        if not _foreign_id(proc.pid):
+            raise OSError
         os.killpg(proc.pid, 0)
     except OSError:
         pass

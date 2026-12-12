@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import threading
 import types
 
 import pytest
@@ -213,6 +214,7 @@ class FakeClient:
 class FakeConsole:
     def __init__(self, keys=()):
         self.keys, self.entered, self.exited = list(keys), False, False
+        self._idle = threading.Event()  # never set: read() blocks on it instead of spinning
 
     def __enter__(self):
         self.entered = True
@@ -224,9 +226,9 @@ class FakeConsole:
     def read(self):
         if self.keys:
             return self.keys.pop(0)
-        import time
-
-        time.sleep(0.01)
+        # Block (not spin) when there is nothing to read, even if time.sleep is patched. After
+        # __exit__ the reader thread is only a daemon waiting for the process to end, so wait longer.
+        self._idle.wait(1.0 if self.exited else 0.01)
         return b""
 
 

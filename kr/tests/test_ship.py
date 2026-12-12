@@ -208,7 +208,7 @@ def test_ship_happy_path_order(monkeypatch):
     create = next(i for i, c in enumerate(flat) if c.startswith("gh pr create"))
     assert "--head me:integration/x" in flat[create] and "--repo o/r" in flat[create] and "--title T" in flat[create]
     order = [next(i for i, c in enumerate(flat) if c.startswith(p)) for p in
-             ("gh pr create", "gh pr merge", "git push origin main:main")]
+             ("gh pr create", "gh pr merge", "git push --porcelain origin main:main")]
     assert order == sorted(order)
     assert any(c.startswith("git merge --ff-only") for c in flat)
     assert all("--force" not in c and " -f" not in c for c in flat)
@@ -219,8 +219,8 @@ def test_ship_deletes_only_merged_branches_and_into(monkeypatch):
     calls: list = []
     patch_common(monkeypatch, calls, result={"merged": ["agent/x"], "head": "abc"}, pr_head="abc")
     seen = []
-    monkeypatch.setattr(ship, "delete_merged", lambda root, remote, br, into="": seen.append(br) or (br, []))
-    monkeypatch.setattr(ship, "fast_forward_main", lambda root, det: None)
+    monkeypatch.setattr(ship, "delete_merged", lambda root, remote, br, into="", **kw: seen.append(br) or (br, []))
+    monkeypatch.setattr(ship, "fast_forward_main", lambda root, det, push=True: None)
     ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     assert seen == [["agent/x", "integration/x"]]
 
@@ -250,7 +250,7 @@ def test_ship_prints_pr_url_when_pr_merge_fails(monkeypatch, capsys):
 
 
 def test_ship_prints_recovery_when_step_after_merge_fails(monkeypatch, capsys):
-    patch_common(monkeypatch, [], fail="git push origin main:main")
+    patch_common(monkeypatch, [], fail="git push --porcelain origin main:main")
     with pytest.raises(KrError):
         ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     err = capsys.readouterr().err
@@ -343,7 +343,7 @@ def test_ship_refuses_open_pr_with_another_base(monkeypatch):
 
 def test_ship_refuses_created_pr_with_wrong_base(monkeypatch):
     calls: list = []
-    patch_common(monkeypatch, calls, pr_base="develop")
+    patch_common(monkeypatch, calls, pr_base="develop", prs=reused("main"))
     with pytest.raises(KrError, match="targets develop, not main"):
         ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     assert not any(c[:3] == ["gh", "pr", "merge"] for c in calls)
@@ -359,7 +359,7 @@ def test_ship_refuses_when_upstream_default_is_not_main(monkeypatch):
 
 def test_ship_refuses_pr_whose_head_is_not_the_tested_sha(monkeypatch):
     calls: list = []
-    patch_common(monkeypatch, calls, pr_head="zzz", result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0})
+    patch_common(monkeypatch, calls, pr_head="zzz", prs=reused("main"), result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0})
     with pytest.raises(KrError, match="tested head is abc123"):
         ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
     assert not any(c[:3] == ["gh", "pr", "merge"] for c in calls)
@@ -426,3 +426,54 @@ def test_delete_merged_only_agent_branches_and_into(repos):
     deleted, _ = ship.delete_merged(repos.clone, "origin", [*names, "main"], "integration/x")
     assert deleted == ["agent/a", "integration/x"]
     assert "staging" in ship.fork_heads(repos.clone, "origin")
+
+
+def test_ship_does_not_view_a_pr_it_just_created(monkeypatch):
+    calls: list = []
+    patch_common(monkeypatch, calls, pr_head="zzz", result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0})
+    assert ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None) == 0
+    assert not any(c[:3] == ["gh", "pr", "view"] for c in calls)
+    assert any(c[-2:] == ["--match-head-commit", "abc123"] for c in calls)
+
+
+def test_ship_pushes_main_and_the_deletes_in_one_push(monkeypatch):
+    calls: list = []
+    patch_common(monkeypatch, calls, result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0})
+    monkeypatch.setattr(ship, "fork_default", lambda root, remote: "main")
+    ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
+    pushes = [c for c in calls if c[:2] == ["git", "push"]]
+    assert len(pushes) == 1
+    assert pushes[0] == ["git", "push", "--porcelain", "origin", "main:main", ":refs/heads/agent/x",
+                         ":refs/heads/integration/x"]
+
+
+def test_push_main_failure_raises_the_main_push_error(monkeypatch):
+    out = "To x\n!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\nDone\n"
+    monkeypatch.setattr(ship, "run", lambda args, cwd=None, check=True: subprocess.CompletedProcess(args, 1, out, "denied"))
+    with pytest.raises(KrError, match="git push origin main:main failed"):
+        ship._push_main("/repo", "origin", ["agent/x"])
+
+
+def test_push_main_reports_only_the_deleted_branches(monkeypatch):
+    out = ("To x\n \trefs/heads/main:refs/heads/main\t1..2\n-\t:refs/heads/agent/a\t[deleted] (ref)\n"
+           "!\t:refs/heads/agent/b\t[remote rejected]\nDone\n")
+    monkeypatch.setattr(ship, "run", lambda args, cwd=None, check=True: subprocess.CompletedProcess(args, 1, out, ""))
+    assert ship._push_main("/repo", "origin", ["agent/a", "agent/b"]) == {"agent/a"}
+
+
+def test_delete_merged_with_push_main_sends_main_and_deletes_in_one_push(repos):
+    g(repos.clone, "checkout", "-b", "agent/in-main", "main")
+    commit(repos.clone, "in-main")
+    g(repos.clone, "push", "origin", "agent/in-main")
+    g(repos.clone, "checkout", "main")
+    g(repos.clone, "merge", "--no-ff", "-m", "m", "agent/in-main")
+    deleted, kept = ship.delete_merged(repos.clone, "origin", ["agent/in-main"], push_main=True)
+    assert (deleted, kept) == (["agent/in-main"], [])
+    assert g(repos.fork, "rev-parse", "main") == g(repos.clone, "rev-parse", "main")
+    assert ship.fork_heads(repos.clone, "origin") == ["main"]
+
+
+def test_delete_merged_with_push_main_pushes_main_when_nothing_is_deleted(repos):
+    commit(repos.clone, "ahead")
+    assert ship.delete_merged(repos.clone, "origin", ["agent/gone"], push_main=True) == ([], [])
+    assert g(repos.fork, "rev-parse", "main") == g(repos.clone, "rev-parse", "main")

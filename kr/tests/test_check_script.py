@@ -58,3 +58,11 @@ def test_skip_logic_and_all_overrides():
         assert needle in text
     for step in ("test-guard", "shellcheck", "cfn-lint", "bandit", "pytest-py310"):
         assert f"skip_step {step} " in text
+
+
+def test_lint_runs_before_pytest_and_docs_only_skips_default():
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "for phase in lint slow" in text
+    assert "pytest-*|test-guard" in text
+    assert 'skip_step pytest-default "docs-only change' in text
+    assert "DOCS_ONLY" in text

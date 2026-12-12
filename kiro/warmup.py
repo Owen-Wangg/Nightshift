@@ -58,15 +58,19 @@ def step(name, fn) -> None:
         log(name, started, f"failed: {type(error).__name__}: {error}")
 
 
-def run(args, cwd=None, stdin_text=None) -> bool:
-    """Run a command with output discarded; the timeout is the step cap or what is left of the budget."""
+def run(args, cwd=None, stdin_text=None, strict=False) -> bool:
+    """Run a command with output discarded; the timeout is the step cap or what is left of the budget.
+    strict: never wait past the deadline (no 1 s minimum); a spent budget is a failed step."""
     if not shutil.which(args[0]) and not os.path.exists(args[0]):
+        return False
+    if strict and remaining() <= 0:
         return False
     try:
         result = subprocess.run(args, cwd=cwd, input=stdin_text,  # nosec B603
                                 stdin=None if stdin_text is not None else subprocess.DEVNULL,
                                 text=stdin_text is not None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=max(1.0, min(STEP_SECONDS, remaining())), check=False)
+                                timeout=(max(0.1, min(STEP_SECONDS, remaining())) if strict
+                                         else max(1.0, min(STEP_SECONDS, remaining()))), check=False)
     except subprocess.TimeoutExpired:
         return False
     return result.returncode == 0
@@ -186,6 +190,51 @@ def warm_playwright() -> bool:
     return True  # not installed here: nothing to warm
 
 
+def find_chromium() -> str:
+    """The playwright chromium executable, or "" when no browser is installed."""
+    roots = [os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""), os.path.expanduser("~/.cache/ms-playwright")]
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for entry in sorted(os.listdir(root)):
+            if not entry.startswith("chromium"):
+                continue
+            for dirpath, _dirs, files in os.walk(os.path.join(root, entry)):
+                for file_name in files:
+                    if file_name in ("chrome", "headless_shell", "chrome.exe"):
+                        return os.path.join(dirpath, file_name)
+    return ""
+
+
+def warm_chromium() -> bool:
+    """Read the playwright chromium tree, then run the browser once headless on about:blank. The first browser
+    use of a fresh VM takes 46 to 49 s, later ones about 1 s. Never runs past the warm-up deadline."""
+    binary = find_chromium()
+    if not binary:
+        return False  # not installed: nothing to warm
+    # Read the tree that holds the binary (its folder: libraries, snapshots, locales), stopping at the deadline.
+    for dirpath, _dirs, files in os.walk(os.path.dirname(binary)):
+        for file_name in files:
+            if remaining() <= 0:
+                return False
+            try:
+                read_file(os.path.join(dirpath, file_name))
+            except OSError:
+                pass
+    return run([binary, "--headless", "--no-sandbox", "--disable-gpu", "--dump-dom", "about:blank"], strict=True)
+
+
+def warm_node_tools() -> bool:
+    """node, npx cdk --version and tsc --version, each only if present; one that fails is skipped."""
+    ok = False
+    for args in (["node", "--version"], ["npx", "--no-install", "cdk", "--version"], ["tsc", "--version"]):
+        if remaining() <= 0:
+            break
+        if shutil.which(args[0]):
+            ok = run(args, strict=True) or ok
+    return ok
+
+
 def warm_git_steps(tmp: str) -> None:
     """The git repository steps share one worker and run one after the other, each in its own folder."""
     for name, fn in (("job-start", warm_job_start), ("cold-git", warm_exec_git)):
@@ -214,6 +263,9 @@ def main() -> int:
             ("playwright", warm_playwright),
             ("cold-dirs", warm_cold_dirs),
             ("tmux", warm_tmux),
+            # Last, so they take whatever budget is left and never delay the steps above.
+            ("chromium", warm_chromium),
+            ("node-tools", warm_node_tools),
         ]
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             for name, fn in steps:

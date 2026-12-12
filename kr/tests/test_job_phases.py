@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -131,7 +132,9 @@ def test_run_sh_appends_name_and_epoch_ms(tmp_path):
     lines = phase_file.read_text().splitlines()
     assert [line.split()[0] for line in lines] == ["start", "env_loaded", "one", "two"]
     stamps = [int(line.split()[1]) for line in lines]
-    assert stamps == sorted(stamps) and before - 1000 <= stamps[0] <= int(time.time() * 1000) + 1000
+    # Separate date calls read the wall clock, which a CI runner can step back a little (seen: 0.7 s).
+    assert all(b >= a - 2000 for a, b in itertools.pairwise(stamps))
+    assert before - 2000 <= stamps[0] <= int(time.time() * 1000) + 2000
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runs bash")

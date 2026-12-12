@@ -393,6 +393,9 @@ class SessionRegistry:
                 unhealthy = False
             if not unhealthy and session not in self.live:
                 return
+            if not unhealthy and healthy and self.use_pool and not self.keep and self._to_pool(session):
+                self.live.discard(session)
+                return
             self.live.discard(session)
         if unhealthy:
             with contextlib.suppress(Exception):  # pool.json is only a hint; the stop below matters
@@ -408,6 +411,21 @@ class SessionRegistry:
                 self.ctx.state.save()
             except Exception as error:  # noqa: BLE001 - only the local record is stale
                 say(f"Couldn't update the local state: {error}")
+
+    def _to_pool(self, session: str) -> bool:
+        """Give a healthy cold session of this run to the pool (its workspace is ready) instead of stopping it,
+        unless the pool is full. Called with the lock held. False means: stop it as before."""
+        try:
+            if len(pool_ids()) >= warm_pool.MAX_POOL:
+                return False
+            warm_pool.add(session, self.repo)
+            self.ctx.state.track_session(session)  # idle time restarts
+            self.ctx.state.save()
+            return True
+        except Exception:  # noqa: BLE001 - any problem: stop the session as before
+            with contextlib.suppress(Exception):
+                warm_pool.forget([session])
+            return False
 
     def stop_all(self) -> None:
         with self.lock:

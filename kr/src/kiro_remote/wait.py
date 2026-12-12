@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError, ReadTimeoutError
@@ -9,7 +10,6 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from .aws import (
     HEARTBEAT_STALE_SECONDS,
-    QUICK_POLL_FIRST_SECONDS,
     job_prefix,
     login_hint,
     parallel_map,
@@ -20,7 +20,9 @@ from .aws import (
 from .config import STOPPED_EXIT, KrError, strip_urls
 from .output import say
 
-POLL_SECONDS = 12  # longest wait between checks; the first ones are shorter (poll_delay)
+POLL_SECONDS = 3  # longest wait between checks; the first ones are shorter (poll_delay)
+FIRST_POLL_SECONDS = 0.5  # first two waits: 0.5, 0.5, 1, 2, then 3 s
+REPORT_TAIL_LINES = 20  # default for --tail
 TIMEOUT_EXIT = 124  # like timeout(1), so a script can tell "still running" from "failed"
 MAX_READ_FAILURES = 5  # S3 reads that fail in a row before kr gives up
 
@@ -82,7 +84,7 @@ def _row(job_id: str, state: str) -> str:
 
 
 def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bool = False,
-             all_running: bool = False, *, sleep=time.sleep, clock=time.time) -> int:
+             all_running: bool = False, *, report: bool = False, tail: int = REPORT_TAIL_LINES, sleep=time.sleep, clock=time.time) -> int:
     """Wait for the jobs. Exit codes: 0 when every job that ended exited 0 (with --any: the first to end did),
     1 when a job failed, 125 when none failed but a job was stopped (its session ended before it finished),
     124 on timeout, 130 on Ctrl+C, 2 on an error (expired login, S3 unreadable). Jobs are never cancelled."""
@@ -106,9 +108,10 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
     ids = list(dict.fromkeys(ids))
     deadline = None if timeout_min is None else clock() + timeout_min * 60
     states = dict.fromkeys(ids, "running")
-    say(f"Waiting for {len(ids)} job(s); checking every 3 to {POLL_SECONDS} s. Ctrl+C stops waiting, not the jobs.")
+    say(f"Waiting for {len(ids)} job(s); checking every {FIRST_POLL_SECONDS:g} to {POLL_SECONDS} s. Ctrl+C stops waiting, not the jobs.")
     failures = 0
     polls = 0
+    reported: set[str] = set()
     try:
         while True:
             try:
@@ -129,6 +132,8 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                         state = "stopped"
                     states[job_id] = state
                 failures = 0
+                if report:
+                    _report_new(ctx, s3, bucket, ids, states, reported, tail)
             except (BotoCoreError, ClientError) as error:
                 hint = login_hint(error, getattr(ctx.cfg, "profile", None))
                 if hint and not isinstance(error, (BotoConnectionError, HTTPClientError, ReadTimeoutError)):
@@ -146,7 +151,7 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                 _print(ids, states)
                 say(f"Timed out after {timeout_min:g} min. The jobs keep running.")
                 return TIMEOUT_EXIT
-            sleep(poll_delay(polls, POLL_SECONDS, QUICK_POLL_FIRST_SECONDS))
+            sleep(poll_delay(polls, POLL_SECONDS, FIRST_POLL_SECONDS))
             polls += 1
     except KeyboardInterrupt:
         say("\nStopped waiting. The jobs keep running.")
@@ -157,6 +162,58 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
     if all(succeeded(s) for s in ended):
         return 0
     return STOPPED_EXIT if all(s == "stopped" or succeeded(s) for s in ended) else 1
+
+
+_PUSH_TARGET = re.compile(r"->\s*(?:refs/heads/)?(\S+)\s*$")
+_AGENT_BRANCH = re.compile(r"\bagent/[A-Za-z0-9._/-]*[A-Za-z0-9_]")
+
+
+def log_branch(lines: list[str]) -> str:
+    """The branch the job pushed, read from its log: the last `git push` result line (`... -> branch`), else
+    the last `agent/...` name mentioned. "-" when none."""
+    for line in reversed(lines):
+        hit = _PUSH_TARGET.search(line)
+        if hit and "HEAD" not in hit.group(1) and ("[new branch]" in line or ".." in line or "[" in line
+                                                    or line.strip().startswith("*")):
+            return hit.group(1)
+    for line in reversed(lines):
+        found = _AGENT_BRANCH.findall(line)
+        if found:
+            return found[-1]
+    return "-"
+
+
+def log_summary(lines: list[str]) -> str:
+    """The first summary line: the first non-empty line after a "Summary" heading, else the first non-empty line."""
+    for i, line in enumerate(lines):
+        if "summary" in line.lower() and len(line.strip()) < 40:
+            rest = next((x.strip() for x in lines[i + 1:] if x.strip()), "")
+            if rest:
+                return rest[:200]
+    return next((x.strip()[:200] for x in lines if x.strip()), "-")
+
+
+def _report_new(ctx, s3, bucket: str, ids: list[str], states: dict[str, str], reported: set[str], tail: int) -> None:
+    """Print the report of every job that has just ended, once: id, exit code, branch, summary, log tail."""
+    from .commands import _final_log
+
+    for job_id in ids:
+        state = states[job_id]
+        if job_id in reported or not is_done(state):
+            continue
+        reported.add(job_id)
+        code = state.split(":", 1)[1] if state.startswith("finished:") else "stopped"
+        try:
+            found = _final_log(s3, bucket, job_prefix(ctx.cfg.developer, job_id))
+        except (BotoCoreError, ClientError) as error:
+            found, note = None, strip_urls(str(error))
+        else:
+            note = "output-final.log not found"
+        lines = found[0].splitlines() if found else []
+        print(f"== {job_id}  exit {code}  branch {log_branch(lines)}")
+        print(f"   summary: {log_summary(lines) if lines else '(' + note + ')'}")
+        for line in lines[-tail:] if tail > 0 else []:
+            print(f"   | {line}")
 
 
 def _print(ids: list[str], states: dict[str, str]) -> None:

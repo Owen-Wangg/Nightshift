@@ -569,10 +569,11 @@ def _fake_job(monkeypatch, log, state="7", resolve_calls=None):
                                                                       "https://github.com/me/r.git"))
     monkeypatch.setattr(c, "_exec_repo", lambda ctx, root: {"slug": "o/r", "upstream": None, "remotes": []})
     monkeypatch.setattr(c, "_import_changes", lambda *a, **k: None)
-    monkeypatch.setattr(c, "_start_recorded", lambda ctx, remote, job, mode, repo, summary, spec: started.update(spec=spec))
+    monkeypatch.setattr(c, "_clean_commit", lambda root, history, find: (None, find()))
+    monkeypatch.setattr(c, "_start_recorded", lambda ctx, remote, job, mode, repo, summary, spec: started.update(spec=spec, summary=summary))
     monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda: Path("."))
 
-    def follow(remote, job_id):
+    def follow(remote, job_id, reader=None):
         import sys as _sys
 
         _sys.stdout.write(log)

@@ -74,3 +74,19 @@ def _restore_signal_handlers():
                 signal.signal(s, handler)
             except (ValueError, OSError):
                 pass
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_threads():
+    """Fail a test that leaves a non-daemon thread running: it keeps the process (and busy loops) alive
+    and slows the rest of the suite. Daemon threads are allowed. A thread that is finishing gets a short grace."""
+    import threading
+
+    before = set(threading.enumerate())
+    yield
+    leaked = [t for t in threading.enumerate() if t not in before and t.is_alive() and not t.daemon
+              and t is not threading.main_thread()]
+    for t in leaked:
+        t.join(1.0)
+    leaked = [t.name for t in leaked if t.is_alive()]
+    assert not leaked, f"test leaked non-daemon thread(s) still running: {leaked}"

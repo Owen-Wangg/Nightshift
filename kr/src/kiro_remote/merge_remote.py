@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import itertools
 import json
 import os
@@ -193,6 +194,56 @@ class Git:
 def git_version(git):
     match = re.search(r"(\d+)\.(\d+)", git.out("--version", cwd=os.getcwd()))
     return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
+
+def venv_key(lock_bytes, python_tag):
+    """The cache key of a warm venv: the sha256 of the uv.lock plus the python it runs on."""
+    return f"{hashlib.sha256(lock_bytes).hexdigest()[:24]}-{python_tag}"
+
+
+def warm_venv_path(wt, git, env, cache_root=None):
+    """Where `uv run` in the test command should keep its venv so it survives between merges, or None.
+
+    Only when the tree has exactly one tracked uv.lock (two projects would fight over one venv), uv is on the PATH
+    and the caller did not choose UV_PROJECT_ENVIRONMENT. A different lock hash is a different directory, so a venv
+    is never reused across lock files."""
+    if env.get("UV_PROJECT_ENVIRONMENT") or not shutil.which("uv", path=env.get("PATH")):
+        return None
+    try:
+        names = [n for n in git.out("ls-files", "-z", "--", "uv.lock", "*/uv.lock", cwd=wt).split("\0") if n]
+        if len(names) != 1:
+            return None
+        with open(os.path.join(wt, names[0]), "rb") as handle:
+            lock = handle.read()
+    except (OSError, Failure):
+        return None
+    root = cache_root or env.get("KR_VENV_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kr-venvs")
+    return os.path.join(root, venv_key(lock, f"py{sys.version_info[0]}.{sys.version_info[1]}"))
+
+
+def run_test_command(command, wt, git, env=None, cache_root=None):
+    """Run the --test command in `wt` and return its exit code (pipefail: "pytest | tail" must fail when pytest
+    fails). With a warm venv path the command sees UV_PROJECT_ENVIRONMENT, and a flock keeps two merges on the
+    same VM from syncing one venv at the same time."""
+    env = dict(os.environ if env is None else env)
+    venv, lock = warm_venv_path(wt, git, env, cache_root), None
+    if venv:
+        try:
+            import fcntl
+
+            os.makedirs(os.path.dirname(venv), exist_ok=True)
+            lock = open(venv + ".lock", "a")  # noqa: SIM115 - held across the test run
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            env["UV_PROJECT_ENVIRONMENT"] = venv
+        except (OSError, ImportError):
+            if lock:
+                lock.close()
+            lock = None
+    try:
+        return subprocess.call([shutil.which("bash") or "bash", "-o", "pipefail", "-c", command], cwd=wt, env=env)
+    finally:
+        if lock:
+            lock.close()  # closing releases the flock
 
 
 def ls_heads(git, remote):
@@ -464,7 +515,7 @@ class Merger:
             say("[merge] running tests: " + args.test)
             sys.stdout.flush()
             # pipefail: "pytest | tail" must fail when pytest fails
-            code = subprocess.call([shutil.which("bash") or "bash", "-o", "pipefail", "-c", args.test], cwd=wt)
+            code = run_test_command(args.test, wt, git)
             result["test_exit"] = code
             self.timed("test", started)
             moved = git.run("rev-parse", "HEAD", cwd=wt, check=False).stdout.strip()
