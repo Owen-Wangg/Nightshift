@@ -85,7 +85,7 @@ def test_a_job_the_session_reports_stopped_is_declared_dead(ctx, monkeypatch, tm
 
     clock = tcc.Clock(monkeypatch, session_says_stopped)
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 1
-    assert clock.sleeps == [3.0]
+    assert clock.sleeps == [1.0]
     assert "looks dead" in capsys.readouterr().err
 
 

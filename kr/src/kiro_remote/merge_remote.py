@@ -227,6 +227,17 @@ LOCK_WAIT_SECONDS = float(os.environ.get("KR_VENV_LOCK_WAIT", "120"))
 LOCK_POLL_SECONDS = 0.5
 
 
+def _editable_files(site, name):
+    """The `.pth` and finder files of exactly this project: `__editable__.<name>-<version>.pth` and
+    `__editable___<name>_<version>_finder.py`, never another project whose name merely contains it."""
+    pattern = "[-_.]+".join(re.escape(part) for part in re.split(r"[-_.]+", name))
+    wanted = re.compile(rf"__editable__\.{pattern}-.*|__editable___{pattern}_\d.*", re.IGNORECASE)
+    try:
+        return [os.path.join(site, f) for f in os.listdir(site) if wanted.fullmatch(f)]
+    except OSError:
+        return []
+
+
 def drop_stale_editables(venv, exists=os.path.exists):
     """Remove the install records of editable projects whose source folder is gone (the worktree of an earlier
     merge). Without this the next `uv run` finds a dangling .pth and a dist-info that claims the project is
@@ -253,7 +264,7 @@ def drop_stale_editables(venv, exists=os.path.exists):
             site = os.path.dirname(dist)
             name = os.path.basename(dist)[: -len(".dist-info")].rsplit("-", 1)[0].replace("-", "_").lower()
             shutil.rmtree(dist, ignore_errors=True)
-            for leftover in glob.glob(os.path.join(site, "__editable__*" + glob.escape(name) + "*")):
+            for leftover in _editable_files(site, name):
                 try:
                     os.remove(leftover)
                 except OSError:

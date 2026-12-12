@@ -234,6 +234,9 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
             c._start_recorded(ctx, remote, job_id, "exec", exec_repo["slug"], summary, spec)
     finally:
         getattr(remote, "close_preopen", lambda: None)()
+    if shell.interrupted:  # Ctrl+C during the streamed import: stop, as `kr exec` does
+        say(f"\nStopped watching. The merge is still running: kr logs {job_id[-4:]}")
+        return 130
     if not shell.announced:
         say(f"Job {job_id}: {summary}")
     try:

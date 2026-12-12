@@ -60,16 +60,15 @@ These make a task finish sooner. They never replace the Guard, Git Workflow, Res
 
 - Read only the files the task names and the files they import. Do not re-read large docs; search with `grep` and read the matching lines.
 - Batch related edits into one pass per file instead of many small edits. Use the edit tool for changes; do not rewrite whole files or run `python - <<EOF` replace scripts.
-- Put independent tool calls (reads, searches, test runs) in the same turn so they run together.
+- Put independent tool calls (reads, searches, test runs) in the same turn so they run together. Batch several file reads into one command: in the first turn, read everything you need in one Bash call (`git status`, `git log`, the files the task names, `grep` results), not one call per file.
+- Commit, push and verify in one Bash call: `git add -A && git commit -m "..." && git push -u origin <branch> && git ls-remote --heads origin <branch>`. Run the tests before it, not inside it.
 - Start long checks in the background and write the report or changelog while they run. Rerun only if you edited files after the run started.
 - While iterating, run targeted tests: `<test command> path/to/test_file.py::test_name` (with pytest and xdist, add `-n0`) or `-k expr`. `-n0` skips the xdist start-up cost for a few tests.
 - Run the project's full test suite once, just before pushing, with the command the repo documents (in this repo `cd kr && uv run pytest -n auto -q`, about 40 s on the 8-core VM), and only when the change touches `kr/src` or `kiro/`. Do not repeat full runs; after a failure, rerun only the failing tests, then the full suite once more at most.
-- Python 3.10 check (`uv run --python 3.10 ...`): run only the test files you touched or added. `kr ship` and CI run the full 3.10 suite.
-- Read-only, review, research and docs-only tasks run no tests, lint or build.
-- Batch several file reads into one command where possible. Never wait with `sleep N` followed by a read; use a background run and wait for its notification.
+- Python 3.10 check (`uv run --python 3.10 ...`): run only the test files you touched or added. `kr ship` and CI run the full 3.10 suite. Read-only, review, research and docs-only tasks run no tests, lint or build.
+- Never wait with `sleep N` followed by a read, and do not poll a run with `sleep N; tail` (those polls took 27% of agent time): run a short test in the foreground with a `timeout`, a long one in the background and wait for its notification.
 - If a test run hits its timeout, do not rerun the whole suite. Rerun only the failing test once, then report.
 - Browser (Chromium) tests are the slowest thing you can run: a serial run of every browser file takes about 18 min. Run only the browser test files your change touches, with `-n 6`, and never every browser file; the all-file run happens after the merge.
-- Run a short test run in the foreground with a `timeout`. Do not poll a run with `sleep N; tail`: those polls took 27% of agent time.
 - Push as soon as the checks pass, verify with `git ls-remote --heads origin <branch>`, and print a short final summary.
 
 ## Finishing a task

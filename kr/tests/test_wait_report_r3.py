@@ -24,7 +24,7 @@ class LateS3:
     def __init__(self, clock, log, missing, age=1.0):
         self.clock, self.log, self.missing, self.reads = clock, log, missing, 0
         self.modified = clock.t - age
-        self.objects = {key(J1, "exit_code-live"): "0"}
+        self.objects = {key(J1, "exit_code-live"): "0", key(J1, "result-live"): "{}"}  # a runtime that writes the log promptly
 
     def get_object(self, Bucket, Key):
         if Key.endswith("output-final.log"):
@@ -59,13 +59,13 @@ def test_report_gives_up_when_exit_code_is_old(capsys):
 def test_report_gives_up_after_cap_without_lastmodified(capsys):
     clock = Clock()
     s3 = LateS3(clock, "", missing=99)
-    s3.objects = {}  # no exit_code object to date: first-seen time decides
+    s3.objects = {key(J1, "result-live"): "{}"}  # no exit_code object to date: first-seen time decides
     ctx = ctx_for(s3, [J1])
     states, reported, seen = {J1: "finished:0"}, set(), {}
     for _ in range(80):
         wait._report_new(ctx, s3, "b", [J1], states, reported, 5, clock=clock, first_seen=seen)
         clock.sleep(1)
-    assert reported == {J1} and 55 <= s3.reads <= 62
+    assert reported == {J1} and 8 <= s3.reads <= 12  # settles for SETTLE_CAP_SECONDS (10 s), then reports
     assert "not found" in capsys.readouterr().out
 
 

@@ -293,8 +293,9 @@ def prefetch_deletable(root: Path, remote: str, branches: list[str], into: str) 
 
 def _push_main(root: Path, remote: str, gone: list[str]) -> set[str]:
     """One `git push` that sends main and deletes `gone`. Returns the deleted names. A main that did not go
-    raises the same error `git push remote main:main` did."""
-    args = ["git", "push", "--porcelain", "--atomic", remote, f"{MAIN}:{MAIN}"] + [f":refs/heads/{n}" for n in gone]  # `:ref` deletes; --delete would hit main too
+    raises the same error `git push remote main:main` did. Not --atomic: a branch the fork already deleted
+    makes its delete fail, and that must not hold main back."""
+    args = ["git", "push", "--porcelain", remote, f"{MAIN}:{MAIN}"] + [f":refs/heads/{n}" for n in gone]  # `:ref` deletes; --delete would hit main too
     res = run(args, cwd=root, check=False)
     ok, main_ok = set(), res.returncode == 0
     for line in (res.stdout or "").splitlines():
@@ -310,6 +311,12 @@ def _push_main(root: Path, remote: str, gone: list[str]) -> set[str]:
     if res.returncode == 0 and not ok:
         ok = set(gone)  # no porcelain lines to read; git reported success
     return ok
+
+
+def _already_gone(res) -> bool:
+    """True when a delete failed only because the fork no longer has the branch (auto-deleted on merge)."""
+    text = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+    return "does not exist" in text or "non-existent" in text or "unable to delete" in text and "not exist" in text
 
 
 def delete_merged(root: Path, remote: str, branches: list[str], into: str = "",
@@ -349,7 +356,9 @@ def delete_merged(root: Path, remote: str, branches: list[str], into: str = "",
         if name in ok:
             deleted.append(name)
         else:
-            git(root, "push", remote, "--delete", name)  # batch rejected: one push per branch, as before
+            one = run(["git", "push", remote, "--delete", name], cwd=root, check=False)  # one push per branch
+            if one.returncode != 0 and not _already_gone(one):
+                raise KrError(f"git push failed: {(one.stderr or one.stdout).strip()}")
             deleted.append(name)
     return deleted, kept
 

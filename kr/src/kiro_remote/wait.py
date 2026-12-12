@@ -13,19 +13,29 @@ from .aws import (
     job_prefix,
     login_hint,
     parallel_map,
-    poll_delay,
     read_beat,
     read_exit_code,
 )
 from .config import STOPPED_EXIT, KrError, strip_urls
 from .output import say
 
-POLL_SECONDS = 3  # longest wait between checks; the first ones are shorter (poll_delay)
-FIRST_POLL_SECONDS = 0.5  # first two waits: 0.5, 0.5, 1, 2, then 3 s
+POLL_SECONDS = 1  # steady wait between checks
+FIRST_POLL_SECONDS = 0.25  # waits during the first FAST_POLL_WINDOW seconds
+FAST_POLL_WINDOW = 10  # seconds of waiting at FIRST_POLL_SECONDS before the steady pace
 REPORT_TAIL_LINES = 20  # default for --tail
 TIMEOUT_EXIT = 124  # like timeout(1), so a script can tell "still running" from "failed"
-SETTLE_CAP_SECONDS = 60  # a missing or short output-final.log is retried until the exit code is this old
-MAX_READ_FAILURES = 5  # S3 reads that fail in a row before kr gives up
+SETTLE_CAP_SECONDS = 10  # a missing output-final.log (new runtime only) is retried until the exit code is this old
+MAX_READ_FAILURES = 5  # S3 reads that fail in a row before kr gives up ...
+READ_FAILURE_TICK = 3  # a failure counts once per this many seconds, so MAX_READ_FAILURES keeps its 12 to 15 s
+SESSION_ASK_SECONDS = 20  # a session's job states are asked again after this long
+REPORT_WORKERS = 16  # parallel log reads for --report
+OUTPUT_FINAL_MAX_BYTES = 8 * 1024 * 1024  # kiro-remote keeps only this much of a longer log (see put_output_final_live)
+NEW_RUNTIME_MARKERS = ("result-live", "spec-live")  # objects only a runtime that writes output-final.log promptly has
+
+
+def poll_wait(elapsed: float) -> float:
+    """Seconds to sleep after `elapsed` seconds of waiting: FIRST_POLL_SECONDS for the first window, then POLL_SECONDS."""
+    return FIRST_POLL_SECONDS if elapsed < FAST_POLL_WINDOW else POLL_SECONDS
 
 
 def job_state(s3, bucket: str, prefix: str, now: float) -> str:
@@ -33,10 +43,18 @@ def job_state(s3, bucket: str, prefix: str, now: float) -> str:
     "stopped" (no exit code, and the last heartbeat is older than FAN_DEAD_SECONDS, the limit `kr fan` uses)."""
     from .commands import FAN_DEAD_SECONDS, _s3_get, _s3_text
 
-    code = read_exit_code(lambda key: _s3_get(s3, bucket, key), prefix)[0]
-    if code:
-        return f"finished:{code}"
-    beat = read_beat(lambda key: _s3_text(s3, bucket, key), prefix)
+    # The exit code and the heartbeat are read in the same round: a running job costs one round trip, not two.
+    code_r, beat_r = parallel_map(lambda read: read(), [
+        lambda: read_exit_code(lambda key: _s3_get(s3, bucket, key), prefix)[0],
+        lambda: read_beat(lambda key: _s3_text(s3, bucket, key), prefix),
+    ])
+    if isinstance(code_r, BaseException):
+        raise code_r
+    if code_r:
+        return f"finished:{code_r}"
+    if isinstance(beat_r, BaseException):
+        raise beat_r
+    beat = beat_r
     if beat is None:
         text, modified = _s3_get(s3, bucket, prefix + "heartbeat")
         beat = int(modified) if text and modified else 0
@@ -47,9 +65,12 @@ def job_state(s3, bucket: str, prefix: str, now: float) -> str:
     return "stopped" if now - beat > FAN_DEAD_SECONDS else "stale"
 
 
-def session_ended(ctx, job_id: str, states: dict[str, dict[str, str]]) -> bool:
-    """True if kr knows the job's session is stopped, or the live session itself reports the job "stopped".
-    A session that can't be reached, or doesn't list the job, proves nothing: the heartbeat limit decides."""
+def session_ended(ctx, job_id: str, states: dict[str, dict[str, str]], *, now: float | None = None,
+                  asked_at: dict[str, float] | None = None) -> bool:
+    """True if kr knows the job's session is stopped or past its 8 hour life (asking it would only start an empty
+    microVM), or the live session itself reports the job "stopped". A session that can't be reached, or doesn't
+    list the job, proves nothing: the heartbeat limit decides. `states` caches each session's answer; with
+    `asked_at` (session -> time) an answer older than SESSION_ASK_SECONDS is asked again."""
     state = ctx.state
     job = next((j for j in getattr(state, "jobs", []) if j.id == job_id), None)
     session = getattr(job, "session", None)
@@ -57,6 +78,13 @@ def session_ended(ctx, job_id: str, states: dict[str, dict[str, str]]) -> bool:
         return False
     if session in getattr(state, "stopped", []):
         return True
+    if now is not None and hasattr(state, "sessions"):
+        from .sessions import within_lifetime
+
+        if not within_lifetime(state, session, now):
+            return True
+    if asked_at is not None and now is not None and now - asked_at.get(session, now) >= SESSION_ASK_SECONDS:
+        states.pop(session, None)
     if session not in states:
         from .commands import session_job_states
 
@@ -64,6 +92,8 @@ def session_ended(ctx, job_id: str, states: dict[str, dict[str, str]]) -> bool:
             states[session] = session_job_states(ctx.remote(session))
         except Exception:  # noqa: BLE001 - no way to ask: keep waiting
             states[session] = {}
+        if asked_at is not None and now is not None:
+            asked_at[session] = now
     return states[session].get(job_id) == "stopped"
 
 
@@ -109,16 +139,18 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
     ids = list(dict.fromkeys(ids))
     deadline = None if timeout_min is None else clock() + timeout_min * 60
     states = dict.fromkeys(ids, "running")
-    say(f"Waiting for {len(ids)} job(s); checking every {FIRST_POLL_SECONDS:g} to {POLL_SECONDS} s. Ctrl+C stops waiting, not the jobs.")
+    say(f"Waiting for {len(ids)} job(s); checking every {FIRST_POLL_SECONDS:g} s at first, then every {POLL_SECONDS} s. Ctrl+C stops waiting, not the jobs.")
     failures = 0
-    polls = 0
+    last_counted = None
+    started = clock()
+    asked: dict[str, dict[str, str]] = {}  # session -> its job states, kept across polls (SESSION_ASK_SECONDS)
+    asked_at: dict[str, float] = {}
     reported: set[str] = set()
     first_seen: dict[str, float] = {}
     try:
         while True:
             try:
                 now = clock()
-                asked: dict[str, dict[str, str]] = {}  # session -> its job states, asked once per poll
                 open_ids = [j for j in ids if not is_done(states[j])]
                 found = parallel_map(
                     lambda j, now=now: job_state(s3, bucket, job_prefix(ctx.cfg.developer, j), now),
@@ -130,10 +162,10 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                     # A stale heartbeat alone proves nothing (the S3 copy lags): only a session that is gone,
                     # or a heartbeat older than FAN_DEAD_SECONDS (job_state), ends the wait.
                     if (state == "stale" or (state == "running" and job_id in known_stopped(ctx))) \
-                            and session_ended(ctx, job_id, asked):
+                            and session_ended(ctx, job_id, asked, now=now, asked_at=asked_at):
                         state = "stopped"
                     states[job_id] = state
-                failures = 0
+                failures, last_counted = 0, None
                 if report:
                     _report_new(ctx, s3, bucket, ids, states, reported, tail, clock=clock, first_seen=first_seen)
             except (BotoCoreError, ClientError) as error:
@@ -141,7 +173,9 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                 if hint and not isinstance(error, (BotoConnectionError, HTTPClientError, ReadTimeoutError)):
                     # An expired login or a missing profile cannot succeed on a retry: say so once, at once.
                     raise KrError(strip_urls(hint) + " The jobs keep running.") from error
-                failures += 1
+                if last_counted is None or clock() - last_counted >= READ_FAILURE_TICK:
+                    failures += 1
+                    last_counted = clock()
                 if failures >= MAX_READ_FAILURES:
                     _print(ids, states)
                     raise KrError(f"Couldn't read job state from S3 {failures} times in a row "
@@ -154,8 +188,7 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                 _print(ids, states)
                 say(f"Timed out after {timeout_min:g} min. The jobs keep running.")
                 return TIMEOUT_EXIT
-            sleep(poll_delay(polls, POLL_SECONDS, FIRST_POLL_SECONDS))
-            polls += 1
+            sleep(poll_wait(clock() - started))
     except KeyboardInterrupt:
         say("\nStopped waiting. The jobs keep running.")
         return 130
@@ -207,44 +240,93 @@ def clean_log_lines(text: str) -> list[str]:
     return [_CONTROL.sub("", line) for line in text.split("\n")]
 
 
+_NOISE = ("[kr]", "[tool]")
+
+
+def _plain(line: str) -> str:
+    """The line stripped, or "" when it is a kr or tool line (never a summary)."""
+    text = line.strip()
+    return "" if text.startswith(_NOISE) else text
+
+
 def log_summary(lines: list[str]) -> str:
-    """The first summary line: the first non-empty line after a "Summary" heading, else the first non-empty line."""
+    """The agent's own summary line, never a `[kr]` or `[tool]` line: the first line after a "Summary" heading, else
+    the line before the last `[claude] result`, else the first agent line (the first non-empty line that is not
+    `[kr]` or `[tool]`). "-" when the log has none."""
     for i, line in enumerate(lines):
-        if "summary" in line.lower() and len(line.strip()) < 40:
-            rest = next((x.strip() for x in lines[i + 1:] if x.strip()), "")
+        if "summary" in line.lower() and len(line.strip()) < 40 and not line.strip().startswith(_NOISE):
+            rest = next((_plain(x) for x in lines[i + 1:] if _plain(x)), "")
             if rest:
                 return rest[:200]
-    return next((x.strip()[:200] for x in lines if x.strip()), "-")
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].strip().startswith("[claude] result"):
+            before = next((_plain(x) for x in reversed(lines[:i]) if _plain(x) and not _plain(x).startswith("[claude]")), "")
+            if before:
+                return before[:200]
+            break
+    return next((_plain(x)[:200] for x in lines if _plain(x)), "-")
+
+
+def _read_report(s3, bucket: str, prefix: str, finished: bool, stopped: bool):
+    """Everything one job's report needs, read in one go: (found, note, failed, modified, new_runtime).
+    found is (text, capped) of output-final.log (for a stopped job without one: the tail of output.log)."""
+    from .commands import _s3_get
+
+    note, failed, modified, new_runtime, found = "output-final.log not found", False, None, False, None
+    try:
+        raw = _final_log(s3, bucket, prefix)
+        found = (raw[0], raw[1] is not None and raw[1] > OUTPUT_FINAL_MAX_BYTES) if raw else None
+    except (BotoCoreError, ClientError) as error:
+        return None, strip_urls(str(error)), True, None, False
+    if found is None and finished:
+        try:
+            modified = _s3_get(s3, bucket, prefix + "exit_code-live")[1] or _s3_get(s3, bucket, prefix + "exit_code")[1]
+            new_runtime = any(_s3_get(s3, bucket, prefix + name)[0] is not None for name in NEW_RUNTIME_MARKERS)
+        except (BotoCoreError, ClientError):
+            modified = None
+    elif found is None and stopped:
+        try:
+            text = _s3_get(s3, bucket, prefix + "output.log")[0]
+        except (BotoCoreError, ClientError):
+            text = None
+        if text:
+            found, note = (text, False), ""
+    return found, note, failed, modified, new_runtime
+
+
+def _final_log(s3, bucket: str, prefix: str):
+    """commands._final_log, looked up at call time (tests and the CLI patch it there)."""
+    from . import commands
+
+    return commands._final_log(s3, bucket, prefix)
 
 
 def _report_new(ctx, s3, bucket: str, ids: list[str], states: dict[str, str], reported: set[str], tail: int,
                 *, clock=time.time, first_seen: dict[str, float] | None = None) -> None:
-    """Print the report of every job that has just ended, once: id, exit code, branch, summary, log tail.
-    A finished job whose output-final.log is missing or shorter than the log-size says, and whose exit code is
-    under SETTLE_CAP_SECONDS old, stays unreported: the log is still syncing, the next poll asks again."""
-    from .commands import _final_log, _s3_get
-
+    """Print the report of every job that has just ended, once, in the order of `ids`: id, exit code, branch,
+    summary, log tail. The logs are read in parallel. A finished job whose output-final.log is missing is
+    reported at once, unless the runtime is one that writes it promptly (result-live or spec-live exists) and the
+    exit code is under SETTLE_CAP_SECONDS old: then the log is still syncing and the next poll asks again.
+    A log whose size says it was cut at OUTPUT_FINAL_MAX_BYTES is final: it never grows. A stopped job without
+    output-final.log shows the tail of output.log."""
     first_seen = first_seen if first_seen is not None else {}
-    for job_id in ids:
+    todo = [j for j in ids if j not in reported and is_done(states[j])]
+    reads = parallel_map(
+        lambda j: _read_report(s3, bucket, job_prefix(ctx.cfg.developer, j), states[j].startswith("finished:"),
+                               states[j] == "stopped"),
+        todo, workers=REPORT_WORKERS)
+    for job_id, read in zip(todo, reads):
+        if isinstance(read, BaseException):
+            if not isinstance(read, Exception):
+                raise read
+            read = (None, strip_urls(str(read)), True, None, False)
+        found, note, failed, modified, new_runtime = read
         state = states[job_id]
-        if job_id in reported or not is_done(state):
-            continue
         finished = state.startswith("finished:")
-        prefix = job_prefix(ctx.cfg.developer, job_id)
         code = state.split(":", 1)[1] if finished else "stopped"
-        try:
-            found = _final_log(s3, bucket, prefix)
-        except (BotoCoreError, ClientError) as error:
-            found, note, failed = None, strip_urls(str(error)), True
-        else:
-            note, failed = "output-final.log not found", False
-        if finished and not failed and (found is None or found[1] is not None):
+        if finished and not failed and found is None and new_runtime:
             now = clock()
             seen = first_seen.setdefault(job_id, now)
-            try:
-                modified = _s3_get(s3, bucket, prefix + "exit_code-live")[1] or _s3_get(s3, bucket, prefix + "exit_code")[1]
-            except (BotoCoreError, ClientError):
-                modified = None
             if now - (modified or seen) < SETTLE_CAP_SECONDS and now - seen < SETTLE_CAP_SECONDS:
                 continue  # not reported yet: try again on the next poll
         reported.add(job_id)

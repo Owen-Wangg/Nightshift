@@ -523,8 +523,10 @@ def _read_log(run: Run, job_id: str, session: str | None = None) -> str:
 
     if session and JOB_ID.match(job_id):
         try:
-            _, out = run.ctx.remote(session).run(f"tail -c 4000000 {JOBS_DIR}/{job_id}/output.log")
-            if isinstance(out, str) and parse_summary(out):
+            rc, out = run.ctx.remote(session).run(f"tail -c 4000000 {JOBS_DIR}/{job_id}/output.log")
+            # The job has exited, so the session copy is whole: a run without a pytest summary (collection
+            # error, kill, crash) needs no S3 polling either.
+            if isinstance(out, str) and (parse_summary(out) or (rc == 0 and out.strip())):
                 return out
         except Exception as error:  # noqa: BLE001 - the S3 copy below is the fallback
             say(f"Reading the log from the session failed ({error}); using the S3 copy.")

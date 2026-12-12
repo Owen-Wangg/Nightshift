@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -25,10 +24,10 @@ def _patch_checks(monkeypatch, **fns):
         monkeypatch.setattr(ship, name, fn)
 
 
-# ---------------------------------------------------------------- atomic push
+# ---------------------------------------------------------------- push main
 
 
-def test_push_main_is_atomic_and_rejected_main_raises(monkeypatch):
+def test_push_main_is_not_atomic_and_rejected_main_raises(monkeypatch):
     seen = []
 
     def fake(args, cwd=None, check=True):
@@ -40,7 +39,7 @@ def test_push_main_is_atomic_and_rejected_main_raises(monkeypatch):
     monkeypatch.setattr(ship, "run", fake)
     with pytest.raises(KrError, match="failed"):
         ship._push_main("/r", "origin", ["agent/a"])
-    assert "--atomic" in seen[0]
+    assert "--atomic" not in seen[0]  # a branch the fork already deleted must not hold main back
 
 
 # ---------------------------------------------------------------- Ctrl+C latency
@@ -197,15 +196,12 @@ def test_binary_file_with_cr_does_not_need_the_bundle(pushed_repo):
     assert _snapshot(pushed_repo) is not None
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
-def test_symlink_target_backslashes_become_slashes(pushed_repo, monkeypatch):
-    os.symlink("target", pushed_repo / "ln")
+def test_symlink_target_backslashes_become_slashes_only_on_windows(monkeypatch):
     monkeypatch.setattr(os, "readlink", lambda p: "..\\x\\y")
-    snap = _snapshot(pushed_repo)
-    assert snap is not None
-    import tarfile
-    with tarfile.open(snap.path) as tar:
-        assert tar.extractfile("files/0").read() == b"../x/y"
+    monkeypatch.setattr(os, "name", "nt")
+    assert gitlocal._link_target("ln") == "../x/y"
+    monkeypatch.setattr(os, "name", "posix")
+    assert gitlocal._link_target("ln") == "..\\x\\y"
 
 
 # ---------------------------------------------------------------- capped diff

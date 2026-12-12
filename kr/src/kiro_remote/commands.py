@@ -30,6 +30,7 @@ from . import gitlocal
 from .aws import (
     HEARTBEAT_STALE_SECONDS,
     NETWORK_HINT,
+    QUICK_POLL_FIRST_SECONDS,
     job_prefix,
     login_hint,
     make_session,
@@ -1036,7 +1037,7 @@ def _record_started_after_interrupt(ctx: Context, remote: Remote, slug: str, job
 
 
 FAN_TIMEOUT_MINUTES = 7 * 60 + 30  # the default job time limit (JobTimeoutSeconds, 27000 s)
-FAN_POLL_SECONDS = 15  # longest wait between polls; the first ones are shorter (poll_delay)
+FAN_POLL_SECONDS = 3  # longest wait between polls; the first ones are shorter (poll_delay)
 FAN_GRACE_SECONDS = 20  # used when S3 gives no exit_code time; else the wait runs to LOG_SETTLE_WINDOW after it
 FAN_DEAD_SECONDS = 10 * HEARTBEAT_STALE_SECONDS  # no exit_code and no heartbeat for this long: the job is dead
 FAN_MAX_READ_ERRORS = 5  # consecutive polls that fail to read S3 before kr stops waiting
@@ -1161,7 +1162,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
                 hinted.add(job_id)
                 print_handoff_hint(job_id, record, ctx.cfg)
 
-    say(f"Waiting for {len(pending)} job(s); checking S3 every 3 to {FAN_POLL_SECONDS} s, for up to "
+    say(f"Waiting for {len(pending)} job(s); checking S3 every 1 to {FAN_POLL_SECONDS} s, for up to "
         f"{timeout_minutes:g} min.")
     try:
         while pending:
@@ -1210,7 +1211,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
                 hint_unavailable()
                 _leave_running(sid, f"Timed out after {timeout_minutes:g} min with {len(pending)} job(s) not finished.")
                 return 1
-            time.sleep(min(poll_delay(polls, FAN_POLL_SECONDS), remaining))
+            time.sleep(min(poll_delay(polls, FAN_POLL_SECONDS, QUICK_POLL_FIRST_SECONDS), remaining))
             polls += 1
         if len(dead) < len(job_ids):
             time.sleep(_grace_seconds(ctx, [j for j in job_ids if j not in dead]))
@@ -1293,6 +1294,27 @@ def _keep_old_guards(ctx: Context, old_job: str, protect_tests: bool, role: str 
     return protect_tests, role
 
 
+RESUME_PROBE_GRACE_SECONDS = 600  # idle this long past idle_timeout (and nothing unfinished) before the probe is skipped
+
+
+def _session_surely_gone(ctx: Context, session_id: str) -> bool:
+    """True when kr can tell without asking the session that it ended: stopped, past the 8 hour cap, or idle for
+    idle_timeout + 10 min with no job of this machine on it that lacks an exit code. Any doubt (an S3 error, a job
+    that may still run, no record of the session) returns False so the probe stays."""
+    now = time.time()
+    if session_ended(ctx.state, session_id, ctx.cfg.idle_timeout, now):
+        return True
+    record = next((r for r in ctx.state.sessions if r.id == session_id), None)
+    if record is None or record.last_used <= 0 or now - record.last_used < ctx.cfg.idle_timeout + RESUME_PROBE_GRACE_SECONDS:
+        return False
+    on_it = [job.id for job in ctx.state.jobs if job.session == session_id]
+    try:
+        codes = parallel_map(lambda job_id: _exit_code(ctx, job_id), on_it)
+    except Exception:  # noqa: BLE001 - cannot tell: keep the probe
+        return False
+    return all(isinstance(code, str) and code for code in codes)
+
+
 def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None, background: bool,
                protect_tests: bool = False, role: str | None = None, engine: str | None = None,
                max_usd: float | None = None) -> int:
@@ -1323,20 +1345,26 @@ def cmd_resume(ctx: Context, job_ref: str | None, prompt: str, model: str | None
         spec["role"] = role
     say(f"Continuing job {previous.id} as {job_id}"
         + (f" on the {engine} engine (a fresh conversation; the work on the branch carries over)" if handoff else ""))
-    try:
-        with ctx.job_session(previous.session) as remote:
-            job_workdir(remote, previous.id)
-            _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt or f"[handoff from {previous.engine}]",
-                            spec, engine)
-    except WorkspaceGone as gone:
+    summary = prompt or f"[handoff from {previous.engine}]"
+    gone: WorkspaceGone | None = None
+    if _session_surely_gone(ctx, previous.session):
+        # Probing would boot an empty microVM (about 25 s) only to learn what kr already knows.
+        gone = WorkspaceGone(f"Job {previous.id}'s session has ended.")
+    else:
+        try:
+            with ctx.job_session(previous.session) as remote:
+                job_workdir(remote, previous.id)
+                _start_recorded(ctx, remote, job_id, "resume", previous.repo, summary, spec, engine)
+        except WorkspaceGone as error:
+            gone = error  # job_session already stopped the idle lookup session
+    if gone is not None:
         # The session that ran the job ended. The runtime rebuilds the workspace from the branch it saved
         # and restores the conversation from shared storage, so the job starts in the current session
-        # (or a new one) instead of failing. job_session already stopped the idle lookup session.
+        # (or a new one) instead of failing.
         say(f"{gone}\nStarting in a new session: the runtime restores the saved conversation and the work "
             "the job saved to your fork.")
-        remote = ctx.work_session()
-        _start_recorded(ctx, remote, job_id, "resume", previous.repo, prompt or f"[handoff from {previous.engine}]",
-                        spec, engine)
+        remote = ctx.work_session(mode="resume", repo=previous.repo)
+        _start_recorded(ctx, remote, job_id, "resume", previous.repo, summary, spec, engine)
     return _after_start(ctx, remote, job_id, background, follow_up=True, engine=engine, offer=True)
 
 
@@ -1737,8 +1765,9 @@ def _exec_run_attempt(ctx: Context, remote: Remote, shell: _OneShell, repo: dict
     except Exception as error:
         if shell.imported is None or not shell.imported.get("ok"):
             raise
-        if shell.start is None:  # the answer to the start was lost: did it go through?
-            _recover_start(ctx, remote, shell.job_id, error)
+        if shell.start is None or not shell.start.get("ok"):  # no answer, or a refusal: did it go through?
+            _recover_start(ctx, remote, shell.job_id,
+                           error if shell.start is None else KrError(shell.start.get("error") or str(error)))
         return {"ok": True}  # started; the log is picked up again by follow()
     if shell.unsupported(out):
         return None
@@ -1806,7 +1835,7 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
             say(f"Download files when it's done: kr fetch {' '.join(shlex.quote(p) for p in fetch_paths)} "
                 f"--job {job_id[-4:]}")
         return 0
-    if shell.interrupted:
+    if shell.interrupted and shell.reader.exit is None:
         say(f"\nStopped watching. The command is still running: kr logs {job_id[-4:]}")
         return 130
     try:
@@ -2147,10 +2176,23 @@ def _mark_engine_unavailable(ctx: Context, jobs: list[dict]) -> None:
         job["engine_unavailable"] = None if isinstance(record, Exception) else record
 
 
+def _s3_rows_miss_local(ctx: Context, rows: list[dict]) -> bool:
+    """True when a job this machine recorded on the current session is newer than the oldest S3 row but absent
+    from the rows (an image without `spec-live` shows a new job in S3 only after the mount syncs)."""
+    seen = {row["id"] for row in rows}
+    if not seen or len(rows) < 1:
+        return True
+    oldest = min(seen)  # job ids start with a UTC timestamp
+    return any(job.session == ctx.state.session and job.id > oldest and job.id not in seen
+               for job in ctx.state.jobs)
+
+
 def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: str | None = None) -> int:
     """List recent jobs. select: keep only jobs it accepts (among the latest 20). as_json: JSON array on stdout."""
     fresh = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
-    jobs = None if fresh else _jobs_from_s3(ctx)
+    jobs = _jobs_from_s3(ctx)
+    if jobs is not None and fresh and _s3_rows_miss_local(ctx, jobs):
+        jobs = None  # an old image's job has no live copy yet: the live session knows it
     if jobs is not None:
         jobs = _clean_rows(jobs)
     if jobs is None:

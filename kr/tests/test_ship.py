@@ -208,7 +208,7 @@ def test_ship_happy_path_order(monkeypatch):
     create = next(i for i, c in enumerate(flat) if c.startswith("gh pr create"))
     assert "--head me:integration/x" in flat[create] and "--repo o/r" in flat[create] and "--title T" in flat[create]
     order = [next(i for i, c in enumerate(flat) if c.startswith(p)) for p in
-             ("gh pr create", "gh pr merge", "git push --porcelain --atomic origin main:main")]
+             ("gh pr create", "gh pr merge", "git push --porcelain origin main:main")]
     assert order == sorted(order)
     assert any(c.startswith("git merge --ff-only") for c in flat)
     assert all("--force" not in c and " -f" not in c for c in flat)
@@ -250,7 +250,7 @@ def test_ship_prints_pr_url_when_pr_merge_fails(monkeypatch, capsys):
 
 
 def test_ship_prints_recovery_when_step_after_merge_fails(monkeypatch, capsys):
-    patch_common(monkeypatch, [], fail="git push --porcelain --atomic origin main:main")
+    patch_common(monkeypatch, [], fail="git push --porcelain origin main:main")
     with pytest.raises(KrError):
         ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
     err = capsys.readouterr().err
@@ -443,7 +443,7 @@ def test_ship_pushes_main_and_the_deletes_in_one_push(monkeypatch):
     ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
     pushes = [c for c in calls if c[:2] == ["git", "push"]]
     assert len(pushes) == 1
-    assert pushes[0] == ["git", "push", "--porcelain", "--atomic", "origin", "main:main", ":refs/heads/agent/x",
+    assert pushes[0] == ["git", "push", "--porcelain", "origin", "main:main", ":refs/heads/agent/x",
                          ":refs/heads/integration/x"]
 
 

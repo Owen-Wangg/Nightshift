@@ -258,7 +258,8 @@ def test_run_sh_claude_keeps_the_exit_code_and_pipes_through_the_filter(tmp_path
 @posix_only
 def test_run_sh_claude_stops_on_sigterm_and_exits_143(tmp_path):
     marker = tmp_path / "claude.pid"
-    run = _launcher(tmp_path, f'echo $$ > "{marker}"\ntrap "exit 143" TERM\nwhile true; do sleep 0.1; done\n')
+    # run.sh asks `claude --help` once for the optional flags: the fake answers that at once.
+    run = _launcher(tmp_path, f'[ "$1" = --help ] && exit 0\necho $$ > "{marker}"\ntrap "exit 143" TERM\nwhile true; do sleep 0.1; done\n')
     proc = subprocess.Popen(["bash", str(run.script), "--engine", "claude", "chat", "x"], env=run.base_env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     for _ in range(100):

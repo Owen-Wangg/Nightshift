@@ -55,7 +55,7 @@ class FakeCf:
 
 
 def test_poll_interval_schedule():
-    assert [provisioning.poll_interval(t) for t in (0, 29, 30, 59, 60, 600)] == [2, 2, 5, 5, 10, 10]
+    assert [provisioning.poll_interval(t) for t in (0, 29, 30, 59, 60, 600)] == [2, 2, 5, 5, 5, 5]
 
 
 def test_wait_checks_first_without_sleeping(clock):
@@ -69,8 +69,7 @@ def test_wait_polls_fast_then_slows_down(clock):
     cf = FakeCf(["UPDATE_IN_PROGRESS"] * 25 + ["UPDATE_COMPLETE"])
     provisioning._wait(cf, "kr-alice", 0)
     assert clock.sleeps[:15] == [2] * 15
-    assert set(clock.sleeps[15:21]) == {5}
-    assert clock.sleeps[21:] == [10] * (len(clock.sleeps) - 21)
+    assert clock.sleeps[15:] == [5] * (len(clock.sleeps) - 15)
     assert len(clock.sleeps) == 25
     assert cf.describe_calls == 26 and cf.event_calls == 26
 

@@ -173,6 +173,8 @@ class FakeRemote:
 
     def run(self, command, **kwargs):
         self.ctx.ran.append((self.session, command))
+        if command.startswith("tail -c"):
+            return 1, ""  # these tests read the log from S3 (the session copy is covered in test_r4_flow_shard.py)
         return 0, "KR_CANCELLED"
 
 

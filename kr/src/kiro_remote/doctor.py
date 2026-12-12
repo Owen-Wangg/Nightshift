@@ -225,6 +225,30 @@ def _report_image(report, runtime_image: str | None, latest: str, describe) -> N
         report("ok", f"Image: {describe(runtime_image)} (latest)")
 
 
+def _start_runtime_probe(profile: str | None, region: str | None):
+    """Start the runtime check on a thread. Returns a function that waits for it and gives (data, error)."""
+    from .commands import KR_REMOTE, Context
+
+    box: dict = {}
+
+    def work() -> None:
+        try:
+            ctx = Context(profile, region)
+            with ctx.tool_session() as remote:
+                box["data"] = remote.run_json(f"{KR_REMOTE} doctor")
+        except BaseException as error:  # reported as a FAIL line by the caller
+            box["error"] = error
+
+    thread = threading.Thread(target=work, name="kr-doctor-runtime", daemon=True)
+    thread.start()
+
+    def join():
+        thread.join()
+        return box.get("data"), box.get("error")
+
+    return join
+
+
 def run_doctor(quick: bool, profile: str | None = None, region: str | None = None) -> int:
     """profile and region (kr doctor --profile/--region) override the saved ones."""
     result = _Result()
@@ -251,20 +275,18 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     report("ok" if shutil.which("git") else "FAIL", "git installed", None if shutil.which("git") else
             "Install git (needed for kr exec and to detect your repository).")
 
+    # The runtime check boots a microVM (about 10 s) and does not depend on the AWS checks: start it now that the
+    # login works (a failed login never boots one) and join it after them. Output order is unchanged.
+    probe = None if quick else _start_runtime_probe(profile, region)
     stack_params = _run_checks(session, cfg, profile, result)
     _check_malformed_sessions(report)
 
-    if quick:
+    if probe is None:
         return _summary(result, quick=True)
 
-    from .commands import KR_REMOTE, Context
-
     say("Checking the runtime itself (starts a short-lived session, about 10 seconds)...")
-    try:
-        ctx = Context(profile, region)
-        with ctx.tool_session() as remote:
-            data = remote.run_json(f"{KR_REMOTE} doctor")
-    except Exception as error:
+    data, error = probe()
+    if error is not None:
         report("FAIL", "Runtime session", login_hint(error, profile) or str(error))
         return _summary(result)
 

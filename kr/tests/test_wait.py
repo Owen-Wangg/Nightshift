@@ -87,7 +87,7 @@ def test_waits_until_job_ends():
         s3.objects[key(J1, "exit_code-live")] = "0"
 
     assert wait.cmd_wait(ctx_for(s3), ["aa11"], sleep=sleep, clock=clock) == 0
-    assert calls == [0.5] and wait.POLL_SECONDS == 3
+    assert calls == [0.25] and wait.POLL_SECONDS == 1
 
 
 def test_any_returns_on_first_end(capsys):
@@ -132,7 +132,7 @@ def test_stale_beyond_270_s_keeps_waiting_until_fan_dead_limit():
 def _ctx_with_session(s3, clock, *, stopped=False, last_used=None):
     ctx = ctx_for(s3, ids=(J1,))
     ctx.cfg.idle_timeout = 900
-    ctx.state.jobs = [SimpleNamespace(id=J1, session="s1")]
+    ctx.state.jobs = [SimpleNamespace(id=J1, session="s1", started=clock.t - 100)]
     ctx.state.stopped = ["s1"] if stopped else []
     ctx.state.sessions = [SimpleNamespace(id="s1", started=clock.t - 100,
                                           last_used=clock.t - 100 if last_used is None else last_used)]

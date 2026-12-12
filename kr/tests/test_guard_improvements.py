@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from guard_pyc import guard_hooks, use_compiled_hook  # noqa: F401  (guard_hooks is the fixture)
 
 HOOK = Path(__file__).resolve().parents[2] / "kiro" / "guard" / "hooks" / "run-guard.sh"
 
@@ -17,6 +18,13 @@ posix_only = pytest.mark.skipif(
     not sys.platform.startswith("linux") or shutil.which("bash") is None or shutil.which("git") is None,
     reason="needs bash and git on a POSIX system",
 )
+
+
+@pytest.fixture(autouse=True)
+def _compiled_hook(monkeypatch, request):
+    """Run the hook the way the image does: from a copy with a fresh guard.pyc (see guard_pyc.py)."""
+    use_compiled_hook(monkeypatch, sys.modules[__name__], request.getfixturevalue("guard_hooks"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 @pytest.fixture

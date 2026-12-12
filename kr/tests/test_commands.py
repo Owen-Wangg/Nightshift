@@ -424,7 +424,7 @@ def test_resume_refuses_exec_jobs_and_empty_prompts(ctx):
 
 def test_resume_starts_in_a_new_session_when_the_old_one_is_gone(ctx, monkeypatch, capsys):
     add_job(ctx, session="sess-old")
-    ctx.state.jobs[-1].started = time.time() - 9 * 3600  # past the 8 hour cap: that session cannot be up
+    ctx.state.jobs[-1].started = 0.0  # no evidence the session is up (kr does not know it is gone either): probe it
     old = FakeRemote("sess-old", run_replies=[(1, 'x {"error": "job j has no workspace on this session"}')])
     new = FakeRemote("sess-new")
     remotes = {"sess-old": old}
@@ -842,12 +842,12 @@ def test_status_from_s3_lists_the_newest_twenty_first(ctx, monkeypatch, capsys):
     assert not any("j20260105" in key for key in fake.gets)
 
 
-def test_status_uses_the_session_when_one_is_fresh(ctx, monkeypatch, capsys):
+def test_status_reads_s3_first_even_when_a_session_is_fresh(ctx, monkeypatch, capsys):
     ctx.state.touch_session("sess-live-123456")
     fake = use_s3(ctx, monkeypatch, FakeS3(s3_job(JOB, code=0)))
-    use_remote(ctx, monkeypatch, FakeRemote("sess-live-123456", json_replies=[[]]))
+    remote = use_remote(ctx, monkeypatch, FakeRemote("sess-live-123456", json_replies=[[]]))
     assert c.cmd_status(ctx) == 0
-    assert fake.gets == []
+    assert fake.gets and remote.commands == []
 
 
 def test_status_falls_back_to_the_session_when_s3_denies_access(ctx, monkeypatch, capsys):

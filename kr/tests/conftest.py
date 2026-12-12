@@ -86,11 +86,11 @@ def clean_tree_fast_path_off(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _restore_signal_handlers():
-    """Tests that run the kr-remote job runner in-process leave SIGTERM, SIGINT and SIGHUP ignored (the real
+    """Tests that run the kr-remote job runner in-process leave SIGTERM, SIGINT, SIGHUP and SIGALRM changed (ignored) (the real
     runner exits right after). Children started later would inherit that and survive SIGTERM, so restore them."""
     import signal
 
-    signums = [getattr(signal, name) for name in ("SIGTERM", "SIGINT", "SIGHUP") if hasattr(signal, name)]
+    signums = [getattr(signal, name) for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGALRM") if hasattr(signal, name)]
     before = {s: signal.getsignal(s) for s in signums}
     yield
     for s, handler in before.items():
@@ -115,3 +115,22 @@ def _no_leaked_threads():
         t.join(1.0)
     leaked = [t.name for t in leaked if t.is_alive()]
     assert not leaked, f"test leaked non-daemon thread(s) still running: {leaked}"
+
+
+@pytest.fixture(autouse=True)
+def _reset_module_state():
+    """Forget module-level state before and after every test, so no test sees what an earlier one left in the
+    same worker: pool holds (each keeps a heartbeat thread), the older-image fallback sets of kr exec, the
+    git probe cache and the doctor failure count. aws._sdk_loaded is kept on purpose: it only records that
+    boto3 is imported, and resetting it would make the suite slower."""
+    from kiro_remote import commands, doctor, gitlocal, pool
+
+    def reset():
+        pool.release_hold()
+        for cache in (commands._NO_EXEC_RUN, commands._NO_COMMIT_SPEC, commands._NO_PATCH_SPEC, gitlocal._PROBE):
+            cache.clear()
+        doctor._failures = 0
+
+    reset()
+    yield
+    reset()

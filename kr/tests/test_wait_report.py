@@ -5,14 +5,12 @@ from __future__ import annotations
 from test_wait import J1, J2, Clock, FakeS3, ctx_for, key
 
 from kiro_remote import cli, wait
-from kiro_remote.aws import poll_delay
 
 LOG = "Summary\nAdded retry to the uploader\nmore\nTo github.com:me/r.git\n * [new branch]      HEAD -> agent/retry-upload\ndone\n"
 
 
-def test_poll_schedule_is_fast_then_capped_at_3():
-    delays = [poll_delay(n, wait.POLL_SECONDS, wait.FIRST_POLL_SECONDS) for n in range(6)]
-    assert delays == [0.5, 0.5, 1.0, 2.0, 3, 3]
+def test_poll_schedule_is_fast_for_10_s_then_1_s():
+    assert [wait.poll_wait(t) for t in (0, 5, 9.9, 10, 60)] == [0.25, 0.25, 0.25, 1, 1]
 
 
 def test_log_branch_and_summary():

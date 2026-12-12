@@ -406,12 +406,10 @@ def _retry_call(call: Callable[[], Any], tries: int = 4) -> Any:
 
 
 def poll_interval(elapsed: float) -> float:
-    """Seconds to sleep after `elapsed` seconds of waiting: fast at first, then 5 s, then 10 s."""
+    """Seconds to sleep after `elapsed` seconds of waiting: fast at first, then 5 s."""
     if elapsed < 30:
         return 2
-    if elapsed < 60:
-        return 5
-    return 10
+    return 5
 
 
 def _wait(cf, stack: str, since: float, timeout: float = WAIT_TIMEOUT_SECONDS) -> None:
@@ -622,6 +620,16 @@ def _poll_build(codebuild, build_id: str, tries: int = 4) -> dict:
     raise AssertionError("unreachable")
 
 
+def _phase_lines(build: dict) -> list[str]:
+    """One line per finished CodeBuild phase with its seconds (the measurement every build leaves)."""
+    out = []
+    for item in build.get("phases") or []:
+        seconds = item.get("durationInSeconds")
+        if isinstance(seconds, (int, float)) and item.get("phaseType") != "COMPLETED":
+            out.append(f"  {item.get('phaseType', '?')}: {int(seconds)} s")
+    return out
+
+
 def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None,
                       allow_dirty: bool = False, team_steering: str | None = None) -> int:
     from botocore.exceptions import BotoCoreError, ClientError
@@ -657,7 +665,7 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
         session.client("s3").upload_file(str(tmp), outputs["BucketName"], key)
     finally:
         tmp.unlink(missing_ok=True)
-    say(f"Uploaded {files} files. Building on CodeBuild (arm64), usually 4 to 5 minutes...")
+    say(f"Uploaded {files} files. Building on CodeBuild (arm64); the seconds per phase are printed at the end...")
 
     if git_tag is None:
         say("Note: the image source isn't in a git repository, so the image gets no git tag.")
@@ -700,6 +708,8 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
             say("  | " + event["message"].rstrip())
         raise KrError(f"Image build {build['buildStatus']}. The last log lines are above.")
 
+    for line in _phase_lines(build):
+        say(line)
     uri = f"{outputs['ImageRepositoryUri']}:build-{build['buildNumber']}"
     _record_published_image(session, prefix, uri)
     say(f"\nPublished {uri}.")
@@ -1172,6 +1182,17 @@ def pinned_image_uri(latest: str, tag: str) -> str:
 
 
 RUNTIME_READY_POLLS = 30  # 30 polls x 2 s = the 60 s cap
+RUNTIME_READY_URI_POLLS = 10  # READY with a differently spelled URI: accept after 10 x 2 s = 20 s
+
+
+def _image_ref(uri: str) -> tuple[str, str]:
+    """(repository path, tag) of an image URI, ignoring the registry host; a digest form has an empty tag."""
+    name = uri.split("@", 1)[0]
+    first, sep, rest = name.partition("/")
+    if sep and ("." in first or ":" in first or first == "localhost"):
+        name = rest
+    repo, _, tag = name.partition(":")
+    return repo, tag
 
 
 def _wait_runtime_image(session: boto3.Session, runtime_arn: str, image: str,
@@ -1182,14 +1203,22 @@ def _wait_runtime_image(session: boto3.Session, runtime_arn: str, image: str,
     try:
         control = session.client("bedrock-agentcore-control")
         runtime_id = runtime_arn.rsplit("/", 1)[-1]
+        first_updated = None
         for attempt in range(RUNTIME_READY_POLLS):
             found = control.get_agent_runtime(agentRuntimeId=runtime_id)
+            if attempt == 0:
+                first_updated = found.get("lastUpdatedAt")
             status = found["status"]
             uri = found["agentRuntimeArtifact"]["containerConfiguration"]["containerUri"]
             if not isinstance(status, str) or not isinstance(uri, str):
                 return False
-            if status == "READY" and uri == image:
-                return True
+            if status == "READY":
+                if uri == image or _image_ref(uri) == _image_ref(image):
+                    return True
+                # Another spelling of the URI (a digest): READY and changed since the first poll is enough.
+                updated = found.get("lastUpdatedAt")
+                if attempt >= RUNTIME_READY_URI_POLLS and updated is not None and updated != first_updated:
+                    return True
             if status.endswith("FAILED"):
                 break
             if attempt < RUNTIME_READY_POLLS - 1:

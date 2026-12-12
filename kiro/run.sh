@@ -490,9 +490,20 @@ claude_run() {
     fi
     if [ -n "$SESSION_ID" ]; then RESUME_ARGS=(--resume "$SESSION_ID"); else RESUME_ARGS=(--continue); fi
   fi
+  # Optional flags, only when this claude lists them (an older image keeps working). The first moves cwd, env and
+  # git status out of the system prompt, so its cache prefix is the same in every job; the second makes a resumed
+  # session read the current steering instead of the one recorded on its first request.
+  CLAUDE_HELP="$(claude --help 2>&1 || true)"
+  EXTRA_ARGS=()
+  case "$CLAUDE_HELP" in *--exclude-dynamic-system-prompt-sections*) EXTRA_ARGS+=(--exclude-dynamic-system-prompt-sections) ;; esac
+  if [ "$ACTION" = "resume" ]; then
+    case "$CLAUDE_HELP" in *--system-prompt-snapshot*) EXTRA_ARGS+=(--system-prompt-snapshot off) ;; esac
+  fi
   rc=0
   kr_phase exec
-  run_claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} -p --output-format stream-json --verbose \
+  # The agent's own shells inherit the environment: a nested run.sh would append stamps to the job's phase file.
+  unset KR_PHASE_FILE
+  run_claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} -p --output-format stream-json --verbose \
     --permission-mode bypassPermissions --model "$CLAUDE_MODEL_ID" --append-system-prompt-file "$STEER" \
     --setting-sources user --strict-mcp-config --max-budget-usd "$CLAUDE_BUDGET" --max-turns "$KR_CLAUDE_MAX_TURNS" \
     -- "$PROMPT" || rc=$?
@@ -501,7 +512,7 @@ claude_run() {
 }
 
 # exec kiro-cli with the key in its own environment only, not in this shell's exported environment.
-kiro_exec() { kr_phase exec; exec env ${KIRO_API_KEY:+KIRO_API_KEY="$KIRO_API_KEY"} kiro-cli "$@"; }
+kiro_exec() { kr_phase exec; unset KR_PHASE_FILE; exec env ${KIRO_API_KEY:+KIRO_API_KEY="$KIRO_API_KEY"} kiro-cli "$@"; }
 
 kiro_run() {
   case "$ACTION" in

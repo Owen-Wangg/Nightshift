@@ -129,7 +129,9 @@ RUN set -eu; \
     cd /tmp/kr-lock; \
     if [ -s pyproject.toml ] && [ -s uv.lock ]; then \
       mkdir -p src/kiro_remote; touch src/kiro_remote/__init__.py; \
-      for py in 3.12 3.10; do uv sync --locked --python "$py"; done; \
+      pids=""; \
+      for py in 3.12 3.10; do UV_PROJECT_ENVIRONMENT="/tmp/kr-venv-$py" uv sync --locked --python "$py" & pids="$pids $!"; done; \
+      for pid in $pids; do wait "$pid"; done; \
     elif [ "$KR_LOCK_REQUIRED" = "0" ]; then \
       echo "WARNING: kiro/kr-lock/ has no pyproject.toml and uv.lock, uv cache not warmed" >&2; \
     else \

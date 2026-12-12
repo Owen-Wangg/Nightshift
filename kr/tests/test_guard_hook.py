@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from guard_pyc import SRC_HOOKS, guard_hooks, use_compiled_hook  # noqa: F401  (guard_hooks is the fixture)
 
 KIRO = Path(__file__).resolve().parents[2] / "kiro"
 HOOK = KIRO / "guard" / "hooks" / "run-guard.sh"
@@ -18,6 +19,13 @@ posix_only = pytest.mark.skipif(
     not sys.platform.startswith("linux") or shutil.which("bash") is None or shutil.which("git") is None,
     reason="needs bash and git on a POSIX system",
 )
+
+
+@pytest.fixture(autouse=True)
+def _compiled_hook(monkeypatch, request):
+    """Run the hook the way the image does: from a copy with a fresh guard.pyc (see guard_pyc.py)."""
+    use_compiled_hook(monkeypatch, sys.modules[__name__], request.getfixturevalue("guard_hooks"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 @pytest.fixture
@@ -259,7 +267,7 @@ def test_hook_blocks_edits_to_existing_tests_only_in_strict_mode(repo, strict, e
 def _hook_copy(tmp_path: Path, guard_py: str | None) -> Path:
     """A copy of the hooks directory whose guard.py is replaced (the wrapper takes no override from the environment)."""
     hooks = tmp_path / "hooks"
-    shutil.copytree(HOOK.parent, hooks)
+    shutil.copytree(SRC_HOOKS, hooks)  # the source dir: a pyc would outlive the guard.py this replaces
     target = hooks / "guard.py"
     target.unlink()
     if guard_py is not None:

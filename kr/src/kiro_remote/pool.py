@@ -288,6 +288,7 @@ def claim(ctx: Context, mode: str = "exec", repo: str | None = None, keep: bool 
 
 
 TOPUP_WINDOW = 300  # seconds a requested top-up counts as still warming
+TOPUP_LOG_MAX = 1_000_000  # bytes; pool-topup.log is emptied before an append past this size
 TOPUP_ENV = "KR_POOL_TOPUP_CHILD"  # set on the detached `kr pool start`: it must not change the pool size
 
 
@@ -306,7 +307,11 @@ def _spawn_topup(ctx: Context, count: int) -> None:
     else:
         kwargs["start_new_session"] = True
     try:  # the child's output goes to a log: a broken profile or path is otherwise invisible
-        log = open(config_dir() / "pool-topup.log", "ab")  # noqa: SIM115 - handed to the child, closed below
+        log_path = config_dir() / "pool-topup.log"
+        with contextlib.suppress(OSError):
+            if log_path.stat().st_size > TOPUP_LOG_MAX:
+                log_path.write_bytes(b"")  # the log is for the latest failure only
+        log = open(log_path, "ab")  # noqa: SIM115 - handed to the child, closed below
     except OSError:
         log = None
     try:
@@ -496,8 +501,9 @@ def cmd_pool_status(ctx: Context) -> int:
     now = time.time()
     jobs = State.load().jobs
     print(f"{'SESSION':<40} {'AGE':>6} {'IDLE':>6}  STATE")
-    for record in records:
-        if is_busy(ctx, record.id, jobs):
+    busy = parallel_map(lambda record: is_busy(ctx, record.id, jobs), records)
+    for record, is_b in zip(records, busy):
+        if is_b is not False:  # True, or an error while reading: busy
             label = "busy"
         elif not probably_alive(record, ctx.cfg.idle_timeout, now):
             label = "probably ended"

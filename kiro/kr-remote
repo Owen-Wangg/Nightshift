@@ -930,6 +930,37 @@ def prune_finished_worktrees(keep_seconds: float = WORKTREE_KEEP_SECONDS) -> Non
             pass
 
 
+EXEC_SLOT_KEEP_SECONDS = 24 * 3600
+EXEC_SLOT_PATTERN = re.compile(r"^exec-.+~[1-7]$")  # slot 0 (no suffix) is never swept
+
+
+def prune_exec_slots(keep_seconds: float = EXEC_SLOT_KEEP_SECONDS, now: Optional[float] = None) -> int:
+    """Remove exec workspaces 1..7 unused for keep_seconds (each is a full checkout plus dependencies). A slot goes
+    only while its lock is free (taken without waiting and held during the removal). Returns how many went. Never raises."""
+    cutoff = (time.time() if now is None else now) - keep_seconds
+    removed = 0
+    try:
+        slots = [p for p in WORK_ROOT.iterdir() if EXEC_SLOT_PATTERN.match(p.name) and p.is_dir()]
+    except OSError:
+        return 0
+    for slot in slots:
+        lock_path = Path(str(slot) + ".lock")
+        try:
+            used = max(slot.stat().st_mtime, lock_path.stat().st_mtime if lock_path.exists() else 0)
+            if used >= cutoff:
+                continue
+            with open(str(lock_path), "a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                shutil.rmtree(str(slot), ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _remove_worktree(workdir: Path, folder: Path) -> None:
     """git worktree remove, holding the worktree's resume lock so a resume that starts now waits or fails cleanly."""
     try:
@@ -957,6 +988,7 @@ def housekeeping() -> None:
     """Both prune passes, in one place so the detached `_prune` command and tests share them."""
     prune_old_jobs()
     prune_finished_worktrees()
+    prune_exec_slots()
 
 
 def spawn_housekeeping() -> None:
@@ -1365,6 +1397,10 @@ def prepare(job_id: str, spec: dict, log):
             handle.close()
             continue
         workdir, lock = candidate, handle
+        try:
+            os.utime(str(candidate) + ".lock")  # "last used" for prune_exec_slots
+        except OSError:
+            pass
         if number:
             log(f"another kr exec is using the shared workspace; using warm workspace {candidate.name}")
         break
@@ -2154,18 +2190,25 @@ def heartbeat(path: Path, stop: threading.Event, log=None) -> None:
                     pass
 
 
-MARKER_MAX_AGE_SECONDS = 24 * 3600  # a marker older than this is a crashed job's leftover, not a running job
+MARKER_FRESH_SECONDS = 15 * 60  # a marker this young counts without a job folder check (a job still starting)
 
 
 def running_jobs(marker_dir: Optional[Path] = None, now: Optional[float] = None) -> int:
-    """How many jobs run on this VM (at least 1: the caller): their markers, minus ones too old to be real."""
+    """How many jobs run on this VM (at least 1: the caller). A marker counts when its job is alive (fresh
+    heartbeat or live process), or when it is younger than MARKER_FRESH_SECONDS and the job has not finished.
+    A crashed job's leftover marker (OOM, SIGKILL) stops counting after 15 minutes, not a day."""
     marker_dir = MARKER_DIR if marker_dir is None else marker_dir
     now = time.time() if now is None else now
     count = 0
     try:
         for entry in marker_dir.iterdir():
             try:
-                if now - entry.stat().st_mtime < MARKER_MAX_AGE_SECONDS:
+                age = now - entry.stat().st_mtime
+                try:
+                    state = job_state(entry.name)
+                except (JobError, OSError):  # not a job id: judge by age alone
+                    state = "stopped"
+                if state == "running" or (age < MARKER_FRESH_SECONDS and not state.startswith("finished")):
                     count += 1
             except OSError:
                 continue
@@ -2222,8 +2265,10 @@ def put_output_final_live(job_id: str, log=None) -> bool:
         data = read_log_tail(job_id, OUTPUT_FINAL_MAX_BYTES)
         if data is None:
             return False
-        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=output_final_live_key(job_id), Body=scrub_bytes(data[0]),
-                               Metadata={"log-size": str(data[1])})
+        # Scrubbing can shorten the text: a whole log then has log-size len(body), or readers see a false cap.
+        body = scrub_bytes(data[0])
+        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=output_final_live_key(job_id), Body=body,
+                               Metadata={"log-size": str(len(body) if data[1] == len(data[0]) else data[1])})
         return True
     except BaseException as error:  # noqa: BLE001 - nothing here may keep the job from finishing
         if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):

@@ -1549,10 +1549,16 @@ class S3Reader:
         except (BotoCoreError, ClientError):
             final = None
         complete = bool(final and final[1] is None)
-        log = final[0] if complete else self._get(prefix + "output.log") or ""
         if complete:
             # The runtime puts output-final.log before the exit code, so a whole copy needs no wait.
-            return JobResult(job_id, exit_code, condense_log(log))
+            return JobResult(job_id, exit_code, condense_log(final[0]))
+        log = self._get(prefix + "output.log") or ""
+        if final is not None:
+            # A capped final log is the TAIL of the job's log: it holds the markers printed last, which the
+            # mount copy (about a minute behind) may not have yet. Prefer it when it is the one that is whole.
+            done = f"[kr] finished with exit code {exit_code}"
+            if done not in log[-2000:] and (done in final[0][-2000:] or len(final[0]) > len(log)):
+                return JobResult(job_id, exit_code, condense_log(final[0]))
         # exit_code is written before the last log line, and the S3 copy can lag. Wait a few polls for the
         # runner's final line so the markers the agent printed last are not cut off.
         if f"[kr] finished with exit code {exit_code}" not in log[-2000:]:

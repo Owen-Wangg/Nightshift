@@ -178,6 +178,7 @@ def clear_caches() -> None:
     with _REMOTES_LOCK:
         _REMOTES_CACHE.clear()
     _STATE.clear()
+    _PROBE.clear()
 
 
 def remotes(root: Path) -> dict[str, str]:
@@ -637,6 +638,12 @@ def _needs_git_add(root: Path, wanted: list[tuple[str, str, bytes]]) -> bool:
     return len(values) < 2 * len(crlf_files) or any(value != "unspecified" for value in values)
 
 
+def _link_target(full: Path) -> str:
+    """A symlink's target as git stores it: Windows paths use `\\`, POSIX names may contain it."""
+    target = os.readlink(full)
+    return target.replace("\\", "/") if os.name == "nt" else target
+
+
 def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
                    max_untracked_total: int = MAX_UNTRACKED_TOTAL_BYTES) -> PatchSnapshot | None:
     """The uncommitted changes as a tar: patch.diff (`git diff --binary HEAD`), manifest.json and files/<n> for
@@ -668,7 +675,7 @@ def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
             rel.encode("utf-8")  # a name that is not UTF-8 cannot go through the JSON manifest
             info = full.lstat()
             if stat.S_ISLNK(info.st_mode):
-                mode, data = "120000", os.fsencode(os.readlink(full).replace("\\", "/"))
+                mode, data = "120000", os.fsencode(_link_target(full))
             elif stat.S_ISREG(info.st_mode):
                 mode = "100755" if os.name != "nt" and info.st_mode & 0o111 else "100644"
                 data = full.read_bytes()

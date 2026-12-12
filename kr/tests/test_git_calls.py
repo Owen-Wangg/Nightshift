@@ -240,19 +240,20 @@ def test_dirty_exec_with_a_staged_secret_uses_the_bundle_in_at_most_eleven_git_c
 
 
 def make_dirty_plain(repo):
-    (repo / "a.txt").write_text("changed\n")
+    # newline="\n": on Windows write_text writes CRLF, which (correctly) adds a git check-attr call.
+    (repo / "a.txt").write_text("changed\n", newline="\n")
     (repo / "b.txt").unlink()
-    (repo / "new.txt").write_text("fresh\n")
-    (repo / "run.sh").write_text("#!/bin/sh\n")
+    (repo / "new.txt").write_text("fresh\n", newline="\n")
+    (repo / "run.sh").write_text("#!/bin/sh\n", newline="\n")
     if os.name != "nt":
         (repo / "run.sh").chmod(0o755)
         os.symlink("a.txt", repo / "link")
     (repo / "sub").mkdir()
     (repo / "sub" / "deep.bin").write_bytes(b"\x00\x01\r\n\xff")
-    (repo / ".env").write_text("TOKEN=1\n")
-    (repo / "leak.txt").write_text(SECRET_KEY)
-    (repo / "ignored.log").write_text("x\n")
-    (repo / ".gitignore").write_text("*.log\n")
+    (repo / ".env").write_text("TOKEN=1\n", newline="\n")
+    (repo / "leak.txt").write_text(SECRET_KEY, newline="\n")
+    (repo / "ignored.log").write_text("x\n", newline="\n")
+    (repo / ".gitignore").write_text("*.log\n", newline="\n")
 
 
 def test_dirty_exec_on_a_pushed_head_runs_four_git_commands_and_sends_a_patch(
