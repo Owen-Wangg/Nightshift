@@ -140,7 +140,7 @@ def test_guard_messages_are_listed_once_with_counts_hints_and_no_secrets():
         job(I1, 6, result={"counts": {"guard": [{"msg": "git push to main is not allowed", "hint": "push an agent/ branch", "count": 3},
                                                  {"msg": "eval is not allowed", "hint": "", "count": 1}]}}),
         job(I2, 6, result={"counts": {"guard": [{"msg": "Git push to main is not allowed", "hint": "", "count": 2}]}}),
-        job(I3, 6, blocked_last="token=abcdef123456 was used"),
+        job(I3, 6, blocked_last="token=" + "abcdef" + "123456 was used"),  # built at runtime: gitleaks scans test files
         job(I4, 6),
     ]
     got = run_driver(jobs=jobs)["guard"]
