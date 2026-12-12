@@ -114,7 +114,7 @@ def test_spawn_is_detached_and_marks_the_child(monkeypatch):
     seen = {}
     monkeypatch.setattr(pool.subprocess, "Popen", lambda argv, **kw: seen.update(argv=argv, **kw))
     pool._spawn_topup(Ctx(), 2)
-    assert seen["argv"][-3:] == ["pool", "start", "2"] and "--region" in seen["argv"]
+    assert seen["argv"][3:6] == ["pool", "start", "2"] and "--region" in seen["argv"][6:]  # options after the subcommand
     assert seen["env"][pool.TOPUP_ENV] == "1"
     assert seen.get("start_new_session") or seen.get("creationflags")
 
