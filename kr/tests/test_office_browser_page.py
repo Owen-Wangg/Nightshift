@@ -48,7 +48,11 @@ def test_filters_narrow_the_boards_and_the_panel_shows_clocks_and_result(browser
     browser.js("(() => { document.querySelector('.note').click(); return 1; })()")
     panel = browser.wait("(() => { const p = document.getElementById('pInfo').textContent;"
                          " return p.includes('exit code') ? p : ''; })()")
-    assert "5 (commits were not pushed to your fork)" in panel and "ran for" in panel and "saved to agent/invoice-pdf-wip" in panel
+    assert "5 (commits were not pushed to your fork)" in panel  # the exit code lives in the collapsed details
+    assert "ran for" in browser.js("document.getElementById('pRun').textContent")
+    assert "saved to agent/invoice-pdf-wip" in browser.js("document.getElementById('pBranch').textContent")
+    state = browser.js("document.getElementById('pState').textContent")
+    assert state.startswith("failed") and "what to do" in state
     assert browser.js("document.getElementById('bCancel').hidden") is True  # finished: nothing to cancel
     assert browser.js("document.getElementById('bResume').hidden") is False
     assert console_errors(browser) == 0
@@ -76,7 +80,7 @@ def test_real_page_shows_the_live_tail_and_stays_quiet_in_the_console(browser, b
                          " return t.includes('Sub-agent: check the live tail') || t.includes('refs/heads') ? t : ''; })()")
     assert shown
     live = browser.js("document.getElementById('pInfo').textContent")
-    assert "heartbeat" in live or "ran for" in live
+    assert "heartbeat" in live or "ran for" in browser.js("document.getElementById('pRun').textContent")
     assert console_errors(browser) == 0
     # the second page load of the same session sends no token in the URL: the cookie carries it
     browser.run("reload")
@@ -89,9 +93,33 @@ def test_panel_shows_the_changes_tests_block_and_error_of_a_failed_job(browser, 
     assert browser.wait("document.querySelectorAll('.note').length === 2")
     browser.js("(() => { Array.from(document.querySelectorAll('.note')).find(n => n.textContent.includes('88e8')).click(); return 1; })()")
     info = browser.wait("(() => { const p = document.getElementById('pInfo').textContent; return p.includes('last error') ? p : ''; })()")
-    assert "40 passed, 2 failed" in info and "error: lint config check failed" in info and "git config alias is not allowed" in info
+    assert "40 passed, 2 failed" in browser.js("document.getElementById('pRun').textContent")
+    assert "error: lint config check failed" in info and "git config alias is not allowed" in info
     keep_shot(browser, "failed-panel.png")
     browser.js("(() => { const t = document.getElementById('fText'); t.value = 'invoice'; t.dispatchEvent(new Event('input')); return 1; })()")
     pin = browser.wait("(() => { const d = document.querySelector('.pin .diff'); return d ? d.textContent : ''; })()")
     assert "5 files, +120 -30, 3 commits" in pin
     keep_shot(browser, "pins-diff.png")
+
+
+PANEL_ORDER = """(() => { const ids = ['pTitle', 'pState', 'pBranch', 'pRun', 'pBtns', 'term', 'pDetails'].map(i => document.getElementById(i));
+  return ids.every((e, i) => i === 0 || (ids[i - 1].compareDocumentPosition(e) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0); })()"""
+
+
+def test_panel_order_is_title_state_branch_run_copy_log_then_collapsed_details(browser, base):
+    open_page(browser, f"{base}/?token=tok&demo=1")
+    browser.js("(() => { const t = document.getElementById('fText'); t.value = 'lint config'; t.dispatchEvent(new Event('input')); return 1; })()")
+    browser.wait("document.querySelectorAll('.note').length === 2")
+    browser.js("(() => { Array.from(document.querySelectorAll('.note')).find(n => n.textContent.includes('88e8')).click(); return 1; })()")
+    browser.wait("document.getElementById('pInfo').textContent.includes('last error')")
+    assert browser.js(PANEL_ORDER) is True
+    assert browser.js("document.getElementById('pDetails').open") is False  # role, mode, exit code, tools: collapsed
+    title = browser.js("(() => { const t = document.getElementById('pTitle'); return {text: t.textContent, clipped: t.scrollWidth > t.clientWidth + 1}; })()")
+    assert len(title["text"]) > 10 and title["clipped"] is False
+    # the 16 KB caveat is said once, in the details, not on every row
+    assert browser.js("document.getElementById('pInfo').textContent.includes('16 KB')") is False
+    assert browser.js("document.getElementById('pNote').textContent.includes('16 KB')") is True
+    labels = browser.js("Array.from(document.querySelectorAll('#pBtns button')).filter(b => !b.hidden).map(b => b.textContent)")
+    assert "kr logs" in labels and "summary" in labels
+    assert browser.js("document.getElementById('pState').className") == "failed"
+    assert console_errors(browser) == 0

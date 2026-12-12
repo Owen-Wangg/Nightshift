@@ -53,5 +53,5 @@ def test_wiring_zoom_in_is_sharp_from_the_first_frame_and_zoom_out_settles_after
 
 
 def test_the_css_size_and_hit_testing_do_not_depend_on_the_bitmap_size():
-    assert "const s = (parseFloat(cv.style.width) || cv.width / DPR) / W;" in PAGE
-    assert "w.style.setProperty('--u', (pw0 / W / DPR) + 'px');" in PAGE
+    assert "const s = (parseFloat(cv.style.width) || cv.width / DPR) / OW;" in PAGE
+    assert "w.style.setProperty('--u', (pw0 / OW / DPR) + 'px');" in PAGE

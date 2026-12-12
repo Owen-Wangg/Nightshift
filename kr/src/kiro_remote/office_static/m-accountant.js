@@ -1,6 +1,6 @@
 // kr-order: 90
 'use strict';
-// kr office module "accountant": ledger: the accountant desk, a wall display of the estimated spend and the ledger panel.
+// kr office module "accountant": the ledger dialog with the estimated spend. Opt-in (off by default): switch it on in the office settings, then open it from there.
 //
 // What it works from (all of it is already on the page, nothing new is read):
 //   - jobs: result.began_at and result.ended_at when result.json has them, else started_at plus elapsed (seconds);
@@ -13,7 +13,7 @@
 // differ by Region and contract: set window.krOfficeRates (before the page loads, for example from a bookmarklet or a
 // local copy of the page) to override any of the keys below. Invalid values are ignored.
 (function () {
-  const ROOM = 'ledger', NAME = 'accountant';
+  const NAME = 'accountant';
   const RATES = Object.freeze({
     vcpuHour: 0.1276,   // USD per vCPU-hour
     gbHour: 0.0169,     // USD per GB-hour
@@ -23,7 +23,7 @@
     source: 'AgentCore pricing page, Runtime example, 2026-12-08',
   });
   const SESSION_MAX_SECONDS = 8 * 3600;   // a session ends at 8 hours at the latest (docs/architecture-deep-dive.md)
-  const HOUR = 3600, BARS = 12, LIST_MAX = 25, REFRESH_VIEW_MS = 1000;
+  const HOUR = 3600, BARS = 12, LIST_MAX = 25;
 
   function pickRates(over) {   // RATES with the valid overrides applied; a new object
     const r = Object.assign({}, RATES);
@@ -130,21 +130,15 @@
     return v > 0 && v <= BUDGET_MAX ? v : null;
   }
 
-  let behind = null;
   krOffice.register({
     name: NAME,
     estimate, pickRates, budgetLevel, parseBudget,   // exported for the tests: pure functions
     init(api) {
-      const T = api.theme, room = api.rooms.get(ROOM), reduced = api.reduced();
+      const T = api.theme;
       const rates = pickRates(window.krOfficeRates);
       const DEMO = api.demo.active;
-      const PAL = Object.freeze({ skin: '#f0c8a0', hair: '#4a2c1c', blazer: '#2f6f6a', blouse: '#f2ede2', chair: '#3a3040' });
-      let on = api.prefs.get(NAME, true) !== false;
-      let est = null, running = 0, rects = [], lastView = 0, visible = true;
-      // text kept ready, so a frame builds no strings
-      let valueText = '--', basisText = 'no data yet', barMax = 0;
+      let est = null;
       let alarm = { level: 'none', pct: 0 }, budget = 0, alarmText = '', budgetIsDemo = false;
-      const barH = new Array(BARS).fill(0);
 
       api.css('.kro-acct { color: ' + T.ink + '; font-size: 12px; line-height: 1.4; }'
         + '.kro-acct h3 { margin: 12px 0 4px; font-size: 12px; color: ' + T.accent + '; }'
@@ -162,14 +156,7 @@
       function nowSec() { return api.now() / 1000; }
       function recompute() {
         est = estimate(api.jobs(), api.session(), nowSec(), rates, { demo: DEMO });
-        running = 0;
-        api.jobs().forEach(j => { if (j.state === 'running' || j.state === 'blocked') running++; });
         updateAlarm();
-        valueText = est.basis === 'none' ? '--' : money(est.today, rates.currency);
-        basisText = est.basis === 'sessions' ? 'estimate from sessions' : est.basis === 'jobs' ? 'estimate from job time' : 'no data yet';
-        barMax = 0;
-        est.bars.forEach(v => { if (v > barMax) barMax = v; });
-        for (let i = 0; i < BARS; i++) barH[i] = barMax > 0 ? Math.max(est.bars[i] > 0 ? 1 : 0, Math.round(est.bars[i] / barMax * 20)) : 0;
       }
       // ---------------------------------------------------------------- cost alarm
       function readBudget() { const v = api.prefs.get(BUDGET_PREF, 0); return typeof v === 'number' && v > 0 && v <= BUDGET_MAX ? v : 0; }
@@ -198,9 +185,9 @@
         return (alarm.level === 'over' ? 'Over the daily budget: ' : alarm.level === 'near' ? 'Near the daily budget (80% or more): ' : 'Within the daily budget: ')
           + 'the estimate is about ' + alarm.pct + '% of ' + b + (budgetIsDemo ? ' (a demo budget)' : '') + '. This is an estimate, not your AWS bill.';
       }
-      function onTick() { if (!document.hidden && on) recompute(); }
+      function onTick() { if (!document.hidden) recompute(); }
       api.on('tick', onTick);
-      document.addEventListener('visibilitychange', () => { if (!document.hidden && on) recompute(); });
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) recompute(); });
 
       // ---------------------------------------------------------------- the panel
       function openPanel() {
@@ -229,7 +216,7 @@
               if (v === null) { msg.textContent = 'Enter a number above 0 (at most 2 decimals).'; return; }
               api.prefs.set(BUDGET_PREF, v); msg.textContent = 'Saved in this browser.'; refresh(); } } }), ' ',
             el('button', { type: 'button', text: 'clear', on: { click: () => { api.prefs.remove(BUDGET_PREF); input.value = ''; msg.textContent = 'Budget cleared.'; refresh(); } } }), ' ', msg]));
-          body.appendChild(el('p', { className: 'dim', text: 'The light turns amber at 80% of the budget and red at 100%. With "notify: on" in the page header and the tab in the background, a notification says so once a day per level. The budget is compared with the estimate above, so it can be wrong in both directions.' }));
+          body.appendChild(el('p', { className: 'dim', text: 'With "notify: on" in the page header and the tab in the background, a notification says so once a day per level. The budget is compared with the estimate above, so it can be wrong in both directions.' }));
 
           body.appendChild(el('h3', { text: 'Per session (estimated)' }));
           if (!snap.sessions.length) body.appendChild(el('p', { className: 'dim', text: 'kr has no session recorded on this machine (or this runtime is too old to say).' }));
@@ -272,117 +259,12 @@
             el('li', { text: 'Today means since midnight on this computer.' + (DEMO ? ' In the demo it is the day of the newest demo job, and the demo session has an invented age.' : '') }),
             el('li', { text: 'Not included: Kiro credits (billed to your Kiro account; kr does not record them and the job logs are not read for them, so no number is shown), the NAT gateway, S3, ECR, CodeBuild and model usage outside Kiro (for claude jobs, Bedrock usage is billed to the AWS account and is not included either).' }),
           ]));
-          body.appendChild(el('p', {}, el('button', { type: 'button', text: 'hide the accountant', on: { click: () => { api.prefs.set(NAME, false); api.panel.close(); } } })));
         } });
       }
 
-      // ---------------------------------------------------------------- regions: the desk and the display, or one switch when it is off
-      let regs = [];
-      const x0 = room.x, y0 = room.y, dx = x0 + 92, dy = y0 + 88;
-      function syncRegions() {
-        regs.forEach(r => r.remove()); regs = [];
-        if (on) {
-          regs.push(api.regions.add({ id: 'display', x: x0 + 8, y: y0 + 6, w: 172, h: 38, label: 'Wall display: estimated spend today. Open the ledger', onClick: openPanel }));
-          regs.push(api.regions.add({ id: 'desk', x: dx - 40, y: dy - 30, w: 80, h: 44, label: 'Accountant desk: open the ledger with estimated cost', onClick: openPanel }));
-        } else {
-          regs.push(api.regions.add({ id: 'show', x: x0 + 8, y: y0 + 40, w: 172, h: 36, label: 'The accountant is hidden. Show it again',
-            onClick: () => { api.prefs.set(NAME, true); } }));
-        }
-      }
-      syncRegions();
-      api.on('pref', e => {
-        if (e.key === BUDGET_PREF) { if (on) recompute(); return; }
-        if (e.key !== NAME) return;
-        on = api.prefs.get(NAME, true) !== false; syncRegions();
-        if (on) recompute();
-      });
-      if (on) recompute();
-
-      // ---------------------------------------------------------------- the room
-      function isVisible() {   // at most once a second: is the room inside the window?
-        const t = performance.now();
-        if (t - lastView < REFRESH_VIEW_MS) return visible;
-        lastView = t;
-        const cv = document.getElementById('cv');
-        if (!cv) return (visible = true);
-        const b = cv.getBoundingClientRect(), k = b.width / api.world.w;
-        visible = b.left + (x0 + room.w) * k > 0 && b.left + x0 * k < window.innerWidth && b.top + (y0 + room.h) * k > 0 && b.top + y0 * k < window.innerHeight;
-        return visible;
-      }
-      function drawFloor() {
-        const rect = api.rect;
-        // rug under the desk
-        rect(dx - 46, dy + 8, 92, 24, T.carpet); rect(dx - 44, dy + 10, 88, 20, T.wallDark); rect(dx - 42, dy + 12, 84, 16, T.carpet);
-        // filing cabinet
-        rect(x0 + 10, y0 + 56, 22, 42, T.metal); rect(x0 + 10, y0 + 56, 22, 2, T.muted);
-        for (let i = 0; i < 3; i++) { rect(x0 + 12, y0 + 60 + i * 12, 18, 10, T.panelEdge); rect(x0 + 18, y0 + 63 + i * 12, 6, 2, T.accent); }
-        rect(x0 + 10, y0 + 98, 22, 2, T.shadow);
-        // plant
-        rect(x0 + 158, y0 + 82, 12, 10, T.floorDark); rect(x0 + 159, y0 + 82, 10, 2, T.floor);
-        rect(x0 + 160, y0 + 70, 3, 12, T.good); rect(x0 + 164, y0 + 66, 3, 16, T.good); rect(x0 + 156, y0 + 74, 4, 3, T.good); rect(x0 + 168, y0 + 72, 4, 3, T.good);
-      }
-      function drawDisplay(t) {
-        const rect = api.rect, text = api.text, lit = !reduced && running > 0 && Math.floor(t * 2) % 2 === 0;
-        rect(x0 + 6, y0 + 4, 176, 42, T.metal); rect(x0 + 8, y0 + 6, 172, 38, T.panelEdge);
-        rect(x0 + 9, y0 + 7, 170, 36, '#0b1a14');   // a dark screen, as the other monitors of the office have
-        text('EST. SPEND TODAY', x0 + 14, y0 + 13, T.good, 4.5, 'left');
-        text(valueText, x0 + 14, y0 + 28, alarm.level === 'over' ? T.bad : alarm.level === 'near' ? T.warn : T.accent, 13, 'left');
-        if (alarmText) text(alarmText, x0 + 14, y0 + 39, alarm.level === 'over' ? T.bad : alarm.level === 'near' ? T.warn : T.muted, 4.5, 'left');
-        else text(basisText, x0 + 14, y0 + 39, T.muted, 4.5, 'left');
-        // the last 12 hours by job time
-        text('last 12 h', x0 + 170, y0 + 13, T.muted, 4.5, 'right');
-        for (let i = 0; i < BARS; i++) {
-          const h = barH[i];
-          rect(x0 + 112 + i * 5, y0 + 41, 4, 1, T.panelEdge);
-          if (h > 0) rect(x0 + 112 + i * 5, y0 + 41 - h * 0.85, 4, h * 0.85, i === BARS - 1 ? T.accent : T.good);
-        }
-        rect(x0 + 174, y0 + 8, 3, 3, lit ? T.good : T.stale);   // the lamp blinks while a job runs
-      }
-      function drawBeacon(t) {   // the warning light on top of the filing cabinet (steady with reduced motion)
-        const rect = api.rect, hot = alarm.level === 'near' || alarm.level === 'over';
-        const col = alarm.level === 'over' ? T.bad : alarm.level === 'near' ? T.warn : T.panelEdge;
-        const lit = hot && (reduced || Math.floor(t * 2) % 2 === 0);
-        rect(x0 + 12, y0 + 53, 18, 3, T.metal);
-        rect(x0 + 15, y0 + 47, 12, 6, lit ? col : T.stale); rect(x0 + 16, y0 + 46, 10, 1, lit ? col : T.stale);
-        if (lit) rect(x0 + 17, y0 + 48, 3, 2, T.paper);
-      }
-      function drawAccountant(t) {
-        const rect = api.rect, text = api.text, typing = !reduced && running > 0;
-        const cx = dx, cy = dy - 3, tap = typing ? Math.floor(t * 4) % 2 : 0;
-        // chair, torso, arms, head
-        rect(cx - 8, cy - 16, 16, 18, PAL.chair); rect(cx - 7, cy - 15, 14, 14, T.wallDark);
-        rect(cx - 5, cy - 14, 10, 10, PAL.blazer); rect(cx - 2, cy - 14, 4, 4, PAL.blouse); rect(cx - 5, cy - 14, 2, 3, T.wallDark);
-        rect(cx - 7, cy - 12, 2, 8, PAL.blazer); rect(cx + 5, cy - 12, 2, 8, PAL.blazer);
-        rect(cx - 7 + (tap ? 3 : 0), cy - 4, 2, 2, PAL.skin); rect(cx + 5 - (tap ? 0 : 3), cy - 4, 2, 2, PAL.skin);
-        rect(cx - 4, cy - 22, 8, 8, PAL.skin);
-        rect(cx - 5, cy - 24, 10, 4, PAL.hair); rect(cx - 5, cy - 22, 1, 6, PAL.hair); rect(cx + 4, cy - 22, 1, 6, PAL.hair); rect(cx - 2, cy - 27, 5, 3, PAL.hair);   // hair with a bun
-        rect(cx - 3, cy - 19, 2, 2, T.panelEdge); rect(cx + 1, cy - 19, 2, 2, T.panelEdge);   // glasses
-        rect(cx - 2, cy - 18, 1, 1, T.ink); rect(cx + 2, cy - 18, 1, 1, T.ink); rect(cx - 1, cy - 19, 2, 1, T.panelEdge);
-        rect(cx - 1, cy - 15, 2, 1, T.bad);
-        // desk in front of her
-        const w = 80, left = dx - w / 2;
-        rect(left, dy - 3, w, 15, T.floor); rect(left, dy - 3, w, 3, T.accent); rect(left, dy + 9, w, 3, T.floorDark);
-        rect(left, dy + 12, w, 2, T.shadow);
-        // calculator (its screen shows a few changing digits while she types)
-        rect(left + 6, dy - 9, 15, 12, T.metal); rect(left + 7, dy - 8, 13, 3, T.glass);
-        rect(left + 8, dy - 7, 3 + (tap ? 2 : 0), 1, T.paperInk); rect(left + 14, dy - 7, 4, 1, T.paperInk);
-        for (let r = 0; r < 2; r++) for (let c = 0; c < 4; c++) rect(left + 8 + c * 3, dy - 4 + r * 3, 2, 2, c === 3 ? T.accent : T.ink);
-        // ledger book, open, with ruled lines and a pen
-        rect(left + w - 30, dy - 8, 24, 10, T.bad); rect(left + w - 29, dy - 7, 11, 8, T.paper); rect(left + w - 17, dy - 7, 11, 8, T.paper);
-        for (let i = 0; i < 3; i++) { rect(left + w - 27, dy - 5 + i * 2, 7, 1, T.stale); rect(left + w - 15, dy - 5 + i * 2, 7, 1, T.stale); }
-        rect(left + w - 18, dy - 7, 1, 8, T.bad);
-        rect(left + w - 34, dy - 4, 1, 6, T.accent); rect(left + w - 34, dy + 2, 1, 1, T.ink);
-        // name plate
-        rect(dx - 13, dy + 1, 26, 7, T.accent); text('ACCTS', dx, dy + 4.7, T.paperInk, 5);
-      }
-      api.scene.add({ y: dy + 2, draw(ctx, t) { if (on && isVisible()) drawAccountant(t); } });
-
-      behind = t => {
-        if (document.hidden || !isVisible()) return;
-        if (on) { drawFloor(); drawBeacon(t); drawDisplay(t); }
-        else api.text('accountant hidden: click to show', x0 + room.w / 2, y0 + 58, T.muted, 4.5, 'center');
-      };
+      api.on('pref', e => { if (e.key === BUDGET_PREF) recompute(); });
+      recompute();
+      this.open = openPanel;   // the settings dialog opens the ledger
     },
-    drawBehind(ctx, t) { if (behind) behind(t); },
   });
 })();

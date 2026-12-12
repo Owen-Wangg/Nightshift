@@ -113,14 +113,14 @@ def test_desk_overlay_fits_inside_the_row_pitch():
     top, bottom = int(band.group(1)), int(band.group(2))
     pitch = min(b - a for a, b in itertools.pairwise(rows))
     assert pitch >= 45 and bottom - top < pitch  # the next row's overlay band starts below this one's end
-    # label starts at slot y + 13 and is 8 high; icons sit beside it, centred on it
-    assert top <= 13 - 3 and 13 + 8 + 3 <= bottom
-    assert "const sideBySide" in text and "drawIndicators(c, t, Math.ceil(w / 2) + 9, base + 4)" in text
+    # label starts at slot y + 13 and is 10 high (7 px type, readable once scaled); icons sit beside it, centred on it
+    assert top <= 13 - 3 and 13 + 10 + 3 <= bottom
+    assert "const sideBySide" in text and "drawIndicators(c, t, Math.ceil(w / 2) + 4, base + 5)" in text
     # horizontally: icons (up to 22 px) right of the label, interns (3 x 9 px plus "+N") left of it
     xs = [int(n) for n in re.search(r"DESK_ROWS\.slice\(0, 3\)\.forEach\(y => \[([\d, ]+)\]", text).group(1).split(",")]
     gap = min(b - a for a, b in itertools.pairwise(xs))
-    half = (0.6 * 5.5 * len("9 abcd?") + 6) / 2  # widest label: index, 4-digit short id, "?"
-    right = half + int(re.search(r"Math\.ceil\(w / 2\) \+ (\d+), base \+ 4", text).group(1)) + 22
+    half = (0.6 * 7 * len("9 abcd") + 6) / 2  # widest label: index and 4-digit short id
+    right = half + int(re.search(r"Math\.ceil\(w / 2\) \+ (\d+), base \+ 5", text).group(1)) + 22
     left = half + int(re.search(r"x - Math\.ceil\(w / 2\) - (\d+) : x - 9", text).group(1)) + 4
     assert right + left < gap
 
@@ -161,7 +161,7 @@ def test_page_handles_vanished_jobs_overlapping_polls_and_failed_copy():
 
 def test_page_counts_all_jobs_reports_hidden_ones_and_never_clips():
     text = page_text()
-    assert "jobsById.forEach(j => { counts[normRole(j.role)]++; });" in text and "not shown (no free desk)" in text
+    assert "const counts = stateCounts();" in text and "not shown (no free desk)" in text
     assert "Math.max(DPR, Math.min(availW" in text and "overflow: auto" in text and "margin: auto" in text
     assert "position: absolute; inset: 0; z-index: 5;" in text and "inset: 40px" not in text
 
@@ -176,7 +176,7 @@ def test_page_manages_focus_and_labels_and_keeps_copy_status_separate():
 
 def test_page_skips_unchanged_board_rebuilds_and_marks_demo():
     text = page_text()
-    assert "if (key === boardsKey) return;" in text and "chipText[r]" in text
+    assert "if (key === boardsKey) return;" in text and "cntBtns[k]" in text
     assert "kr office (DEMO data)" in text
 
 
@@ -236,7 +236,7 @@ def test_notifications_are_opt_in_carry_no_task_text_and_keep_one_value_in_local
 
 def test_tab_title_counts_and_exit_code_meanings():
     text = page_text()
-    assert "function updateTitle()" in text and "' running'" in text and "' failed'" in text and "' blocked'" in text
+    assert "function updateTitle()" in text and "['running', 'blocked', 'failed'].forEach" in text and "stateCounts()" in text.split("function updateTitle()")[1].split("\n}")[0]
     short = dict(re.findall(r"(\d+): '([^']+)'", re.search(r"const EXIT_SHORT = \{(.*?)\};", text).group(1)))
     assert short["5"] == "not pushed" and short["124"] == "timeout" and short["143"] == "cancelled"
     long_ = re.search(r"const EXIT_LONG = \{(.*?)\};", text, re.DOTALL).group(1)
@@ -247,8 +247,8 @@ def test_tab_title_counts_and_exit_code_meanings():
 
 def test_panel_shows_clocks_result_and_copy_buttons_for_cancel_and_resume():
     text = page_text()
-    for needle in ("elapsedDd = row(dl,", "beatDd = j.state === 'finished' ? null : row(dl, 'heartbeat', '')", "function tickPanel()",
-                   "row(dl, 'saved work', saved)", "' (from result.json)'", "row(dl, 'batch', String(j.batch))",
+    for needle in ("elapsedDd = document.createElement('span')", "beatDd = j.state === 'finished' ? null : row(dl, 'heartbeat', '')", "function tickPanel()",
+                   "'saved work: ' + saved", "' (from result.json)'", "row(dl, 'batch', String(j.batch))",
                    "copy('kr cancel ' + shortOf(j))", "copy('kr resume ' + shortOf(j)",
                    "$('bCancel').hidden = j.state === 'finished'", "$('bResume').hidden = j.mode === 'exec'"):
         assert needle in text, needle
@@ -303,7 +303,7 @@ def test_page_has_batch_chips_that_filter_and_a_timeline_that_does_not_rebuild_e
 
 def test_panel_and_pins_show_the_diffstat_tests_blocks_and_errors():
     text = page_text()
-    for needle in ("function diffText(d)", "row(dl, 'changes', changes)", "row(dl, 'last commit',", "row(dl, 'tests', tests",
+    for needle in ("function diffText(d)", "row(dl, 'changes', changes)", "row(dl, 'last commit',", "'tests: ' + tests",
                    "row(dl, 'last error', String(j.error_line))", "String(j.blocked) + (j.blocked_last ? ': ' + j.blocked_last : '')",
                    "j.subagent_names.join('; ')", "parentRow(dl, String(j.resume_of))", "row(dl, 'model', String(j.model))",
                    "d.className = 'diff'", "'tests: ' + tests"):
@@ -319,7 +319,7 @@ def test_a_stale_job_has_no_running_clock_and_does_not_keep_the_canvas_busy():
     text = page_text()
     busy = text.split("function busy()")[1].split("function frame")[0]
     assert "j.state === 'running'" in busy and "!== 'finished'" not in busy
-    assert "'ran until last heartbeat'" in text and "has probably stopped" in text
+    assert "'ran until last heartbeat '" in text and "has probably stopped" in text
     assert "if (j.state === 'stale') return '~' + fmtDur(j.elapsed);" in text  # no `late` added: the clock stops
     assert "if (j.state === 'stale' && j.elapsed !== null" in text  # the timeline bar ends at the last heartbeat
 
@@ -337,7 +337,7 @@ def test_filters_view_and_job_are_kept_in_the_address_hash_and_checked_on_read()
         assert needle in read, needle
     write = text.split("function writeHash()")[1].split("\n}")[0]
     assert "history.replaceState(" in write and "token" not in write and "pushState" not in text
-    for call in ("renderTimeline(); writeHash();", "applyFilters() { renderBoards(); updateFilterInfo(); renderBatchStrip(); renderTimeline(); writeHash(); }",
+    for call in ("renderTimeline(); writeHash();", "applyFilters() { renderBoards(); updateFilterInfo(); renderBatchStrip(); renderTimeline(); updateHeader(); writeHash(); }",
                  "if (jobsById.has(want)) select(want); else writeHash();"):
         assert call in text, call
 
@@ -452,9 +452,10 @@ def test_notifications_fire_only_when_granted_and_in_the_background(js_run):
 
 def test_counts_guard_summary_stats_and_exit_digest_are_in_the_page():
     text = page_text()
-    for needle in ("(whole log)", "last 16 KB of the log only", "'guard block x'", "g.blocked + ' guard blocks'", 'id="stats"',
-                   "function renderStats()", "function exitNext(code)", "'what to do'", "not timed exactly"):
+    for needle in ("cover the whole log", "last 16 KB of the log", "'guard block x'", "g.blocked + ' guard blocks'",
+                   "function exitNext(code)", "'what to do: '"):
         assert needle in text, needle
+    assert 'id="stats"' not in text and "renderStats" not in text  # the per-role median and longest line is gone from the page
     # every exit code the digest names has a row in the troubleshooting table
     digest = text.split("const EXIT_NEXT = {")[1].split("};")[0]
     table = (Path(__file__).resolve().parents[2] / "docs" / "troubleshooting.md").read_text(encoding="utf-8")
@@ -469,6 +470,41 @@ def test_health_card_batch_hints_parent_link_and_tail_labels():
     health = text.split("function healthLines()")[1].split("function updateHealth")[0]
     assert "innerHTML" not in health and "fetch(" not in health and "probably_alive" in health
     for needle in ("'at least '", "(label reused?)", "BATCH_REUSE_SECONDS", "function parentRow(", "not in the loaded list",
-                   "' (whole log)'", "last 16 KB of the log only", "last 16 KB of the log so far"):
+                   "cover the whole log", "last 16 KB of the log' + (j.state === 'finished' ? '.' : ' so far.')"):
         assert needle in text, needle
     assert "innerHTML" not in text.split("function parentRow(")[1].split("let opener")[0]
+
+
+def test_the_world_is_the_office_and_the_settings_dialog_lives_in_the_core():
+    js = (STATIC / "office.js").read_text(encoding="utf-8")
+    assert "const OW = 800, H = 390;" in js and "const W = " not in js and "paintAnnex" not in js and "ROOM_DEFS" not in js
+    assert "const OPTIONAL = [['accountant'" in js and "['report'" in js and "['blueprint'" in js and "['triage'" in js
+    assert "const DEFAULT_OFF = new Set(['accountant']);" in js
+    assert "prefs.get('contrast', false)" in js and "REDUCED" in js
+    html = PAGE.read_text(encoding="utf-8")
+    assert 'id="bSettings"' in html and "html.kr-contrast" in html and "kroExtras" not in html
+    for gone in ("Konami", "AudioContext", "december", "SEASON"):
+        assert gone.lower() not in js.lower(), gone
+
+
+def test_one_function_counts_the_states_for_the_header_the_title_and_the_board():
+    text = page_text()
+    assert text.count("function stateCounts(") == 1
+    for fn in ("function updateHeader()", "function updateTitle()", "function renderBoards()"):
+        assert "stateCounts(" in text.split(fn)[1].split("\n}")[0], fn
+    assert "counts: list => stateCounts(list)" in text and "B.counts(" in (STATIC / "m-boards.js").read_text(encoding="utf-8")
+    assert "' loaded'" in text and "today" not in text.split("function stateCounts(")[1].split("\n}")[0]
+
+
+def test_attention_strip_is_failed_first_capped_and_hidden_without_problems():
+    text = page_text()
+    assert "const ATTN_MAX = 5;" in text and "const rank = { failed: 0, blocked: 1 };" in text
+    assert "box.hidden = !list.length;" in text and "'+' + rest.length + ' more'" in text
+    assert 'id="attn"' in text and "setStateFilter(first)" in text
+
+
+def test_the_more_menu_and_the_legend_are_keyboard_reachable_and_there_is_no_tour():
+    text = page_text()
+    for needle in ('id="menu" role="menu"', 'aria-haspopup="menu"', "ev.key === 'ArrowDown'", "ev.key === 'Home'", "closeMenu(true)", 'id="legend"'):
+        assert needle in text, needle
+    assert "tour" not in text.lower()

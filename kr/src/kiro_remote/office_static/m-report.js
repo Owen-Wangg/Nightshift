@@ -2,8 +2,7 @@
 'use strict';
 // kr office module "report": a one page summary of today's jobs as plain text and Markdown, with a copy button.
 //
-// The entry is a section ("Daily report") that the module adds to the Office extras panel of m-ambience.js: a small
-// observer waits for that dialog, so neither m-ambience.js nor office.js is edited. The panel shows the text in a
+// The office settings dialog (office.js) has an "Open: report" button for it. The panel shows the text in a
 // read-only text area and the buttons only copy it to the clipboard: nothing is sent and nothing is run.
 // Job text is untrusted: it is cut to one line, stripped of control characters, @mentions are defused for chat tools,
 // the Markdown form escapes its markup characters, and the page only ever shows it through textContent / .value.
@@ -163,9 +162,7 @@
         + '.kro-report .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; align-items: center; }'
         + '.kro-report textarea { width: 100%; box-sizing: border-box; min-height: 260px; background: ' + T.panel + '; color: ' + T.ink
         + '; border: 1px solid ' + T.panelEdge + '; font: 12px/1.4 monospace; padding: 6px; resize: vertical; }'
-        + '.kro-report .st { color: ' + T.good + '; min-height: 1.4em; }'
-        + '.kro-report-entry { margin-top: 12px; }'
-        + '.kro-report-entry h3 { margin: 12px 0 4px; font-size: 12px; }');
+        + '.kro-report .st { color: ' + T.good + '; min-height: 1.4em; }');
 
       let format = api.prefs.get('report-format', 'text') === 'markdown' ? 'markdown' : 'text';
       const current = () => build(api.jobs(), refMs(), window.krOfficeRates);
@@ -204,23 +201,7 @@
         } else fallback();
       }
 
-      // the entry in the Office extras panel
-      function addEntry(body) {
-        if (!body || body.querySelector('.kro-report-entry')) return;
-        const sec = api.el('section', { className: 'kro-report-entry' }, [
-          api.el('h3', { text: 'Daily report' }),
-          api.el('div', { className: 'kra-note', text: 'A one page summary of today\'s jobs as text or Markdown, to copy into Slack or email.' }),
-          api.el('button', { type: 'button', id: 'kroReportOpen', className: 'kra-btn', text: 'Daily report', on: { click: openReport } })]);
-        body.insertBefore(sec, body.firstChild);   // first, so it is visible without scrolling
-      }
-      function scan(node) {
-        if (!node || node.nodeType !== 1) return;
-        const dlg = node.matches('.kro-dialog') ? node : node.querySelector('.kro-dialog');
-        if (!dlg) return;
-        const title = dlg.querySelector('.kro-head strong');
-        if (title && title.textContent === 'Office extras') addEntry(dlg.querySelector('.kro-body'));
-      }
-      new MutationObserver(list => list.forEach(m => m.addedNodes.forEach(scan))).observe(document.body, { childList: true });
+      this.open = openReport;   // the settings dialog opens the report
     },
   });
 })();

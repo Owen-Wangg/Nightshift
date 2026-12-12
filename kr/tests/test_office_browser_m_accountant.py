@@ -1,7 +1,9 @@
+# ruff: noqa: F811
 """kr office module "accountant" in a real browser (opt in with KR_BROWSER_TESTS=1, see test_office_browser.py)."""
 
 from __future__ import annotations
 
+import pytest
 from test_office_browser import (  # noqa: F401 - the fixtures are used by name
     base,
     browser,
@@ -13,21 +15,39 @@ from test_office_browser import (  # noqa: F401 - the fixtures are used by name
     s3,
 )
 
-BUTTONS = "Array.from(document.querySelectorAll('#regions button')).map(b => b.getAttribute('aria-label'))"
+PREF = "kr-office-pref-module-accountant"
 
 
-def test_accountant_room_panel_and_keyboard_in_the_demo(browser, base):  # noqa: F811
+@pytest.fixture
+def accountant_on(browser, base):
+    """The demo page with the accountant switched on (it is opt-in, off by default)."""
     open_demo(browser, base)
-    labels = browser.js(BUTTONS)
-    assert any(x.startswith("Wall display: estimated spend today") for x in labels)
-    assert any(x.startswith("Accountant desk") for x in labels)
-    module_api(browser)
-    browser.js("(() => { const a = window.__api.t1; a.camera.zoomTo(a.rooms.get('ledger'), 0); return 1; })()")
-    keep_shot(browser, "accountant-room.png")
-    # the keyboard button opens the dialog (a click without a pointer has detail 0)
-    browser.js("(() => { const b = Array.from(document.querySelectorAll('#regions button')).find(x => x.getAttribute('aria-label').startsWith('Accountant desk'));"
-               " b.focus(); b.click(); return 1; })()")
+    browser.js(f"(() => {{ localStorage.setItem('{PREF}', 'true'); return 1; }})()")
+    open_demo(browser, base)
+    yield
+    browser.js(f"(() => {{ localStorage.removeItem('{PREF}'); localStorage.removeItem('kr-office-pref-accountant-budget'); return 1; }})()")
+
+
+def open_ledger(browser):
+    """The settings dialog has an "Open: accountant" button: it opens the ledger."""
+    browser.js("(() => { document.getElementById('bSettings').click(); return 1; })()")
+    browser.wait("Array.from(document.querySelectorAll('.kro-dialog button')).some(b => b.textContent === 'Open: accountant')")
+    browser.js("(() => { Array.from(document.querySelectorAll('.kro-dialog button')).find(b => b.textContent === 'Open: accountant').click(); return 1; })()")
     browser.wait("!!document.querySelector('.kro-dialog .kro-acct')")
+
+
+def test_accountant_is_off_by_default_and_has_no_room(browser, base):
+    open_demo(browser, base)
+    assert browser.js("krOffice.modules().find(m => m.name === 'accountant').state") == "off"
+    assert not any("ccountant" in (x or "") for x in browser.js("Array.from(document.querySelectorAll('#regions button')).map(b => b.getAttribute('aria-label'))"))
+    browser.js("(() => { document.getElementById('bSettings').click(); return 1; })()")
+    browser.wait("document.querySelector('.kro-dialog') !== null")
+    assert browser.js("Array.from(document.querySelectorAll('.kro-dialog button')).some(b => b.textContent === 'Open: accountant')") is False
+
+
+def test_accountant_dialog_opens_from_the_settings(browser, base, accountant_on):
+    assert browser.js("krOffice.modules().find(m => m.name === 'accountant').state") == "ok"
+    open_ledger(browser)
     text = browser.js("document.querySelector('.kro-dialog').textContent")
     assert "estimates only" in text.lower() and "Per session" in text and "Per batch" in text and "Per job" in text
     assert "Kiro credits" in text and "not included" in text.lower()
@@ -42,35 +62,15 @@ def test_accountant_room_panel_and_keyboard_in_the_demo(browser, base):  # noqa:
     assert console_errors(browser) == 0
 
 
-def test_accountant_can_be_switched_off_and_on_with_its_pref(browser, base):  # noqa: F811
-    open_demo(browser, base)
-    module_api(browser)
-    browser.js("(() => { window.__api.t1.prefs.set('accountant', false); return 1; })()")
-    browser.wait(f"{BUTTONS}.some(x => x.startsWith('The accountant is hidden'))")
-    assert not any(x.startswith("Accountant desk") for x in browser.js(BUTTONS))
-    browser.js("(() => { document.querySelector('#regions button[aria-label^=\"The accountant is hidden\"]').click(); return 1; })()")
-    browser.wait(f"{BUTTONS}.some(x => x.startsWith('Accountant desk'))")
-    assert console_errors(browser) == 0
-
-
-def test_accountant_follows_the_off_flag(browser, base):  # noqa: F811
+def test_accountant_follows_the_off_flag(browser, base):
     open_demo(browser, base, "#off=accountant")
-    assert not any("ccountant" in x for x in browser.js(BUTTONS))
     assert browser.js("krOffice.modules().find(m => m.name === 'accountant').state") == "off"
 
 
-def test_accountant_room_in_the_whole_office(browser, base):  # noqa: F811
-    open_demo(browser, base)
-    keep_shot(browser, "accountant-office.png")
-
-
-def test_accountant_budget_alarm_in_the_demo_and_with_a_set_budget(browser, base):  # noqa: F811
-    open_demo(browser, base)
+def test_accountant_budget_alarm_in_the_demo_and_with_a_set_budget(browser, base, accountant_on):
     module_api(browser)
     # the demo budget puts the estimate at 85 %: the near state
-    browser.wait("document.querySelector('#regions button[aria-label^=\"Accountant desk\"]') !== null")
-    browser.js("(() => { const a = window.__api.t1; a.camera.zoomTo(a.rooms.get('ledger'), 0); return 1; })()")
-    browser.js("(() => { document.querySelector('#regions button[aria-label^=\"Accountant desk\"]').click(); return 1; })()")
+    open_ledger(browser)
     browser.wait("!!document.querySelector('.kro-dialog .kro-acct [data-level]')")
     assert browser.js("document.querySelector('.kro-acct [data-level]').getAttribute('data-level')") == "near"
     text = browser.js("document.querySelector('.kro-acct [data-level]').textContent")
@@ -90,8 +90,5 @@ def test_accountant_budget_alarm_in_the_demo_and_with_a_set_budget(browser, base
                " Array.from(document.querySelectorAll('.kro-acct button')).find(b => b.textContent === 'set budget').click(); return 1; })()")
     assert browser.js("document.querySelector('.kro-acct [data-level]').getAttribute('data-level')") == "ok"
     browser.js("(() => { document.querySelector('.kro-dialog button[aria-label=Close]').click(); return 1; })()")
-    browser.js("(() => { window.__api.t1.prefs.set('accountant-budget', 0.01); return 1; })()")
-    browser.js("(() => { const a = window.__api.t1; a.camera.zoomTo(a.rooms.get('ledger'), 0); return 1; })()")
-    keep_shot(browser, "accountant-alarm-over.png")
     browser.js("(() => { window.__api.t1.prefs.remove('accountant-budget'); return 1; })()")
     assert console_errors(browser) == 0

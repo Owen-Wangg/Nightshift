@@ -146,12 +146,6 @@ def wait_frame(browser, frames: int = 2) -> None:
     browser.js(f"new Promise(done => {{ let n = {int(frames)}; const f = () => (--n > 0 ? requestAnimationFrame(f) : done(1)); requestAnimationFrame(f); }})")
 
 
-def pin_day(browser) -> None:
-    """Fix the ambience module on daytime. Without it the night lighting follows the clock of the machine and tints every pixel of the office."""
-    browser.js("(() => { krOffice.api('ambience').prefs.set('ambience-time', 'day'); return 1; })()")
-    wait_frame(browser, 30)  # a few frames with the daylight
-
-
 def keep_shot(browser, name: str) -> None:
     """With KR_BROWSER_SHOTS=<folder>, keep a picture of the page for a person to look at."""
     folder = os.environ.get("KR_BROWSER_SHOTS")
@@ -189,7 +183,7 @@ STUBS = sorted(p.name[2:-3] for p in resources.files("kiro_remote").joinpath("of
 def open_demo(browser, base, tail: str = ""):
     """The demo page; every module is registered and started when the call returns."""
     open_page(browser, f"{base}/?token=tok&demo=1{tail}")
-    browser.wait("krOffice.modules().length >= 12 && document.querySelectorAll('.note').length > 0")
+    browser.wait("krOffice.modules().length >= 11 && document.querySelectorAll('.note').length > 0")
 
 
 def module_api(browser, name: str = "t1") -> None:
@@ -201,7 +195,7 @@ def module_api(browser, name: str = "t1") -> None:
 def logical_to_client(browser, x: float, y: float):
     """Client coordinates of a logical point of the canvas (right under a camera transform too)."""
     return browser.js(f"(() => {{ const r = document.getElementById('cv').getBoundingClientRect();"
-                      f" return [r.left + {x} / 1400 * r.width, r.top + {y} / 390 * r.height]; }})()")
+                      f" return [r.left + {x} / 800 * r.width, r.top + {y} / 390 * r.height]; }})()")
 
 
 def until_dialog(browser, action, tries: int = 3) -> None:
@@ -219,6 +213,6 @@ def until_dialog(browser, action, tries: int = 3) -> None:
 def click_logical(browser, x: float, y: float) -> None:
     browser.js(f"(() => {{ const r = document.getElementById('cv').getBoundingClientRect();"
                f" document.getElementById('cv').dispatchEvent(new MouseEvent('click', {{ bubbles: true,"
-               f" clientX: r.left + {x} / 1400 * r.width, clientY: r.top + {y} / 390 * r.height }})); return 1; }})()")
+               f" clientX: r.left + {x} / 800 * r.width, clientY: r.top + {y} / 390 * r.height }})); return 1; }})()")
 
 

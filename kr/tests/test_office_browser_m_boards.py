@@ -13,7 +13,6 @@ from test_office_browser import (  # noqa: F401  (fixtures and the opt-in mark)
     console_errors,
     keep_shot,
     open_demo,
-    pin_day,
     pytestmark,
     s3,
 )
@@ -115,10 +114,9 @@ def test_the_keyboard_can_reach_and_open_the_boards(browser, base):  # noqa: F81
 
 def test_the_wall_is_drawn_in_the_canvas_pixels(browser, base):  # noqa: F811
     open_demo(browser, base)
-    pin_day(browser)  # the night lighting would change the wall colour too
     browser.wait(f"!!{TASK}")
     # the whiteboard is paper coloured (#f4f6f8) between its counts and its footer; the QA lab wall there is a light floor tone
-    px = browser.js("(() => { const c = document.getElementById('cv'), g = c.getContext('2d'), s = c.width / 1400;"
+    px = browser.js("(() => { const c = document.getElementById('cv'), g = c.getContext('2d'), s = c.width / 800;"
                     " return Array.from(g.getImageData(Math.round(635 * s), Math.round(80 * s), 1, 1).data).slice(0, 3); })()")
     assert px == [0xF4, 0xF6, 0xF8]
 
@@ -155,13 +153,13 @@ def test_hover_and_focus_highlight_a_small_board_and_show_the_tooltip(browser, b
     assert browser.wait("krOffice.api('boards').regions.list().length === 2")
     # the dashed outline is drawn around the focused board: accent coloured pixels on its top edge
     time.sleep(0.4)
-    hit = browser.js("(() => { const c = document.getElementById('cv'), g = c.getContext('2d'), s = c.width / 1400;"
+    hit = browser.js("(() => { const c = document.getElementById('cv'), g = c.getContext('2d'), s = c.width / 800;"
                      " const d = g.getImageData(Math.round(632 * s), Math.round(44 * s), Math.round(90 * s), Math.max(1, Math.round(s)) * 2).data;"
                      " let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 240 && d[i + 1] > 190 && d[i + 1] < 230 && d[i + 2] > 110 && d[i + 2] < 160) n++; return n; })()")
     assert hit > 5
     browser.js("(() => { document.activeElement.blur(); return 1; })()")
     # the mouse over the board sets the native tooltip of the canvas to the board's label
-    browser.js("(() => { const c = document.getElementById('cv'), r = c.getBoundingClientRect(), s = r.width / 1400;"
+    browser.js("(() => { const c = document.getElementById('cv'), r = c.getBoundingClientRect(), s = r.width / 800;"
                " c.dispatchEvent(new MouseEvent('mousemove', { clientX: r.left + 677 * s, clientY: r.top + 66 * s, bubbles: true })); return 1; })()")
     assert browser.js("document.getElementById('cv').title").startswith("Task board")
 

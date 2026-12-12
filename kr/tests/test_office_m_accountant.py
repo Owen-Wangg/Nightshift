@@ -98,7 +98,7 @@ def test_estimate_with_no_data_is_empty_and_old_runtimes_without_result_fields_w
 def test_the_module_reads_no_html_and_no_network():
     for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "fetch(", "XMLHttpRequest", "WebSocket", "eval("):
         assert banned not in SOURCE, banned
-    assert "api.prefs.get(NAME, true)" in SOURCE  # a pref toggle, on by default
+    assert "this.open = openPanel" in SOURCE  # the settings dialog opens it; the switch is module-accountant
 
 
 def test_budget_level_is_none_ok_near_over_and_never_alarms_without_a_budget():

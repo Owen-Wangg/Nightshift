@@ -46,18 +46,18 @@ def test_regions_are_hit_before_characters_and_work_from_the_keyboard(browser, b
 def test_camera_zooms_to_a_rect_keeps_hit_testing_exact_and_escape_resets(browser, base):
     open_demo(browser, base)
     module_api(browser)
-    browser.js("(() => { window.__hits3 = []; const api = window.__api.t1; api.regions.add({ id: 'spot', x: 1000, y: 50, w: 20, h: 20,"
+    browser.js("(() => { window.__hits3 = []; const api = window.__api.t1; api.regions.add({ id: 'spot', x: 700, y: 50, w: 20, h: 20,"
                " label: 'Spot', onClick: () => window.__hits3.push('spot') }); return 1; })()")
     before = browser.js("(() => { const r = document.getElementById('cv').getBoundingClientRect(); return [r.width, r.height]; })()")
-    browser.js("(() => { window.__done = null; window.__api.t1.camera.zoomTo(window.__api.t1.rooms.get('warroom'), 300).then(v => { window.__done = v; }); return 1; })()")
+    browser.js("(() => { window.__done = null; window.__api.t1.camera.zoomTo({ x: 400, y: 0, w: 400, h: 200 }, 300).then(v => { window.__done = v; }); return 1; })()")
     browser.wait("window.__done === true")
     state = browser.js("window.__api.t1.camera.state()")
-    assert state["zoomed"] is True and state["z"] > 1.5 and state["rect"]["x"] == 808
+    assert state["zoomed"] is True and state["z"] > 1.5 and state["rect"]["x"] == 400
     after = browser.js("(() => { const r = document.getElementById('cv').getBoundingClientRect(); return [r.width, r.height]; })()")
     assert after[0] > before[0] * 1.5
     assert browser.js("document.getElementById('world').style.transform").startswith("translate(")
     # the region is where the canvas shows it: a click at its zoomed place reaches it, a click at its old place does not
-    click_logical(browser, 1010, 60)
+    click_logical(browser, 710, 60)
     assert browser.js("window.__hits3") == ["spot"]
     keep_shot(browser, "camera-zoom.png")
     browser.js("(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 1; })()")
@@ -70,7 +70,7 @@ def test_camera_zooms_to_a_rect_keeps_hit_testing_exact_and_escape_resets(browse
 def test_panel_traps_focus_closes_on_escape_and_uses_text_only(browser, base):
     open_demo(browser, base)
     module_api(browser)
-    browser.js("(() => { window.__closed = 0; document.getElementById('bView').focus(); const api = window.__api.t1;"
+    browser.js("(() => { window.__closed = 0; document.getElementById('bMenu').focus(); const api = window.__api.t1;"
                " api.panel.open({ title: 'Test <b>panel</b>', onClose: () => { window.__closed++; }, build(el) {"
                " el.appendChild(api.el('div', { id: 'evil', text: '<img src=x onerror=alert(1)>' }));"
                " el.appendChild(api.el('button', { id: 'pb1', text: 'one' })); el.appendChild(api.el('button', { id: 'pb2', text: 'two' })); } });"
@@ -88,7 +88,7 @@ def test_panel_traps_focus_closes_on_escape_and_uses_text_only(browser, base):
     assert browser.js("document.querySelector('[role=dialog]').contains(document.activeElement)") is True
     browser.run("press", "Escape")
     assert browser.js("document.querySelector('[role=dialog]')") is None and browser.js("window.__closed") == 1
-    assert browser.js("document.activeElement.id") == "bView"  # focus goes back to where it was
+    assert browser.js("document.activeElement.id") == "bMenu"  # focus goes back to where it was
     assert browser.js("document.getElementById('panel').classList.contains('open')") is False
     assert browser.js("(() => { try { window.__api.t1.el('div', { innerHTML: 'x' }); return 'accepted'; } catch (e) { return 'refused'; } })()") == "refused"
     assert browser.js("(() => { try { window.__api.t1.el('script', {}); return 'accepted'; } catch (e) { return 'refused'; } })()") == "refused"

@@ -51,3 +51,10 @@ def test_m_clutter_parses_with_node():
         pytest.skip("node is not installed")
     done = subprocess.run([node, "--check", str(STATIC.joinpath("m-clutter.js"))], check=False, capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
+
+
+def test_m_clutter_draws_two_plants_and_a_sleeping_cat_that_never_walks():
+    js = source()
+    assert "PLANTS = [[12, 206], [790, 206]]" in js and "function drawCat" in js and "function drawPlant" in js
+    assert "bed = [bx, by]" in js  # the cat sleeps at the aisle crossing nearest to the busiest running desk
+    assert "moveCat" not in js and "walk" not in js.lower().replace("never walks", "")

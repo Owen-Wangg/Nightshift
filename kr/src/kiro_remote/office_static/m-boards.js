@@ -73,18 +73,18 @@
       };
       let shownSel = null;
       const frame = (b, wood, face) => { F(b.x, b.y + 2, b.w, b.h, th.shadow); F(b.x, b.y, b.w, b.h, wood); F(b.x + 1, b.y + 1, b.w - 2, b.h - 2, face); };
-      function drawTasks(by, total) {
+      function drawTasks(by, total, n) {
         const filt = B.active(), ox = WB.x - AREA.x, oy = WB.y - AREA.y, b = { x: ox, y: oy, w: WB.w, h: WB.h };
         frame(b, th.floorDark, th.paper);
         F(b.x + 1, b.y + 1, b.w - 2, 9, th.shadow);
         TX('TASKS', b.x + 4, b.y + 5.5, th.paperInk, 5.5);
-        TX(total + ' job' + (total === 1 ? '' : 's'), b.x + b.w - 4, b.y + 5.5, th.paperInk, 4.5, 'right');
+        TX(total + ' loaded', b.x + b.w - 4, b.y + 5.5, th.paperInk, 4.5, 'right');
         const colW = (b.w - 2) / 4;
         COLS.forEach((c, i) => {
           const x0 = Math.round(b.x + 1 + i * colW), w = Math.round(b.x + 1 + (i + 1) * colW) - x0;
           if (i) F(x0, b.y + 11, 1, b.h - 20, th.shadow);
           F(x0 + 2, b.y + 12, w - 4, 2, th[c.tone]);
-          TX(String(by[c.key].length), x0 + w / 2, b.y + 22, th.paperInk, 10, 'center');
+          TX(String(n[c.key]), x0 + w / 2, b.y + 22, th.paperInk, 10, 'center');
           TX(c.short, x0 + w / 2, b.y + 31, th.paperInk, 4.5, 'center');
         });
         TX(filt ? 'filtered' : 'click to expand', b.x + b.w / 2, b.y + b.h - 6, th.paperInk, 4, 'center');
@@ -122,7 +122,8 @@
           }
         });
         cards.sort((x, y) => (x.id < y.id ? 1 : x.id > y.id ? -1 : 0));   // job ids start with the start time
-        return { by, cards, total };
+        const sc = B.counts(api.jobs().filter(j => B.matches(j)));   // the page's one count: the header and the tab title use it too
+        return { by, cards, total, n: { prog: sc.running + sc.stale, block: sc.blocked, done: sc.done, fail: sc.failed } };
       }
       function rebuild(ctx) {
         const a = ctx.getTransform().a || 1;
@@ -130,9 +131,9 @@
         octx.setTransform(1, 0, 0, 1, 0, 0); octx.clearRect(0, 0, oc.width, oc.height); octx.setTransform(a, 0, 0, a, 0, 0);
         shownSel = B.selected();
         const m = model();
-        drawTasks(m.by, m.total); drawCork(m.cards, m.cards.length);
-        const n = k => m.by[k].length, f = B.active() ? ' (filtered)' : '';
-        if (regs.wb) regs.wb.update({ label: 'Task board' + f + ': ' + m.total + ' jobs, ' + n('prog') + ' in progress, ' + n('block') + ' blocked, ' + n('done') + ' done, ' + n('fail') + ' failed. Press Enter to expand.' });
+        drawTasks(m.by, m.total, m.n); drawCork(m.cards, m.cards.length);
+        const n = k => m.n[k], f = B.active() ? ' (filtered)' : '';
+        if (regs.wb) regs.wb.update({ label: 'Task board' + f + ': ' + m.total + ' jobs loaded, ' + n('prog') + ' in progress, ' + n('block') + ' blocked, ' + n('done') + ' done, ' + n('fail') + ' failed. Press Enter to expand.' });
         if (regs.pb) regs.pb.update({ label: 'Pull request board' + f + ': ' + m.cards.length + ' branches' + (m.cards.length ? ', newest ' + clip(m.cards[0].branch, 28) : '') + '. Press Enter to expand.' });
       }
 
@@ -179,7 +180,7 @@
                   const btn = el('button', { type: 'button', className: 'kb-note' + (B.selected() === j.id ? ' sel' : ''), style: { background: bg, color: textOn(bg) },
                     title: role + ' ' + sid + ': ' + String(j.summary || '') + why, 'aria-pressed': B.selected() === j.id ? 'true' : 'false',
                     on: { click() { back(j.id); } } },
-                    [el('b', { text: sid + (j.role_source === 'inferred' ? '?' : '') + (j.error ? ' !' : '') + ' ' + role }), el('span', { text: clip(j.summary, 100) })]);
+                    [el('b', { text: sid + (j.error ? ' !' : '') + ' ' + role }), el('span', { text: clip(j.summary, 100) })]);
                   ul.appendChild(el('div', { role: 'listitem' }, [btn]));
                 });
                 col.appendChild(ul); grid.appendChild(col);

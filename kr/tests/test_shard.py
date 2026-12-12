@@ -256,6 +256,8 @@ def test_all_shards_pass_and_every_session_is_stopped(world, capsys):
     files = [f for _, _, cmd in world.started for f in cmd.split() if f.endswith(".py")]
     assert sorted(files) == ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
     assert all("-rfE" in cmd for _, _, cmd in world.started)
+    # A shard is already the split the browser-file refusal asks for, so it must not be refused.
+    assert all(cmd.startswith(shard.SHARD_ENV) for _, _, cmd in world.started)
 
 
 def test_failed_shard_gives_exit_1_and_lists_failed_ids(world, monkeypatch, capsys):

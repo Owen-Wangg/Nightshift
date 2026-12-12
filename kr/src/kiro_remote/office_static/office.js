@@ -1,8 +1,7 @@
 'use strict';
 (function () {
 const SCRIPT_NONCE = (document.currentScript && document.currentScript.nonce) || '';
-const OW = 800, H = 390;   // the office: 800 x 390 logical pixels (a 40 px back wall, then the rooms)
-const W = 1400;   // the whole world: the office (x 0..800) and the annex of rooms for the modules (x 800..1400). SC: device pixels per logical pixel
+const OW = 800, H = 390;   // the whole world is the office: 800 x 390 logical pixels (a 40 px back wall, then the rooms)
 let SC = 2, DPR = 1;
 const params = new URLSearchParams(location.search);
 // The server writes the token into this meta tag when it serves "/", so a cookie-only reload works too.
@@ -187,7 +186,7 @@ function sync(jobs) {
 let order = [];
 function leave(c) {
   if (c.leaving) return;
-  c.leaving = true; c.away = false; c.spd = 0;
+  c.leaving = true;
   if (c.slot) { c.slot.occ = null; c.slot = null; }
   c.tx = DOOR.x; c.ty = DOOR.y + 6;
   if (REDUCED) { chars.delete(c.id); left.add(c.id); }
@@ -198,9 +197,9 @@ function updateChars(dt) {
     if (!c.leaving && c.fin && now - c.fin > TTL * 1000) leave(c);
     const dx = c.tx - c.x, dy = c.ty - c.y, d = Math.hypot(dx, dy);
     if (d > 1) {
-      const st = Math.min(d, (c.spd || 55) * dt);
+      const st = Math.min(d, 55 * dt);
       c.x += dx / d * st; c.y += dy / d * st; c.walking = true;
-    } else { c.x = c.tx; c.y = c.ty; c.walking = false; if (c.away && c.slot && c.tx === c.slot.x && c.ty === c.slot.y) { c.away = false; c.spd = 0; } if (c.leaving) { chars.delete(c.id); left.add(c.id); } }
+    } else { c.x = c.tx; c.y = c.ty; c.walking = false; if (c.leaving) { chars.delete(c.id); left.add(c.id); } }
   });
 }
 
@@ -210,7 +209,7 @@ function paintBackground() {
   const b = bg.getContext('2d');
   g = b; gray = false;
   b.setTransform(SC, 0, 0, SC, 0, 0);
-  b.clearRect(0, 0, W, H);
+  b.clearRect(0, 0, OW, H);
   const rc = (x, y, w, h, c) => R(x, y, w, h, c);
   // wooden floor
   for (let y = 40; y < H; y += 8) {
@@ -221,7 +220,7 @@ function paintBackground() {
       rc(x + 6 + v * 7, y + 3, 9, 1, '#00000010');
     }
   }
-  // top wall: a low back wall; the wall clock, calendar and job banner (m-wall.js) hang on it
+  // top wall: a low back wall; a plain strip of wall
   rc(0, 0, OW, 40, '#5b4a68');
   for (let x = 0; x < OW; x += 16) rc(x, 0, 1, 34, '#00000014');
   rc(0, 34, OW, 6, '#3a2c46'); rc(0, 33, OW, 1, '#7a6a8a');
@@ -286,7 +285,6 @@ function paintBackground() {
   sign('RESEARCH LIBRARY', 596, 214, 5, 'left');
   sign('OPS', 695, 333, 6);
   sign('LOBBY', 561, 276, 5);
-  paintAnnex();
   b.setTransform(1, 0, 0, 1, 0, 0);
   g = ctx;
 }
@@ -435,7 +433,7 @@ function drawIndicators(c, t, dx, atTop) {   // dx and atTop move the icons besi
 }
 
 function drawChar(c, t) {
-  const seated = !!(c.slot && c.slot.desk && !c.walking && !c.away);
+  const seated = !!(c.slot && c.slot.desk && !c.walking);
   const fin = c.job.state === 'finished';
   if (seated) drawChair(c.slot.x, c.slot.y);
   ctx.save();
@@ -456,19 +454,19 @@ function drawOverlay(c, t, idx) {
   const lobby = !!(c.slot && c.slot.pool === 'lobby' && !c.walking);
   const base = lobby ? LOBBY_LABEL_TOP + LOBBY_SLOTS.indexOf(c.slot) * LOBBY_LABEL_PITCH : charBase;
   const num = idx >= 0 && idx < 9 ? (idx + 1) + ' ' : '';
-  const label = num + c.job.short + (c.job.role_source === 'inferred' ? '?' : '');
+  const label = num + c.job.short;  // an inferred role is named in the hover card and the panel, not on the desk
   let w = labelWidths.get(label);   // the width only depends on the text
   if (w === undefined) {
     if (labelWidths.size >= 500) labelWidths.clear();
-    setFont(ctx, 5.5);
+    setFont(ctx, 7);
     w = Math.ceil(ctx.measureText(label).width) + 6; labelWidths.set(label, w);
   }
   const lx = lobby ? LOBBY_LABEL_X : x;
-  R(lx - w / 2, base, w, 8, selected === c.id ? '#ffd58a' : '#1b1620cc');
-  R(lx - w / 2, base, 2, 8, ROLE_COL[normRole(c.job.role)]);
-  T(label, lx + 1, base + 4.3, selected === c.id ? '#1b1620' : '#f2ead8', 5.5);
+  R(lx - w / 2, base, w, 10, selected === c.id ? '#ffd58a' : '#1b1620e6');   // 7 px type: readable when the 800 px world is scaled to the stage
+  R(lx - w / 2, base, 2, 10, ROLE_COL[normRole(c.job.role)]);
+  T(label, lx + 1, base + 5.3, selected === c.id ? '#1b1620' : '#f2ead8', 7);
   const sideBySide = !!(c.slot && c.slot.desk && (c.slot.pool === 'dev' || c.slot.pool === 'hot'));
-  if (sideBySide) drawIndicators(c, t, Math.ceil(w / 2) + 9, base + 4);   // right of the label
+  if (sideBySide) drawIndicators(c, t, Math.ceil(w / 2) + 4, base + 5);   // right of the label
   else drawIndicators(c, t);
   // interns
   const n = c.job.subagents | 0;
@@ -514,7 +512,7 @@ function render(t) {
     add(s.y - 3, 0, s, null);
     add(s.y + 2, 1, s, s.occ && chars.get(s.occ));
   });
-  chars.forEach(c => add((c.slot && c.slot.desk && !c.walking && !c.away) ? c.slot.y - 1 : c.y, 2, null, c));
+  chars.forEach(c => add((c.slot && c.slot.desk && !c.walking) ? c.slot.y - 1 : c.y, 2, null, c));
   sceneItems.forEach(r => { if (r.mod.state === 'ok') add(typeof r.item.y === 'function' ? Number(guardY(r)) : r.item.y, 3, r, null); });
   items.sort((a, b) => a.y - b.y);
   items.forEach(i => {
@@ -539,25 +537,45 @@ function render(t) {
 function guardY(r) { let y = 0; guard(r.mod, 'the y of a scene item', () => { y = r.item.y(); }); return isFinite(y) ? y : 0; }
 
 /* ------------------------------------------------------------ header / panel */
-const chipText = {};
+/* One function counts the jobs by state. The header, the tab title and the task board all call it, so they cannot disagree.
+   It counts the loaded jobs (what /api/jobs returned), never "today": a surface that says "loaded" is right by construction.
+   stale jobs are their own count; the board shows them in its active column (running + stale). */
+function stateCounts(list) {
+  const c = { running: 0, blocked: 0, failed: 0, done: 0, stale: 0, total: 0 };
+  (list || Array.from(jobsById.values())).forEach(j => { c[stateKey(j)]++; c.total++; });
+  return c;
+}
 const hiddenChip = document.createElement('span');
+const HEADER_STATES = [['running', '#3d8bd9'], ['blocked', '#e8a43a'], ['failed', '#d94141'], ['done', '#1fbf4a']];
+const cntBtns = {};
 (function () {
   const box = $('counts');
-  ROLES.forEach(r => {
-    const sp = document.createElement('span'); sp.className = 'chip'; sp.style.marginRight = '10px';
-    const d = document.createElement('span'); d.className = 'dot'; d.style.background = ROLE_COL[r];
-    chipText[r] = document.createTextNode(r + ' 0');
-    sp.appendChild(d); sp.appendChild(chipText[r]); box.appendChild(sp);
+  HEADER_STATES.concat([['stale', '#8a909a']]).forEach(([k, col]) => {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'cnt'; b.dataset.state = k;
+    const d = document.createElement('span'); d.className = 'dot'; d.style.background = col;
+    const t = document.createTextNode(k + ' 0');
+    b.appendChild(d); b.appendChild(t); box.appendChild(b);
+    b.addEventListener('click', () => setStateFilter(filters.state === k ? '' : k));
+    cntBtns[k] = { b, t };
   });
-  hiddenChip.className = 'chip'; box.appendChild(hiddenChip);
+  hiddenChip.className = 'more-hidden'; box.appendChild(hiddenChip);
 })();
+function setStateFilter(k) {
+  filters.state = k; refreshFilterOptions(); $('fState').value = k; applyFilters();
+}
 function updateHeader() {
   $('dev').textContent = 'developer: ' + developer;
-  const counts = {}; ROLES.forEach(r => counts[r] = 0);
-  jobsById.forEach(j => { counts[normRole(j.role)]++; });   // every listed job, with or without a desk character
+  const counts = stateCounts();   // every listed job, with or without a desk character
   let hidden = 0;
   jobsById.forEach((j, id) => { if (!chars.has(id) && !left.has(id)) hidden++; });
-  ROLES.forEach(r => { const t = chipText[r]; const v = r + ' ' + counts[r]; if (t.data !== v) t.data = v; });
+  Object.keys(cntBtns).forEach(k => {
+    const { b, t } = cntBtns[k], n = counts[k], v = k + ' ' + n;
+    if (t.data !== v) t.data = v;
+    const z = n === 0; if (b.classList.contains('zero') !== z) b.classList.toggle('zero', z);
+    b.hidden = k === 'stale' && !n && filters.state !== 'stale';   // stale is shown only when there is one
+    const on = filters.state === k ? 'true' : 'false'; if (b.getAttribute('aria-pressed') !== on) b.setAttribute('aria-pressed', on);
+    b.title = 'Show only ' + k + ' jobs' + (filters.state === k ? ' (pressed: click to show all)' : '');
+  });
   const hv = hidden ? '+' + hidden + ' not shown (no free desk)' : '';
   if (hiddenChip.textContent !== hv) hiddenChip.textContent = hv;
   const a = $('age');
@@ -574,10 +592,8 @@ function updateHeader() {
 }
 // The tab title carries the counts, so a background tab shows when something finished or needs a look.
 function updateTitle() {
-  let running = 0, blocked = 0, failed = 0;
-  jobsById.forEach(j => { const k = stateKey(j); if (k === 'running') running++; else if (k === 'blocked') blocked++; else if (k === 'failed') failed++; });
-  const parts = [];
-  if (running) parts.push(running + ' running'); if (blocked) parts.push(blocked + ' blocked'); if (failed) parts.push(failed + ' failed');
+  const c = stateCounts(), parts = [];
+  ['running', 'blocked', 'failed'].forEach(k => { if (c[k]) parts.push(c[k] + ' ' + k); });
   const title = (jobsStale ? '(stale) ' : '') + (parts.length ? '(' + parts.join(', ') + ') ' : '') + (DEMO ? 'kr office (DEMO data)' : 'kr office');
   if (document.title !== title) document.title = title;
 }
@@ -611,21 +627,18 @@ function updateHint() {
 // Health card: recorded sessions that are probably up (age, idle time, time left) and running jobs whose heartbeat is
 // late. Only /api/session and the loaded jobs are used; nothing is asked of AWS. Jobs are not matched to sessions.
 const SESSION_MAX_SECONDS = 8 * 3600, LATE_BEAT_SECONDS = 75, NEAR_END_SECONDS = 3600;
-function healthLines() {
+function healthLines() {   // problems only: a session near the 8 h limit, a late heartbeat. Normal state says nothing (the health chip covers it).
   const lines = [];
   const alive = sessionInfo ? sessionInfo.sessions.filter(s => s.probably_alive) : [];
   alive.forEach(s => {
-    const age = typeof s.age_seconds === 'number' ? s.age_seconds : null, idle = typeof s.idle_seconds === 'number' ? s.idle_seconds : null;
-    let t = 'session ' + String(s.id).slice(0, 12) + ': up ' + (age === null ? '?' : fmtDur(age)) + ', idle ' + (idle === null ? '?' : fmtDur(idle));
-    if (age !== null && age >= SESSION_MAX_SECONDS - NEAR_END_SECONDS) t += ' (ends at 8 h)';
-    lines.push(t);
+    const age = typeof s.age_seconds === 'number' ? s.age_seconds : null;
+    if (age !== null && age >= SESSION_MAX_SECONDS - NEAR_END_SECONDS) lines.push('session ' + String(s.id).slice(0, 12) + ' is up ' + fmtDur(age) + ' and ends at 8 h');
   });
-  let active = 0, late = 0;
+  let late = 0;
   jobsById.forEach(j => {
     if (j.state === 'finished' || j.state === 'stale') return;
-    active++; if (typeof j.beat_age === 'number' && j.beat_age > LATE_BEAT_SECONDS) late++;
+    if (typeof j.beat_age === 'number' && j.beat_age > LATE_BEAT_SECONDS) late++;
   });
-  if (alive.length) lines.push(active + (active === 1 ? ' job' : ' jobs') + ' running (not matched to sessions)');
   if (late) lines.push(late + (late === 1 ? ' running job has' : ' running jobs have') + ' a heartbeat older than ' + LATE_BEAT_SECONDS + ' s; it may stop soon');
   return lines;
 }
@@ -663,7 +676,7 @@ function pollJobs() {
     sync(list);
     refreshFilterOptions();
     renderBoards();
-    renderBatchStrip(); renderStats(); renderTimeline(); pollSession();
+    renderBatchStrip(); renderTimeline(); pollSession();
     if (pendingJob) { const want = pendingJob; pendingJob = null; if (jobsById.has(want)) select(want); else writeHash(); }   // a job named in the address
     if (selected && !jobsById.has(selected)) closePanel();   // the job left the list; stop polling its log
     else if (selected) fillPanel();
@@ -702,45 +715,75 @@ function resultText(r) {
   if (r.status === 'preserved') return 'saved to ' + (r.branch || 'a safety branch');
   return 'could not be saved' + (r.reason ? ': ' + r.reason : '');
 }
+function stateLine(j) {   // [what is wrong, in one line; what to do] for the state box at the top of the panel
+  const k = stateKey(j);
+  if (k === 'failed') return [reasonOf(j), exitNext(j.exit_code)];
+  if (k === 'blocked') {
+    const g = j.result && j.result.counts && j.result.counts.guard && j.result.counts.guard.length ? j.result.counts.guard[j.result.counts.guard.length - 1] : null;
+    return [reasonOf(j), g && g.hint ? String(g.hint) : 'the guard refused a command: the kr-guard BLOCKED line in the log says which'];
+  }
+  if (k === 'stale') return [reasonOf(j), 'the job has probably stopped (its session may have ended): kr logs shows the end of the log'];
+  if (k === 'done') return ['finished, exit code 0', ''];
+  return [String(j.activity || 'working'), ''];
+}
 function fillPanel() {
   const j = jobsById.get(selected); if (!j) return;
-  const role = normRole(j.role);
-  $('pTitle').textContent = role + ' ' + shortOf(j);
+  const role = normRole(j.role), k = stateKey(j);
+  // top: the title, the state with its why, the branch, the run time and tests
+  $('pTitle').textContent = String(j.summary || j.prompt || '').split('\n')[0] || (role + ' ' + shortOf(j));
+  $('pSub').textContent = role + ' ' + shortOf(j);
+  const st = $('pState'); st.textContent = '';
+  st.className = k;
+  const kw = document.createElement('span'); kw.className = 'k'; kw.textContent = k;
+  const [why, todo] = stateLine(j);
+  st.appendChild(kw); st.appendChild(document.createTextNode(why ? ': ' + why : ''));
+  if (todo) { const t = document.createElement('span'); t.className = 'todo'; t.textContent = (k === 'failed' || k === 'blocked' || k === 'stale' ? 'what to do: ' : '') + todo; st.appendChild(t); }
+  const br = $('pBranch'); br.textContent = '';
+  if (j.branch) {
+    br.appendChild(document.createTextNode('branch ' + String(j.branch) + (j.branch_source === 'result' ? ' (from result.json)' : '')));
+    const lk = boardLink(j);
+    if (lk) { const a = linkEl(lk, 'link'); br.appendChild(a); }
+  }
+  const saved = resultText(j.result);
+  if (saved) { const w = document.createElement('div'); w.textContent = 'saved work: ' + saved; br.appendChild(w); }
+  br.hidden = !br.firstChild;
+  const run = $('pRun'); run.textContent = '';
+  run.appendChild(document.createTextNode((k === 'done' || k === 'failed' ? 'ran for ' : (k === 'stale' ? 'ran until last heartbeat ' : 'running for '))));
+  elapsedDd = document.createElement('span'); run.appendChild(elapsedDd);
+  const tests = testsText(j.tests);
+  if (tests) run.appendChild(document.createTextNode(' | tests: ' + tests));
+  // details: everything else, collapsed
   $('pSummary').textContent = j.prompt || j.summary || '';
   const dl = $('pInfo'); dl.textContent = '';
   row(dl, 'role', role + (j.role_source === 'inferred' ? ' (inferred from the ' + (j.mode === 'exec' ? 'command' : 'prompt') + ')' : ''));
   row(dl, 'mode', String(j.mode)); row(dl, 'repo', j.repo || '-');
   if (j.engine) row(dl, 'engine', String(j.engine) + (j.engine_unavailable ? ' (unavailable: ' + (j.engine_unavailable.message || j.engine_unavailable.reason) + ')' : ''));
-  row(dl, 'state', String(j.state) + ' (' + String(j.activity) + ')' + (j.state === 'stale' ? ': no heartbeat lately, the job has probably stopped (its session may have ended)' : ''));
+  row(dl, 'state', String(j.state) + ' (' + String(j.activity) + ')');
   row(dl, 'exit code', j.exit_code === null || j.exit_code === undefined ? '-' : String(j.exit_code) + (exitLong(j.exit_code) ? ' (' + exitLong(j.exit_code) + ')' : ''));
   row(dl, 'started', String(j.started_at || '-'));
-  elapsedDd = row(dl, j.state === 'finished' ? 'ran for' : (j.state === 'stale' ? 'ran until last heartbeat' : 'running for'), '');
   beatDd = j.state === 'finished' ? null : row(dl, 'heartbeat', '');
   if (j.batch) row(dl, 'batch', String(j.batch));
   if (j.error) row(dl, 'error', String(j.error));
-  if (j.branch) row(dl, 'branch', String(j.branch) + (j.branch_source === 'result' ? ' (from result.json)' : ''));
-  const saved = resultText(j.result); if (saved) row(dl, 'saved work', saved);
   const changes = diffText(j.result && j.result.diff);
   if (changes) row(dl, 'changes', changes);
   if (j.result && j.result.diff && j.result.diff.subject) row(dl, 'last commit', String(j.result.diff.subject));
-  const tests = testsText(j.tests); if (tests) row(dl, 'tests', tests + ' (last summary in the log)');
   if (j.model) row(dl, 'model', String(j.model));
   if (j.base) row(dl, 'base branch', String(j.base));
   if (j.resume_of) parentRow(dl, String(j.resume_of));
-  const cnt = j.result && j.result.counts, scope = cnt ? ' (whole log)' : (j.state === 'finished' ? ' (last 16 KB of the log only: this job has no whole-log count)' : ' (last 16 KB of the log so far)');
-  row(dl, 'tools', String(j.tools) + scope);
-  row(dl, 'sub-agents', String(j.subagents) + (j.subagent_names && j.subagent_names.length ? ': ' + j.subagent_names.join('; ') : '') + scope);
-  row(dl, 'blocked', String(j.blocked) + (j.blocked_last ? ': ' + j.blocked_last : '') + scope);
+  const cnt = j.result && j.result.counts;
+  row(dl, 'tools', String(j.tools));
+  row(dl, 'sub-agents', String(j.subagents) + (j.subagent_names && j.subagent_names.length ? ': ' + j.subagent_names.join('; ') : ''));
+  row(dl, 'blocked', String(j.blocked) + (j.blocked_last ? ': ' + j.blocked_last : ''));
   if (cnt && cnt.guard) cnt.guard.forEach(g => row(dl, 'guard block x' + g.count, g.msg + (g.hint ? ' (hint: ' + g.hint + ')' : '')));
   if (cnt && cnt.truncated) row(dl, 'counts', 'at least these numbers: only the first 64 MB of the log was counted');
-  if (j.state === 'finished' && exitNext(j.exit_code)) row(dl, 'what to do', exitNext(j.exit_code));
-  if (j.state === 'finished' && j.exit_code !== 0 && j.result && j.result.reason) row(dl, 'reason', String(j.result.reason));
   if (j.error_line) row(dl, 'last error', String(j.error_line));
+  $('pNote').textContent = cnt ? 'The tool, sub-agent and block counts cover the whole log.'
+    : 'The tool, sub-agent and block counts come from the last 16 KB of the log' + (j.state === 'finished' ? '.' : ' so far.');
   tickPanel();
-  $('bAttach').textContent = 'copy: kr attach --job ' + shortOf(j);
-  $('bLogs').textContent = 'copy: kr logs ' + shortOf(j);
-  $('bCancel').textContent = 'copy: kr cancel ' + shortOf(j); $('bCancel').hidden = j.state === 'finished';
-  $('bResume').textContent = 'copy: kr resume ' + shortOf(j); $('bResume').hidden = j.mode === 'exec';
+  $('bAttach').textContent = 'kr attach'; $('bAttach').title = 'Copy: kr attach --job ' + shortOf(j);
+  $('bLogs').textContent = 'kr logs'; $('bLogs').title = 'Copy: kr logs ' + shortOf(j);
+  $('bCancel').textContent = 'kr cancel'; $('bCancel').title = 'Copy: kr cancel ' + shortOf(j); $('bCancel').hidden = j.state === 'finished';
+  $('bResume').textContent = 'kr resume'; $('bResume').title = 'Copy: kr resume ' + shortOf(j); $('bResume').hidden = j.mode === 'exec';
 }
 function parentRow(dl, pid) {   // the job this one continues: a button that opens it when it is in the loaded list
   const dd = row(dl, 'continues job', '');
@@ -997,6 +1040,9 @@ function refreshFilterOptions() {
   fillSelect($('fState'), 'state', FILTER_STATES, filters.state);
   fillSelect($('fRepo'), 'repo', Array.from(repos).sort(), filters.repo);
   fillSelect($('fBatch'), 'batch', Array.from(batches).sort().concat(batches.size && unbatched ? [NO_BATCH] : []), filters.batch);
+  const showRepo = repos.size > 1 || !!filters.repo, showBatch = batches.size > 1 || !!filters.batch;   // a filter with one choice is noise
+  if ($('lRepo').hidden === showRepo) $('lRepo').hidden = !showRepo;
+  if ($('lBatch').hidden === showBatch) $('lBatch').hidden = !showBatch;
 }
 function updateFilterInfo() {
   let n = 0; jobsById.forEach(j => { if (jobMatches(j)) n++; });
@@ -1016,7 +1062,7 @@ $('bMore').addEventListener('click', () => {   // asks the server for more, 30 a
   jobLimit = Math.min(JOBS_LIMIT_MAX, Math.max(jobLimit, jobsById.size) + 30);
   $('bMore').hidden = true; pollJobs();
 });
-function applyFilters() { renderBoards(); updateFilterInfo(); renderBatchStrip(); renderTimeline(); writeHash(); }
+function applyFilters() { renderBoards(); updateFilterInfo(); renderBatchStrip(); renderTimeline(); updateHeader(); writeHash(); }
 function clearFilters() {
   filters.role = filters.state = filters.repo = filters.batch = filters.text = '';
   $('fText').value = ''; refreshFilterOptions();
@@ -1097,28 +1143,6 @@ function renderBatchStrip() {
   });
 }
 
-/* ------------------------------------------------------------ statistics: outcome and duration of the listed jobs */
-function median(a) { const s = a.slice().sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
-function renderStats() {
-  const box = $('stats'); if (!box) return;
-  const byRole = new Map(); let n = 0;
-  jobsById.forEach(j => {
-    if (j.state !== 'finished') return;
-    n++;
-    const r = normRole(j.role), g = byRole.get(r) || { n: 0, ok: 0, times: [], approx: 0 };
-    g.n++; if (j.exit_code === 0) g.ok++;
-    if (j.elapsed !== null && j.elapsed !== undefined) { if (j.elapsed_approx) g.approx++; else g.times.push(j.elapsed); }
-    byRole.set(r, g);
-  });
-  if (!n) { box.textContent = ''; return; }
-  const parts = [];
-  Array.from(byRole.keys()).sort().forEach(r => {
-    const g = byRole.get(r);
-    parts.push(r + ' ' + g.ok + '/' + g.n + ' ok' + (g.times.length ? ', median ' + fmtDur(median(g.times)) + ', longest ' + fmtDur(Math.max.apply(null, g.times)) : '') + (g.approx ? ' (' + g.approx + ' not timed exactly)' : ''));
-  });
-  box.textContent = 'finished jobs among the last ' + jobsById.size + ' listed: ' + parts.join(' | ');
-}
-
 /* ------------------------------------------------------------ timeline: one bar per job from its start to its end */
 let timelineOn = false, tlKey = '';
 const tlRows = new Map();
@@ -1183,7 +1207,7 @@ function renderTimeline() {
 }
 function setTimeline(on) {
   timelineOn = on; tlKey = '';
-  $('bView').setAttribute('aria-pressed', timelineOn ? 'true' : 'false'); $('bView').textContent = timelineOn ? 'office' : 'timeline';
+  $('bView').textContent = timelineOn ? 'office' : 'timeline';
   $('timeline').hidden = !timelineOn; $('stage').style.display = timelineOn ? 'none' : '';
   if (timelineOn) renderTimeline(); else layout();
   writeHash();
@@ -1198,7 +1222,7 @@ const NOTIFY_KEY = 'krOfficeNotify';
 function setNotify(on) {
   notifyOn = on;
   try { localStorage.setItem(NOTIFY_KEY, on ? '1' : '0'); } catch (e) { /* storage may be blocked: the choice then lasts for this page only */ }
-  const b = $('bNotify'); b.textContent = 'notify: ' + (on ? 'on' : 'off'); b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  const b = $('bNotify'); b.textContent = 'notify: ' + (on ? 'on' : 'off'); b.setAttribute('aria-checked', on ? 'true' : 'false');
 }
 function say(msg) { notifyMsg = msg; $('fInfo').textContent = msg; if (msg) setTimeout(() => { if (notifyMsg === msg) { notifyMsg = ''; updateFilterInfo(); } }, 6000); }
 $('bNotify').addEventListener('click', () => {
@@ -1232,8 +1256,20 @@ function boardLink(j) {   // the pull request or compare link of a job: { kind, 
   const href = safeGithubUrl(links[kind]), repo = linkRepo(href);
   return { kind, href, repo, trusted: !(trustedRepos.length && !trustedRepos.includes(repo)) };
 }
+function linkEl(lk, cls) {   // an <a> for a link into a remote of this folder; a link to another repository is plain text: the job wrote it
+  const a = document.createElement(lk.trusted ? 'a' : 'span'); a.className = cls;
+  if (a.tagName === 'A') {
+    a.textContent = 'Open ' + lk.repo + ' ' + lk.kind; a.href = lk.href;
+    a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = lk.href + ' (from the job\'s own files)';
+  } else {
+    if (cls === 'open') a.style.background = '#6b4a1a';
+    a.textContent = 'unverified link to ' + lk.repo; a.title = lk.href + ' (not a remote of this folder; not linked)';
+  }
+  return a;
+}
 let boardsKey = '', boardsVer = 0;   // boardsVer counts the rebuilds: the wall boards of m-boards.js redraw when it changes
 function renderBoards() {
+  renderAttention();
   const key = selected + '|' + JSON.stringify(filters) + '|' + JSON.stringify(Array.from(jobsById.values()));
   if (key === boardsKey) return;   // nothing changed: keep hover and focus state
   boardsKey = key; boardsVer++;
@@ -1241,9 +1277,11 @@ function renderBoards() {
   const jobs = Array.from(jobsById.values()).filter(jobMatches);
   const by = { prog: [], block: [], done: [], fail: [] };
   jobs.forEach(j => by[bucket(j)].push(j));
+  const sc = stateCounts(jobs), colCount = { prog: sc.running + sc.stale, block: sc.blocked, done: sc.done, fail: sc.failed };   // the same count as the header
+  $('wbTotal').textContent = sc.total + ' loaded' + (filterActive() ? ' (filtered)' : '');
   COLS.forEach(c => {
     const { cards, n } = colBoxes[c.key], list = by[c.key];
-    n.textContent = String(list.length);
+    n.textContent = String(colCount[c.key]);
     const keep = cards.scrollTop;
     cards.textContent = '';
     if (!list.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = filterActive() ? 'no match: clear the filters' : 'nothing here'; cards.appendChild(e); }
@@ -1251,7 +1289,7 @@ function renderBoards() {
       const role = normRole(j.role);
       const b = document.createElement('button'); b.type = 'button'; b.className = 'note' + (selected === j.id ? ' sel' : '');
       b.style.background = NOTE_BG[role]; b.style.color = NOTE_TEXT[role];
-      const id = document.createElement('b'); id.textContent = shortOf(j) + (j.role_source === 'inferred' ? '?' : '') + (j.error ? ' !' : '');
+      const id = document.createElement('b'); id.textContent = shortOf(j) + (j.error ? ' !' : '');
       const sm = document.createElement('span'); sm.textContent = String(j.summary || '').slice(0, 60);
       b.title = role + ' ' + shortOf(j) + ': ' + String(j.summary || '') + (j.error ? ' (' + String(j.error) + ')' : '')
         + (j.state === 'finished' && j.error_line ? ' | ' + String(j.error_line) : '') + (j.activity === 'blocked' && j.blocked_last ? ' | blocked: ' + String(j.blocked_last) : '');
@@ -1281,16 +1319,7 @@ function renderBoards() {
     const size = diffText(j.result && j.result.diff), tests = testsText(j.tests);
     if (size || tests) { const d = document.createElement('div'); d.className = 'diff'; d.textContent = [size, tests ? 'tests: ' + tests : ''].filter(Boolean).join(' | '); card.appendChild(d); }
     const lk = boardLink(j);
-    if (lk) {
-      const a = document.createElement(lk.trusted ? 'a' : 'span'); a.className = 'open';
-      if (a.tagName === 'A') {   // a link to a repository other than this folder's remotes is plain text: the job wrote it
-        a.textContent = 'Open ' + lk.repo + ' ' + lk.kind; a.href = lk.href;
-        a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = lk.href + ' (from the job\'s own files)';
-      } else {
-        a.style.background = '#6b4a1a'; a.textContent = 'unverified link to ' + lk.repo; a.title = lk.href + ' (not a remote of this folder; not linked)';
-      }
-      card.appendChild(a);
-    }
+    if (lk) card.appendChild(linkEl(lk, 'open'));
     pr.appendChild(card);
   });
   pr.scrollTop = keep;
@@ -1298,6 +1327,53 @@ function renderBoards() {
     const again = Array.from(document.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === focused);
     if (again && document.activeElement !== again) again.focus({ preventScroll: true });
   }
+}
+
+/* ------------------------------------------------------------ attention strip: the failed and blocked jobs, one line each */
+const ATTN_MAX = 5;
+function reasonOf(j) {   // one line: why a failed, blocked or stale job needs a look
+  const k = stateKey(j);
+  if (k === 'failed') {
+    const code = j.exit_code, r = j.result && j.result.reason ? String(j.result.reason) : '';
+    return (exitLong(code) ? 'exit ' + code + ': ' + exitLong(code) : (code === null || code === undefined ? 'failed' : 'exit ' + code)) + (r ? ' - ' + r : '');
+  }
+  if (k === 'blocked') return j.blocked_last ? 'blocked by the guard: ' + String(j.blocked_last) : 'blocked by the guard';
+  if (k === 'stale') return 'no heartbeat lately, probably stopped';
+  return '';
+}
+function attentionJobs() {   // failed first, then blocked; newest first inside each (job ids start with the start time)
+  const rank = { failed: 0, blocked: 1 };
+  return Array.from(jobsById.values()).filter(j => stateKey(j) in rank)
+    .sort((a, b) => (rank[stateKey(a)] - rank[stateKey(b)]) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+}
+let attnKey = '';
+function renderAttention() {
+  const box = $('attn'), list = attentionJobs();
+  const key = list.map(j => j.id + stateKey(j) + '|' + (j.summary || '') + '|' + reasonOf(j)).join('\n') + '#' + selected;
+  if (key === attnKey) return;
+  attnKey = key;
+  box.textContent = '';
+  box.hidden = !list.length;
+  if (!list.length) return;
+  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
+  list.slice(0, ATTN_MAX).forEach(j => {
+    const k = stateKey(j), b = document.createElement('button'); b.type = 'button'; b.className = 'arow'; b.dataset.focusKey = 'attn:' + j.id;
+    const mk = (cls, text) => { const e = document.createElement('span'); e.className = cls; e.textContent = text; return e; };
+    b.appendChild(mk('st ' + k, k)); b.appendChild(mk('who', normRole(j.role) + ' ' + shortOf(j)));
+    b.appendChild(mk('task', String(j.summary || ''))); b.appendChild(mk('why', reasonOf(j)));
+    b.title = k + ' ' + normRole(j.role) + ' ' + shortOf(j) + ': ' + String(j.summary || '') + ' | ' + reasonOf(j);
+    b.addEventListener('click', () => select(j.id));
+    box.appendChild(b);
+  });
+  if (list.length > ATTN_MAX) {
+    const rest = list.slice(ATTN_MAX), kinds = new Set(rest.map(stateKey)), first = stateKey(rest[0]);
+    const m = document.createElement('button'); m.type = 'button'; m.className = 'more'; m.dataset.focusKey = 'attn:more';
+    m.textContent = '+' + rest.length + ' more' + (kinds.size === 1 ? ' ' + first : '');
+    m.title = 'Show only ' + first + ' jobs';
+    m.addEventListener('click', () => setStateFilter(first));
+    box.appendChild(m);
+  }
+  if (focused) { const again = Array.from(box.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === focused); if (again && document.activeElement !== again) again.focus({ preventScroll: true }); }
 }
 
 /* ------------------------------------------------------------ layout: integer scale where possible */
@@ -1314,18 +1390,18 @@ function layoutCanvas() {
   const availW = st.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
   const availH = st.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
   DPR = window.devicePixelRatio || 1;
-  const fit = Math.max(DPR, Math.min(availW * DPR / W, availH * DPR / (H + boardsAbove())));   // never below 1 CSS px per logical px: the stage scrolls instead of clipping
+  const fit = Math.max(DPR, Math.min(availW * DPR / OW, availH * DPR / (H + boardsAbove())));   // never below 1 CSS px per logical px: the stage scrolls instead of clipping
   const k = Math.floor(fit);
   // keep an integer factor when it uses most of the room, else fill the window with a fractional one
   let s = k >= 1 && (k / fit) * (k / fit) >= 0.8 ? k : fit;
-  const pw0 = Math.max(1, Math.floor(W * s));
-  s = pw0 / W;
+  const pw0 = Math.max(1, Math.floor(OW * s));
+  s = pw0 / OW;
   const ph0 = Math.max(1, Math.round(H * s));
   // sharp zoom: while the camera looks at a rect, the bitmap gets QZ times the pixels (the CSS size is unchanged), so the CSS zoom
   // lands 1:1 on device pixels and the world is redrawn at that scale instead of stretching a small bitmap
   const q = zoomQuality(QZ, pw0, ph0);
   const pw = Math.max(1, Math.floor(pw0 * q)), ph = Math.max(1, Math.round(ph0 * q));
-  s = pw / W;
+  s = pw / OW;
   const cssW = pw0 / DPR + 'px', cssH = ph0 / DPR + 'px';
   const w = $('world');
   if (cv.width === pw && cv.height === ph && SC === s && w.style.width === cssW) return;
@@ -1333,7 +1409,7 @@ function layoutCanvas() {
   ctx.imageSmoothingEnabled = false; bg.getContext('2d').imageSmoothingEnabled = false;   // a resize resets the state; nothing here is ever resampled
   cv.style.width = cssW; cv.style.height = cssH;
   w.style.width = cssW; w.style.height = cssH;
-  w.style.setProperty('--u', (pw0 / W / DPR) + 'px');
+  w.style.setProperty('--u', (pw0 / OW / DPR) + 'px');
   grayCache.clear(); fontCtx = null;   // resizing a canvas resets its state, font included
   bgReady = false;
 }
@@ -1355,7 +1431,7 @@ if (window.ResizeObserver) new ResizeObserver(layout).observe($('stage'));
 /* ------------------------------------------------------------ input */
 function toLogical(ev) {
   const r = cv.getBoundingClientRect();
-  return { x: (ev.clientX - r.left) / r.width * W, y: (ev.clientY - r.top) / r.height * H };
+  return { x: (ev.clientX - r.left) / r.width * OW, y: (ev.clientY - r.top) / r.height * H };
 }
 function hit(p) {
   let best = null;
@@ -1378,11 +1454,55 @@ cv.addEventListener('mousemove', ev => {
   const j = c && jobsById.get(c.id);
   cv.title = j ? (j.engine ? '[' + j.engine + (j.engine_unavailable ? ', engine unavailable' : '') + '] ' : '') + String(j.prompt || j.summary || '').slice(0, 600) : '';   // native tooltip, text only
 });
+/* ------------------------------------------------------------ the More menu and the ? legend */
+const menu = $('menu'), menuBtn = $('bMenu'), legend = $('legend'), helpBtn = $('bHelp');
+const MENU_LABEL = { accountant: 'cost estimate', report: 'daily report', blueprint: 'flow blueprint', triage: 'failure triage' };
+function menuItems() { return Array.from(menu.querySelectorAll('button')).filter(b => !b.hidden); }
+function closeMenu(refocus) {
+  if (menu.hidden) return;
+  menu.hidden = true; menuBtn.setAttribute('aria-expanded', 'false');
+  if (refocus) menuBtn.focus({ preventScroll: true });
+}
+function openMenu() {
+  const box = $('menuModules'); box.textContent = '';
+  OPTIONAL.forEach(o => {   // the module dialogs that can be opened from here (they are also in settings)
+    const m = modules.find(x => x.name === o[0]);
+    if (!(m && m.state === 'ok' && typeof m.def.open === 'function')) return;
+    const b = document.createElement('button'); b.type = 'button'; b.setAttribute('role', 'menuitem'); b.textContent = MENU_LABEL[o[0]] || o[0];
+    b.addEventListener('click', () => { guard(m, 'open', () => m.def.open()); });
+    box.appendChild(b);
+  });
+  toggleLegend(false, false);
+  menu.hidden = false; menuBtn.setAttribute('aria-expanded', 'true');
+  const first = menuItems()[0]; if (first) first.focus({ preventScroll: true });
+}
+menuBtn.addEventListener('click', () => { if (menu.hidden) openMenu(); else closeMenu(true); });
+menuBtn.addEventListener('keydown', ev => { if (ev.key === 'ArrowDown' && menu.hidden) { ev.preventDefault(); openMenu(); } });
+menu.addEventListener('click', ev => { if (ev.target.closest && ev.target.closest('button')) closeMenu(true); }, true);   // capture: focus is back on the button before the action runs
+menu.addEventListener('keydown', ev => {
+  const items = menuItems(), at = items.indexOf(document.activeElement);
+  if (ev.key === 'ArrowDown') { ev.preventDefault(); items[(at + 1) % items.length].focus(); }
+  else if (ev.key === 'ArrowUp') { ev.preventDefault(); items[(at - 1 + items.length) % items.length].focus(); }
+  else if (ev.key === 'Home') { ev.preventDefault(); items[0].focus(); }
+  else if (ev.key === 'End') { ev.preventDefault(); items[items.length - 1].focus(); }
+  else if (ev.key === 'Tab') closeMenu(false);
+});
+function toggleLegend(on, refocus) {
+  legend.hidden = !on; helpBtn.setAttribute('aria-expanded', on ? 'true' : 'false');
+  if (!on && refocus) helpBtn.focus({ preventScroll: true });
+}
+helpBtn.addEventListener('click', () => { closeMenu(false); toggleLegend(legend.hidden, false); });
+document.addEventListener('click', ev => {   // a click anywhere else closes the menu and the legend
+  if (!menu.hidden && !$('moreWrap').contains(ev.target)) closeMenu(false);
+  if (!legend.hidden && ev.target !== helpBtn && !legend.contains(ev.target)) toggleLegend(false, false);
+});
 function isTyping(el) { return !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable === true); }
 function navOrder() { return order.filter(id => jobMatches(jobsById.get(id) || {})); }   // the jobs the keys number: those the filters show
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') {
     const el = document.activeElement;
+    if (!menu.hidden) { closeMenu(true); return; }
+    if (!legend.hidden) { toggleLegend(false, true); return; }
     if (openModal && krEscape(ev)) return;
     if (isTyping(el)) {   // Escape in a field clears or leaves the field; it must not close the panel
       if (el.id === 'fText' && el.value) { el.value = ''; filters.text = ''; applyFilters(); } else if (el.id === 'lSearch' && el.value) { el.value = ''; setLogQuery(''); } else el.blur();
@@ -1406,40 +1526,6 @@ document.addEventListener('keydown', ev => {
 
 if (readHash()) setTimeline(true);
 refreshFilterOptions();
-/* ------------------------------------------------------------ rooms: reserved space for the modules (the annex, x 800..1200) */
-// Fixed rectangles in logical canvas pixels. A module draws only inside its own room, so two modules never overlap.
-// The wall room is a strip of the office's own back wall (y 2..38, over the middle of the office): the wall clock, calendar and job
-// banner hang there. The six annex rooms stand in three rows of two. The task whiteboard and the pull request corkboard (m-boards.js)
-// are small props on the QA lab wall and need no room of their own.
-const ROOM_DEFS = [
-  { name: 'wall', label: 'Back wall: clock, calendar and job banner', x: 294, y: 2, w: 212, h: 36, tint: '#5b4a68', onWall: true },
-  { name: 'warroom', label: 'War room', x: 808, y: 8, w: 232, h: 116, tint: '#3c2630' },
-  { name: 'serverroom', label: 'Server room', x: 1048, y: 8, w: 144, h: 116, tint: '#222831' },
-  { name: 'lounge', label: 'Lounge and trophy shelf', x: 808, y: 134, w: 232, h: 116, tint: '#33402e' },
-  { name: 'mailroom', label: 'Mail room', x: 1048, y: 134, w: 144, h: 116, tint: '#40342a' },
-  { name: 'ledger', label: 'Ledger: accountant desk and cost display', x: 808, y: 260, w: 188, h: 116, tint: '#2c3b3a' },
-  { name: 'gallery', label: 'Gallery: guard wall and replay', x: 1004, y: 260, w: 188, h: 116, tint: '#2a2f45' },
-  { name: 'fame', label: 'Hall of fame: trophies for records', x: 1208, y: 8, w: 184, h: 116, tint: '#3a3322' },
-  // second annex column (x 1200..1400): hall of fame y 0..130, archive y 130..260, elevator y 260..390
-  { name: 'elevator', label: 'Elevator: one floor per AgentCore session', x: 1208, y: 260, w: 184, h: 116, tint: '#2b3340' },
-  { name: 'archive', label: 'Archive basement: old jobs filed as boxes by day', x: 1208, y: 138, w: 184, h: 114, tint: '#2b2a33' },   // annex column x 1200..1400, band y 130..260
-];
-const ROOMS = {};
-ROOM_DEFS.forEach(r => { ROOMS[r.name] = Object.freeze(r); });
-function paintAnnex() {   // the floor of the annex; each room is an empty tinted floor until its module draws in it
-  const rc = (x, y, w, h, c) => R(x, y, w, h, c);
-  rc(OW, 0, W - OW, H, '#241d2b');
-  for (let y = 0; y < H; y += 8) rc(OW, y, W - OW, 1, '#00000018');
-  rc(OW - 4, 0, 4, H, '#4a3b57');   // the east wall of the office: the annex is its back yard, reached by the rooms' own doors
-  rc(W - 4, 0, 4, H, '#4a3b57'); rc(OW, 0, W - OW, 4, '#4a3b57'); rc(OW, H - 4, W - OW, 4, '#4a3b57');
-  ROOM_DEFS.forEach(r => {
-    if (r.onWall) return;   // part of the office's back wall, already painted
-    rc(r.x - 2, r.y - 2, r.w + 4, r.h + 4, '#3a2c46');
-    rc(r.x, r.y, r.w, r.h, r.tint);
-    for (let y = r.y; y < r.y + r.h; y += 6) rc(r.x, y, r.w, 1, '#ffffff08');
-  });
-}
-
 /* ------------------------------------------------------------ modules (window.krOffice) */
 // A module is a plain script office_static/m-NAME.js that calls krOffice.register({ name, init(api), drawBehind, drawFront }).
 // Every call into a module is wrapped: a module that throws is reported once on the console and switched off alone.
@@ -1643,11 +1729,11 @@ function camApply() {
 function camTarget(rect) {
   const st = $('stage'), cs = getComputedStyle(st), box = cv.getBoundingClientRect(), sr = st.getBoundingClientRect();
   const baseLeft = box.left - cam.tx, baseTop = box.top - cam.ty;   // where the world sits with no transform
-  const s = (parseFloat(cv.style.width) || cv.width / DPR) / W;   // CSS pixels per logical pixel (the bitmap may hold more pixels while zoomed)
+  const s = (parseFloat(cv.style.width) || cv.width / DPR) / OW;   // CSS pixels per logical pixel (the bitmap may hold more pixels while zoomed)
   const padL = parseFloat(cs.paddingLeft) || 0, padT = parseFloat(cs.paddingTop) || 0;
   const vw = st.clientWidth - padL - (parseFloat(cs.paddingRight) || 0), vh = st.clientHeight - padT - (parseFloat(cs.paddingBottom) || 0);
-  const x0 = Math.max(0, Math.min(W - 1, rect.x)), y0 = Math.max(0, Math.min(H - 1, rect.y));
-  const r = { x: x0, y: y0, w: Math.max(1, Math.min(W - x0, rect.w)), h: Math.max(1, Math.min(H - y0, rect.h)) };
+  const x0 = Math.max(0, Math.min(OW - 1, rect.x)), y0 = Math.max(0, Math.min(H - 1, rect.y));
+  const r = { x: x0, y: y0, w: Math.max(1, Math.min(OW - x0, rect.w)), h: Math.max(1, Math.min(H - y0, rect.h)) };
   const z = Math.max(0.25, Math.min(8, Math.min(vw / (r.w * s), vh / (r.h * s))));
   const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
   return { z, tx: sr.left + padL + vw / 2 - baseLeft - cx * s * z, ty: sr.top + padT + vh / 2 - baseTop - cy * s * z, rect: r };
@@ -1779,11 +1865,6 @@ function krEscape(ev) {   // Escape: first the module panel, then the camera. Tr
 
 /* the api of one module */
 function makeApi(mod) {
-  const rooms = Object.freeze({
-    get(name) { const r = ROOMS[name]; if (!r) throw new Error('rooms.get: no room named "' + name + '"'); return { name: r.name, label: r.label, x: r.x, y: r.y, w: r.w, h: r.h }; },
-    list() { return ROOM_DEFS.map(r => ({ name: r.name, label: r.label, x: r.x, y: r.y, w: r.w, h: r.h })); },
-    names() { return ROOM_DEFS.map(r => r.name); },
-  });
   const demo = Object.freeze({
     active: DEMO,
     fixtures() { return DEMO && window.krDemo && window.krDemo.fixtures ? window.krDemo.fixtures() : []; },
@@ -1794,26 +1875,11 @@ function makeApi(mod) {
   });
   return Object.freeze({
     name: mod.name,
-    world: Object.freeze({ w: W, h: H, office: Object.freeze({ x: 0, y: 0, w: OW, h: H }) }),
-    rooms, demo, theme: THEME, prefs, camera,
-    chars: Object.freeze({   // m-walk.js: send a seated character on an errand (it stands up, walks to x,y and waits there) and bring it back
-      list: () => Array.from(chars.values()).map(c => ({ id: c.id, x: c.x, y: c.y, walking: c.walking, away: !!c.away, leaving: c.leaving, seatX: c.slot ? c.slot.x : null, seatY: c.slot ? c.slot.y : null })),
-      move(id, x, y, speed) {   // false when the character is leaving, has no seat or the target is not a number inside the world
-        const c = chars.get(id);
-        if (!c || c.leaving || !c.slot || !isFinite(x) || !isFinite(y) || x < 0 || y < 0 || x > W || y > H) return false;
-        c.away = true; c.spd = Math.min(120, Math.max(20, Number(speed) || 55)); c.tx = x; c.ty = y; return true;
-      },
-      home(id) {   // walk back to the seat; the character sits down on arrival
-        const c = chars.get(id);
-        if (!c || !c.away) return false;
-        if (c.slot) { c.tx = c.slot.x; c.ty = c.slot.y; c.walking = true; } else c.spd = 0;
-        return true;
-      },
-    }),
-    archive: Object.freeze({ total: () => jobTotal }),   // jobs on the server, for m-archive.js: the page loads only a limited number
+    world: Object.freeze({ w: OW, h: H, office: Object.freeze({ x: 0, y: 0, w: OW, h: H }) }),
+    demo, theme: THEME, prefs, camera,
     boards: Object.freeze({   // the page's task and pull request data, for the wall boards (m-boards.js); the functions only read the job they get
       version: () => boardsVer, selected: () => selected, filters: () => Object.assign({}, filters), active: filterActive, clear: clearFilters,
-      matches: j => jobMatches(j), bucket, pin: j => pinState(j), link: boardLink, diff: j => diffText(j.result && j.result.diff), tests: j => testsText(j.tests),
+      matches: j => jobMatches(j), bucket, counts: list => stateCounts(list), pin: j => pinState(j), link: boardLink, diff: j => diffText(j.result && j.result.diff), tests: j => testsText(j.tests),
     }),
     regions: regionsFor(mod),
     panel: panelFor(mod),
@@ -1858,9 +1924,11 @@ function makeApi(mod) {
     text: (str, x, y, c, size, align) => T(String(str), x, y, c, size, align),
   });
 }
+const DEFAULT_OFF = new Set(['accountant']);   // the optional modules that start switched off
+const moduleWanted = name => prefs.get('module-' + name, !DEFAULT_OFF.has(name)) !== false;
 function runInit(mod) {
   if (mod.state !== 'new') return;
-  if (OFF_MODULES.has(mod.name) || (mod.name !== 'ambience' && prefs.get('module-' + mod.name, true) === false)) { mod.state = 'off'; return; }   // the Office extras panel sets module-NAME
+  if (OFF_MODULES.has(mod.name) || !moduleWanted(mod.name)) { mod.state = 'off'; return; }   // the settings dialog sets module-NAME
   mod.state = 'ok';
   mod.api = makeApi(mod);
   guard(mod, 'init', () => { if (typeof mod.def.init === 'function') mod.def.init(mod.api); });
@@ -1878,6 +1946,38 @@ window.krOffice = Object.freeze({
   modules() { return modules.map(m => ({ name: m.name, state: m.state, error: m.error })); },
   api(name) { const m = modules.find(x => x.name === name); return m && m.state === 'ok' ? m.api : null; },   // for tests and debugging
 });
+/* ------------------------------------------------------------ settings: a high contrast look and one switch per optional module */
+const OPTIONAL = [['accountant', 'Accountant: estimated cost (off by default)'], ['report', 'Daily report'], ['blueprint', 'Flow blueprint'], ['triage', 'Failure triage board']];
+const applyContrast = () => document.documentElement.classList.toggle('kr-contrast', prefs.get('contrast', false) === true);
+applyContrast();
+function openSettings() {
+  const core = { name: 'settings', state: 'ok', def: {}, styles: [] };
+  const el = elFor(core);
+  panelFor(core).open({ title: 'Office settings', build(body) {
+    const reload = el('button', { type: 'button', text: 'Reload the page', hidden: true, on: { click: () => location.reload() } });
+    const check = (text, checked, onChange, disabled) => {
+      const box = el('input', { type: 'checkbox', disabled: !!disabled, on: { change: ev => onChange(ev.target.checked) } });
+      box.checked = checked;
+      return el('label', { style: { display: 'flex', gap: '8px', alignItems: 'center', padding: '2px 0' } }, [box, el('span', { text })]);
+    };
+    body.appendChild(el('h3', { text: 'Look' }));
+    body.appendChild(check('High contrast', prefs.get('contrast', false) === true, on => { prefs.set('contrast', on); applyContrast(); }));
+    if (REDUCED) body.appendChild(el('p', { text: 'Your system asks for reduced motion: the office is drawn still.' }));
+    body.appendChild(el('h3', { text: 'Optional modules' }));
+    OPTIONAL.forEach(o => {
+      const m = modules.find(x => x.name === o[0]);
+      const byFlag = OFF_MODULES.has(o[0]), errored = !!m && m.state === 'error';
+      body.appendChild(check(o[1] + (errored ? ' (switched off after an error)' : byFlag ? ' (off by #off= in the address)' : ''),
+        !errored && !byFlag && moduleWanted(o[0]), on => { prefs.set('module-' + o[0], on); reload.hidden = false; }, byFlag || errored));
+      if (m && m.state === 'ok' && typeof m.def.open === 'function') {
+        body.appendChild(el('button', { type: 'button', text: 'Open: ' + o[0], on: { click: () => { guard(m, 'open', () => m.def.open()); } } }));
+      }
+    });
+    body.appendChild(el('p', { text: 'A module change applies after a reload.' }));
+    body.appendChild(reload);
+  } });
+}
+$('bSettings').addEventListener('click', openSettings);
 function initModules() { modulesBooted = true; modules.slice().forEach(runInit); }
 function runLayer(kind, t) {
   modules.forEach(m => {

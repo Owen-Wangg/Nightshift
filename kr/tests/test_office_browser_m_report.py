@@ -1,4 +1,4 @@
-"""kr office module "report" in Chromium: the entry in Office extras, the text and Markdown forms, the copy button.
+"""kr office module "report" in Chromium: the button in the settings dialog, the text and Markdown forms, the copy button.
 
 Opt in with KR_BROWSER_TESTS=1 (see test_office_browser.py); KR_BROWSER_SHOTS=<folder> keeps pictures to look at.
 """
@@ -14,23 +14,21 @@ from test_office_browser import (  # noqa: F401
     console_errors,
     keep_shot,
     open_demo,
-    pin_day,
     pytestmark,
     s3,
 )
 
-OPEN_REPORT = """(() => { document.getElementById('kroExtras').click(); return 1; })()"""
-CLICK_ENTRY = """(() => { document.getElementById('kroReportOpen').click(); return 1; })()"""
+OPEN_REPORT = """(() => { document.getElementById('bSettings').click(); return 1; })()"""
+ENTRY = "Array.from(document.querySelectorAll('.kro-dialog button')).find(b => b.textContent === 'Open: report')"
+CLICK_ENTRY = f"(() => {{ {ENTRY}.click(); return 1; }})()"
 
 
-def test_extras_panel_has_the_entry_and_opens_the_report(browser, base):
-    # the archive module dates the failed plain-demo jobs on earlier days, so today's failures come from the triage fixture
+def test_settings_dialog_has_the_entry_and_opens_the_report(browser, base):
+    # today's failures come from the triage fixture
     open_demo(browser, base, "#triage=demo")
     browser.wait("krOffice.modules().find(m => m.name === 'report').state === 'ok'")
-    pin_day(browser)
     browser.js(OPEN_REPORT)
-    browser.wait("!!document.getElementById('kroReportOpen')")
-    assert browser.js("document.querySelectorAll('#kroReportOpen').length") == 1
+    browser.wait(f"!!{ENTRY}")
     keep_shot(browser, "report-entry.png")
     browser.js(CLICK_ENTRY)
     browser.wait("!!document.querySelector('.kro-report textarea')")
@@ -53,7 +51,7 @@ def test_copy_button_copies_the_shown_text_and_nothing_is_sent(browser, base):
     browser.js("(() => { window.__copied = null; Object.defineProperty(navigator, 'clipboard', { configurable: true,"
                " value: { writeText: t => { window.__copied = t; return Promise.resolve(); } } }); return 1; })()")
     browser.js(OPEN_REPORT)
-    browser.wait("!!document.getElementById('kroReportOpen')")
+    browser.wait(f"!!{ENTRY}")
     browser.js(CLICK_ENTRY)
     browser.wait("!!document.getElementById('kroReportCopy')")
     browser.js("(() => { window.__posts = 0; const f = window.fetch; window.fetch = function (u, o) { if (o && o.method && o.method !== 'GET') window.__posts++; return f.apply(this, arguments); }; return 1; })()")
@@ -74,5 +72,5 @@ def test_off_flag_removes_the_entry_and_still_mode_works(browser, base):
     browser.js(OPEN_REPORT)
     browser.wait("!!document.querySelector('.kro-dialog')")
     time.sleep(0.5)
-    assert browser.js("!!document.getElementById('kroReportOpen')") is False
+    assert browser.js(f"!!{ENTRY}") is False
     assert console_errors(browser) == 0

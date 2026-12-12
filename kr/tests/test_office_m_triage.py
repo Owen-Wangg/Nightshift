@@ -49,6 +49,7 @@ res.copyTitles = buttons.filter(b => /^copy /.test(b.p.text || '')).map(b => b.p
 const cb = buttons.find(b => /^copy /.test(b.p.text || '')); if (cb) cb.p.on.click();
 res.copied = copied;
 res.group = Object.fromEntries(Object.entries(mods[0].group(input.jobs)).map(([k, v]) => [k, v.map(j => j.id)]));
+res.guard = mods[0].guardMessages(input.jobs);
 res.commands = input.jobs.map(j => mods[0].commands(j, 'cmd').map(c => c.text));
 console.log(JSON.stringify(res));
 """
@@ -132,3 +133,21 @@ def test_m_triage_uses_only_text_content_and_no_network():
     for bad in ("innerHTML", "outerHTML", "fetch(", "XMLHttpRequest", "insertAdjacentHTML", "eval("):
         assert bad not in SOURCE
     assert 'api.prefs.get(PREF, true)' in SOURCE
+
+
+def test_guard_messages_are_listed_once_with_counts_hints_and_no_secrets():
+    jobs = [
+        job(I1, 6, result={"counts": {"guard": [{"msg": "git push to main is not allowed", "hint": "push an agent/ branch", "count": 3},
+                                                 {"msg": "eval is not allowed", "hint": "", "count": 1}]}}),
+        job(I2, 6, result={"counts": {"guard": [{"msg": "Git push to main is not allowed", "hint": "", "count": 2}]}}),
+        job(I3, 6, blocked_last="token=abcdef123456 was used"),
+        job(I4, 6),
+    ]
+    got = run_driver(jobs=jobs)["guard"]
+    assert got[0] == {"msg": "git push to main is not allowed", "hint": "push an agent/ branch", "count": 5, "jobs": 2}
+    assert {"msg": "eval is not allowed", "hint": "", "count": 1, "jobs": 1} in got
+    assert {"msg": "token=[hidden] was used", "hint": "", "count": 1, "jobs": 1} in got and len(got) == 3
+
+
+def test_the_guard_group_of_the_dialog_shows_the_guard_messages():
+    assert "guardMessages(list)" in SOURCE and "the former guard wall" in SOURCE

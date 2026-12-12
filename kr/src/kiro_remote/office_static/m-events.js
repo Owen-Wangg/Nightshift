@@ -107,14 +107,14 @@
       });
       api.on('pref', e => { if (e.key === NAME && e.value === false) fx.forEach(f => { if (f.live) endFx(f); }); });
 
-      /* the switch: a small lamp in the gap between the office and the annex. Its button appears with the first effect or mood
+      /* the switch: a small lamp at the top right corner of the office. Its button appears with the first effect or mood
          (and always while the effects are off), so a quiet office has no extra stop for the keyboard. */
       let sw = null;
       function label() { if (sw) sw.update({ label: 'Event effects are ' + (on() ? 'on' : 'off') + ': press to turn them ' + (on() ? 'off' : 'on') }); }
       ensureSwitch = () => {
         if (sw) return;
         lamp = true;
-        sw = api.regions.add({ id: 'switch', x: 797, y: 2, w: 10, h: 10, z: 9, cursor: 'pointer', label: '',
+        sw = api.regions.add({ id: 'switch', x: 786, y: 2, w: 10, h: 10, z: 9, cursor: 'pointer', label: '',
           onClick() { api.prefs.set(NAME, !on()); label(); } });
         label();
       };
@@ -124,7 +124,7 @@
 
     drawFront(ctx, t, api) {
       const th = api.theme, R = api.rect, on = api.prefs.get(NAME, true) !== false;
-      if (lamp) { R(799, 4, 6, 6, th.metal); R(800, 5, 4, 4, on ? th.good : th.stale); }   // the switch lamp
+      if (lamp) { R(788, 4, 6, 6, th.metal); R(789, 5, 4, 4, on ? th.good : th.stale); }   // the switch lamp
       if (!on || document.hidden) return;
       const red = api.reduced(), now = performance.now(), sec = now / 1000;
       for (let i = 0; i < sleepy.length; i++) drawSleeper(api, sleepy[i], sec, red);

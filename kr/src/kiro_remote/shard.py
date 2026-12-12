@@ -183,6 +183,11 @@ def find_test_files(base: Path, paths: list[str]) -> list[str]:
     return sorted(found)
 
 
+# Each shard is already the split that the Chromium all-file refusal in kr/tests/conftest.py asks for, so a
+# shard that happens to get more than MAX_BROWSER_FILES files must not be refused.
+SHARD_ENV = "export KR_ALLOW_ALL_BROWSER=1; "
+
+
 def shard_command(located: Located, rest: list[str], files: list[str], durations: bool = False) -> str:
     """The command one shard runs: the user's command with its paths replaced by this shard's files."""
     extra = ["-rfE"] + (["--durations=0", "--durations-min=0"] if durations else [])
@@ -466,6 +471,7 @@ def _start_shard(run: Run, result: ShardResult, command: str) -> None:
             remote = run.ctx.remote(session)
             # Boot the microVM while the snapshot is built and uploaded (a remote that cannot wake has nothing to boot).
             waker = c._BackgroundWake(remote) if hasattr(remote, "wake") else None
+            command = SHARD_ENV + command.removeprefix(SHARD_ENV)
             spec = {"mode": "exec", "command": command, "repo": run.repo, "subdir": run.subdir}
             with run.sessions.holding(session):  # a parallel claim must not take it while the import runs
                 c._import_changes(run.ctx, remote, run.root, result.job_id, run.repo, run.history,

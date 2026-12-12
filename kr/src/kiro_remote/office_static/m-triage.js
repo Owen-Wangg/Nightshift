@@ -6,7 +6,7 @@
 // every group with their summary and buttons that COPY a command (kr logs, kr resume, kr run, kr doctor). The office is
 // read-only: nothing is run. The page's filters are kept like on the task board (api.boards.matches). All job text is
 // untrusted: canvas text and textContent only, and no job text ever goes into a copied command: only a job id that passed a
-// strict pattern, and fixed words. The pref "triage" (default on) hides the board.
+// strict pattern, and fixed words. The pref "triage" (default on) hides the board. The guard block group also lists the distinct guard messages (the former guard wall).
 (function () {
   const BOARD = { x: 758, y: 327, w: 36, h: 30 };   // ops back wall, right of the right desk worker and the status icon over the head (x 732..750), above that desk (top y 359)
   const COLS = 4, HEAD = 8;   // seven cells in two rows of four under a header 8 px high
@@ -25,6 +25,35 @@
   // Job ids are j + date + time + 4 to 6 hex characters (the demo ids have a 5 digit time); the repo is owner/name. Anything else is never put in a command.
   const ID = /^j\d{8}-\d{5,6}-[0-9a-f]{4,6}$/, REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9._-]{1,100}$/;
   const clip = (s, n) => { s = String(s === null || s === undefined ? '' : s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '\u2026' : s; };
+
+  // The distinct kr-guard block messages of the guard block group (exit 6): result.counts.guard of a finished job, else its last
+  // blocked line. Text that looks like a secret is replaced before it is shown.
+  const SECRET_WORD = /\b(?:gh[pousr]_|github_pat_|AKIA|ASIA|sk-|xox[abprs]-)[A-Za-z0-9_-]{4,}/g;
+  const SECRET_ASSIGN = /\b(pass(?:word)?|passwd|secret|token|api[_-]?key|auth(?:orization)?)(\s*[=:]\s*|\s+)\S+/gi;
+  const LONG_TOKEN = /(?=[A-Za-z0-9+/_=-]*\d)[A-Za-z0-9+/_=-]{28,}/g;
+  function clean(s, max) {
+    let t = typeof s === 'string' ? s : '';
+    t = t.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    t = t.replace(SECRET_WORD, '[hidden]').replace(SECRET_ASSIGN, (m, k) => k + '=[hidden]').replace(LONG_TOKEN, '[hidden]');
+    return t.length > max ? t.slice(0, max - 1) + '\u2026' : t;
+  }
+  function guardMessages(jobs) {   // [{ msg, hint, count, jobs }] most frequent first, at most 12
+    const map = new Map();
+    const add = (msg, hint, count, id) => {
+      if (!msg) return;
+      const key = msg.toLowerCase();
+      let e = map.get(key);
+      if (!e) { if (map.size >= 100) return; e = { msg, hint: '', count: 0, jobs: new Set() }; map.set(key, e); }
+      if (!e.hint && hint) e.hint = hint;
+      e.count += count; e.jobs.add(id);
+    };
+    (jobs || []).forEach(j => {
+      const cnt = j.result && j.result.counts;
+      if (cnt && Array.isArray(cnt.guard)) cnt.guard.forEach(g => { if (g && typeof g === 'object') add(clean(g.msg, 200), clean(g.hint, 200), Math.max(1, Math.min(g.count | 0, 100000)), j.id); });
+      else if (typeof j.blocked_last === 'string') add(clean(j.blocked_last, 200), '', 1, j.id);
+    });
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || (a.msg < b.msg ? -1 : a.msg > b.msg ? 1 : 0)).slice(0, 12).map(e => ({ msg: e.msg, hint: e.hint, count: e.count, jobs: e.jobs.size }));
+  }
 
   function groupKey(j) { return BY_CODE[j.exit_code] || 'other'; }
   // A pure function of the jobs: { guard: [job, ...], ... } in the order of GROUPS, newest first. `keep` is the page's filter.
@@ -71,6 +100,7 @@
     name: 'triage',
     group,
     commands,
+    guardMessages,
     init(api) {
       const th = api.theme, B = api.boards;
       if (!B) return;
@@ -135,6 +165,12 @@
               if (g.key === focusKey) focusEl = sec;
               if (!list.length) { sec.appendChild(el('div', { className: 'ktr-empty', text: B.active() ? 'no match: clear the filters' : 'none' })); body.appendChild(sec); return; }
               sec.appendChild(el('p', { className: 'ktr-hint', text: g.hint }));
+              if (g.key === 'guard') {   // the distinct guard messages, so none is lost
+                const msgs = guardMessages(list);
+                if (msgs.length) sec.appendChild(el('ul', { className: 'ktr-list' }, msgs.map(e => el('li', {}, [el('div', { className: 'ktr-job' }, [
+                  el('div', { className: 'sum', text: e.msg }),
+                  el('div', { className: 'err', text: 'blocked ' + e.count + (e.count === 1 ? ' time' : ' times') + ' in ' + e.jobs + (e.jobs === 1 ? ' job' : ' jobs') + (e.hint ? '. Hint: ' + e.hint : '') })])]))));
+              }
               const ul = el('ul', { className: 'ktr-list' });
               list.forEach(j => {
                 const sid = /^[0-9a-f]{4}$/.test(j.short) ? j.short : String(j.id);

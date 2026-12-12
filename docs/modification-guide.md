@@ -177,9 +177,9 @@ kr upgrade
 
 ## Adding an office module
 
-The `kr office` page (`kr/src/kiro_remote/office_static/`) is extended by modules: plain scripts named `m-NAME.js` that each add one feature without touching `office.js` or `index.html`. The server finds them itself. When it serves the page it lists every `office_static/m-*.js` (names matching `m-[a-z0-9][a-z0-9-]*.js`) and replaces the `<!-- __KR_MODULES__ -->` line of `index.html` with one `<script nonce=... src="/static/m-NAME.js">` tag per file, each with the page's CSP nonce, after `office.js`. So a new module is one new file and no edit to `index.html`, to a list in a test, or to anything else. The load order, which is also the drawing order, is by the number in a comment on the first line of the file, `// kr-order: 120`, then by file name; a file without the comment gets 1000 and loads after every numbered one. The existing modules carry numbers (10, 20, ... in their former order); give a new module one only when it must load before or between others. Because `m-NAME.js` is served from the same folder, the module's `register` name should be NAME (the tests check this). The stubs (`m-boards`, `m-warroom`, `m-blueprint`, `m-events`, `m-servers`, `m-ambience`, `m-lounge`, `m-mailroom`, `m-accountant`, `m-replay`, `m-guardwall`, `m-share`; `m-wall` was added later) each have a test file `kr/tests/test_office_m_NAME.py`. `STUBS` in `kr/tests/test_office_browser.py` is built from the `m-*.js` files, so the Chromium tests cover a new module without an edit. `tests/test_office_autoload.py` tests the discovery on a copy of the folder.
+The `kr office` page (`kr/src/kiro_remote/office_static/`) is extended by modules: plain scripts named `m-NAME.js` that each add one feature without touching `office.js` or `index.html`. The server finds them itself. When it serves the page it lists every `office_static/m-*.js` (names matching `m-[a-z0-9][a-z0-9-]*.js`) and replaces the `<!-- __KR_MODULES__ -->` line of `index.html` with one `<script nonce=... src="/static/m-NAME.js">` tag per file, each with the page's CSP nonce, after `office.js`. So a new module is one new file and no edit to `index.html`, to a list in a test, or to anything else. The load order, which is also the drawing order, is by the number in a comment on the first line of the file, `// kr-order: 120`, then by file name; a file without the comment gets 1000 and loads after every numbered one. The existing modules carry numbers (10, 20, ... in their former order); give a new module one only when it must load before or between others. Because `m-NAME.js` is served from the same folder, the module's `register` name should be NAME (the tests check this). Every module has a test file `kr/tests/test_office_m_NAME.py`. `STUBS` in `kr/tests/test_office_browser.py` is built from the `m-*.js` files, so the Chromium tests cover a new module without an edit. `tests/test_office_autoload.py` tests the discovery on a copy of the folder.
 
-`office.js` sets up `window.krOffice` first. The frame loop and the first poll start after every script of the page has run. A module calls `krOffice.register({ name, init(api), drawBehind(ctx, t, api), drawFront(ctx, t, api) })`; the name matches `[a-z][a-z0-9-]{0,31}`. Every call into a module is wrapped: when one throws, the console gets one `kr office: module "name" is switched off ...` error, and only that module is switched off (its regions, scene items, listeners, styles and panel are removed). `#off=name1,name2` in the address switches modules off for debugging (the pref `module-NAME` set to false does the same, except for `ambience`, whose Office extras panel sets it), and `#debug=rooms` lets a stub outline its room. `krOffice.modules()` lists `{name, state: ok | off | error, error}`.
+`office.js` sets up `window.krOffice` first. The frame loop and the first poll start after every script of the page has run. A module calls `krOffice.register({ name, init(api), drawBehind(ctx, t, api), drawFront(ctx, t, api) })`; the name matches `[a-z][a-z0-9-]{0,31}`. Every call into a module is wrapped: when one throws, the console gets one `kr office: module "name" is switched off ...` error, and only that module is switched off (its regions, scene items, listeners, styles and panel are removed). `#off=name1,name2` in the address switches modules off for debugging (the pref `module-NAME` set to false does the same, which the settings dialog of the page sets). `krOffice.modules()` lists `{name, state: ok | off | error, error}`.
 
 Minimal module:
 
@@ -189,12 +189,11 @@ Minimal module:
   krOffice.register({
     name: 'hello',
     init(api) {
-      const r = api.rooms.get('lounge');
-      api.regions.add({ id: 'sign', x: r.x + 8, y: r.y + 8, w: 60, h: 20, label: 'Say hello', cursor: 'pointer',
+      api.regions.add({ id: 'sign', x: 600, y: 8, w: 60, h: 20, label: 'Say hello', cursor: 'pointer',
         onClick() { api.panel.open({ title: 'Hello', build(el) { el.appendChild(api.el('p', { text: 'Jobs: ' + api.jobs().length })); } }); } });
       api.on('job:failed', e => console.log('failed', e.job.short));
     },
-    drawFront(ctx, t, api) { api.text('hi', 830, 300, api.theme.ink, 6, 'left'); },
+    drawFront(ctx, t, api) { api.text('hi', 630, 18, api.theme.ink, 6, 'left'); },
   });
 })();
 ```
@@ -214,14 +213,14 @@ The `api` object (one per module):
 | `css(text)` | Adds a `<style>` carrying the page's nonce (the CSP is unchanged: no inline styles, no `@import`). |
 | `prefs.get(key, fallback)`, `prefs.set(key, value)`, `prefs.remove(key)` | A boolean, a number or a string of at most 200 characters in `localStorage` under `kr-office-pref-KEY`. Never store job data, tokens or prompts. A blocked storage fails silently and the value lasts for the page. |
 | `theme` | Named colour tokens (`ink`, `accent`, `good`, `bad`, `warn`, `blocked`, `stale`, `paper`, `roles.dev`, ...). Use them instead of hard-coded colours. |
-| `rooms.get(name)`, `rooms.list()`, `rooms.names()` | The reserved rectangles (a 1200 by 390 world; `world.office` is the 800 by 390 office, whose first 40 px are the back wall): `wall` (294,2,212,36, a strip of the office's back wall), and in the annex (x 800 to 1200) `warroom` (808,8,232,116), `serverroom` (1048,8,144,116), `lounge` (808,134,232,116), `mailroom` (1048,134,144,116), `ledger` (808,260,188,116), `gallery` (1004,260,188,116). The task and pull request boards (`m-boards.js`) are small props on the QA lab wall at (632,44,90,46) and (528,44,90,46) and have no room. Draw inside your room. |
+| `world` | `{ w: 800, h: 390, office: { x, y, w, h } }`: the whole world is the office (its first 40 px are the back wall). Draw only inside it. |
 | `characters()` | Read-only list of `{id, x, y}`: where each character stands now (used by `m-hover.js`). |
 | `desks()` | Read-only list of the office desks: `{pool, x, y, w, job}`, `job` being the id of the job seated there or null. |
 | `flag(name)`, `debug(topic)` | A value of the address hash, and whether `#debug=` names the topic. |
 | `rect(x, y, w, h, color)`, `text(str, x, y, color, size, align)` | The office's own pixel-snapped drawing helpers. |
 | `demo` | In `?demo=1` only (`demo.active`): `demo.want('jobs' \| 'session')` asks `demo.js` for extra fixtures (finished, failed, blocked, stale and resumed jobs, a batch, a session), `demo.step()` applies the next scripted change (a job finishes, fails, is blocked, goes stale, is resumed, a batch starts, a session ends and another starts), `demo.play(ms)` runs the steps on a timer, `demo.stop()`. The changes show at the next poll; `refresh()` reads at once. The plain `?demo=1` page keeps its 21 jobs. |
 
-Rules: no `innerHTML`, no network access beyond `/api/*` (the CSP allows nothing else), no colours outside `theme`, draw only in your room, and keep your tests in your own `kr/tests/test_office_m_NAME.py`. The Chromium tests in `test_office_browser.py` show how to load `?demo=1` and drive a module from a test.
+Rules: no `innerHTML`, no network access beyond `/api/*` (the CSP allows nothing else), no colours outside `theme`, draw only inside the office (x 0 to 800), and keep your tests in your own `kr/tests/test_office_m_NAME.py`. The Chromium tests in `test_office_browser.py` show how to load `?demo=1` and drive a module from a test.
 
 ## Running the office tests
 

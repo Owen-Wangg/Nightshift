@@ -13,7 +13,6 @@ from test_office_browser import (  # noqa: F401  (the fixtures are used by name)
     keep_shot,
     logical_to_client,
     open_demo,
-    pin_day,
     pytestmark,
     s3,
 )
@@ -27,7 +26,7 @@ def wait_for_sheet(browser):
 
 def sheet_pixels(browser):
     """How many pixels of the sheet's area on the canvas are blue-ish (the paper) and how many are not the wall."""
-    return browser.js("(() => { const cv = document.getElementById('cv'), k = cv.width / 1400, c = cv.getContext('2d');"
+    return browser.js("(() => { const cv = document.getElementById('cv'), k = cv.width / 800, c = cv.getContext('2d');"
                       " const d = c.getImageData(Math.round(236 * k), Math.round(46 * k), Math.round(60 * k), Math.round(30 * k)).data;"
                       " let blue = 0; for (let i = 0; i < d.length; i += 4) if (d[i + 2] > d[i] + 25) blue++;"
                       " return { blue, total: d.length / 4 }; })()")
@@ -90,7 +89,6 @@ def test_tabs_show_the_group_by_batch_and_role_for_jobs_without_flow_data(browse
 
 def test_the_pref_hides_the_sheet_and_keeps_a_way_back(browser, base):
     open_demo(browser, base)
-    pin_day(browser)  # at night the ambience module tints the bare wall blue as well
     wait_for_sheet(browser)
     time.sleep(0.5)
     shown = sheet_pixels(browser)["blue"]

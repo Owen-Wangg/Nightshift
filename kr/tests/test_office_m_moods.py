@@ -24,7 +24,7 @@ const api = { prefs: { get: (k, d) => d, set() {} }, demo: { active: false }, jo
 mod.init(api);
 const tick = jobs => { handlers.tick.forEach(f => f({ jobs })); };
 const job = (id, extra) => Object.assign({ id, role: 'dev', state: 'running', exit_code: null, activity: 'tool', tests: null, elapsed: 100, beat_age: 5, resume_of: null }, extra || {});
-const draw = () => { drawn.length = 0; mod.drawFront({}, 0, api); return drawn.filter(r => r[0] < 797); };   // the switch lamp (x 799) is not a mood
+const draw = () => { drawn.length = 0; mod.drawFront({}, 0, api); return drawn.filter(r => r[0] < 786); };   // the switch lamp (x 788) is not a mood
 
 const has = (rects, c) => rects.some(r => r[4] === c);
 """

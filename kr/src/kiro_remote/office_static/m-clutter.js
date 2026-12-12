@@ -1,11 +1,12 @@
 // kr-order: 180
 'use strict';
-// kr office module "clutter": desk clutter shows effort.
+// kr office module "clutter": desk clutter shows effort, plus two plants and a sleeping cat as static props.
 //   - A desk whose job is running (or blocked) collects coffee cups the longer the job has run (one from 3 minutes, a
 //     second from 10) and sheets of paper the more tool calls it made (one sheet per 4 calls, at most 8, in two stacks).
 //   - The clutter is cleared when the job ends (finished, failed or stale), and a desk with no job is bare.
 // It draws only on the free left part of the desk top, beside the keyboard and under the monitor, so it never covers a
 // label, a nameplate or a character. Data: api.jobs() (elapsed, tools, state) and api.desks(); no network access.
+// The cat sleeps beside the desk of the running job with the most tool calls (else in a fixed aisle); it never walks.
 // Pref "clutter" (default on) switches it off. Reduced motion and #still=1 keep the steam still.
 (function () {
   const NAME = 'clutter', PREF = 'clutter';
@@ -65,6 +66,36 @@
           if (on && !document.hidden && seat.get(key)) drawDeskClutter(ctx, t, { x: d.x, y: d.y, w: d.w, job: seat.get(key) });
         } });
       });
+
+      // ---- props: two plants and a cat that sleeps near the busiest desk (it never walks)
+      const AISLE_X = [109, 211, 313, 415, 517], AISLE_Y = [248, 293, 338, 382], PLANTS = [[12, 206], [790, 206]];
+      let bed = [AISLE_X[4], AISLE_Y[1]];
+      function readBed() {
+        const run = new Map(api.jobs().filter(j => j.state === 'running').map(j => [j.id, Number(j.tools) || 0]));
+        let best = null;
+        api.desks().forEach(d => { if (d.job && run.has(d.job) && (!best || run.get(d.job) > best.n)) best = { d, n: run.get(d.job) }; });
+        if (!best) { bed = [AISLE_X[4], AISLE_Y[1]]; return; }
+        let bx = bed[0], by = bed[1], bd = 1e12;   // the nearest aisle crossing to the desk
+        AISLE_X.forEach(x => AISLE_Y.forEach(y => { const dd = (x - best.d.x - 51) ** 2 + (y - best.d.y - 26) ** 2; if (dd < bd) { bd = dd; bx = x; by = y; } }));
+        bed = [bx, by];
+      }
+      readBed(); api.on('tick', readBed);
+      function drawPlant(x, y) {   // x: centre, y: the foot of the pot
+        api.rect(x - 4, y - 5, 8, 5, th.floorDark); api.rect(x - 5, y - 6, 10, 2, th.carpet); api.rect(x - 3, y - 1, 6, 1, th.wallDark);
+        api.rect(x, y - 12, 1, 6, th.good);
+        api.rect(x - 4, y - 12, 3, 2, th.good); api.rect(x + 2, y - 13, 3, 2, th.warn); api.rect(x - 2, y - 14, 4, 2, th.good); api.rect(x - 1, y - 15, 2, 1, th.warn);
+      }
+      PLANTS.forEach(p => api.scene.add({ y: p[1], draw() { if (on && !document.hidden) drawPlant(p[0], p[1]); } }));
+      function drawCat(t) {   // curled up, breathing by one pixel
+        const cx = Math.round(bed[0]), cy = Math.round(bed[1]), body = th.blocked, dark = th.floorDark;
+        api.rect(cx - 6, cy - 1, 12, 1, th.shadow);
+        const br = !still() && Math.floor(t * 1.5) % 2 ? 1 : 0;
+        api.rect(cx - 5, cy - 4 - br, 10, 4 + br, body); api.rect(cx - 4, cy - 5 - br, 8, 1, body);
+        api.rect(cx - 2, cy - 4 - br, 1, 3, dark); api.rect(cx + 1, cy - 4 - br, 1, 3, dark);
+        api.rect(cx + 3, cy - 5, 3, 3, body); api.rect(cx + 3, cy - 6, 1, 1, body); api.rect(cx + 5, cy - 6, 1, 1, body); api.rect(cx + 4, cy - 3, 2, 1, th.paper);
+        api.rect(cx - 6, cy - 2, 2, 2, dark);
+      }
+      api.scene.add({ y: () => bed[1] + 1, draw(ctx, t) { if (on && !document.hidden) drawCat(t); } });
 
       if (api.debug(NAME) || api.demo.active) window.__krClutter = { level, state: () => ({ on, desks: api.desks().filter(d => d.job && (level(byJob.get(d.job)).cups || level(byJob.get(d.job)).sheets)).map(d => ({ job: d.job, ...level(byJob.get(d.job)) })) }) };
     },

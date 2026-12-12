@@ -157,11 +157,11 @@ def run(data, cmds=()):
 
 def test_summary_picks_the_worst_check_and_names_the_problem():
     ok = {"id": "aws", "label": "AWS", "status": "ok", "detail": "", "fix": None}
-    assert run({"checks": [ok]})["sum"] == {"status": "ok", "word": "ALL OK"}
+    assert run({"checks": [ok]})["sum"] == {"status": "ok", "word": "ALL OK", "fix": ""}
     warn = {"id": "session", "label": "S", "status": "warn", "detail": "x", "fix": "kr stop"}
     bad = {"id": "aws", "label": "A", "status": "bad", "detail": "x", "fix": "aws login"}
-    assert run({"checks": [ok, warn]})["sum"] == {"status": "warn", "word": "STOP"}
-    assert run({"checks": [warn, bad]})["sum"] == {"status": "bad", "word": "LOGIN"}
+    assert run({"checks": [ok, warn]})["sum"] == {"status": "warn", "word": "STOP", "fix": "kr stop"}
+    assert run({"checks": [warn, bad]})["sum"] == {"status": "bad", "word": "LOGIN", "fix": "aws login"}
     assert run({"checks": [{"id": "zzz", "status": "warn"}]})["sum"]["word"] == "CHECK"
     assert run({"checks": []})["none"] == {"status": "unknown", "word": "?"}
 
