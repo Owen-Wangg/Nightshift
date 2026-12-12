@@ -16,7 +16,7 @@ from test_office_browser import (  # noqa: F401 - the fixtures are used by name
 
 
 def test_demo_shows_at_most_three_bubbles_in_free_space(browser, base):
-    open_demo(browser, base, "#still=1&debug=rooms")
+    open_demo(browser, base, "#still=1")
     browser.wait("krOffice.modules().find(m => m.name === 'bubble').state === 'ok'")
     count_requests(browser)
     browser.js("new Promise(r => setTimeout(() => r(1), 6500))")

@@ -7,6 +7,7 @@ import os
 import pathlib
 
 from test_office_browser import (  # noqa: F401 - the fixtures are used by name
+    JOBS_LOADED,
     base,
     browser,
     console_errors,
@@ -17,22 +18,20 @@ from test_office_browser import (  # noqa: F401 - the fixtures are used by name
 )
 
 
-def test_demo_page_loads_every_script_without_console_errors_and_boards_do_not_overlap(browser, base, tmp_path):
+def test_demo_page_loads_every_script_without_console_errors_and_has_no_dom_boards(browser, base, tmp_path):
     open_page(browser, f"{base}/?token=tok&demo=1")
-    info = browser.js("{title: document.title, notes: document.querySelectorAll('.note').length,"
+    info = browser.js("{title: document.title, notes: window.__shown().length,"
                       " filters: !!document.getElementById('fRole'), demo: !!window.krDemo}")
     assert info["notes"] == 21 and info["filters"] and info["demo"] is True
     assert "running" in info["title"] and "DEMO" in info["title"]
     assert console_errors(browser) == 0
-    boxes = browser.js("(() => { const r = id => { const b = document.getElementById(id).getBoundingClientRect();"
-                       " return [b.left, b.top, b.right, b.bottom]; }; return {wb: r('wb'), pr: r('pr'), world: r('world')}; })()")
-    wb, pr, world = boxes["wb"], boxes["pr"], boxes["world"]
-    assert wb[2] <= pr[0] + 1 and wb[1] >= world[1] - 1 and pr[2] <= world[2] + 1 and wb[3] <= world[3]  # side by side, inside
+    assert browser.js("['wb', 'pr', 'cols', 'prCards', 'hint', 'health', 'fState', 'fBatch'].every(i => document.getElementById(i) === null)") is True
+    assert browser.js("document.querySelectorAll('.note, .pin').length") == 0  # the wall board is on the canvas (m-boards.js)
     shots = pathlib.Path(os.environ.get("KR_BROWSER_SHOTS") or tmp_path)  # set it to keep the pictures
     shots.mkdir(parents=True, exist_ok=True)
     browser.run("screenshot", f"--filename={shots / 'office-demo.png'}")
     assert (shots / "office-demo.png").stat().st_size > 5000
-    browser.js("(() => { document.querySelector('.note').click(); return 1; })()")
+    browser.js("(() => { window.__open(); return 1; })()")
     browser.wait("document.getElementById('term').textContent.length > 20")
     browser.run("screenshot", f"--filename={shots / 'office-demo-panel.png'}")
 
@@ -40,42 +39,40 @@ def test_demo_page_loads_every_script_without_console_errors_and_boards_do_not_o
 def test_filters_narrow_the_boards_and_the_panel_shows_clocks_and_result(browser, base):
     open_page(browser, f"{base}/?token=tok&demo=1")
     browser.js("(() => { const s = document.getElementById('fRole'); s.value = 'qa'; s.dispatchEvent(new Event('change')); return 1; })()")
-    assert browser.wait("document.querySelectorAll('.note').length === 2")  # the two qa jobs of the demo
+    assert browser.wait("window.__shown().length === 2")  # the two qa jobs of the demo
     assert "2 of 21 jobs match" in browser.js("document.getElementById('fInfo').textContent")
     browser.js("(() => { const s = document.getElementById('fRole'); s.value = ''; s.dispatchEvent(new Event('change'));"
                " const t = document.getElementById('fText'); t.value = 'invoice'; t.dispatchEvent(new Event('input')); return 1; })()")
-    assert browser.wait("document.querySelectorAll('.note').length === 1")
-    browser.js("(() => { document.querySelector('.note').click(); return 1; })()")
+    assert browser.wait("window.__shown().length === 1")
+    browser.js("(() => { window.__open(); return 1; })()")
     panel = browser.wait("(() => { const p = document.getElementById('pInfo').textContent;"
                          " return p.includes('exit code') ? p : ''; })()")
     assert "5 (commits were not pushed to your fork)" in panel  # the exit code lives in the collapsed details
     assert "ran for" in browser.js("document.getElementById('pRun').textContent")
     assert "saved to agent/invoice-pdf-wip" in browser.js("document.getElementById('pBranch').textContent")
+    assert browser.js("document.getElementById('pBranch').textContent").startswith("branch: agent/invoice-pdf-wip")
+    assert browser.js("['bLogs', 'bResume', 'bSummary', 'lCopy'].every(i => !document.getElementById(i).hidden)") is True
+    assert browser.js("document.getElementById('bAttach').hidden && document.getElementById('bCancel').hidden") is True
     state = browser.js("document.getElementById('pState').textContent")
     assert state.startswith("failed") and "what to do" in state
-    assert browser.js("document.getElementById('bCancel').hidden") is True  # finished: nothing to cancel
-    assert browser.js("document.getElementById('bResume').hidden") is False
     assert console_errors(browser) == 0
 
 
-def test_log_buttons_pause_filter_wrap_and_copy(browser, base):
+def test_log_buttons_filter_and_copy_and_the_log_always_wraps(browser, base):
     open_page(browser, f"{base}/?token=tok&demo=1")
-    browser.js("(() => { document.querySelector('.note').click(); return 1; })()")
+    browser.js("(() => { window.__open(); return 1; })()")
     browser.wait("document.getElementById('term').textContent.length > 20")
     browser.js("(() => { document.getElementById('lTools').click(); return 1; })()")
     only = browser.js("document.getElementById('term').textContent.split('\\n').filter(l => l).every(l => /^\\[tool\\]|BLOCKED|^kr: /.test(l))")
     assert only is True
-    browser.js("(() => { document.getElementById('lPause').click(); return 1; })()")
-    assert browser.js("document.getElementById('lPause').getAttribute('aria-pressed')") == "true"
-    browser.js("(() => { document.getElementById('lWrap').click(); return 1; })()")
-    assert browser.js("document.getElementById('term').classList.contains('nowrap')") is True
+    assert browser.js("document.getElementById('lPause') === null && document.getElementById('lWrap') === null") is True
+    assert browser.js("getComputedStyle(document.getElementById('term')).whiteSpace") == "pre-wrap"
 
 
 def test_real_page_shows_the_live_tail_and_stays_quiet_in_the_console(browser, base):
     open_page(browser, f"{base}/?token=tok")
-    notes = browser.js("Array.from(document.querySelectorAll('.note')).map(n => n.textContent)")
-    assert len(notes) == 2
-    browser.js("(() => { document.querySelector('.note').click(); return 1; })()")  # the first note in the list
+    assert browser.js("window.__shown().length") == 2
+    browser.js("(() => { window.__open(); return 1; })()")  # the first note in the list
     shown = browser.wait("(() => { const t = document.getElementById('term').textContent;"
                          " return t.includes('Sub-agent: check the live tail') || t.includes('refs/heads') ? t : ''; })()")
     assert shown
@@ -84,22 +81,24 @@ def test_real_page_shows_the_live_tail_and_stays_quiet_in_the_console(browser, b
     assert console_errors(browser) == 0
     # the second page load of the same session sends no token in the URL: the cookie carries it
     browser.run("reload")
-    browser.wait("document.querySelectorAll('.note').length > 0")
+    browser.wait(JOBS_LOADED)
 
 
 def test_panel_shows_the_changes_tests_block_and_error_of_a_failed_job(browser, base):
     open_page(browser, f"{base}/?token=tok&demo=1")
     browser.js("(() => { const t = document.getElementById('fText'); t.value = 'lint config'; t.dispatchEvent(new Event('input')); return 1; })()")
-    assert browser.wait("document.querySelectorAll('.note').length === 2")
-    browser.js("(() => { Array.from(document.querySelectorAll('.note')).find(n => n.textContent.includes('88e8')).click(); return 1; })()")
+    assert browser.wait("window.__shown().length === 2")
+    browser.js("(() => { window.__open('88e8'); return 1; })()")
     info = browser.wait("(() => { const p = document.getElementById('pInfo').textContent; return p.includes('last error') ? p : ''; })()")
     assert "40 passed, 2 failed" in browser.js("document.getElementById('pRun').textContent")
     assert "error: lint config check failed" in info and "git config alias is not allowed" in info
     keep_shot(browser, "failed-panel.png")
     browser.js("(() => { const t = document.getElementById('fText'); t.value = 'invoice'; t.dispatchEvent(new Event('input')); return 1; })()")
-    pin = browser.wait("(() => { const d = document.querySelector('.pin .diff'); return d ? d.textContent : ''; })()")
-    assert "5 files, +120 -30, 3 commits" in pin
-    keep_shot(browser, "pins-diff.png")
+    browser.wait("window.__shown().length === 1")
+    browser.js("(() => { window.__open(); return 1; })()")  # the invoice job: it has a diffstat
+    changes = browser.wait("(() => { const p = document.getElementById('pInfo').textContent; return p.includes('changes') ? p : ''; })()")
+    assert "5 files, +120 -30, 3 commits" in changes
+    keep_shot(browser, "failed-panel-changes.png")
 
 
 PANEL_ORDER = """(() => { const ids = ['pTitle', 'pState', 'pBranch', 'pRun', 'pBtns', 'term', 'pDetails'].map(i => document.getElementById(i));
@@ -109,8 +108,8 @@ PANEL_ORDER = """(() => { const ids = ['pTitle', 'pState', 'pBranch', 'pRun', 'p
 def test_panel_order_is_title_state_branch_run_copy_log_then_collapsed_details(browser, base):
     open_page(browser, f"{base}/?token=tok&demo=1")
     browser.js("(() => { const t = document.getElementById('fText'); t.value = 'lint config'; t.dispatchEvent(new Event('input')); return 1; })()")
-    browser.wait("document.querySelectorAll('.note').length === 2")
-    browser.js("(() => { Array.from(document.querySelectorAll('.note')).find(n => n.textContent.includes('88e8')).click(); return 1; })()")
+    browser.wait("window.__shown().length === 2")
+    browser.js("(() => { window.__open('88e8'); return 1; })()")
     browser.wait("document.getElementById('pInfo').textContent.includes('last error')")
     assert browser.js(PANEL_ORDER) is True
     assert browser.js("document.getElementById('pDetails').open") is False  # role, mode, exit code, tools: collapsed
@@ -122,4 +121,24 @@ def test_panel_order_is_title_state_branch_run_copy_log_then_collapsed_details(b
     labels = browser.js("Array.from(document.querySelectorAll('#pBtns button')).filter(b => !b.hidden).map(b => b.textContent)")
     assert "kr logs" in labels and "summary" in labels
     assert browser.js("document.getElementById('pState').className") == "failed"
+    assert console_errors(browser) == 0
+
+
+def test_the_branch_row_is_always_there_and_the_buttons_fit_the_state(browser, base):
+    open_page(browser, f"{base}/?token=tok&demo=1")
+    # a failed job that pushed nothing says so; a running job without a branch says none yet and shows what it does now
+    ids = browser.js("(() => { const j = window.__shown(); const f = j.find(x => x.state === 'finished' && x.exit_code !== 0 && !x.branch);"
+                     " const r = j.find(x => x.state === 'running' && !x.branch && x.last_tool); return [f && f.id, r && r.id]; })()")
+    assert ids[0] and ids[1]
+    browser.js(f"(() => {{ window.__open({ids[0][-4:]!r}); return 1; }})()")
+    assert browser.wait("document.getElementById('pBranch').textContent.startsWith('branch: none (nothing was pushed)')")
+    assert browser.js("['bLogs', 'bResume'].every(i => !document.getElementById(i).hidden)") is True
+    assert browser.js("['bAttach', 'bCancel'].every(i => document.getElementById(i).hidden)") is True
+    keep_shot(browser, "failed-no-branch-panel.png")
+    browser.js(f"(() => {{ window.__open({ids[1][-4:]!r}); return 1; }})()")
+    assert browser.wait("document.getElementById('pBranch').textContent === 'branch: none yet'")
+    assert browser.js("['bAttach', 'bCancel'].every(i => !document.getElementById(i).hidden)") is True
+    assert browser.js("['bLogs', 'bResume'].every(i => document.getElementById(i).hidden)") is True
+    assert "latest: " in browser.js("document.getElementById('pState').textContent")  # the last tool line, in the state box
+    keep_shot(browser, "running-panel.png")
     assert console_errors(browser) == 0

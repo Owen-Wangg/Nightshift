@@ -493,14 +493,13 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
         if beat:
             meta["beat"] = beat  # the last heartbeat seen, kept to date the end of the job later
     data, start, total = _ranged(s3, bucket, prefix + "output.log", f"bytes=-{TAIL_BYTES + 1}")
-    live_log = False
     exit_at = meta.get("exit_at")
     if state != "finished" or exit_at is None or now - exit_at < LIVE_GRACE_SECONDS:
         # the mounted log reaches S3 late: a longer live tail from kr-remote is the better source while it lasts
         live = read_live_tail(s3, bucket, prefix + LIVE_TAIL_NAME, meta.setdefault("live", {}))
         if live and live[1] > total:
             data = live[0][-(TAIL_BYTES + 1):]
-            start, total, live_log = live[1] - len(data), live[1], True
+            start, total = live[1] - len(data), live[1]
     else:
         meta.pop("live", None)  # the grace is over: the tail (up to 64 KB per job) is not read again
     tail = _tail_lines(data, start)
@@ -554,12 +553,12 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
     batch, model, base, resumed = spec.get("batch"), spec.get("model"), spec.get("base"), spec.get("resume_job")
     return {"id": job_id, "short": job_id[-4:], "role": role, "role_source": role_source, "mode": mode if mode in ("run", "resume", "exec")
             else "run", "repo": repo.get("slug") if isinstance(repo, dict) else None,
-            "summary": clean_text(_first_line(full)[:SUMMARY_CHARS]), "prompt": clean_text(full[:PROMPT_CHARS]),
+            "summary": clean_text(_cut(_first_line(full), SUMMARY_CHARS)), "prompt": clean_text(full[:PROMPT_CHARS]),
             "engine": None if mode == "exec" else ("claude" if spec.get("engine") == "claude" else "kiro"),
             "engine_unavailable": (result or {}).get("engine_unavailable"),
             "state": state, "exit_code": exit_code, "started_at": meta["started_at"], **info,
             "branch": branch, "branch_source": branch_source, "links": links, "result": result,
-            "elapsed": elapsed, "elapsed_approx": elapsed_approx, "beat_age": beat_age, "live_log": live_log,
+            "elapsed": elapsed, "elapsed_approx": elapsed_approx, "beat_age": beat_age,
             "batch": batch if isinstance(batch, str) and BATCH_PATTERN.fullmatch(batch) else None,
             "model": model if isinstance(model, str) and MODEL_PATTERN.fullmatch(model) else None, "base": _branch_name(base),
             "resume_of": resumed if isinstance(resumed, str) and JOB_ID.fullmatch(resumed) else None,
@@ -596,6 +595,11 @@ def _head_text(s3, bucket: str, prefix: str, tail_start: int, meta: dict) -> str
 def _merge_links(tail: dict, head: dict | None) -> dict:
     """Links from the tail win (they are the latest); the head fills in what the tail does not show."""
     return {key: tail[key] or (head or {}).get(key) for key in tail}
+
+
+def _cut(text: str, limit: int) -> str:
+    """text, or its first limit-1 characters and an ellipsis when it is longer than limit."""
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "\u2026"
 
 
 def _first_line(text: str) -> str:
@@ -806,7 +810,7 @@ def _stub_job(job_id: str) -> dict:
             "last_line": "", "last_tool": None, "tools": 0, "subagents": 0, "blocked": 0, "blocked_last": None, "subagent_names": [],
             "error_line": None, "tests": None, "branch": None, "branch_source": None,
             "links": {"compare": None, "pr": None}, "result": None, "elapsed": None, "elapsed_approx": False,
-            "beat_age": None, "live_log": False, "batch": None, "model": None, "base": None, "resume_of": None}
+            "beat_age": None, "batch": None, "model": None, "base": None, "resume_of": None}
 
 
 def _complete_utf8(data: bytes) -> bytes:
@@ -1053,6 +1057,10 @@ def _age_text(seconds: float) -> str:
     return f"{seconds} s"
 
 
+IDLE_SESSION_SECONDS = 300  # a billed session with no job and this much idle time is worth a warning
+SESSION_MAX_SECONDS = 8 * 3600  # a session ends after at most 8 hours
+
+
 def health_report(data: OfficeData, sessions: dict, now: float | None = None) -> dict:
     """Each check is {id, label, status ok|warn|bad, detail, fix}; fix is a command to copy (never run), or null.
     Details are fixed sentences: no error text from AWS and no job text goes into them."""
@@ -1067,25 +1075,38 @@ def health_report(data: OfficeData, sessions: dict, now: float | None = None) ->
         hint = (login_hint(error, data.profile) or "").lower()
         if any(word in hint for word in ("expired", "rejected", "missing", "not found")):
             checks.append({"id": "aws", "label": "AWS login", "status": "bad",
-                           "detail": "The AWS login is expired or missing.", "fix": f"aws sso login --profile {profile}"})
+                           "problem": "AWS login expired", "detail": "The AWS login is expired or missing.", "fix": f"aws sso login --profile {profile}"})
         else:
             checks.append({"id": "aws", "label": "AWS login", "status": "warn",
-                           "detail": "S3 could not be read. Run kr doctor.", "fix": "kr doctor"})
+                           "problem": "S3 cannot be read", "detail": "S3 could not be read. Run kr doctor.", "fix": "kr doctor"})
     rows = [row for row in (sessions.get("sessions") or []) if isinstance(row, dict) and row.get("probably_alive")]
-    if rows:
-        checks.append({"id": "session", "label": "Session", "status": "warn",
-                       "detail": f"{len(rows)} session(s) probably still running. A running session costs money.",
-                       "fix": "kr stop"})
+    active = any(job.get("state") == "running" for job in jobs or [])
+    idle = min((row["idle_seconds"] for row in rows if isinstance(row.get("idle_seconds"), (int, float))), default=None)
+    oldest = max((row["age_seconds"] for row in rows if isinstance(row.get("age_seconds"), (int, float))), default=0)
+    if rows and not active and (jobs is None or idle is None or idle >= IDLE_SESSION_SECONDS):
+        # Billed and idle: the one session problem worth a chip. A session with jobs on it is doing its work.
+        since = f", idle for {_age_text(idle)}" if idle is not None else ""
+        detail = (f"{len(rows)} session(s) probably still up with no job running{since}. A running session is billed until it ends."
+                  if jobs is not None else f"{len(rows)} session(s) probably still running. A running session costs money.")
+        problem = "session billed, no jobs running" if jobs is not None else "session still running"
+        checks.append({"id": "session", "label": "Session", "status": "warn", "problem": problem, "detail": detail, "fix": "kr stop"})
+    elif rows and oldest >= SESSION_MAX_SECONDS - 3600:
+        checks.append({"id": "session", "label": "Session", "status": "warn", "problem": "session ends soon (8 h limit)",
+                       "detail": f"A session has been up {_age_text(oldest)} and ends at 8 h.", "fix": None})
+    elif rows:
+        checks.append({"id": "session", "label": "Session", "status": "ok",
+                       "detail": "A session is running and is in use.", "fix": None})
     else:
         checks.append({"id": "session", "label": "Session", "status": "ok", "detail": "No session is running.", "fix": None})
     if jobs is None:
-        checks.append({"id": "jobs", "label": "Job data", "status": "warn", "detail": "Not known: S3 could not be read.",
-                       "fix": None})
+        checks.append({"id": "jobs", "label": "Job data", "status": "warn", "problem": "job data not known",
+                       "detail": "Not known: S3 could not be read.", "fix": None})
     else:
         beats = [job.get("beat_age") for job in jobs if job.get("state") == "running" and isinstance(job.get("beat_age"), (int, float))]
         newest = max((_started_epoch(str(job.get("started_at") or "")) or 0 for job in jobs), default=0)
         if beats and max(beats) > HEARTBEAT_STALE_SECONDS:
             checks.append({"id": "jobs", "label": "Job data", "status": "warn",
+                           "problem": "a job has stopped reporting",
                            "detail": f"A running job has sent no heartbeat for {_age_text(max(beats))}.", "fix": "kr doctor"})
         elif newest:
             checks.append({"id": "jobs", "label": "Job data", "status": "ok",

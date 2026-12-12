@@ -29,10 +29,10 @@ def test_demo_shows_moods_on_faces_and_the_switch_hides_them(browser, base):
 
 def test_moods_with_a_still_page_and_a_module_switched_off_by_url(browser, base):
     tob.open_page(browser, f"{base}/?token=tok&demo=1#still=1")
-    browser.wait("krOffice.modules().length >= 11 && document.querySelectorAll('.note').length > 0")
+    browser.wait("krOffice.modules().length >= 8 && window.__shown().length > 0")
     browser.wait(f"{CHEEKS} > 0")
     keep_shot(browser, "moods-still.png")
     tob.open_page(browser, f"{base}/?token=tok&demo=1#off=events")
-    browser.wait("document.querySelectorAll('.note').length > 0")
+    browser.wait("window.__shown().length > 0")
     assert browser.js(CHEEKS) == 0
     assert console_errors(browser) == 0

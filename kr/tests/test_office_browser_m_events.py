@@ -25,7 +25,10 @@ def step(browser):
 
 def test_each_scripted_event_shows_an_effect_with_a_keyboard_button(browser, base):
     prepare(browser, base)
-    for index, (word, shot) in enumerate([("finished well", "ok"), ("failed", "bad"), ("was blocked", "block")]):
+    step(browser)  # a job finishes: no confetti and no "Yay!", so no effect and no button
+    time.sleep(1.0)
+    assert browser.js(FX + ".filter(l => /finished/.test(l)).length") == 0
+    for index, (word, shot) in enumerate([("failed", "bad"), ("was blocked", "block")]):
         step(browser)
         browser.wait(f"{FX}.some(l => l.includes({word!r}))")
         keep_shot(browser, f"events-{index}-{shot}.png")

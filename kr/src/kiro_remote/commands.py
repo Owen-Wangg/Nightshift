@@ -2159,12 +2159,9 @@ def cmd_office(ctx: Context, port: int = 0, open_browser: bool = True, limit: in
         state = State.load()
         rows = [] if state._unreadable else session_rows(state.sessions, state.session, ctx.cfg.idle_timeout,
                                                           time.time())
-        info = {"sessions": rows, "idle_timeout": ctx.cfg.idle_timeout, "unreadable": bool(state._unreadable)}
+        info = {"sessions": rows, "idle_timeout": ctx.cfg.idle_timeout}
         if trusted:
             info["trusted_repos"] = trusted
-        mapped = {} if state._unreadable else {j.id: j.session for j in state.jobs if j.session}
-        if mapped:
-            info["job_sessions"] = mapped   # which session ran which job (the office elevator)
         return info
 
     return run_office(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer, port, open_browser, limit,

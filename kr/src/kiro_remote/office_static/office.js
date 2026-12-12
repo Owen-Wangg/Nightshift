@@ -260,7 +260,7 @@ function paintBackground() {
   // coffee machine in QA
   rc(486, 46, 30, 22, '#6b4a30'); rc(488, 44, 26, 16, '#2b2f36'); rc(492, 48, 8, 6, '#7ec8e3'); rc(504, 49, 6, 3, '#e74c3c');
   rc(493, 60, 6, 6, '#fff'); rc(494, 61, 4, 3, '#6b3b1a');
-  // QA lab back wall: the task whiteboard and the pull request corkboard (m-boards.js) hang at x 528..722, y 44..90
+  // QA lab back wall: the pull request corkboard (m-boards.js) hangs at x 536..714, y 44..90
   // plants
   const plants = [[176, 172], [8, 172], [474, 172], [792, 172], [584, 176], [584, 350], [530, 376], [794, 384], [160, 376]];
   plants.forEach(p => {
@@ -446,15 +446,14 @@ function drawChar(c, t) {
 }
 
 const labelWidths = new Map();   // label text -> width of its box
-function drawOverlay(c, t, idx) {
+function drawOverlay(c, t) {
   const x = Math.round(c.x), y = Math.round(c.y);
   const charBase = c.slot && c.slot.desk ? c.slot.y + 13 : y + 8;
   // Lobby characters stand 14 px apart but a label is ~28 px wide, so their labels would cover each other:
   // stack them in one column instead (a 10 px pitch, one line each).
   const lobby = !!(c.slot && c.slot.pool === 'lobby' && !c.walking);
   const base = lobby ? LOBBY_LABEL_TOP + LOBBY_SLOTS.indexOf(c.slot) * LOBBY_LABEL_PITCH : charBase;
-  const num = idx >= 0 && idx < 9 ? (idx + 1) + ' ' : '';
-  const label = num + c.job.short;  // an inferred role is named in the hover card and the panel, not on the desk
+  const label = c.job.short;  // an inferred role is named in the hover card and the panel, not on the desk
   let w = labelWidths.get(label);   // the width only depends on the text
   if (w === undefined) {
     if (labelWidths.size >= 500) labelWidths.clear();
@@ -529,15 +528,14 @@ function render(t) {
   ctx.beginPath(); ctx.moveTo(190, 178); ctx.lineTo(210, 178); ctx.lineTo(260, 40); ctx.lineTo(240, 40); ctx.fill();
   ctx.beginPath(); ctx.moveTo(280, 178); ctx.lineTo(290, 178); ctx.lineTo(330, 40); ctx.lineTo(320, 40); ctx.fill();
   ctx.restore();
-  const nav = navOrder();
-  chars.forEach(c => drawOverlay(c, t, nav.indexOf(c.id)));
+  chars.forEach(c => drawOverlay(c, t));
   runLayer('drawFront', t);   // modules: after the characters and their overlays
   drawRegionFocus();
 }
 function guardY(r) { let y = 0; guard(r.mod, 'the y of a scene item', () => { y = r.item.y(); }); return isFinite(y) ? y : 0; }
 
 /* ------------------------------------------------------------ header / panel */
-/* One function counts the jobs by state. The header, the tab title and the task board all call it, so they cannot disagree.
+/* One function counts the jobs by state. The header and the tab title call it, so they cannot disagree.
    It counts the loaded jobs (what /api/jobs returned), never "today": a surface that says "loaded" is right by construction.
    stale jobs are their own count; the board shows them in its active column (running + stale). */
 function stateCounts(list) {
@@ -561,7 +559,7 @@ const cntBtns = {};
   hiddenChip.className = 'more-hidden'; box.appendChild(hiddenChip);
 })();
 function setStateFilter(k) {
-  filters.state = k; refreshFilterOptions(); $('fState').value = k; applyFilters();
+  filters.state = k; applyFilters();
 }
 function updateHeader() {
   $('dev').textContent = 'developer: ' + developer;
@@ -585,6 +583,7 @@ function updateHeader() {
   const mins = Math.floor((Date.now() - lastOk) / 60000);
   const msg = apiError ? 'API error: ' + apiError + (jobsStale ? ' (the jobs shown are from ' + (mins ? mins + ' min' : 'under 1 min') + ' ago)' : '') : '';   // rewriting a role=alert node makes screen readers repeat it
   document.querySelector('main').classList.toggle('stale', jobsStale);
+  document.body.classList.toggle('api-stale', jobsStale);   // the strip and the count chips are outside main
   if (b.textContent !== msg) b.textContent = msg;
   const shown = msg ? 'block' : 'none';
   if (b.style.display !== shown) b.style.display = shown;
@@ -593,60 +592,18 @@ function updateHeader() {
 // The tab title carries the counts, so a background tab shows when something finished or needs a look.
 function updateTitle() {
   const c = stateCounts(), parts = [];
-  ['running', 'blocked', 'failed'].forEach(k => { if (c[k]) parts.push(c[k] + ' ' + k); });
+  ['running', 'blocked', 'failed', 'stale'].forEach(k => { if (c[k]) parts.push(c[k] + ' ' + k); });
   const title = (jobsStale ? '(stale) ' : '') + (parts.length ? '(' + parts.join(', ') + ') ' : '') + (DEMO ? 'kr office (DEMO data)' : 'kr office');
   if (document.title !== title) document.title = title;
 }
-// The sessions kr recorded on this machine (the server reads state.json; AWS is not asked). With no job running
-// and a session that is probably still up, the hint says it is billed until it ends.
+// The sessions kr recorded on this machine (the server reads state.json; AWS is not asked). They feed the session events and
+// api.session(); the billed-session warning is the help desk chip (m-helpdesk.js).
 let sessionInfo = null;
 let trustedRepos = [];   // owner/repo of the remotes of the repository kr office was started in; [] = unknown
-const IDLE_HINT_SECONDS = 300;
 function pollSession() {
   let p;
   try { p = api('/api/session'); } catch (e) { return; }
-  p.then(d => { sessionInfo = d && Array.isArray(d.sessions) ? d : null; if (sessionInfo) { try { diffSessions(sessionInfo); } catch (e) { console.error('kr office: the session diff failed: ' + (e && e.message)); } } trustedRepos = d && Array.isArray(d.trusted_repos) ? d.trusted_repos.filter(x => typeof x === 'string') : []; updateHint(); }).catch(() => { sessionInfo = null; updateHint(); });
-}
-function updateHint() {
-  const el = $('hint');
-  let msg = '';
-  const alive = sessionInfo ? sessionInfo.sessions.filter(s => s.probably_alive) : [];
-  let active = 0;
-  jobsById.forEach(j => { const k = stateKey(j); if (k === 'running' || k === 'blocked') active++; });
-  if (alive.length && !active) {
-    const idle = Math.min.apply(null, alive.map(s => (s.idle_seconds === null || s.idle_seconds === undefined) ? Infinity : s.idle_seconds));
-    if (idle >= IDLE_HINT_SECONDS) {
-      msg = alive.length + (alive.length === 1 ? ' session is' : ' sessions are') + ' probably still up with no job running, idle for ' + fmtDur(idle)
-        + '. It is billed until it ends. Run: kr stop --all';
-    }
-  }
-  if (el.textContent !== msg) el.textContent = msg;
-  if (el.hidden !== !msg) el.hidden = !msg;
-  updateHealth();
-}
-// Health card: recorded sessions that are probably up (age, idle time, time left) and running jobs whose heartbeat is
-// late. Only /api/session and the loaded jobs are used; nothing is asked of AWS. Jobs are not matched to sessions.
-const SESSION_MAX_SECONDS = 8 * 3600, LATE_BEAT_SECONDS = 75, NEAR_END_SECONDS = 3600;
-function healthLines() {   // problems only: a session near the 8 h limit, a late heartbeat. Normal state says nothing (the health chip covers it).
-  const lines = [];
-  const alive = sessionInfo ? sessionInfo.sessions.filter(s => s.probably_alive) : [];
-  alive.forEach(s => {
-    const age = typeof s.age_seconds === 'number' ? s.age_seconds : null;
-    if (age !== null && age >= SESSION_MAX_SECONDS - NEAR_END_SECONDS) lines.push('session ' + String(s.id).slice(0, 12) + ' is up ' + fmtDur(age) + ' and ends at 8 h');
-  });
-  let late = 0;
-  jobsById.forEach(j => {
-    if (j.state === 'finished' || j.state === 'stale') return;
-    if (typeof j.beat_age === 'number' && j.beat_age > LATE_BEAT_SECONDS) late++;
-  });
-  if (late) lines.push(late + (late === 1 ? ' running job has' : ' running jobs have') + ' a heartbeat older than ' + LATE_BEAT_SECONDS + ' s; it may stop soon');
-  return lines;
-}
-function updateHealth() {
-  const el = $('health'); if (!el) return;
-  const msg = healthLines().join('. ');
-  if (el.textContent !== msg) el.textContent = msg;
-  if (el.hidden !== !msg) el.hidden = !msg;
+  p.then(d => { sessionInfo = d && Array.isArray(d.sessions) ? d : null; if (sessionInfo) { try { diffSessions(sessionInfo); } catch (e) { console.error('kr office: the session diff failed: ' + (e && e.message)); } } trustedRepos = d && Array.isArray(d.trusted_repos) ? d.trusted_repos.filter(x => typeof x === 'string') : []; }).catch(() => { sessionInfo = null; });
 }
 let jobsBusy = false, polledAt = 0, lastPollAt = 0, pollTimer = 0, pollMs = JOBS_POLL_MS, jobsEtag = '', jobsEtagFor = null, forceFresh = false;
 const HIDDEN_POLL_MS = 30000;   // a hidden tab polls this slowly, and only while notifications are on
@@ -724,7 +681,8 @@ function stateLine(j) {   // [what is wrong, in one line; what to do] for the st
   }
   if (k === 'stale') return [reasonOf(j), 'the job has probably stopped (its session may have ended): kr logs shows the end of the log'];
   if (k === 'done') return ['finished, exit code 0', ''];
-  return [String(j.activity || 'working'), ''];
+  const now = String(j.last_tool || j.last_line || '').replace(/\s+/g, ' ').trim().slice(0, 160);   // what it is doing right now
+  return [String(j.activity || 'working'), now ? 'latest: ' + now : ''];
 }
 function fillPanel() {
   const j = jobsById.get(selected); if (!j) return;
@@ -740,13 +698,12 @@ function fillPanel() {
   if (todo) { const t = document.createElement('span'); t.className = 'todo'; t.textContent = (k === 'failed' || k === 'blocked' || k === 'stale' ? 'what to do: ' : '') + todo; st.appendChild(t); }
   const br = $('pBranch'); br.textContent = '';
   if (j.branch) {
-    br.appendChild(document.createTextNode('branch ' + String(j.branch) + (j.branch_source === 'result' ? ' (from result.json)' : '')));
+    br.appendChild(document.createTextNode('branch: ' + String(j.branch) + (j.branch_source === 'result' ? ' (from result.json)' : '')));
     const lk = boardLink(j);
     if (lk) { const a = linkEl(lk, 'link'); br.appendChild(a); }
-  }
+  } else br.appendChild(document.createTextNode(j.state === 'finished' || j.state === 'stale' ? 'branch: none (nothing was pushed)' : 'branch: none yet'));   // the row is always there
   const saved = resultText(j.result);
   if (saved) { const w = document.createElement('div'); w.textContent = 'saved work: ' + saved; br.appendChild(w); }
-  br.hidden = !br.firstChild;
   const run = $('pRun'); run.textContent = '';
   run.appendChild(document.createTextNode((k === 'done' || k === 'failed' ? 'ran for ' : (k === 'stale' ? 'ran until last heartbeat ' : 'running for '))));
   elapsedDd = document.createElement('span'); run.appendChild(elapsedDd);
@@ -780,10 +737,12 @@ function fillPanel() {
   $('pNote').textContent = cnt ? 'The tool, sub-agent and block counts cover the whole log.'
     : 'The tool, sub-agent and block counts come from the last 16 KB of the log' + (j.state === 'finished' ? '.' : ' so far.');
   tickPanel();
-  $('bAttach').textContent = 'kr attach'; $('bAttach').title = 'Copy: kr attach --job ' + shortOf(j);
-  $('bLogs').textContent = 'kr logs'; $('bLogs').title = 'Copy: kr logs ' + shortOf(j);
-  $('bCancel').textContent = 'kr cancel'; $('bCancel').title = 'Copy: kr cancel ' + shortOf(j); $('bCancel').hidden = j.state === 'finished';
-  $('bResume').textContent = 'kr resume'; $('bResume').title = 'Copy: kr resume ' + shortOf(j); $('bResume').hidden = j.mode === 'exec';
+  // only the commands that fit the state: a live job is attached to or cancelled; one that ended is read or resumed
+  const live = j.state === 'running';
+  $('bAttach').textContent = 'kr attach'; $('bAttach').title = 'Copy: kr attach --job ' + shortOf(j); $('bAttach').hidden = !live;
+  $('bCancel').textContent = 'kr cancel'; $('bCancel').title = 'Copy: kr cancel ' + shortOf(j); $('bCancel').hidden = !live;
+  $('bLogs').textContent = 'kr logs'; $('bLogs').title = 'Copy: kr logs ' + shortOf(j); $('bLogs').hidden = live;
+  $('bResume').textContent = 'kr resume'; $('bResume').title = 'Copy: kr resume ' + shortOf(j); $('bResume').hidden = live || j.mode === 'exec';
 }
 function parentRow(dl, pid) {   // the job this one continues: a button that opens it when it is in the loaded list
   const dd = row(dl, 'continues job', '');
@@ -805,7 +764,7 @@ function select(id) {
   fillPanel(); renderBoards(); layout(); renderTimeline(); writeHash();
   if (!wasOpen || logFor !== id) $('pTitle').focus({ preventScroll: true });
   if (logFor !== id) {
-    logFor = id; logOff = -1; resetLog(); stick = true; logGen++; setPaused(false);
+    logFor = id; logOff = -1; resetLog(); stick = true; logGen++;
     clearTimeout(logTimer); pollLog(logGen);
   }
 }
@@ -821,14 +780,14 @@ function closePanel() {
   }
   opener = null;
 }
-// The raw log text is kept (up to 400000 characters) so the view can be filtered, paused and copied.
-let logRaw = '', logPaused = false, logToolsOnly = false;
+// The raw log text is kept (up to 400000 characters) so the view can be filtered and copied.
+let logRaw = '', logToolsOnly = false;
 const TOOL_LINE = /^\[tool\]|kr-guard BLOCKED|^kr: /;
 let logQuery = '', logMarks = [], logCur = -1;   // the log search: the text to find, its <mark> nodes and the current one
 function resetLog() { logMarks = []; logCur = -1; $('lSearchInfo').textContent = ''; term.textContent = ''; logNode = document.createTextNode(''); term.appendChild(logNode); logLen = 0; logRaw = ''; }
 function logView() { return logToolsOnly ? logRaw.split('\n').filter(l => TOOL_LINE.test(l)).join('\n') : logRaw; }
 let logJump = false;   // the next showLog scrolls to the current search hit
-function showLog() {   // draw the whole kept log again (after unpausing or changing the filter)
+function showLog() {   // draw the whole kept log again (after changing the filter)
   if (!logNode) resetLog();
   const view = logView();
   if (logQuery) { renderMarked(view, logJump); logJump = false; return; }
@@ -840,7 +799,6 @@ function appendLog(text) {   // one text node and a running length: no textConte
   if (!logNode) resetLog();
   logRaw += text;
   if (logRaw.length > 400000) logRaw = logRaw.slice(-300000);
-  if (logPaused) return;   // the text is kept; unpausing shows it
   if (logToolsOnly || logQuery) { showLog(); return; }
   logNode.appendData(text); logLen += text.length;
   if (logLen > 400000) { logNode.deleteData(0, logLen - 300000); logLen = 300000; }
@@ -876,7 +834,7 @@ function markCurrent(scroll) {
 function setLogQuery(q) {
   logQuery = q; logCur = -1;
   if (!logNode) resetLog();
-  if (!logPaused || !q) { logJump = true; showLog(); } else markCurrent(false);
+  logJump = true; showLog();
   if (!q) markCurrent(false);
   if (q && logMarks.length) { logCur = logMarks.length - 1; markCurrent(true); }   // start at the newest hit
 }
@@ -889,18 +847,9 @@ $('lSearch').addEventListener('input', () => { clearTimeout(searchTimer); search
 $('lSearch').addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); clearTimeout(searchTimer); if ($('lSearch').value !== logQuery) setLogQuery($('lSearch').value); else stepLogSearch(ev.shiftKey ? -1 : 1); } });
 $('lNext').addEventListener('click', () => stepLogSearch(1));
 $('lPrev').addEventListener('click', () => stepLogSearch(-1));
-function setPaused(on) {
-  logPaused = on;
-  const b = $('lPause'); b.textContent = on ? 'resume' : 'pause'; b.setAttribute('aria-pressed', on ? 'true' : 'false');
-  if (!on && logNode) showLog();
-}
-$('lPause').addEventListener('click', () => setPaused(!logPaused));
 $('lTools').addEventListener('click', () => {
   logToolsOnly = !logToolsOnly; $('lTools').setAttribute('aria-pressed', logToolsOnly ? 'true' : 'false');
-  if (!logPaused) showLog();
-});
-$('lWrap').addEventListener('click', () => {
-  const wrap = term.classList.toggle('nowrap') === false; $('lWrap').setAttribute('aria-pressed', wrap ? 'true' : 'false');
+  showLog();
 });
 $('lCopy').addEventListener('click', () => { if (logRaw) copy(logRaw, 'the log (' + logRaw.length + ' characters)'); });
 function pollLog(gen) {
@@ -918,8 +867,7 @@ function pollLog(gen) {
       if (stick) term.scrollTop = term.scrollHeight;
     }
     if (typeof d.offset === 'number') logOff = d.offset;
-    $('termInfo').textContent = d.done ? 'log complete' : (d.live ? 'live copy of the log, updated about once a minute' : 'live, refreshing every 2 s')
-      + (logPaused ? ' (paused)' : '');
+    $('termInfo').textContent = d.done ? 'log complete' : (d.live ? 'live copy of the log, updated about once a minute' : 'live, refreshing every 2 s');
     if (logIdleGen !== gen) { logIdleGen = gen; logIdle = 0; }
     const sj = jobsById.get(logFor);
     logIdle = d.text || !sj || sj.state !== 'stale' ? 0 : Math.min(logIdle + 1, 3);   // a stale job's quiet log: 2 s, 4 s, 8 s, then 15 s
@@ -967,29 +915,11 @@ $('bCancel').addEventListener('click', () => { const j = jobsById.get(selected);
 $('bResume').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr resume ' + shortOf(j) + ' \"what to do next\"'); });
 $('pClose').addEventListener('click', closePanel);
 
-/* ------------------------------------------------------------ boards (DOM, textContent only) */
-const COLS = [
-  { key: 'prog', title: 'In progress', cls: 'c-prog' }, { key: 'block', title: 'Blocked', cls: 'c-block' },
-  { key: 'done', title: 'Done', cls: 'c-done' }, { key: 'fail', title: 'Failed', cls: 'c-fail' },
-];
-const NOTE_BG = { ceo: '#c0392b', board: '#7a55ad', dev: '#2a6fc0', qa: '#3cb371', research: '#d9a441', ops: '#e67e22' };   // note colours keep 4.5:1 with NOTE_TEXT
-const NOTE_TEXT = { ceo: '#fff', board: '#fff', dev: '#fff', qa: '#10241a', research: '#2a1c04', ops: '#2a1604' };
+/* ------------------------------------------------------------ pull request pins: state and link helpers (the wall board is m-boards.js) */
 function bucket(j) {
   if (j.state === 'finished') return j.exit_code === 0 ? 'done' : 'fail';
   return j.activity === 'blocked' ? 'block' : 'prog';
 }
-const colBoxes = {};
-(function () {
-  const box = $('cols');
-  COLS.forEach(c => {
-    const col = document.createElement('div'); col.className = 'col ' + c.cls;
-    const h = document.createElement('h3'); const t = document.createElement('span'); t.textContent = c.title;
-    const n = document.createElement('span'); h.appendChild(t); h.appendChild(n);
-    const cards = document.createElement('div'); cards.className = 'cards'; cards.setAttribute('role', 'list'); cards.setAttribute('aria-label', c.title + ' jobs');
-    col.appendChild(h); col.appendChild(cards); box.appendChild(col);
-    colBoxes[c.key] = { cards, n };
-  });
-})();
 function linkRepo(u) {   // lower-case owner/repo of a github.com URL, or ''
   const m = /^https:\/\/github\.com\/([^/]+\/[^/]+)/.exec(u || '');
   return m ? m[1].toLowerCase() : '';
@@ -1011,11 +941,12 @@ function pinState(j) {
 /* ------------------------------------------------------------ filters */
 const filters = { role: '', state: '', repo: '', batch: '', text: '' };
 const NO_BATCH = '(no batch)';
-const FILTER_STATES = ['running', 'blocked', 'done', 'failed', 'stale'];
+const FILTER_STATES = ['running', 'blocked', 'done', 'failed', 'stale', 'attention'];
+const ATTENTION_STATES = ['failed', 'blocked', 'stale'];   // the state filter 'attention' (the strip's +N more) shows these
 function filterActive() { return !!(filters.role || filters.state || filters.repo || filters.batch || filters.text); }
 function jobMatches(j) {
   if (filters.role && normRole(j.role) !== filters.role) return false;
-  if (filters.state && stateKey(j) !== filters.state) return false;
+  if (filters.state && (filters.state === 'attention' ? ATTENTION_STATES.indexOf(stateKey(j)) < 0 : stateKey(j) !== filters.state)) return false;
   if (filters.repo && (j.repo || '') !== filters.repo) return false;
   if (filters.batch && (filters.batch === NO_BATCH ? !!j.batch : j.batch !== filters.batch)) return false;
   if (filters.text && !(String(j.id) + ' ' + String(j.summary || '') + ' ' + String(j.branch || '')).toLowerCase().includes(filters.text.toLowerCase())) return false;
@@ -1033,16 +964,12 @@ function fillSelect(sel, label, values, current) {   // rebuilt only when the li
   sel.value = current;
 }
 function refreshFilterOptions() {
-  const repos = new Set(), batches = new Set();
-  let unbatched = false;
-  jobsById.forEach(j => { if (j.repo) repos.add(j.repo); if (j.batch) batches.add(String(j.batch)); else unbatched = true; });
+  const repos = new Set();   // the state filter is the header count chips, the batch filter is the batch chips
+  jobsById.forEach(j => { if (j.repo) repos.add(j.repo); });
   fillSelect($('fRole'), 'role', ROLES, filters.role);
-  fillSelect($('fState'), 'state', FILTER_STATES, filters.state);
   fillSelect($('fRepo'), 'repo', Array.from(repos).sort(), filters.repo);
-  fillSelect($('fBatch'), 'batch', Array.from(batches).sort().concat(batches.size && unbatched ? [NO_BATCH] : []), filters.batch);
-  const showRepo = repos.size > 1 || !!filters.repo, showBatch = batches.size > 1 || !!filters.batch;   // a filter with one choice is noise
+  const showRepo = repos.size > 1 || !!filters.repo;   // a filter with one choice is noise
   if ($('lRepo').hidden === showRepo) $('lRepo').hidden = !showRepo;
-  if ($('lBatch').hidden === showBatch) $('lBatch').hidden = !showBatch;
 }
 function updateFilterInfo() {
   let n = 0; jobsById.forEach(j => { if (jobMatches(j)) n++; });
@@ -1066,12 +993,14 @@ function applyFilters() { renderBoards(); updateFilterInfo(); renderBatchStrip()
 function clearFilters() {
   filters.role = filters.state = filters.repo = filters.batch = filters.text = '';
   $('fText').value = ''; refreshFilterOptions();
-  ['fRole', 'fState', 'fRepo', 'fBatch'].forEach(id => { $(id).value = ''; });
+  ['fRole', 'fRepo'].forEach(id => { $(id).value = ''; });
   applyFilters();
 }
 $('bClear').addEventListener('click', clearFilters);
 /* The address hash keeps the filters, the view and the open job: #role=dev&state=failed&q=text&view=timeline&job=ID.
    Values are checked when read (a list, a pattern or a length), only ever shown with textContent, and the token is never written. */
+// The flags in the address (#off=a,b and #debug=rooms) are read once; writeHash keeps them. (Declared before readHash: the early setTimeline calls writeHash.)
+const hashFlags = new URLSearchParams(location.hash.replace(/^#/, ''));
 const HASH_JOB = /^j\d{8}-\d{6}-[0-9a-f]{4,6}$/;
 let pendingJob = null;   // a job from the address, opened after the first poll when it is listed
 function readHash() {
@@ -1097,7 +1026,7 @@ function writeHash() {
   const s = h.toString();
   if (location.hash.replace(/^#/, '') !== s) history.replaceState(null, '', location.pathname + location.search + (s ? '#' + s : ''));   // replace: Back still leaves the page
 }
-[['fRole', 'role'], ['fState', 'state'], ['fRepo', 'repo'], ['fBatch', 'batch']].forEach(([id, key]) => {
+[['fRole', 'role'], ['fRepo', 'repo']].forEach(([id, key]) => {
   $(id).addEventListener('change', () => { filters[key] = $(id).value; applyFilters(); });
 });
 $('fText').addEventListener('input', () => { filters.text = $('fText').value.trim(); applyFilters(); });
@@ -1137,7 +1066,7 @@ function renderBatchStrip() {
       + (reused ? '. Its jobs started more than 8 hours apart, so two runs probably share this label.' : '');
     b.addEventListener('click', () => {
       filters.batch = filters.batch === name ? '' : name;
-      refreshFilterOptions(); $('fBatch').value = filters.batch; applyFilters();
+      applyFilters();
     });
     box.appendChild(b);
   });
@@ -1207,7 +1136,7 @@ function renderTimeline() {
 }
 function setTimeline(on) {
   timelineOn = on; tlKey = '';
-  $('bView').textContent = timelineOn ? 'office' : 'timeline';
+  $('bView').textContent = timelineOn ? 'Show office view' : 'Show timeline view';
   $('timeline').hidden = !timelineOn; $('stage').style.display = timelineOn ? 'none' : '';
   if (timelineOn) renderTimeline(); else layout();
   writeHash();
@@ -1222,7 +1151,7 @@ const NOTIFY_KEY = 'krOfficeNotify';
 function setNotify(on) {
   notifyOn = on;
   try { localStorage.setItem(NOTIFY_KEY, on ? '1' : '0'); } catch (e) { /* storage may be blocked: the choice then lasts for this page only */ }
-  const b = $('bNotify'); b.textContent = 'notify: ' + (on ? 'on' : 'off'); b.setAttribute('aria-checked', on ? 'true' : 'false');
+  const b = $('bNotify'); b.textContent = 'Notify me when a job ends (' + (on ? 'on' : 'off') + ')'; b.setAttribute('aria-checked', on ? 'true' : 'false');
 }
 function say(msg) { notifyMsg = msg; $('fInfo').textContent = msg; if (msg) setTimeout(() => { if (notifyMsg === msg) { notifyMsg = ''; updateFilterInfo(); } }, 6000); }
 $('bNotify').addEventListener('click', () => {
@@ -1267,70 +1196,16 @@ function linkEl(lk, cls) {   // an <a> for a link into a remote of this folder; 
   }
   return a;
 }
-let boardsKey = '', boardsVer = 0;   // boardsVer counts the rebuilds: the wall boards of m-boards.js redraw when it changes
+let boardsKey = '', boardsVer = 0;   // boardsVer counts the changes: the wall board of m-boards.js redraws when it changes
 function renderBoards() {
   renderAttention();
   const key = selected + '|' + JSON.stringify(filters) + '|' + JSON.stringify(Array.from(jobsById.values()));
-  if (key === boardsKey) return;   // nothing changed: keep hover and focus state
+  if (key === boardsKey) return;   // nothing changed
   boardsKey = key; boardsVer++;
-  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
-  const jobs = Array.from(jobsById.values()).filter(jobMatches);
-  const by = { prog: [], block: [], done: [], fail: [] };
-  jobs.forEach(j => by[bucket(j)].push(j));
-  const sc = stateCounts(jobs), colCount = { prog: sc.running + sc.stale, block: sc.blocked, done: sc.done, fail: sc.failed };   // the same count as the header
-  $('wbTotal').textContent = sc.total + ' loaded' + (filterActive() ? ' (filtered)' : '');
-  COLS.forEach(c => {
-    const { cards, n } = colBoxes[c.key], list = by[c.key];
-    n.textContent = String(colCount[c.key]);
-    const keep = cards.scrollTop;
-    cards.textContent = '';
-    if (!list.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = filterActive() ? 'no match: clear the filters' : 'nothing here'; cards.appendChild(e); }
-    list.forEach(j => {
-      const role = normRole(j.role);
-      const b = document.createElement('button'); b.type = 'button'; b.className = 'note' + (selected === j.id ? ' sel' : '');
-      b.style.background = NOTE_BG[role]; b.style.color = NOTE_TEXT[role];
-      const id = document.createElement('b'); id.textContent = shortOf(j) + (j.error ? ' !' : '');
-      const sm = document.createElement('span'); sm.textContent = String(j.summary || '').slice(0, 60);
-      b.title = role + ' ' + shortOf(j) + ': ' + String(j.summary || '') + (j.error ? ' (' + String(j.error) + ')' : '')
-        + (j.state === 'finished' && j.error_line ? ' | ' + String(j.error_line) : '') + (j.activity === 'blocked' && j.blocked_last ? ' | blocked: ' + String(j.blocked_last) : '');
-      b.dataset.focusKey = 'note:' + j.id;
-      b.setAttribute('aria-pressed', selected === j.id ? 'true' : 'false');
-      b.appendChild(id); b.appendChild(sm);
-      b.addEventListener('click', () => select(j.id));
-      const li = document.createElement('div'); li.setAttribute('role', 'listitem'); li.className = 'li'; li.appendChild(b);
-      cards.appendChild(li);
-    });
-    cards.scrollTop = keep;
-  });
-  const pr = $('prCards'); const keep = pr.scrollTop; pr.textContent = '';
-  const withBranch = jobs.filter(j => typeof j.branch === 'string' && j.branch);
-  if (!withBranch.length) { const e = document.createElement('div'); e.className = 'empty'; e.style.color = '#2a1a0c'; e.textContent = filterActive() ? 'no match: clear the filters' : 'no pushed branches yet'; pr.appendChild(e); }
-  withBranch.forEach(j => {
-    const [label, cls] = pinState(j);
-    const card = document.createElement('div'); card.className = 'pin ' + cls;
-    const br = document.createElement('div'); br.className = 'br'; br.textContent = j.branch; br.title = j.branch;
-    const meta = document.createElement('div'); meta.className = 'meta';
-    const idb = document.createElement('button'); idb.type = 'button'; idb.textContent = shortOf(j); idb.title = 'Open job panel';
-    idb.dataset.focusKey = 'pin:' + j.id;
-    idb.addEventListener('click', () => select(j.id));
-    const st = document.createElement('span'); st.textContent = label;
-    meta.appendChild(idb); meta.appendChild(st);
-    card.appendChild(br); card.appendChild(meta);
-    const size = diffText(j.result && j.result.diff), tests = testsText(j.tests);
-    if (size || tests) { const d = document.createElement('div'); d.className = 'diff'; d.textContent = [size, tests ? 'tests: ' + tests : ''].filter(Boolean).join(' | '); card.appendChild(d); }
-    const lk = boardLink(j);
-    if (lk) card.appendChild(linkEl(lk, 'open'));
-    pr.appendChild(card);
-  });
-  pr.scrollTop = keep;
-  if (focused) {   // the buttons were rebuilt: give focus back to the same job's button
-    const again = Array.from(document.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === focused);
-    if (again && document.activeElement !== again) again.focus({ preventScroll: true });
-  }
 }
-
 /* ------------------------------------------------------------ attention strip: the failed and blocked jobs, one line each */
-const ATTN_MAX = 5;
+const NARROW = window.matchMedia('(max-width: 699px)');
+const attnMax = () => NARROW.matches ? 3 : 5;
 function reasonOf(j) {   // one line: why a failed, blocked or stale job needs a look
   const k = stateKey(j);
   if (k === 'failed') {
@@ -1341,22 +1216,22 @@ function reasonOf(j) {   // one line: why a failed, blocked or stale job needs a
   if (k === 'stale') return 'no heartbeat lately, probably stopped';
   return '';
 }
-function attentionJobs() {   // failed first, then blocked; newest first inside each (job ids start with the start time)
-  const rank = { failed: 0, blocked: 1 };
+function attentionJobs() {   // failed first, then blocked, then stale; newest first inside each (job ids start with the start time)
+  const rank = { failed: 0, blocked: 1, stale: 2 };
   return Array.from(jobsById.values()).filter(j => stateKey(j) in rank)
     .sort((a, b) => (rank[stateKey(a)] - rank[stateKey(b)]) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
 }
 let attnKey = '';
 function renderAttention() {
   const box = $('attn'), list = attentionJobs();
-  const key = list.map(j => j.id + stateKey(j) + '|' + (j.summary || '') + '|' + reasonOf(j)).join('\n') + '#' + selected;
+  const key = list.map(j => j.id + stateKey(j) + '|' + (j.summary || '') + '|' + reasonOf(j)).join('\n') + '#' + selected + '#' + attnMax() + '#' + filters.state;
   if (key === attnKey) return;
   attnKey = key;
   box.textContent = '';
   box.hidden = !list.length;
   if (!list.length) return;
   const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
-  list.slice(0, ATTN_MAX).forEach(j => {
+  list.slice(0, attnMax()).forEach(j => {
     const k = stateKey(j), b = document.createElement('button'); b.type = 'button'; b.className = 'arow'; b.dataset.focusKey = 'attn:' + j.id;
     const mk = (cls, text) => { const e = document.createElement('span'); e.className = cls; e.textContent = text; return e; };
     b.appendChild(mk('st ' + k, k)); b.appendChild(mk('who', normRole(j.role) + ' ' + shortOf(j)));
@@ -1365,24 +1240,21 @@ function renderAttention() {
     b.addEventListener('click', () => select(j.id));
     box.appendChild(b);
   });
-  if (list.length > ATTN_MAX) {
-    const rest = list.slice(ATTN_MAX), kinds = new Set(rest.map(stateKey)), first = stateKey(rest[0]);
+  if (list.length > attnMax()) {
+    const rest = list.slice(attnMax()), seen = {};
+    rest.forEach(j => { const k = stateKey(j); seen[k] = (seen[k] || 0) + 1; });
+    const kinds = ATTENTION_STATES.filter(k => seen[k]), one = kinds.length === 1, on = filters.state === (one ? kinds[0] : 'attention');
     const m = document.createElement('button'); m.type = 'button'; m.className = 'more'; m.dataset.focusKey = 'attn:more';
-    m.textContent = '+' + rest.length + ' more' + (kinds.size === 1 ? ' ' + first : '');
-    m.title = 'Show only ' + first + ' jobs';
-    m.addEventListener('click', () => setStateFilter(first));
+    m.textContent = '+' + rest.length + ' more' + (one ? ' ' + kinds[0] : ': ' + kinds.map(k => seen[k] + ' ' + k).join(', '));
+    m.title = (one ? 'Show only ' + kinds[0] + ' jobs' : 'Show all jobs that need a look (failed, blocked and stale)') + (on ? ' (pressed: click to show all)' : '');
+    m.setAttribute('aria-pressed', on ? 'true' : 'false');
+    m.addEventListener('click', () => setStateFilter(filters.state === (one ? kinds[0] : 'attention') ? '' : (one ? kinds[0] : 'attention')));
     box.appendChild(m);
   }
   if (focused) { const again = Array.from(box.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === focused); if (again && document.activeElement !== again) again.focus({ preventScroll: true }); }
 }
 
 /* ------------------------------------------------------------ layout: integer scale where possible */
-// The page's own task and pull request boards (#wb, #pr) are the fallback of the wall props (m-boards.js, pref "boards", #off=boards):
-// while the props are not drawn (body class kr-boards-wall unset) the boards stand in a band above the office, BOARDS_BAND logical pixels high.
-const BOARDS_BAND = 122;
-const boardsAbove = () => (document.body.classList.contains('kr-boards-wall') ? 0 : BOARDS_BAND);
-let boardsWasAbove = boardsAbove();
-if (typeof MutationObserver === 'function') new MutationObserver(() => { const v = boardsAbove(); if (v !== boardsWasAbove) { boardsWasAbove = v; layout(); } }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
 function layout() { layoutCanvas(); camReapply(); }
 function layoutCanvas() {
   const st = $('stage');
@@ -1390,7 +1262,7 @@ function layoutCanvas() {
   const availW = st.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
   const availH = st.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
   DPR = window.devicePixelRatio || 1;
-  const fit = Math.max(DPR, Math.min(availW * DPR / OW, availH * DPR / (H + boardsAbove())));   // never below 1 CSS px per logical px: the stage scrolls instead of clipping
+  const fit = Math.max(DPR, Math.min(availW * DPR / OW, availH * DPR / H));   // never below 1 CSS px per logical px: the stage scrolls instead of clipping
   const k = Math.floor(fit);
   // keep an integer factor when it uses most of the room, else fill the window with a fractional one
   let s = k >= 1 && (k / fit) * (k / fit) >= 0.8 ? k : fit;
@@ -1409,7 +1281,6 @@ function layoutCanvas() {
   ctx.imageSmoothingEnabled = false; bg.getContext('2d').imageSmoothingEnabled = false;   // a resize resets the state; nothing here is ever resampled
   cv.style.width = cssW; cv.style.height = cssH;
   w.style.width = cssW; w.style.height = cssH;
-  w.style.setProperty('--u', (pw0 / OW / DPR) + 'px');
   grayCache.clear(); fontCtx = null;   // resizing a canvas resets its state, font included
   bgReady = false;
 }
@@ -1456,7 +1327,6 @@ cv.addEventListener('mousemove', ev => {
 });
 /* ------------------------------------------------------------ the More menu and the ? legend */
 const menu = $('menu'), menuBtn = $('bMenu'), legend = $('legend'), helpBtn = $('bHelp');
-const MENU_LABEL = { accountant: 'cost estimate', report: 'daily report', blueprint: 'flow blueprint', triage: 'failure triage' };
 function menuItems() { return Array.from(menu.querySelectorAll('button')).filter(b => !b.hidden); }
 function closeMenu(refocus) {
   if (menu.hidden) return;
@@ -1464,14 +1334,6 @@ function closeMenu(refocus) {
   if (refocus) menuBtn.focus({ preventScroll: true });
 }
 function openMenu() {
-  const box = $('menuModules'); box.textContent = '';
-  OPTIONAL.forEach(o => {   // the module dialogs that can be opened from here (they are also in settings)
-    const m = modules.find(x => x.name === o[0]);
-    if (!(m && m.state === 'ok' && typeof m.def.open === 'function')) return;
-    const b = document.createElement('button'); b.type = 'button'; b.setAttribute('role', 'menuitem'); b.textContent = MENU_LABEL[o[0]] || o[0];
-    b.addEventListener('click', () => { guard(m, 'open', () => m.def.open()); });
-    box.appendChild(b);
-  });
   toggleLegend(false, false);
   menu.hidden = false; menuBtn.setAttribute('aria-expanded', 'true');
   const first = menuItems()[0]; if (first) first.focus({ preventScroll: true });
@@ -1487,7 +1349,11 @@ menu.addEventListener('keydown', ev => {
   else if (ev.key === 'End') { ev.preventDefault(); items[items.length - 1].focus(); }
   else if (ev.key === 'Tab') closeMenu(false);
 });
+function placeLegend() { legend.style.top = Math.round(document.querySelector('header').getBoundingClientRect().bottom + 4) + 'px'; }   // under the header, however far it wraps
+window.addEventListener('resize', () => { if (!legend.hidden) placeLegend(); });
+$('bLegendClose').addEventListener('click', () => toggleLegend(false, true));
 function toggleLegend(on, refocus) {
+  if (on) placeLegend();
   legend.hidden = !on; helpBtn.setAttribute('aria-expanded', on ? 'true' : 'false');
   if (!on && refocus) helpBtn.focus({ preventScroll: true });
 }
@@ -1497,12 +1363,12 @@ document.addEventListener('click', ev => {   // a click anywhere else closes the
   if (!legend.hidden && ev.target !== helpBtn && !legend.contains(ev.target)) toggleLegend(false, false);
 });
 function isTyping(el) { return !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable === true); }
-function navOrder() { return order.filter(id => jobMatches(jobsById.get(id) || {})); }   // the jobs the keys number: those the filters show
+function navOrder() { return order.filter(id => jobMatches(jobsById.get(id) || {})); }   // the jobs j and k step through: those the filters show
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') {
     const el = document.activeElement;
     if (!menu.hidden) { closeMenu(true); return; }
-    if (!legend.hidden) { toggleLegend(false, true); return; }
+    if (!legend.hidden) { toggleLegend(false, legend.contains(el)); return; }   // focus goes back to ? only when it was inside the legend
     if (openModal && krEscape(ev)) return;
     if (isTyping(el)) {   // Escape in a field clears or leaves the field; it must not close the panel
       if (el.id === 'fText' && el.value) { el.value = ''; filters.text = ''; applyFilters(); } else if (el.id === 'lSearch' && el.value) { el.value = ''; setLogQuery(''); } else el.blur();
@@ -1512,9 +1378,9 @@ document.addEventListener('keydown', ev => {
     closePanel(); return;
   }
   if (ev.ctrlKey || ev.metaKey || ev.altKey || isTyping(document.activeElement)) return;
+  if (menu.contains(document.activeElement) || legend.contains(document.activeElement)) return;   // the menu and the legend own their keys
   const nav = navOrder();
-  if (/^[1-9]$/.test(ev.key)) { const id = nav[Number(ev.key) - 1]; if (id) select(id); }
-  else if (ev.key === '/') { ev.preventDefault(); $('fText').focus(); }
+  if (ev.key === '/') { ev.preventDefault(); $('fText').focus(); }
   else if (ev.key === 't') setTimeline(!timelineOn);
   else if (ev.key === 'r') { forceFresh = true; pollJobs(); }   // read the list now, not at the next slow poll
   else if (ev.key === 'j' || ev.key === 'k') {   // next or previous job among those the filters show
@@ -1525,14 +1391,20 @@ document.addEventListener('keydown', ev => {
 });
 
 if (readHash()) setTimeline(true);
+window.addEventListener('hashchange', () => {   // an edited address applies at once
+  const tl = readHash();
+  if (tl !== timelineOn) setTimeline(tl);
+  refreshFilterOptions(); applyFilters();
+  if (pendingJob && jobsById.has(pendingJob)) { const want = pendingJob; pendingJob = null; select(want); }
+});
+NARROW.addEventListener('change', () => { attnKey = ''; renderAttention(); });
 refreshFilterOptions();
 /* ------------------------------------------------------------ modules (window.krOffice) */
 // A module is a plain script office_static/m-NAME.js that calls krOffice.register({ name, init(api), drawBehind, drawFront }).
 // Every call into a module is wrapped: a module that throws is reported once on the console and switched off alone.
 const THEME = Object.freeze({
-  name: 'night',
   ink: '#e8e0d0', muted: '#9d8fb0', paper: '#f4f6f8', paperInk: '#20242b',
-  wall: '#5b4a68', wallDark: '#3a2c46', floor: '#c68b52', floorDark: '#8f5f33', carpet: '#7a2f3b', metal: '#3c434d', glass: '#9fd8ee',
+  wallDark: '#3a2c46', floor: '#c68b52', floorDark: '#8f5f33', carpet: '#7a2f3b', metal: '#3c434d',
   accent: '#ffd58a', good: '#3cb371', bad: '#d62839', warn: '#e6a23c', info: '#3d8bd9', blocked: '#e67e22', stale: '#8a8a92',
   signInk: '#ffe9b8', signPlate: '#1d1624',
   panel: '#231c29', panelEdge: '#3d3247', shadow: '#00000044',
@@ -1543,8 +1415,6 @@ const PREF_KEY = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const MODULE_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const EVENT_NAMES = ['job:new', 'job:running', 'job:finished', 'job:failed', 'job:blocked', 'job:stale', 'job:resumed',
   'batch:new', 'batch:done', 'session:up', 'session:down', 'tick', 'pref'];
-// The flags in the address (#off=a,b and #debug=rooms) are read once; writeHash keeps them.
-const hashFlags = new URLSearchParams(location.hash.replace(/^#/, ''));
 const flagList = k => new Set((hashFlags.get(k) || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
 const OFF_MODULES = flagList('off'), DEBUG_TOPICS = flagList('debug');
 const clone = v => (v === undefined || v === null ? v : JSON.parse(JSON.stringify(v)));
@@ -1867,19 +1737,16 @@ function krEscape(ev) {   // Escape: first the module panel, then the camera. Tr
 function makeApi(mod) {
   const demo = Object.freeze({
     active: DEMO,
-    fixtures() { return DEMO && window.krDemo && window.krDemo.fixtures ? window.krDemo.fixtures() : []; },
     want(name) { return !!(DEMO && window.krDemo && window.krDemo.want && window.krDemo.want(String(name))); },
     step() { return !!(DEMO && window.krDemo && window.krDemo.step && window.krDemo.step()); },
-    play(ms) { return !!(DEMO && window.krDemo && window.krDemo.play && window.krDemo.play(ms)); },
-    stop() { if (DEMO && window.krDemo && window.krDemo.stop) window.krDemo.stop(); },
   });
   return Object.freeze({
     name: mod.name,
-    world: Object.freeze({ w: OW, h: H, office: Object.freeze({ x: 0, y: 0, w: OW, h: H }) }),
+    world: Object.freeze({ w: OW, h: H }),
     demo, theme: THEME, prefs, camera,
-    boards: Object.freeze({   // the page's task and pull request data, for the wall boards (m-boards.js); the functions only read the job they get
+    boards: Object.freeze({   // the page's pull request data, for the wall board (m-boards.js); the functions only read the job they get
       version: () => boardsVer, selected: () => selected, filters: () => Object.assign({}, filters), active: filterActive, clear: clearFilters,
-      matches: j => jobMatches(j), bucket, counts: list => stateCounts(list), pin: j => pinState(j), link: boardLink, diff: j => diffText(j.result && j.result.diff), tests: j => testsText(j.tests),
+      matches: j => jobMatches(j), pin: j => pinState(j), link: boardLink, diff: j => diffText(j.result && j.result.diff), tests: j => testsText(j.tests),
     }),
     regions: regionsFor(mod),
     panel: panelFor(mod),
@@ -1912,7 +1779,6 @@ function makeApi(mod) {
     job: id => clone(jobsById.get(id)) || null,
     session: () => clone(sessionInfo),
     now: () => Date.now(),
-    developer: () => developer,
     reduced: () => REDUCED,
     refresh() { forceFresh = true; pollJobs(); },
     openJob(id) { if (jobsById.has(id)) select(id); },
@@ -1924,11 +1790,9 @@ function makeApi(mod) {
     text: (str, x, y, c, size, align) => T(String(str), x, y, c, size, align),
   });
 }
-const DEFAULT_OFF = new Set(['accountant']);   // the optional modules that start switched off
-const moduleWanted = name => prefs.get('module-' + name, !DEFAULT_OFF.has(name)) !== false;
 function runInit(mod) {
   if (mod.state !== 'new') return;
-  if (OFF_MODULES.has(mod.name) || !moduleWanted(mod.name)) { mod.state = 'off'; return; }   // the settings dialog sets module-NAME
+  if (OFF_MODULES.has(mod.name)) { mod.state = 'off'; return; }   // #off=name in the address
   mod.state = 'ok';
   mod.api = makeApi(mod);
   guard(mod, 'init', () => { if (typeof mod.def.init === 'function') mod.def.init(mod.api); });
@@ -1946,38 +1810,14 @@ window.krOffice = Object.freeze({
   modules() { return modules.map(m => ({ name: m.name, state: m.state, error: m.error })); },
   api(name) { const m = modules.find(x => x.name === name); return m && m.state === 'ok' ? m.api : null; },   // for tests and debugging
 });
-/* ------------------------------------------------------------ settings: a high contrast look and one switch per optional module */
-const OPTIONAL = [['accountant', 'Accountant: estimated cost (off by default)'], ['report', 'Daily report'], ['blueprint', 'Flow blueprint'], ['triage', 'Failure triage board']];
-const applyContrast = () => document.documentElement.classList.toggle('kr-contrast', prefs.get('contrast', false) === true);
-applyContrast();
-function openSettings() {
-  const core = { name: 'settings', state: 'ok', def: {}, styles: [] };
-  const el = elFor(core);
-  panelFor(core).open({ title: 'Office settings', build(body) {
-    const reload = el('button', { type: 'button', text: 'Reload the page', hidden: true, on: { click: () => location.reload() } });
-    const check = (text, checked, onChange, disabled) => {
-      const box = el('input', { type: 'checkbox', disabled: !!disabled, on: { change: ev => onChange(ev.target.checked) } });
-      box.checked = checked;
-      return el('label', { style: { display: 'flex', gap: '8px', alignItems: 'center', padding: '2px 0' } }, [box, el('span', { text })]);
-    };
-    body.appendChild(el('h3', { text: 'Look' }));
-    body.appendChild(check('High contrast', prefs.get('contrast', false) === true, on => { prefs.set('contrast', on); applyContrast(); }));
-    if (REDUCED) body.appendChild(el('p', { text: 'Your system asks for reduced motion: the office is drawn still.' }));
-    body.appendChild(el('h3', { text: 'Optional modules' }));
-    OPTIONAL.forEach(o => {
-      const m = modules.find(x => x.name === o[0]);
-      const byFlag = OFF_MODULES.has(o[0]), errored = !!m && m.state === 'error';
-      body.appendChild(check(o[1] + (errored ? ' (switched off after an error)' : byFlag ? ' (off by #off= in the address)' : ''),
-        !errored && !byFlag && moduleWanted(o[0]), on => { prefs.set('module-' + o[0], on); reload.hidden = false; }, byFlag || errored));
-      if (m && m.state === 'ok' && typeof m.def.open === 'function') {
-        body.appendChild(el('button', { type: 'button', text: 'Open: ' + o[0], on: { click: () => { guard(m, 'open', () => m.def.open()); } } }));
-      }
-    });
-    body.appendChild(el('p', { text: 'A module change applies after a reload.' }));
-    body.appendChild(reload);
-  } });
+/* ------------------------------------------------------------ high contrast (a toggle in the More menu) */
+function applyContrast() {
+  const on = prefs.get('contrast', false) === true;
+  document.documentElement.classList.toggle('kr-contrast', on);
+  const b = $('bContrast'); b.textContent = 'High contrast (' + (on ? 'on' : 'off') + ')'; b.setAttribute('aria-checked', on ? 'true' : 'false');
 }
-$('bSettings').addEventListener('click', openSettings);
+applyContrast();
+$('bContrast').addEventListener('click', () => { prefs.set('contrast', prefs.get('contrast', false) !== true); applyContrast(); });
 function initModules() { modulesBooted = true; modules.slice().forEach(runInit); }
 function runLayer(kind, t) {
   modules.forEach(m => {

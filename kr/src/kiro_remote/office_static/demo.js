@@ -5,25 +5,25 @@
 const demoStart = Date.now() / 1000;
 const GH = ['https:', '', 'github.com'].join('/');   // keeps the page free of literal URLs
 // J(n, short, role, mode, repo, summary, state, exit, activity, tools, subagents, blocked, lines, extra)
-// extra: { inferred: true, branch: 'agent/x', compare: true, pr: 12, batch: 'fan 4a1b2c', result: {...}, live: true }
+// extra: { inferred: true, branch: 'agent/x', compare: true, pr: 12, batch: 'fan 4a1b2c', result: {...} }
 const DEMO_TOOLS = ['Read src/orders/api.py', 'Edit tests/test_checkout.py', 'Bash: uv run pytest -q', 'Grep: def paginate', 'Write docs/notes.md'];
 const J = (n, h, role, mode, repo, summary, state, exit, activity, tools, subs, blocked, lines, extra) => {
   const x = extra || {}, slug = repo || 'acme/shop';
   const links = { compare: null, pr: null };
   if (x.branch && x.compare) links.compare = GH + '/' + slug + '/compare/' + x.branch;
   if (x.branch && x.pr) links.pr = GH + '/' + slug + '/pull/' + x.pr;
-  return { id: x.id || 'j20261203-2' + String(10 + n).padStart(2, '0') + '00-' + h, short: h, role, role_source: x.inferred ? 'inferred' : 'set',
+  return { id: x.id || 'j20261203-2' + String(10 + n).padStart(2, '0') + '000-' + h, short: h, role, role_source: x.inferred ? 'inferred' : 'set',
     mode, repo, summary, state, exit_code: exit, started_at: '2026-12-03T22:' + String(10 + n) + ':00Z', activity, last_tool: x.tool !== undefined ? x.tool : (tools ? DEMO_TOOLS[n % DEMO_TOOLS.length] : null), tools, subagents: subs,
     blocked, lines, branch: x.branch || null, branch_source: x.branch ? 'log' : null, links, result: x.result || null,
     elapsed: state === 'finished' ? 240 + n * 37 : 90 + n * 61, elapsed_approx: false, beat_age: state === 'finished' ? null : 8 + n % 40,
-    live_log: !!x.live, batch: x.batch || null, blocked_last: x.block || null, subagent_names: x.names || [], error_line: x.err || null,
+    batch: x.batch || null, blocked_last: x.block || null, subagent_names: x.names || [], error_line: x.err || null,
     tests: x.tests || null, model: x.model || null, base: null, resume_of: x.resume || null };
 };
 const DEMO_JOBS = (function () {
   return [
     J(1, '7fcd', 'dev', 'run', 'acme/shop', 'Fix the flaky checkout test and open a branch', 'running', null, 'tool', 14, 1, 0, 30, { branch: 'agent/fix-checkout-test', batch: 'fan 4a1b2c' }),
     J(2, 'a3e1', 'dev', 'run', 'acme/shop', 'Add pagination to the orders API', 'running', null, 'subagent', 22, 3, 0, 40, { branch: 'agent/orders-pagination', compare: 1, batch: 'fan 4a1b2c', names: ['explore the pagination helpers', 'write the tests'], model: 'claude-sonnet-4-5' }),
-    J(3, '09bc', 'dev', 'run', 'acme/web', 'Migrate the settings page to the new form components', 'running', null, 'subagent', 31, 5, 0, 55, { inferred: true, live: true, batch: 'fan 4a1b2c' }),
+    J(3, '09bc', 'dev', 'run', 'acme/web', 'Migrate the settings page to the new form components', 'running', null, 'subagent', 31, 5, 0, 55, { inferred: true, batch: 'fan 4a1b2c' }),
     J(4, 'd4f2', 'dev', 'resume', 'acme/web', 'Continue: dark mode colours for charts', 'running', null, 'thinking', 3, 0, 0, 12, { inferred: true, resume: 'j20261203-221200-7fcd' }),
     J(5, '5b6a', 'dev', 'run', 'acme/infra', 'Rotate the staging credentials and push the change', 'running', null, 'blocked', 9, 0, 2, 25, { branch: 'agent/rotate-staging-creds', block: 'git push to main is not allowed' }),
     J(6, 'c8d0', 'ceo', 'run', 'acme/shop', 'Plan the release: split the work into 5 jobs and review them', 'running', null, 'thinking', 6, 0, 0, 20, { inferred: true, batch: 'flow release' }),
@@ -62,9 +62,8 @@ const DEMO_JOBS = (function () {
      'session'  one session that is probably still up
    krDemo.step() then applies the next change of a script (a job finishes, one fails, one is blocked, one goes stale,
    a job is resumed, a batch starts, a session ends and another starts), so every event of the page can be seen
-   without AWS: the page sees each change at its next poll (krOffice api.refresh() reads at once). krDemo.play(ms) runs
-   the steps on a timer and krDemo.stop() ends it. */
-const FIXTURE_NAMES = ['jobs', 'session', 'triage'];
+   without AWS: the page sees each change at its next poll (krOffice api.refresh() reads at once). */
+const FIXTURE_NAMES = ['jobs', 'session'];
 const wanted = new Set();
 const EXTRA_JOBS = [
   J(0, 'e1a1', 'dev', 'run', 'acme/shop', 'Add the invoice totals endpoint', 'finished', 0, 'done', 11, 0, 0, 16, { id: 'j20261203-231000-e1a1', batch: 'fan 9d8e7f', branch: 'agent/invoice-totals', pr: 60, compare: 1, tests: { passed: 52, failed: 0 } }),
@@ -79,15 +78,7 @@ EXTRA_JOBS.forEach((j, i) => { j.started_at = '2026-12-03T23:' + String(10 + i) 
 const addedJobs = [];   // jobs a script step adds
 const SESSIONS = [{ id: 's1'.padEnd(40, 'a'), probably_alive: true, idle_seconds: 120, current: true }];
 const addedSessions = [];
-/* fixture 'triage' (m-triage.js, #triage=demo): failed jobs with the exit codes the plain demo lacks: guard 6, timeout 124, setup 4 */
-const TRIAGE_JOBS = [
-  J(0, 't1a1', 'dev', 'run', 'acme/infra', 'Rotate the production keys and push the change', 'finished', 6, 'failed', 2, 0, 1, 6, { id: 'j20261203-232000-t1a1', result: { counts: { tools: 2, subagents: 0, blocked: 2, truncated: false, guard: [{ msg: 'git push to main is not allowed', hint: 'push your own agent/ branch with git push -u origin <branch>', count: 2 }] } }, err: '[guard] ERROR: the guard agent did not start' }),
-  J(0, 't2b2', 'dev', 'run', 'acme/shop', 'Rewrite the search index builder', 'finished', 124, 'failed', 40, 0, 0, 60, { id: 'j20261203-232100-t2b2', branch: 'agent/search-index', err: 'error: the time limit was reached' }),
-  J(0, 't3c3', 'ops', 'run', 'acme/web', 'Clean up the old build artifacts', 'finished', 4, 'failed', 0, 0, 0, 4, { id: 'j20261203-232200-t3c3', inferred: true, err: 'error: the workspace is gone' }),
-  J(0, 't4d4', 'qa', 'run', 'acme/shop', 'Run the smoke tests against staging', 'finished', 124, 'failed', 22, 0, 0, 30, { id: 'j20261203-232300-t4d4', inferred: true }),
-];
-TRIAGE_JOBS.forEach((j, i) => { j.started_at = '2026-12-03T23:' + String(20 + i) + ':00Z'; });
-function liveJobs() { return DEMO_JOBS.concat(wanted.has('jobs') ? EXTRA_JOBS : [], wanted.has('triage') ? TRIAGE_JOBS : [], addedJobs); }
+function liveJobs() { return DEMO_JOBS.concat(wanted.has('jobs') ? EXTRA_JOBS : [], addedJobs); }
 function byShort(h) { return liveJobs().find(j => j.short === h); }
 function setJob(h, patch) { const j = byShort(h); if (j) Object.assign(j, patch); }
 const STEPS = [
@@ -100,7 +91,7 @@ const STEPS = [
   () => { if (wanted.has('session')) SESSIONS[0].probably_alive = false; },   // session:down
   () => { if (wanted.has('session')) addedSessions.push({ id: 's2'.padEnd(40, 'b'), probably_alive: true, idle_seconds: 5, current: false }); },   // session:up
 ];
-let stepAt = 0, timer = 0;
+let stepAt = 0;
 function want(name) {
   if (FIXTURE_NAMES.indexOf(name) < 0) return false;
   wanted.add(name); return true;
@@ -111,12 +102,6 @@ function step() {
   STEPS[stepAt++]();
   return true;
 }
-function play(ms) {
-  clearInterval(timer);
-  timer = setInterval(() => { if (!step()) clearInterval(timer); }, Math.max(500, Number(ms) || 6000));
-  return true;
-}
-function stop() { clearInterval(timer); }
 function liveSessions() {
   const base = wanted.has('session') ? SESSIONS.concat(addedSessions) : [];
   return base.map(x => Object.assign({}, x));
@@ -142,15 +127,15 @@ function demoCount(j) {
   if (j.state === 'finished' || j.activity === 'blocked') return j.lines;
   return j.lines + Math.floor((Date.now() / 1000 - demoStart) / 1.5);
 }
-/* ---- help desk (m-helpdesk.js): /api/health in demo mode. #health=ok: all fine; #health=aws: the login expired;
-   otherwise (and by default) a session is probably still running. */
+/* ---- help desk (m-helpdesk.js): /api/health in demo mode. by default all is fine; #health=aws: the login expired;
+   #health=session: a session is probably still up with no job running (billed). */
 function demoHealth(path) {
-  const mode = (path.split('mode=')[1] || '').split('&')[0] || 'session';
+  const mode = (path.split('mode=')[1] || '').split('&')[0] || 'ok';
   const ok = (id, label, detail, fix) => ({ id, label, status: 'ok', detail, fix: fix || null });
   const checks = [
-    mode === 'aws' ? { id: 'aws', label: 'AWS login', status: 'bad', detail: 'The AWS login is expired or missing.', fix: 'aws sso login --profile demo' }
+    mode === 'aws' ? { id: 'aws', label: 'AWS login', status: 'bad', problem: 'AWS login expired', detail: 'The AWS login is expired or missing.', fix: 'aws sso login --profile demo' }
       : ok('aws', 'AWS login', 'S3 reads work.'),
-    mode === 'session' ? { id: 'session', label: 'Session', status: 'warn', detail: '1 session(s) probably still running. A running session costs money.', fix: 'kr stop' }
+    mode === 'session' ? { id: 'session', label: 'Session', status: 'warn', problem: 'session billed, no jobs running', detail: '1 session(s) probably still up with no job running, idle for 12 min. A running session is billed until it ends.', fix: 'kr stop' }
       : ok('session', 'Session', 'No session is running.'),
     ok('jobs', 'Job data', 'The newest job started 3 min ago.'),
     ok('version', 'kr version', 'kr 0.1.0. Update when a new release is out.', 'kr upgrade'),
@@ -180,8 +165,5 @@ function demoApi(path) {
     resolve({ text: text.slice(off), offset: text.length, done: j.state === 'finished' });
   });
 }
-window.krDemo = { jobs: DEMO_JOBS, api: demoApi, fixtures: () => FIXTURE_NAMES.slice(), want, step, play, stop };
-// cost alarm (m-accountant.js): with no budget set, the demo budget is chosen so that the estimate sits at this share of it
-const DEMO_BUDGET_SHARE = 0.85;
-window.krDemo.budgetShare = DEMO_BUDGET_SHARE;
+window.krDemo = { jobs: DEMO_JOBS, api: demoApi, want, step };
 })();

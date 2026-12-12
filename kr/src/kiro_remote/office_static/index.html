@@ -12,34 +12,33 @@
   html, body { margin: 0; height: 100%; background: #1b1620; color: #e8e0d0;
     font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   body { display: flex; flex-direction: column; }
-  header { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center;
+  header { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center;
     padding: 6px 12px; background: #2a2230; border-bottom: 2px solid #3d3247; }
   header h1 { font-size: 15px; margin: 0; color: #ffd58a; letter-spacing: 1px; }
-  .chip { display: inline-flex; align-items: center; gap: 4px; }
   .dot { width: 9px; height: 9px; display: inline-block; border: 1px solid #0006; }
   #age { margin-left: auto; color: #b9acc7; }
-  header { gap: 6px 12px; }
   header > * { flex: none; }
   #counts { display: inline-flex; gap: 4px; flex-wrap: wrap; }
   #counts button.cnt { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; background: #231c29; }
   #counts button.cnt.zero { opacity: 0.55; }
   #counts button.cnt[aria-pressed="true"] { outline: 2px solid #ffd58a; background: #3d3247; }
   #counts .more-hidden { color: #b9acc7; align-self: center; }
-  #menuModules { display: contents; }
   #bHelp { border-radius: 50%; padding: 0 7px; font-weight: bold; }
   #moreWrap { position: relative; }
-  #menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; min-width: 200px; display: flex; flex-direction: column; gap: 2px;
+  #menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; min-width: 280px; display: flex; flex-direction: column; gap: 2px;
     padding: 4px; background: #231c29; border: 1px solid #5a4a6b; box-shadow: 0 4px 12px #000a; }
   #menu button { text-align: left; border-radius: 0; background: transparent; border-color: transparent; }
   #menu button:hover, #menu button:focus-visible { background: #55426a; }
-  #legend { position: absolute; right: 12px; top: 40px; z-index: 30; width: min(440px, 92vw); padding: 10px 12px; background: #231c29;
+  #legend { position: fixed; right: 12px; top: 40px; z-index: 30; width: min(440px, 92vw); padding: 10px 12px; background: #231c29;
     border: 1px solid #5a4a6b; box-shadow: 0 4px 12px #000a; }
+  #legend[hidden] { display: none; }
+  #bLegendClose { float: right; margin: 0 0 4px 8px; padding: 0 7px; }
   #legend ul { margin: 0; padding-left: 16px; } #legend li { margin: 3px 0; }
   .sw.run { background: #3d8bd9; } .sw.blk { background: #e8a43a; } .sw.ok { background: #1fbf4a; } .sw.bad { background: #d94141; } .sw.stl { background: #8a909a; }
   .sw { display: inline-block; width: 9px; height: 9px; margin: 0 2px 0 4px; border: 1px solid #0006; }
   #attn { display: flex; flex-direction: column; padding: 2px 12px; background: #2d1a1f; border-bottom: 1px solid #7a3a3a; font-size: 12px; line-height: 1.25; }
   #attn[hidden] { display: none; }
-  #attn button.arow { display: grid; grid-template-columns: 7ch 16ch minmax(0, 1fr) minmax(0, 1fr); gap: 0 10px; align-items: baseline; width: 100%;
+  #attn button.arow { display: grid; grid-template-columns: 7ch 16ch minmax(0, 52ch) minmax(0, 1fr); gap: 0 10px; align-items: baseline; width: 100%;
     text-align: left; border-radius: 0; background: transparent; border-color: transparent; padding: 0 4px; font: inherit; }
   #attn button.arow:hover, #attn button.arow:focus-visible { background: #4a2a30; }
   #attn .st { font-weight: bold; } #attn .st.failed { color: #ff8a8a; } #attn .st.blocked { color: #ffc86a; }
@@ -51,52 +50,10 @@
   main { flex: 1; display: flex; min-height: 0; position: relative; }
   #stage { flex: 1; min-width: 0; min-height: 0; display: flex;
     padding: 4px; background: #14101a; overflow: auto; }
-  #world { position: relative; flex: none; margin: auto; --u: 2px; }
+  #world { position: relative; flex: none; margin: auto; }
   canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edges;
     cursor: default; outline: none; }
   canvas:focus-visible { outline: 2px solid #ffd58a; }
-  #boards { position: absolute; inset: 0; pointer-events: none; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .board { position: absolute; pointer-events: auto; overflow: hidden; display: flex; flex-direction: column;
-    font-size: calc(var(--u) * 5); line-height: 1.2; }
-  .board h2 { margin: 0; font-size: calc(var(--u) * 6); letter-spacing: 1px; padding: calc(var(--u) * 1.5) calc(var(--u) * 4);
-    flex: none; white-space: nowrap; }
-  #wb { left: calc(var(--u) * 8); top: calc(var(--u) * 8); width: calc(var(--u) * 468); height: calc(var(--u) * 114);
-    background: #f4f6f8; color: #20242b; border: calc(var(--u) * 2) solid #7b6a58; box-shadow: 0 calc(var(--u) * 2) 0 #0005; }
-  #wb h2 { background: #e3e8ee; border-bottom: calc(var(--u) * 0.6) solid #c0c4c8; }
-  #cols { flex: 1; display: flex; min-height: 0; }
-  .col { flex: 1; min-width: 0; display: flex; flex-direction: column; border-left: calc(var(--u) * 0.6) solid #c0c4c8; }
-  .col:first-child { border-left: 0; }
-  .col h3 { margin: 0; font-size: calc(var(--u) * 5); padding: calc(var(--u) * 1.5) calc(var(--u) * 3); flex: none; display: flex; justify-content: space-between; }
-  .col.c-prog h3 { color: #1f5fa8; } .col.c-block h3 { color: #b3261e; } .col.c-done h3 { color: #1a7f3c; } .col.c-fail h3 { color: #7a4a00; }
-  .cards { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: min-content;
-    gap: calc(var(--u) * 2); padding: calc(var(--u) * 2); align-content: start; scrollbar-width: thin; }
-  .note { font: inherit; text-align: left; border: 0; border-radius: 0; margin: 0; padding: calc(var(--u) * 1.5) calc(var(--u) * 2);
-    min-width: 0; box-shadow: calc(var(--u) * 0.8) calc(var(--u) * 0.8) 0 #0003; cursor: pointer; overflow: hidden; }
-  .li { display: flex; min-width: 0; } .li > .note { flex: 1; }
-  .note b { display: block; font-size: calc(var(--u) * 5); }
-  .note span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word;
-    font-size: calc(var(--u) * 4.4); }
-  .note:hover, .note:focus-visible { outline: calc(var(--u) * 0.8) solid #ffd58a; background-blend-mode: normal; filter: brightness(1.12); }
-  .note.sel { outline: calc(var(--u) * 0.8) solid #111; }
-  .empty { grid-column: 1 / -1; color: #5c626c; font-size: calc(var(--u) * 4.4); padding: calc(var(--u) * 1); }
-  #pr { left: calc(var(--u) * 488); top: calc(var(--u) * 8); width: calc(var(--u) * 304); height: calc(var(--u) * 114);
-    background: #b98a55; color: #2a1a0c; border: calc(var(--u) * 2) solid #5a3a1c; box-shadow: 0 calc(var(--u) * 2) 0 #0005; }
-  #pr h2 { background: #8a5f33; color: #fff4dc; }
-  #prCards { grid-template-columns: 1fr 1fr 1fr; }
-  /* the fallback: without the small wall props (pref boards off, #off=boards) the boards stand in a band above the office */
-  body:not(.kr-boards-wall) #world { margin-top: calc(var(--u) * 122); }
-  body:not(.kr-boards-wall) #wb, body:not(.kr-boards-wall) #pr { top: calc(var(--u) * -118); }
-  .pin { background: #fff8e6; padding: calc(var(--u) * 2); min-width: 0; display: flex; flex-direction: column; gap: calc(var(--u) * 1);
-    box-shadow: calc(var(--u) * 0.8) calc(var(--u) * 0.8) 0 #0004; position: relative; border-left: calc(var(--u) * 1.5) solid #888; }
-  .pin::before { content: ''; position: absolute; top: calc(var(--u) * -0.5); right: calc(var(--u) * 2); width: calc(var(--u) * 2.4);
-    height: calc(var(--u) * 2.4); border-radius: 50%; background: #d62839; }
-  .pin .br { font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(var(--u) * 4.4); }
-  .pin .meta { display: flex; gap: calc(var(--u) * 2); align-items: center; font-size: calc(var(--u) * 4.2); color: #4a3a2a; }
-  .pin .meta button { font-size: inherit; padding: 0 calc(var(--u) * 1.5); background: #ece2c8; color: #2a1a0c; border: 1px solid #8a6f4a; border-radius: 0; }
-  .pin .open { align-self: flex-start; font-size: calc(var(--u) * 4.4); font-weight: bold; text-decoration: none; background: #2a6f3a; color: #fff;
-    padding: calc(var(--u) * 0.8) calc(var(--u) * 3); border: 1px solid #144a22; }
-  .pin .open:hover, .pin .open:focus-visible { background: #2f7f42; outline: 2px solid #ffd58a; }
-  .pin.s-done { border-left-color: #1fbf4a; } .pin.s-fail { border-left-color: #d94141; } .pin.s-block { border-left-color: #e8a43a; } .pin.s-prog { border-left-color: #3d8bd9; }
   #panel { display: none; width: 340px; max-width: 48vw; flex-direction: column; background: #231c29;
     border-left: 2px solid #3d3247; padding: 10px; gap: 8px; min-height: 0; }
   #panel.open { display: flex; }
@@ -112,14 +69,14 @@
   #pDetails { color: #d8cfe2; } #pDetails summary { cursor: pointer; color: #b9acc7; }
   #pDetails dl { margin-top: 4px; max-height: 30vh; overflow: auto; }
   #pDetails .note-once { color: #9d8fb0; font-size: 11px; margin: 4px 0 0; }
-  #pBtns { align-items: center; } #pBtns .lab { color: #9d8fb0; }
+  #pBtns .lab { color: #9d8fb0; }
   button { font: inherit; background: #3d3247; color: #f2ead8; border: 1px solid #5a4a6b; padding: 3px 8px;
     cursor: pointer; border-radius: 3px; }
   button:hover, button:focus-visible { background: #55426a; outline: 1px solid #ffd58a; }
   #pSummary { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; color: #d8cfe2; max-height: 12em; overflow: auto; }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 0; }
   dt { color: #9d8fb0; } dd { margin: 0; word-break: break-all; }
-  #pBtns { display: flex; gap: 6px; flex-wrap: wrap; }
+  #pBtns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   #term { flex: 1; min-height: 140px; margin: 0; overflow: auto; background: #0b0d10; color: #b8f0b0;
     border: 1px solid #3d3247; padding: 6px; white-space: pre-wrap; word-break: break-all;
     font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
@@ -134,15 +91,12 @@
   #logBar { display: flex; gap: 6px; flex-wrap: wrap; }
   #logBar button { font-size: 11px; padding: 1px 6px; }
   #logBar button[aria-pressed="true"] { background: #55426a; border-color: #ffd58a; }
-  #term.nowrap { white-space: pre; word-break: normal; }
   [hidden] { display: none !important; }
   #batches { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
   #batches:empty { display: none; }
   .bchip { --p: 0%; background: linear-gradient(90deg, #256b35 var(--p), #3d3247 var(--p)); border-color: #5a4a6b; font-size: 12px; padding: 1px 8px; }
   .bchip.bad { border-color: #e8a43a; }
   .bchip[aria-pressed="true"] { outline: 2px solid #ffd58a; }
-  #health { padding: 3px 12px; background: #24313f; color: #cfe3f7; border-bottom: 1px solid #3f566e; font-size: 12px; }
-  #hint { padding: 5px 12px; background: #4a3a14; color: #ffe9b0; border-bottom: 1px solid #8a6f2a; }
   #timeline { flex: 1; min-width: 0; min-height: 0; overflow: auto; background: #14101a; padding: 8px 12px; }
   .tl-axis { position: relative; height: 18px; margin-left: 150px; border-bottom: 1px solid #3d3247; color: #b9acc7; font-size: 11px; }
   .tl-axis span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
@@ -156,6 +110,7 @@
   .tl-bar.k-blocked { background: #e8a43a; } .tl-bar.k-done { background: #1fbf4a; } .tl-bar.k-failed { background: #d94141; } .tl-bar.k-stale { background: #8a909a; }
   #emptyMsg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 3; pointer-events: none; text-align: center;
     background: #14101acc; color: #f2ead8; padding: 10px 16px; border: 1px solid #5a4a6b; max-width: 80%; }
+  body.api-stale #attn, body.api-stale #counts { opacity: 0.55; filter: grayscale(0.6); }
   main.stale #world, main.stale #timeline { opacity: 0.55; filter: grayscale(0.6); }
   .tl-note { color: #b9acc7; font-size: 12px; margin: 4px 0; }
   #logSearch { display: flex; gap: 6px; align-items: center; }
@@ -165,7 +120,6 @@
   #term mark { background: #ffd58a; color: #14101a; }
   #term mark.cur { background: #ff9f43; outline: 2px solid #fff; }
   .tl-empty { color: #b9acc7; padding: 12px 0; }
-  .pin .diff { font-size: calc(var(--u) * 4.2); color: #4a3a2a; }
   #copyInfo { color: #b8f0b0; font-size: 11px; min-height: 1.3em; }
   #termInfo { color: #9d8fb0; font-size: 11px; min-height: 1.3em; }
   /* modules (window.krOffice): the camera, the clickable regions and the modal panel */
@@ -184,6 +138,18 @@
   html.kr-contrast header { border-bottom: 3px solid #ffeb3b; } html.kr-contrast header h1, html.kr-contrast #age { color: #ffeb3b; }
   html.kr-contrast button { background: #000; color: #fff; border: 2px solid #ffeb3b; }
   html.kr-contrast #world { filter: contrast(1.4) saturate(1.3); }
+  html.kr-contrast #attn, html.kr-contrast #menu, html.kr-contrast #legend, html.kr-contrast #banner, html.kr-contrast #kroHealth,
+  html.kr-contrast #counts button.cnt, html.kr-contrast #counts button.cnt[aria-pressed="true"] { background: #000; color: #fff; border: 2px solid #ffeb3b; }
+  html.kr-contrast #menu button, html.kr-contrast #attn button.arow { border-color: #ffeb3b; background: #000; }
+  html.kr-contrast #menu button:hover, html.kr-contrast #menu button:focus-visible, html.kr-contrast #attn button.arow:hover, html.kr-contrast #attn button.arow:focus-visible { background: #333; }
+  html.kr-contrast #attn .why, html.kr-contrast #attn .who, html.kr-contrast #attn .st { color: #fff; }
+  html.kr-contrast #attn .more { color: #ffeb3b; border-color: transparent; }
+  html.kr-contrast #counts button.cnt.zero { opacity: 1; }
+  html.kr-contrast body.api-stale #attn, html.kr-contrast body.api-stale #counts { opacity: 0.7; }
+  @media (max-width: 699px) {
+    #attn button.arow { grid-template-columns: 7ch minmax(0, 1fr); grid-template-areas: "st who" "task task"; }
+    #attn .st { grid-area: st; } #attn .who { grid-area: who; } #attn .task { grid-area: task; } #attn .why { display: none; }
+  }
   @media (max-width: 800px) { #panel { width: 100%; max-width: none; position: absolute; inset: 0; z-index: 5; } }
 </style>
 </head>
@@ -197,46 +163,38 @@
   <div id="moreWrap">
     <button id="bMenu" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">More</button>
     <div id="menu" role="menu" aria-label="More" hidden>
-      <button id="bView" type="button" role="menuitem" title="Switch between the office and a timeline of when each job ran">timeline</button>
-      <button id="bNotify" type="button" role="menuitemcheckbox" aria-checked="false" title="Show a notification when a job finishes, fails or is blocked while this tab is in the background">notify: off</button>
-      <button id="bMore" type="button" role="menuitem" hidden title="Ask the server for 30 more, older jobs (at most 100)">load older jobs</button>
-      <span id="menuModules" role="none"></span>
-      <button id="bSettings" type="button" role="menuitem" aria-haspopup="dialog" title="High contrast and the optional modules">settings</button>
+      <button id="bView" type="button" role="menuitem" title="Switch between the office and a timeline of when each job ran">Show timeline view</button>
+      <button id="bNotify" type="button" role="menuitemcheckbox" aria-checked="false" title="Show a notification when a job finishes, fails or is blocked while this tab is in the background">Notify me when a job ends (off)</button>
+      <button id="bContrast" type="button" role="menuitemcheckbox" aria-checked="false">High contrast (off)</button>
+      <button id="bMore" type="button" role="menuitem" hidden title="Ask the server for 30 more, older jobs (at most 100)">Load older jobs</button>
     </div>
   </div>
 </header>
 <div id="legend" role="region" aria-label="How to read the office" hidden>
+  <button id="bLegendClose" type="button" aria-label="Close the legend" title="Close (Esc)">&times;</button>
   <ul>
     <li><b>Room = role.</b> Each room is one role: ceo, board, dev, qa, research, ops.</li>
     <li><b>Colour = state.</b> <span class="sw run"></span>running <span class="sw blk"></span>blocked <span class="sw ok"></span>done <span class="sw bad"></span>failed <span class="sw stl"></span>stale</li>
-    <li><b>Click a person</b> (or a note) to open the job: why, branch, log and commands.</li>
-    <li><b>Keys:</b> 1-9 open a job, j/k next or previous, / search, t timeline, r refresh, Esc close.</li>
+    <li><b>Click a person</b> (or a row of the strip) to open the job: why, branch, log and commands.</li>
+    <li><b>Keys:</b> j/k next or previous job, / search, t timeline, r refresh, Esc close.</li>
   </ul>
 </div>
 <div id="filters" role="search" aria-label="Filter jobs">
   <label>role <select id="fRole"></select></label>
-  <label>state <select id="fState"></select></label>
   <label id="lRepo" hidden>repo <select id="fRepo"></select></label>
-  <label id="lBatch" hidden>batch <select id="fBatch"></select></label>
   <input id="fText" type="search" placeholder="search id, task or branch" aria-label="Search jobs by id, task or branch" autocomplete="off">
   <span id="fInfo" role="status" aria-live="polite"></span>
   <button id="bClear" type="button" hidden>clear filters</button>
   <span id="jobCount"></span>
   <div id="batches" aria-label="Batches of jobs"></div>
 </div>
-<div id="hint" role="status" aria-live="polite" hidden></div>
-<div id="health" aria-label="Session health" hidden></div>
 <div id="banner" role="alert"></div>
 <section id="attn" aria-label="Jobs that need you" hidden></section>
 <main>
   <div id="stage"><div id="world">
     <div id="emptyMsg" role="status" hidden></div>
-    <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job. Press 1 to 9 to open a job, j and k for the next or previous job, / to search, t for the timeline."></canvas>
+    <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job. Press j and k for the next or previous job, / to search, t for the timeline."></canvas>
     <div id="regions" class="sr" role="group" aria-label="Clickable areas of the office"></div>
-    <div id="boards">
-      <section class="board" id="wb" aria-label="Task whiteboard"><h2>TASKS <span id="wbTotal"></span></h2><div id="cols"></div></section>
-      <section class="board" id="pr" aria-label="Pull request board"><h2>PULL REQUESTS</h2><div class="cards" id="prCards"></div></section>
-    </div>
   </div></div>
   <div id="timeline" role="region" aria-label="Job timeline" hidden></div>
   <aside id="panel" aria-label="Job details">
@@ -245,14 +203,11 @@
     <div id="pState" role="group" aria-label="State of the job"></div>
     <div id="pBranch"></div>
     <div id="pRun"></div>
-    <div id="pBtns" role="group" aria-label="Copy a command or the summary"><span class="lab">copy:</span><button id="bLogs" title="Copy the kr logs command"></button><button id="bAttach" title="Copy the kr attach command"></button><button id="bResume" title="Copy the kr resume command"></button><button id="bCancel" title="Copy the kr cancel command"></button><button id="bSummary" title="Copy a short Markdown summary: the 120 character summary, state, run time, branch, link, changes and tests. Not the full prompt.">summary</button></div>
+    <div id="pBtns" role="group" aria-label="Copy a command or the summary"><span class="lab">copy:</span><button id="bLogs" title="Copy the kr logs command"></button><button id="bAttach" title="Copy the kr attach command"></button><button id="bResume" title="Copy the kr resume command"></button><button id="bCancel" title="Copy the kr cancel command"></button><button id="lCopy" type="button" title="Copy the log the page holds">copy log</button><button id="bSummary" title="Copy a short Markdown summary: the 120 character summary, state, run time, branch, link, changes and tests. Not the full prompt.">summary</button></div>
     <div id="copyInfo" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="termInfo" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="logBar" role="group" aria-label="Log view">
-      <button id="lPause" type="button" aria-pressed="false">pause</button>
       <button id="lTools" type="button" aria-pressed="false" title="Show only tool calls, guard blocks and kr lines">tools only</button>
-      <button id="lWrap" type="button" aria-pressed="true" title="Wrap long lines">wrap</button>
-      <button id="lCopy" type="button">copy log</button>
     </div>
     <div id="logSearch" role="search" aria-label="Search the log">
       <input id="lSearch" type="search" placeholder="search the log" aria-label="Search the loaded part of the log" autocomplete="off" maxlength="200">

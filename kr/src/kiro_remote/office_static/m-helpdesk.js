@@ -1,7 +1,8 @@
 // kr-order: 220
 'use strict';
 // kr office module "helpdesk": one status chip in the page header with kr doctor style health. It shows ALL OK, or the
-// worst problem with its fix text.
+// worst problem, named in words ("session billed, no jobs running"), not as a command. One click opens the dialog with every
+// check, its detail and the command that fixes it (this replaces the idle-session bar and the session-health bar of the page).
 //   - The checks come from /api/health (cheap, cached 60 s by the server, no new AWS call): the AWS login, a session
 //     that still runs (it costs money), the age of the last job data, and the kr version.
 //   - Click the chip for a panel with each check, its status and the command that fixes it.
@@ -12,7 +13,7 @@
   const NAME = 'helpdesk', POLL_MS = 60000, STALE_MS = 30000;
   // A command is only ever copied when it looks exactly like one of these.
   const SAFE_CMD = /^(?:aws sso login --profile [A-Za-z0-9_.-]{1,64}|aws login|kr stop|kr upgrade|kr doctor)$/;
-  const WORDS = { aws: 'LOGIN', session: 'STOP', jobs: 'DATA' };
+  const WORDS = { aws: 'AWS login needed', session: 'session still running', jobs: 'job data is old' };   // when the server sends no `problem`
   const RANK = { ok: 0, warn: 1, bad: 2 };
 
   function cleanChecks(data) {   // only known fields, short strings; anything else is dropped
@@ -22,7 +23,7 @@
       if (!c || typeof c !== 'object') return;
       const status = c.status in RANK ? c.status : 'warn';
       out.push({ id: String(c.id || '').slice(0, 20), label: String(c.label || c.id || '?').slice(0, 40), status,
-        detail: String(c.detail || '').slice(0, 200), fix: typeof c.fix === 'string' && SAFE_CMD.test(c.fix) ? c.fix : null });
+        problem: String(c.problem || '').slice(0, 50), detail: String(c.detail || '').slice(0, 200), fix: typeof c.fix === 'string' && SAFE_CMD.test(c.fix) ? c.fix : null });
     });
     return out;
   }
@@ -31,7 +32,7 @@
     if (!checks) return { status: 'unknown', word: '?' };
     let worst = null;
     checks.forEach(c => { if (c.status !== 'ok' && (!worst || RANK[c.status] > RANK[worst.status])) worst = c; });
-    return worst ? { status: worst.status, word: WORDS[worst.id] || 'CHECK', fix: worst.fix || worst.detail || worst.label } : { status: 'ok', word: 'ALL OK', fix: '' };
+    return worst ? { status: worst.status, word: worst.problem || WORDS[worst.id] || 'check needed', fix: worst.fix || worst.detail || worst.label } : { status: 'ok', word: 'ALL OK', fix: '' };
   }
 
   krOffice.register({
@@ -39,7 +40,7 @@
     summarize, cleanChecks, safeCommand: c => SAFE_CMD.test(String(c)),
     init(api) {
       const th = api.theme;
-      let checks = null, fetchedAt = 0, failed = false, busy = false;
+      let checks = null, fetchedAt = 0, reportAt = 0, failed = false, busy = false;
       const metaEl = document.querySelector('meta[name="kr-token"]');
       const token = metaEl && metaEl.content && !metaEl.content.startsWith('__KR_') ? metaEl.content : '';
 
@@ -50,18 +51,28 @@
           ? window.krDemo.api('/api/health' + (api.flag('health') ? '?mode=' + encodeURIComponent(api.flag('health')) : ''))
           : fetch('/api/health', { headers: { 'X-Kr-Token': token }, cache: 'no-store', signal: AbortSignal.timeout(20000) })
             .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
-        return p.then(d => { const c = cleanChecks(d); checks = c; failed = !c; fetchedAt = Date.now(); },
+        return p.then(d => { const c = cleanChecks(d); checks = c; reportAt = (d && Number(d.generated_at) > 0 ? Number(d.generated_at) * 1000 : Date.now()); failed = !c; fetchedAt = Date.now(); },
           () => { failed = true; fetchedAt = Date.now(); }).then(() => { busy = false; refresh(); }, () => { busy = false; });
       }
-      api.on('tick', () => { if (!document.hidden && Date.now() - fetchedAt >= POLL_MS) load(); });   // dies with the module
+      api.on('tick', () => { if (!document.hidden && Date.now() - fetchedAt >= POLL_MS) load(); else refresh(); });   // dies with the module
       load();
 
-      function state() { return failed ? { status: 'unknown', word: '?' } : summarize(checks); }
+      // The server caches the report for 60 s: a job that started after it was made ends the "no jobs running" warning at once.
+      const startedAfterReport = j => j.state === 'running' && Date.parse(j.started_at) > reportAt;
+      function current() {
+        if (!checks || !api.jobs().some(startedAfterReport)) return checks;
+        return checks.map(c => (c.id === 'session' && c.status !== 'ok' && /no job running/.test(c.detail)
+          ? Object.assign({}, c, { status: 'ok', detail: 'A session is running and is in use.', fix: null }) : c));
+      }
+      const mainEl = document.querySelector('main');
+      const offline = () => !!mainEl && mainEl.classList.contains('stale');   // the page cannot reach the API: the checks are not current either
+      function state() { return offline() ? { status: 'bad', word: 'OFFLINE' } : failed ? { status: 'unknown', word: '?' } : summarize(current()); }
       function labelText() {
         const s = state();
+        if (offline()) return 'Health: the office cannot reach the API, so the checks are not current.';
         if (s.status === 'unknown') return 'Health: not known yet. Click for the checks.';
         if (s.status === 'ok') return 'Health: everything is fine. Click for the checks.';
-        const bad = (checks || []).filter(c => c.status !== 'ok').map(c => c.label);
+        const bad = (current() || []).filter(c => c.status !== 'ok').map(c => c.label);
         return 'Health: a problem with ' + bad.join(', ') + '. Click for the fix.';
       }
       const chip = api.el('button', { id: 'kroHealth', type: 'button', 'aria-haspopup': 'dialog', on: { click: () => openPanel() } });
@@ -69,13 +80,14 @@
       if (hdr) hdr.insertBefore(chip, help && help.parentNode === hdr ? help : null);
       function refresh() {
         const s = state();
-        chip.textContent = s.status === 'unknown' ? 'health: ?' : s.status === 'ok' ? s.word : s.word + ': ' + String(s.fix).slice(0, 80);
+        chip.textContent = s.status === 'unknown' ? 'health: ?' : s.word;   // ALL OK, or the problem in words
         chip.setAttribute('aria-label', labelText());
         chip.title = labelText();
         chip.setAttribute('data-status', s.status);
         chip.style.borderColor = s.status === 'ok' ? th.good : s.status === 'bad' ? th.bad : s.status === 'warn' ? th.warn : th.stale;
       }
       refresh();
+      if (mainEl && window.MutationObserver) new MutationObserver(refresh).observe(mainEl, { attributes: true, attributeFilter: ['class'] });
 
       function copyText(text, note) {
         if (!SAFE_CMD.test(text)) return;
@@ -109,7 +121,7 @@
             const s = state();
             el.appendChild(api.el('p', { text: s.status === 'ok' ? 'All checks pass.' : s.status === 'unknown'
               ? 'The health checks could not be read from the office server.' : 'Something needs a look. Fix it in your terminal.' }));
-            (checks || []).forEach(c => {
+            (current() || []).forEach(c => {
               const row = api.el('div', { className: 'kr-hd-row' });
               row.appendChild(api.el('div', { className: 'kr-hd-head' }, [
                 api.el('span', { text: c.label }),

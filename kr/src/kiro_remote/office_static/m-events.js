@@ -1,8 +1,8 @@
 // kr-order: 40
 'use strict';
 // kr office module "events": visible events and character moods, driven by the event bus.
-//   job:finished  confetti and a "Yay!" bubble          job:failed   a flashing red lamp, a coworker brings coffee
-//   job:blocked   a stop sign at the desk               job:resumed  a small wave and "Hi!"
+//   job:failed    a flashing red lamp, a coworker brings coffee      job:blocked  a stop sign at the desk
+//   job:resumed   a small wave and "Hi!"
 //   late heartbeat (a running job 60 to 90 s without one): a sweat drop      stale job: hood up, closed eyes, floating z
 //   faces: a small smile after the tests pass, a frown and brows after repeated test failures, a sweat drop on the temple
 //   when a running job has used 90 % of its time limit (a guess: KR_JOB_TIMEOUT is not sent to the page, see JOB_TIMEOUT)
@@ -13,7 +13,7 @@
 (function () {
   const NAME = 'events', MAX_FX = 8, MAX_MARKS = 24, LATE_FROM = 60, STALE_AT = 90;
   const JOB_TIMEOUT = 27000, NEAR_TIMEOUT = 0.9;   // seconds: the developer.yaml default of KR_JOB_TIMEOUT (kr-remote itself defaults to 8 h)
-  const DUR = { ok: 4000, bad: 8000, block: 6000, wave: 3000 };
+  const DUR = { bad: 8000, block: 6000, wave: 3000 };
   const ROLES = ['ceo', 'board', 'dev', 'qa', 'research', 'ops'];
   const SLOTS = [];
   const addSlot = (pool, x, y) => SLOTS.push({ pool, x, y });
@@ -24,7 +24,7 @@
   [546, 628, 710].forEach(x => addSlot('qa', x, 122));
   addSlot('research', 650, 248); addSlot('research', 744, 248);
   addSlot('ops', 650, 362); addSlot('ops', 744, 362);
-  const fx = [], PAL = ['good', 'accent', 'info', 'bad', 'warn', 'paper'];
+  const fx = [];
   for (let i = 0; i < MAX_FX; i++) fx.push({ live: false, kind: '', id: '', x: 0, y: 0, t0: 0, dur: 0, reg: null });
   let late = [], sleepy = [], happy = [], grumpy = [], hurried = [], ensureSwitch = () => {}, lamp = false;
   const role = r => (r === 'judge' ? 'board' : (ROLES.indexOf(r) >= 0 ? r : 'dev'));
@@ -57,7 +57,7 @@
       const seat = id => { const i = seatOf.get(id); return i === undefined ? null : SLOTS[i]; };
 
       /* timed effects: a fixed pool, no allocation while drawing */
-      const LABEL = { ok: 'finished well', bad: 'failed', block: 'was blocked by the guard', wave: 'was resumed' };
+      const LABEL = { bad: 'failed', block: 'was blocked by the guard', wave: 'was resumed' };
       function start(kind, job, initial) {
         if (initial || !on() || document.hidden || !job) return;
         syncSeats(api.jobs());
@@ -71,7 +71,6 @@
         f.reg = api.regions.add({ id: 'fx-' + fx.indexOf(f), x: s.x - 18, y: s.y - 30, w: 36, h: 44, z: 5, cursor: 'pointer',
           label: 'Job ' + String(job.short || job.id).slice(0, 12) + ' ' + LABEL[kind] + ': open it', onClick() { api.openJob(job.id); } });
       }
-      api.on('job:finished', e => start('ok', e.job, e.initial));
       api.on('job:failed', e => start('bad', e.job, e.initial));
       api.on('job:blocked', e => start('block', e.job, e.initial));
       api.on('job:resumed', e => start('wave', e.job, e.initial));
@@ -137,8 +136,7 @@
         if (!f.live) continue;
         const age = (now - f.t0) / 1000;
         if (age * 1000 >= f.dur) { endFx(f); continue; }
-        if (f.kind === 'ok') drawCheer(api, f, age, red);
-        else if (f.kind === 'bad') drawFail(api, f, age, red);
+        if (f.kind === 'bad') drawFail(api, f, age, red);
         else if (f.kind === 'block') drawStop(api, f, age, red);
         else drawWave(api, f, age, red);
       }
@@ -151,18 +149,6 @@
     api.rect(x - w / 2 - 1, y - 10, w + 2, 10, th.paperInk); api.rect(x - w / 2, y - 9, w, 8, th.paper);
     api.rect(x - 1, y, 3, 2, th.paperInk); api.rect(x, y - 1, 1, 1, th.paper);
     api.text(str, x, y - 4.5, th.paperInk, 5);
-  }
-  function drawCheer(api, f, age, red) {
-    const th = api.theme;
-    if (age < 3) bubble(api, f.x, f.y - 36, 'Yay!');
-    if (red) { for (let i = 0; i < 6; i++) api.rect(f.x - 14 + i * 5, f.y - 24 + (i % 3) * 3, 2, 2, th[PAL[i]]); return; }
-    for (let i = 0; i < 18; i++) {   // deterministic pieces: a burst that falls with gravity
-      const vx = ((i * 37) % 13 - 6) * 5, vy = -30 - (i * 13) % 28, a = age - (i % 3) * 0.08;
-      if (a < 0) continue;
-      const y = f.y - 24 + vy * a + 35 * a * a;
-      if (y > f.y + 12) continue;
-      api.rect(f.x + vx * a, y, i % 2 ? 2 : 1, i % 2 ? 1 : 2, th[PAL[i % 6]]);
-    }
   }
   function drawFail(api, f, age, red) {
     const th = api.theme, x = f.x + 22, y = f.y - 9, lit = red || Math.floor(age * 4) % 2 === 0;

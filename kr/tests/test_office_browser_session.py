@@ -57,8 +57,9 @@ def test_batch_chips_filter_and_the_timeline_lists_the_same_jobs(browser, base):
     chips = browser.js("Array.from(document.querySelectorAll('.bchip')).map(b => b.textContent)")
     assert any(c.startswith("fan 4a1b2c: 0 of 3 done") for c in chips) and any(c.startswith("flow release: 0 of 2") for c in chips)
     browser.js("(() => { Array.from(document.querySelectorAll('.bchip')).find(b => b.textContent.startsWith('fan')).click(); return 1; })()")
-    assert browser.wait("document.querySelectorAll('.note').length === 3")
-    assert browser.js("document.getElementById('fBatch').value") == "fan 4a1b2c"
+    assert browser.wait("window.__shown().length === 3")
+    assert "batch=fan" in browser.js("decodeURIComponent(location.hash)")  # the chip is the batch filter, and the address keeps it
+    assert browser.js("document.querySelector('.bchip[aria-pressed=true]').textContent").startswith("fan 4a1b2c")
     browser.js("(() => { document.getElementById('bView').click(); return 1; })()")
     assert browser.wait("document.getElementById('timeline').hidden === false && document.querySelectorAll('.tl-row').length === 3")
     assert browser.js("document.getElementById('stage').style.display") == "none"
@@ -80,18 +81,23 @@ def test_batch_chips_filter_and_the_timeline_lists_the_same_jobs(browser, base):
     assert console_errors(browser) == 0
 
 
-def test_an_idle_session_shows_the_hint_and_a_running_job_hides_it(browser, quiet_base):
+CHIP = "document.getElementById('kroHealth')"
+
+
+def test_an_idle_session_names_the_problem_in_the_chip_and_the_dialog_says_more(browser, quiet_base):
     open_page(browser, f"{quiet_base}/?token=tok")
-    hint = browser.wait("(() => { const h = document.getElementById('hint'); return h.hidden ? '' : h.textContent; })()")
-    assert "probably still up with no job running" in hint and "kr stop --all" in hint and "30m" in hint
-    keep_shot(browser, "idle-hint.png")
+    chip = browser.wait(f"(() => {{ const c = {CHIP}; return c && c.textContent !== 'ALL OK' && c.textContent !== 'health: ?' ? c.textContent : ''; }})()")
+    assert chip == "session billed, no jobs running"  # the problem in words, not a command
+    assert browser.js("document.getElementById('hint') === null && document.getElementById('health') === null") is True
+    keep_shot(browser, "idle-chip.png")
+    browser.js(f"(() => {{ {CHIP}.click(); return 1; }})()")
+    text = browser.wait("(() => { const d = document.querySelector('.kro-dialog'); return d ? d.textContent : ''; })()")
+    assert "kr stop" in text and "30 min" in text and "billed until it ends" in text
 
 
-def test_a_running_job_means_no_idle_hint(browser, base):
+def test_a_running_job_means_no_session_warning(browser, base):
     open_page(browser, f"{base}/?token=tok")  # the stub has a running job and no session source
-    count_requests(browser)
-    browser.wait("window.__hits.filter(u => u.includes('/api/session')).length >= 2", seconds=30)  # the second reply is handled: the first one was
-    assert browser.js("document.getElementById('hint').hidden") is True
+    browser.wait(f"{CHIP} && {CHIP}.textContent === 'ALL OK'")
 
 
 def test_an_expired_login_shows_the_fix_in_the_banner(browser, expired_base):

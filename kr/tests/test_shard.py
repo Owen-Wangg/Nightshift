@@ -152,6 +152,13 @@ def test_combine_exit_is_zero_only_when_every_shard_passed():
     assert shard.combine_exit([ok], interrupted=True) == 130
 
 
+def test_a_shard_with_no_tests_fails_only_when_no_shard_ran_tests():
+    empty = ShardResult(1, ["tests/test_fixtures_only.py"], "no tests", shard.NO_TESTS)
+    assert shard.combine_exit([ShardResult(0, ["a.py"], "passed", 0), empty]) == 0
+    assert shard.combine_exit([empty]) == 1
+    assert shard.combine_exit([ShardResult(0, ["a.py"], "failed", shard.NO_TESTS)]) == 1
+
+
 def test_report_has_table_failed_ids_and_unfinished_shards():
     results = [ShardResult(0, ["a.py"], "failed", 1, seconds=12.4, summary="1 failed in 1s", failed_ids=["a.py::t"]),
                ShardResult(1, ["b.py", "c.py"], "not started", error="boom")]

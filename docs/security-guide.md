@@ -56,6 +56,7 @@ Templates: `kr/src/kiro_remote/templates/base.yaml` (shared, deployed by
 
 `kr office` starts an HTTP server on `127.0.0.1` for as long as the command runs. It is read-only: it reads the S3 copy of one developer's job folders with that developer's own AWS credentials and the local `state.json`, and starts or changes nothing.
 
+- The browser stores only small settings: keys that start with `kr-office-pref-` and one on/off flag for notifications (`krOfficeNotify`). No token and no job data is stored in `localStorage` or `sessionStorage`.
 - **What the token grants.** Anyone who holds the token can read the newest jobs (30 by default, at most 100) of that developer: prompts (up to 4000 characters), log tails and session ids. Logs are shown as written, not redacted.
 - **Checks on each request.** The `Host` header must be `127.0.0.1:PORT` or `localhost:PORT`. Requests with `Sec-Fetch-Site` of `cross-site` or `same-site` get 403. `/api/*` needs the token in the `X-Kr-Token` header. `/` takes the token in the query, a one-time `/open/<ticket>` (when `KR_OFFICE_HIDE_TOKEN=1`) or the cookie. No CORS headers are sent. `/static/` needs no token and serves only the page's own known file types.
 - **Page content.** Scripts run only with a per-response nonce; the page writes job text with `textContent`. Bidirectional, zero-width and control characters in job text are shown as escapes. Styles run only with the same per-response nonce (no inline styles), and `/static/index.html` returns 404 (the page is served only at `/`).

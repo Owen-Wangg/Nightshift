@@ -20,9 +20,9 @@ def test_every_stub_module_registers_and_the_page_stays_quiet(browser, base, tmp
     open_demo(browser, base)
     mods = browser.js("krOffice.modules()")
     assert sorted(m["name"] for m in mods) == sorted(STUBS)
-    assert {m["name"]: m["state"] for m in mods} == {n: ("off" if n == "accountant" else "ok") for n in STUBS}  # the accountant is opt-in
+    assert {m["name"]: m["state"] for m in mods} == {n: "ok" for n in STUBS}
     assert console_errors(browser) == 0
-    assert browser.js("document.querySelectorAll('.note').length") == 21  # the office itself is unchanged
+    assert browser.js("window.__shown().length") == 21  # the office itself is unchanged
 
 
 def test_a_module_that_throws_is_switched_off_alone_and_reported_once(browser, base):
@@ -38,11 +38,11 @@ def test_a_module_that_throws_is_switched_off_alone_and_reported_once(browser, b
     browser.wait("window.__fine >= 1 && krOffice.modules().find(m => m.name === 'boom-on').state === 'error'")
     states = {m["name"]: m["state"] for m in browser.js("krOffice.modules()")}
     assert states["boom-init"] == states["boom-draw"] == states["boom-on"] == "error" and states["fine"] == "ok"
-    assert all(states[n] == "ok" for n in STUBS if n != "accountant")
+    assert all(states[n] == "ok" for n in STUBS)
     wait_frame(browser, 60)  # more frames: the failing draw hook must not log again
     logged = browser.js("window.__logged")
     assert sum('"boom-draw"' in m for m in logged) == 1 and sum('"boom-init"' in m for m in logged) == 1 and sum('"boom-on"' in m for m in logged) == 1
-    assert browser.js("document.querySelectorAll('.note').length") == 21  # the page itself went on
+    assert browser.js("window.__shown().length") == 21  # the page itself went on
 
 
 def test_off_flag_switches_modules_off_and_survives_filters(browser, base):
@@ -50,14 +50,14 @@ def test_off_flag_switches_modules_off_and_survives_filters(browser, base):
     states = {m["name"]: m["state"] for m in browser.js("krOffice.modules()")}
     assert states["boards"] == "off" and states["hover"] == "off" and states["phone"] == "ok"
     browser.js("(() => { const s = document.getElementById('fRole'); s.value = 'qa'; s.dispatchEvent(new Event('change')); return 1; })()")
-    browser.wait("document.querySelectorAll('.note').length === 2")
+    browser.wait("window.__shown().length === 2")
     assert "off=boards" in browser.js("location.hash") and "role=qa" in browser.js("location.hash")  # the flag is kept
 
 
 def test_the_world_is_the_office_and_has_no_annex_or_rooms(browser, base):
     open_demo(browser, base)
     module_api(browser)
-    assert browser.js("window.__api.t1.world") == {"w": 800, "h": 390, "office": {"x": 0, "y": 0, "w": 800, "h": 390}}
+    assert browser.js("window.__api.t1.world") == {"w": 800, "h": 390}
     assert browser.js("typeof window.__api.t1.rooms") == "undefined"
     # the world fits the stage: the canvas is as wide as the stage allows and is not taller than it
     fit = browser.js("(() => { const c = document.getElementById('cv').getBoundingClientRect(), s = document.getElementById('stage').getBoundingClientRect();"
@@ -103,19 +103,13 @@ def test_css_works_under_the_page_csp_and_prefs_keep_to_one_prefix(browser, base
     assert console_errors(browser) == 0
 
 
-def test_settings_dialog_has_high_contrast_and_one_switch_per_optional_module(browser, base):
+def test_high_contrast_is_a_toggle_in_the_more_menu(browser, base):
     open_demo(browser, base)
-    browser.js("(() => { document.getElementById('bSettings').click(); return 1; })()")
-    browser.wait("document.querySelector('.kro-dialog') !== null")
-    labels = browser.js("Array.from(document.querySelectorAll('.kro-dialog label')).map(l => l.textContent)")
-    assert labels[0] == "High contrast" and len(labels) == 5
-    assert [x.split(":")[0].split(" (")[0] for x in labels[1:]] == ["Accountant", "Daily report", "Flow blueprint", "Failure triage board"]
-    boxes = browser.js("Array.from(document.querySelectorAll('.kro-dialog input[type=checkbox]')).map(b => b.checked)")
-    assert boxes == [False, False, True, True, True]  # the accountant is off by default
-    browser.js("(() => { document.querySelector('.kro-dialog input[type=checkbox]').click(); return 1; })()")
+    assert browser.js("document.getElementById('bContrast').textContent") == "High contrast (off)"
+    browser.js("(() => { document.getElementById('bContrast').click(); return 1; })()")
     assert browser.js("document.documentElement.classList.contains('kr-contrast')") is True
+    assert browser.js("document.getElementById('bContrast').textContent") == "High contrast (on)"
+    assert browser.js("document.getElementById('bContrast').getAttribute('aria-checked')") == "true"
     assert browser.js("JSON.parse(localStorage.getItem('kr-office-pref-contrast'))") is True
-    browser.js("(() => { document.querySelectorAll('.kro-dialog input[type=checkbox]')[1].click(); return 1; })()")
-    assert browser.js("JSON.parse(localStorage.getItem('kr-office-pref-module-accountant'))") is True
-    assert browser.js("Array.from(document.querySelectorAll('.kro-dialog button')).some(b => b.textContent === 'Open: report')") is True
+    assert browser.js("document.getElementById('bSettings')") is None
     assert console_errors(browser) == 0

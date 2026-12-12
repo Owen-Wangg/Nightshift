@@ -110,6 +110,27 @@ def test_a_running_session_warns_with_kr_stop():
     assert session["status"] == "warn" and session["fix"] == "kr stop" and report["overall"] == "warn"
 
 
+def session_report(rows, jobs):
+    class Data:
+        profile = None
+
+        def jobs(self):
+            return {"jobs": jobs}
+
+    return by_id(office.health_report(Data(), {"sessions": rows}, now=1_800_000_000))["session"]
+
+
+def test_a_session_is_a_problem_only_when_it_is_billed_and_idle():
+    up = {"probably_alive": True, "idle_seconds": 1800, "age_seconds": 3600}
+    billed = session_report([up], [{"state": "finished"}])
+    assert billed["status"] == "warn" and billed["fix"] == "kr stop" and billed["problem"] == "session billed, no jobs running"
+    assert "idle for 30 min" in billed["detail"]
+    assert session_report([up], [{"state": "running", "beat_age": 5}])["status"] == "ok"  # a job runs on it: no warning
+    assert session_report([dict(up, idle_seconds=60)], [])["status"] == "ok"  # only just used
+    limit = session_report([dict(up, idle_seconds=60, age_seconds=7.5 * 3600)], [{"state": "running", "beat_age": 5}])
+    assert limit["status"] == "warn" and limit["problem"] == "session ends soon (8 h limit)" and limit["fix"] is None  # busy, but jobs end with it
+
+
 def test_the_report_is_cached_for_sixty_seconds():
     rows = {"sessions": []}
     srv, thread = serve(StubS3(), sessions=lambda: rows)
@@ -160,9 +181,11 @@ def test_summary_picks_the_worst_check_and_names_the_problem():
     assert run({"checks": [ok]})["sum"] == {"status": "ok", "word": "ALL OK", "fix": ""}
     warn = {"id": "session", "label": "S", "status": "warn", "detail": "x", "fix": "kr stop"}
     bad = {"id": "aws", "label": "A", "status": "bad", "detail": "x", "fix": "aws login"}
-    assert run({"checks": [ok, warn]})["sum"] == {"status": "warn", "word": "STOP", "fix": "kr stop"}
-    assert run({"checks": [warn, bad]})["sum"] == {"status": "bad", "word": "LOGIN", "fix": "aws login"}
-    assert run({"checks": [{"id": "zzz", "status": "warn"}]})["sum"]["word"] == "CHECK"
+    assert run({"checks": [ok, warn]})["sum"] == {"status": "warn", "word": "session still running", "fix": "kr stop"}
+    assert run({"checks": [warn, bad]})["sum"] == {"status": "bad", "word": "AWS login needed", "fix": "aws login"}
+    assert run({"checks": [{"id": "zzz", "status": "warn"}]})["sum"]["word"] == "check needed"
+    named = {"id": "session", "label": "S", "status": "warn", "problem": "session billed, no jobs running", "detail": "x", "fix": "kr stop"}
+    assert run({"checks": [ok, named]})["sum"]["word"] == "session billed, no jobs running"  # the chip names the problem, not the command
     assert run({"checks": []})["none"] == {"status": "unknown", "word": "?"}
 
 

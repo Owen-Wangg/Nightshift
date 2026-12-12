@@ -16,11 +16,11 @@ from test_office_browser import (  # noqa: F401 - the fixtures are used by name
 CHIP = "document.getElementById('kroHealth')"
 
 
-def test_the_chip_is_in_the_header_and_shows_the_worst_problem_with_its_fix(browser, base):
-    open_demo(browser, base, "#still=1")
-    browser.wait(f"{CHIP} && {CHIP}.textContent.startsWith('STOP')")
+def test_the_chip_is_in_the_header_and_names_the_worst_problem_in_words(browser, base):
+    open_demo(browser, base, "#still=1&health=session")
+    browser.wait(f"{CHIP} && {CHIP}.textContent.startsWith('session')")
     assert browser.js(f"{CHIP}.parentElement.tagName") == "HEADER"
-    assert browser.js(f"{CHIP}.textContent") == "STOP: kr stop"
+    assert browser.js(f"{CHIP}.textContent") == "session billed, no jobs running"  # the problem, not "kr stop"
     assert browser.js(f"{CHIP}.getAttribute('data-status')") == "warn"
     assert browser.js("document.querySelectorAll('#regions button[aria-label^=\"Help desk\"]').length") == 0  # no room, no region
     keep_shot(browser, "health-chip-warn.png")
@@ -28,8 +28,8 @@ def test_the_chip_is_in_the_header_and_shows_the_worst_problem_with_its_fix(brow
 
 
 def test_click_opens_the_panel_with_copy_only_commands_and_escape_closes(browser, base):
-    open_demo(browser, base, "#still=1")
-    browser.wait(f"{CHIP} && {CHIP}.textContent.startsWith('STOP')")
+    open_demo(browser, base, "#still=1&health=session")
+    browser.wait(f"{CHIP} && {CHIP}.textContent.startsWith('session')")
     browser.js(f"(() => {{ {CHIP}.click(); return 1; }})()")
     text = browser.wait("(() => { const d = document.querySelector('.kro-dialog'); return d && d.textContent; })()")
     for part in ("AWS login", "Session", "Job data", "kr version", "kr stop", "kr upgrade", "WARNING", "read-only"):
@@ -43,8 +43,8 @@ def test_click_opens_the_panel_with_copy_only_commands_and_escape_closes(browser
 
 def test_an_expired_login_shows_the_login_command_and_all_fine_shows_all_ok(browser, base):
     open_demo(browser, base, "#still=1&health=aws")
-    browser.wait(f"{CHIP} && {CHIP}.textContent.startsWith('LOGIN')")
-    assert browser.js(f"{CHIP}.textContent") == "LOGIN: aws sso login --profile demo"
+    browser.wait(f"{CHIP} && {CHIP}.textContent.startsWith('AWS login')")
+    assert browser.js(f"{CHIP}.textContent") == "AWS login expired"
     assert browser.js(f"{CHIP}.getAttribute('data-status')") == "bad"
     browser.js(f"(() => {{ {CHIP}.click(); return 1; }})()")
     text = browser.wait("(() => { const d = document.querySelector('.kro-dialog'); return d && d.textContent; })()")

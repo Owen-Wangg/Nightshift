@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""The live log of kr office in Chromium: pausing, job switches and hidden tabs. (opt in with KR_BROWSER_TESTS=1)."""
+"""The live log of kr office in Chromium: job switches and hidden tabs. (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 
@@ -39,24 +39,8 @@ def running_base():
 
 
 def click_note(browser, short: str) -> None:
-    browser.wait(f"Array.from(document.querySelectorAll('.note')).some(n => n.textContent.includes('{short}'))")
-    browser.js(f"(() => {{ Array.from(document.querySelectorAll('.note')).find(n => n.textContent.includes('{short}')).click(); return 1; }})()")
-
-
-def test_a_paused_log_keeps_its_view_while_polls_bring_new_text(browser, running_base):
-    store, url = running_base
-    open_page(browser, f"{url}/?token=tok")
-    click_note(browser, J1[-4:])
-    browser.wait("document.getElementById('term').textContent.includes('alpha-line')")
-    count_requests(browser)
-    browser.js("(() => { document.getElementById('lPause').click(); return 1; })()")
-    frozen = browser.js("document.getElementById('term').textContent")
-    store.put(J1, "output.log", "alpha-line\nnew-line\n")
-    start = hits(browser, "/log")
-    browser.wait(f"window.__hits.filter(u => u.includes('/log')).length >= {start + 2}", seconds=30)  # polls ran after the text changed
-    assert browser.js("document.getElementById('term').textContent") == frozen  # paused: the view stays
-    browser.js("(() => { document.getElementById('lPause').click(); return 1; })()")
-    browser.wait("document.getElementById('term').textContent.includes('new-line')")  # the kept text shows on resume
+    """Open a job of the page (it has no note to click: the jobs are characters on the canvas)."""
+    browser.wait(f"window.__open('{short}')")
 
 
 def test_switching_jobs_mid_request_never_shows_the_old_jobs_log(browser, running_base):
@@ -64,9 +48,9 @@ def test_switching_jobs_mid_request_never_shows_the_old_jobs_log(browser, runnin
     open_page(browser, f"{url}/?token=tok")
     count_requests(browser)
     store.delays[f"{J1}/output.log"] = 1.5
-    browser.wait(f"['{J1[-4:]}', '{J2[-4:]}'].every(k => Array.from(document.querySelectorAll('.note')).some(n => n.textContent.includes(k)))")
+    browser.wait("window.__shown().length === 2")
     # both clicks in one call: on a loaded machine two calls can be further apart than the slow read, and the first job would poll again
-    browser.js(f"(() => {{ for (const k of ['{J1[-4:]}', '{J2[-4:]}']) Array.from(document.querySelectorAll('.note')).find(n => n.textContent.includes(k)).click(); return 1; }})()")
+    browser.js(f"(() => {{ for (const k of ['{J1[-4:]}', '{J2[-4:]}']) window.__open(k); return 1; }})()")
     browser.wait("document.getElementById('term').textContent.includes('beta-line')")
     end = time.time() + 20
     while not store.answered and time.time() < end:

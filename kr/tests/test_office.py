@@ -188,11 +188,11 @@ def test_jobs_fields_order_and_limit(server, s3):
     assert running.pop("elapsed") > 0 and 0 <= running.pop("beat_age") <= 5  # both depend on the clock
     assert running == {"id": J2, "short": "0a1b", "role": "ops", "role_source": "inferred",
                        "mode": "exec", "repo": None, "engine": None, "engine_unavailable": None,
-                       "summary": "npm test " + "x" * 111, "prompt": "npm test " + "x" * 200, "state": "running", "exit_code": None,
+                       "summary": "npm test " + "x" * 110 + "\u2026", "prompt": "npm test " + "x" * 200, "state": "running", "exit_code": None,
                        "started_at": "2026-12-03T23:00:00Z", "activity": "tool", "last_line": "[tool] Read a", "last_tool": "Read a",
                        "tools": 1, "subagents": 0, "blocked": 0,
                        "branch": None, "branch_source": None, "links": {"compare": None, "pr": None}, "result": None,
-                       "elapsed_approx": False, "live_log": False, "batch": None, "blocked_last": None, "subagent_names": [],
+                       "elapsed_approx": False, "batch": None, "blocked_last": None, "subagent_names": [],
                        "error_line": None, "tests": None, "model": None, "base": None, "resume_of": None,
                        "flow": None, "step": None, "task": None, "round": 0, "depends_on": []}
     assert done["state"] == "finished" and done["exit_code"] == 0 and done["activity"] == "done"
@@ -215,6 +215,14 @@ def test_jobs_show_the_engine_and_why_it_was_unavailable(server, s3):
     assert jobs[J1]["engine"] == "claude"
     assert jobs[J1]["engine_unavailable"] == {"reason": "bedrock-throttle", "message": "Bedrock is throttling requests"}
     assert jobs[J2]["engine"] == "kiro" and jobs[J2]["engine_unavailable"] is None
+
+
+def test_a_summary_cut_at_120_characters_ends_with_an_ellipsis(server, s3):
+    finished_job(s3, J1, "0", spec={"mode": "run", "prompt": "w" * 300})
+    finished_job(s3, J2, "0", spec={"mode": "run", "prompt": "y" * 120})
+    jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
+    assert jobs[J1]["summary"] == "w" * 119 + "\u2026" and len(jobs[J1]["summary"]) == 120
+    assert jobs[J2]["summary"] == "y" * 120  # exactly 120 is not cut: no ellipsis
 
 
 def test_jobs_returns_at_most_30_newest(server, s3):
@@ -895,7 +903,7 @@ def test_live_tail_gives_a_running_job_its_activity_while_the_mounted_log_is_sta
     running_job(s3, J1)
     put_live(s3, J1, "old line\n[tool] Read a\n[tool] Sub-agent: check\n", size=5000)
     job = api(server, "/api/jobs")[2]["jobs"][0]
-    assert job["live_log"] is True and job["activity"] == "subagent" and job["subagents"] == 1
+    assert job["activity"] == "subagent" and job["subagents"] == 1
     assert job["last_line"] == "[tool] Sub-agent: check"
 
 
@@ -903,7 +911,7 @@ def test_live_tail_is_ignored_when_the_mounted_log_is_as_long(server, s3):
     running_job(s3, J1, log="[tool] Read a\n")
     put_live(s3, J1, "[tool] Read a\n")  # the same log: nothing to gain
     job = api(server, "/api/jobs")[2]["jobs"][0]
-    assert job["live_log"] is False and job["activity"] == "tool"
+    assert job["activity"] == "tool"
 
 
 def test_unchanged_live_tail_costs_a_304_not_a_download(s3):
@@ -914,14 +922,14 @@ def test_unchanged_live_tail_costs_a_304_not_a_download(s3):
     meta = office.read_meta(s3, BUCKET, prefix)
     first = office.read_job(s3, BUCKET, prefix, _time.time(), meta)
     second = office.read_job(s3, BUCKET, prefix, _time.time(), meta)
-    assert s3.not_modified == 1 and first["activity"] == second["activity"] == "tool" and second["live_log"] is True
+    assert s3.not_modified == 1 and first["activity"] == second["activity"] == "tool"
 
 
 def test_a_live_tail_that_cannot_be_read_never_breaks_the_job(server, s3):
     running_job(s3, J1, log="[tool] Read a\n")
     s3.key_errors[key(J1, "log-tail-live")] = ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
     job = api(server, "/api/jobs")[2]["jobs"][0]
-    assert "error" not in job and job["live_log"] is False and job["activity"] == "tool"
+    assert "error" not in job and job["activity"] == "tool"
 
 
 def test_log_view_serves_the_live_tail_without_rewinding_the_offset(server, s3):
@@ -1271,11 +1279,11 @@ def test_cmd_office_gives_the_server_a_reader_of_the_local_session_record(monkey
     assert c.cmd_office(Ctx(), 0, False, 12) == 0
     assert seen["args"][-1] == 12 and seen["kwargs"]["profile"] == "dev"
     info = seen["kwargs"]["sessions"]()
-    assert info["idle_timeout"] == 3600 and info["unreadable"] is False
+    assert info["idle_timeout"] == 3600
     (row,) = info["sessions"]
     assert row["probably_alive"] is True and 600 < row["idle_seconds"] < 800 and row["current"] is True
     state._unreadable = True
-    assert seen["kwargs"]["sessions"]() == {"sessions": [], "idle_timeout": 3600, "unreadable": True,
+    assert seen["kwargs"]["sessions"]() == {"sessions": [], "idle_timeout": 3600,
                                             "trusted_repos": ["me/repo"]}
 
 
@@ -1389,7 +1397,7 @@ def test_a_failed_log_tail_read_does_not_hide_the_job(server, s3):
     s3.put(J2, "output.log", "x\n")
     s3.key_errors[key(J2, "log-tail-live")] = EndpointConnectionError(endpoint_url="https://s3")
     jobs = {j["id"]: j for j in api(server, "/api/jobs")[2]["jobs"]}
-    assert jobs[J2]["live_log"] is False and "error" not in jobs[J2] and jobs[J1]["state"] == "finished"
+    assert "error" not in jobs[J2] and jobs[J1]["state"] == "finished"
 
 
 def test_a_not_modified_reply_without_a_cached_tail_is_no_tail(s3):

@@ -289,7 +289,7 @@ def parse_durations(log: str) -> dict[str, float]:
 class ShardResult:
     index: int
     files: list[str]
-    state: str = "waiting"  # passed, failed, not started, timeout, cancelled, error
+    state: str = "waiting"  # passed, no tests, failed, not started, timeout, cancelled, error
     code: int | None = None
     job_id: str | None = None
     session: str | None = None
@@ -300,11 +300,16 @@ class ShardResult:
     error: str = ""
 
 
+NO_TESTS = 5  # pytest: no tests collected (a shard that got only fixture or helper files)
+
+
 def combine_exit(results: list[ShardResult], interrupted: bool = False) -> int:
-    """0 only when every shard ran and exited 0; 130 after Ctrl+C; otherwise 1."""
+    """0 when every shard passed or collected no tests and at least one passed; 130 after Ctrl+C; else 1."""
     if interrupted:
         return 130
-    return 0 if results and all(r.state == "passed" and r.code == 0 for r in results) else 1
+    ok = all((r.state == "passed" and r.code == 0) or (r.state == "no tests" and r.code == NO_TESTS)
+             for r in results)
+    return 0 if results and ok and any(r.state == "passed" for r in results) else 1
 
 
 def all_failed_ids(results: list[ShardResult]) -> list[str]:
@@ -588,7 +593,10 @@ def run_shard(run: Run, result: ShardResult, command: str, durations: bool) -> S
             log = _read_log(run, result.job_id, result.session)
             result.summary, result.failed_ids = parse_summary(log), parse_failed_ids(log)
             result.durations = parse_durations(log) if durations else {}
-            result.state = "passed" if result.code == 0 else "failed"
+            if result.code == NO_TESTS:
+                result.state, result.summary = "no tests", result.summary or "no tests collected"
+            else:
+                result.state = "passed" if result.code == 0 else "failed"
     except KrError as error:
         result.state = "cancelled" if run.cancel.is_set() else "error" if started else "not started"
         result.error = str(error)

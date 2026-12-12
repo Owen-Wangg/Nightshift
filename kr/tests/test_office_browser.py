@@ -138,7 +138,17 @@ def open_page(browser, url):
         out = browser.run("open", "--browser=chromium", url, timeout=240)  # the first launch of Chromium on a fresh machine is slow
         assert "opened with pid" in out, out
         browser.opened = True
-    browser.wait("document.querySelectorAll('.note').length > 0")
+    browser.wait(JOBS_LOADED)
+    browser.js(HELPERS)
+
+
+# The page draws its jobs as characters on a canvas, so a test reads them from a module's api instead of the DOM.
+JOBS_LOADED = "Array.from(document.querySelectorAll('#counts .cnt')).some(b => /[1-9][0-9]*$/.test(b.textContent))"
+HELPERS = """(() => {
+  const api = () => krOffice.api(krOffice.modules().find(m => m.state === 'ok').name);
+  window.__shown = () => api().jobs().filter(j => api().boards.matches(j));   // the jobs the filters leave
+  window.__open = key => { const j = key ? api().jobs().find(j => j.id.endsWith(key)) : window.__shown()[0]; if (j) api().openJob(j.id); return !!j; };
+  return 1; })()"""
 
 
 def wait_frame(browser, frames: int = 2) -> None:
@@ -183,7 +193,7 @@ STUBS = sorted(p.name[2:-3] for p in resources.files("kiro_remote").joinpath("of
 def open_demo(browser, base, tail: str = ""):
     """The demo page; every module is registered and started when the call returns."""
     open_page(browser, f"{base}/?token=tok&demo=1{tail}")
-    browser.wait("krOffice.modules().length >= 11 && document.querySelectorAll('.note').length > 0")
+    browser.wait("krOffice.modules().length >= 8 && krOffice.modules().every(m => m.state !== 'new')")
 
 
 def module_api(browser, name: str = "t1") -> None:
@@ -196,18 +206,6 @@ def logical_to_client(browser, x: float, y: float):
     """Client coordinates of a logical point of the canvas (right under a camera transform too)."""
     return browser.js(f"(() => {{ const r = document.getElementById('cv').getBoundingClientRect();"
                       f" return [r.left + {x} / 800 * r.width, r.top + {y} / 390 * r.height]; }})()")
-
-
-def until_dialog(browser, action, tries: int = 3) -> None:
-    """Run `action` (a click or a key press) until a panel is open. A page that is still busy right after its load can miss the first input."""
-    for attempt in range(tries):
-        action()
-        try:
-            browser.wait("document.querySelector('.kro-dialog') !== null", 8 if attempt < tries - 1 else 20)
-            return
-        except AssertionError:
-            if attempt == tries - 1:
-                raise
 
 
 def click_logical(browser, x: float, y: float) -> None:

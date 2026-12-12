@@ -41,8 +41,7 @@ def test_page_sends_token_header():
 
 def test_page_has_boards_and_vacant_signs():
     text = page_text()
-    for needle in ("vacant", "kr run --role ceo", "kr run --role board", "In progress", "Blocked", "Done", "Failed",
-                   "role_source", "inferred", "links", "branch"):
+    for needle in ("vacant", "kr run --role ceo", "kr run --role board", "role_source", "inferred", "links", "branch"):
         assert needle in text
 
 
@@ -76,7 +75,6 @@ def test_log_view_keeps_one_text_node_and_a_running_length():
 def test_page_accessibility_hooks():
     text = page_text()
     assert 'id="termInfo" role="status" aria-live="polite"' in text
-    assert "setAttribute('role', 'list')" in text and "setAttribute('role', 'listitem')" in text
     assert "j.error" in text
 
 
@@ -93,15 +91,7 @@ def _contrast(a, b):
 
 def test_small_text_colours_have_4_5_to_1_contrast():
     text = page_text()
-    note_bg = dict(re.findall(r"(\w+): '(#[0-9a-f]{6})'", re.search(r"const NOTE_BG = \{(.*?)\}", text).group(1)))
-    note_fg = dict(re.findall(r"(\w+): '(#[0-9a-f]{6}|#fff)'", re.search(r"const NOTE_TEXT = \{(.*?)\}", text).group(1)))
-    assert len(note_bg) == 6
-    for role, bg in note_bg.items():
-        fg = note_fg[role]
-        fg = "#ffffff" if fg == "#fff" else fg
-        assert _contrast(fg, bg) >= 4.5, role
-    for fg, bg in (("#5c626c", "#f4f6f8"), ("#2a1a0c", "#b98a55"), ("#9d8fb0", "#231c29"), ("#b9acc7", "#2a2230"),
-                   ("#ffffff", "#2f7f42"), ("#1a7f3c", "#f4f6f8")):
+    for fg, bg in (("#9d8fb0", "#231c29"), ("#b9acc7", "#2a2230"), ("#ffffff", "#2f7f42")):
         assert _contrast(fg, bg) >= 4.5, (fg, bg)
     assert "color: #8a909a" not in text and "background: #3a8f4c" not in text
 
@@ -139,7 +129,7 @@ def test_log_poll_has_an_in_flight_guard():
 
 def test_boards_restore_keyboard_focus_after_a_rebuild():
     text = page_text()
-    assert "dataset.focusKey = 'note:' + j.id" in text and "dataset.focusKey = 'pin:' + j.id" in text
+    assert "dataset.focusKey = 'attn:' + j.id" in text
     assert "again.focus({ preventScroll: true })" in text
 
 
@@ -169,7 +159,7 @@ def test_page_counts_all_jobs_reports_hidden_ones_and_never_clips():
 def test_page_manages_focus_and_labels_and_keeps_copy_status_separate():
     text = page_text()
     assert 'id="pTitle" tabindex="-1"' in text and "$('pTitle').focus(" in text and "back.focus(" in text
-    assert 'role="log" aria-label="Job log"' in text and "Press 1 to 9" in text
+    assert 'role="log" aria-label="Job log"' in text and "Press 1 to 9" not in text
     assert 'id="copyInfo" role="status"' in text and "$('copyInfo').textContent = 'copied: '" in text
     assert "$('termInfo').textContent = 'copied" not in text
 
@@ -213,9 +203,9 @@ def test_scripts_are_valid_javascript():
 
 def test_page_has_filters_that_dim_characters_and_never_break_the_digit_shortcut():
     text = page_text()
-    for needle in ('id="fRole"', 'id="fState"', 'id="fRepo"', 'id="fBatch"', 'id="fText"', 'role="search"',
+    for needle in ('id="fRole"', 'id="fRepo"', 'id="fText"', 'role="search"',
                    "function jobMatches(j)", "const filters = {", "filterActive() && !jobMatches(c.job) ? 0.25 : 1",
-                   "const jobs = Array.from(jobsById.values()).filter(jobMatches);", "JSON.stringify(filters)",
+                   "JSON.stringify(filters)",
                    "n + ' of ' + jobsById.size + ' jobs match'"):
         assert needle in text, needle
     assert "/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)" in text and "isTyping(document.activeElement)" in text  # typing a digit in a dropdown must not open a job
@@ -227,7 +217,7 @@ def test_notifications_are_opt_in_carry_no_task_text_and_keep_one_value_in_local
     assert "new Notification(" in block and "Notification.permission === 'granted'" in block
     assert "prompt" not in block and "summary" not in block and "last_line" not in block  # role, short id and state only
     assert "(document.hidden || !document.hasFocus())" in block and "if (!prevKeys" not in block and "prevKeys &&" in block
-    assert "Notification.requestPermission()" in text and "notify: " in text
+    assert "Notification.requestPermission()" in text and "Notify me when a job ends" in text
     uses = re.findall(r"localStorage\.(\w+)\(([^)]*)\)", text)
     # the notify switch, and the module preferences under one prefix: nothing else, above all not the token
     assert uses and all(args.startswith(("NOTIFY_KEY", "PREF_PREFIX + key")) for _, args in uses)
@@ -236,7 +226,7 @@ def test_notifications_are_opt_in_carry_no_task_text_and_keep_one_value_in_local
 
 def test_tab_title_counts_and_exit_code_meanings():
     text = page_text()
-    assert "function updateTitle()" in text and "['running', 'blocked', 'failed'].forEach" in text and "stateCounts()" in text.split("function updateTitle()")[1].split("\n}")[0]
+    assert "function updateTitle()" in text and "['running', 'blocked', 'failed', 'stale'].forEach" in text and "stateCounts()" in text.split("function updateTitle()")[1].split("\n}")[0]
     short = dict(re.findall(r"(\d+): '([^']+)'", re.search(r"const EXIT_SHORT = \{(.*?)\};", text).group(1)))
     assert short["5"] == "not pushed" and short["124"] == "timeout" and short["143"] == "cancelled"
     long_ = re.search(r"const EXIT_LONG = \{(.*?)\};", text, re.DOTALL).group(1)
@@ -250,16 +240,16 @@ def test_panel_shows_clocks_result_and_copy_buttons_for_cancel_and_resume():
     for needle in ("elapsedDd = document.createElement('span')", "beatDd = j.state === 'finished' ? null : row(dl, 'heartbeat', '')", "function tickPanel()",
                    "'saved work: ' + saved", "' (from result.json)'", "row(dl, 'batch', String(j.batch))",
                    "copy('kr cancel ' + shortOf(j))", "copy('kr resume ' + shortOf(j)",
-                   "$('bCancel').hidden = j.state === 'finished'", "$('bResume').hidden = j.mode === 'exec'"):
+                   "$('bCancel').hidden = !live", "$('bAttach').hidden = !live", "$('bLogs').hidden = live",
+                   "$('bResume').hidden = live || j.mode === 'exec'", "branch: none (nothing was pushed)"):
         assert needle in text, needle
     assert 'id="bCancel"' in text and 'id="bResume"' in text
     assert "fetch(" in text and "method:" not in text  # still read-only: only GET requests
 
 
-def test_log_view_can_pause_filter_wrap_and_copy():
+def test_log_view_can_filter_and_copy_and_always_wraps():
     text = page_text()
-    for needle in ('id="lPause"', 'id="lTools"', 'id="lWrap"', 'id="lCopy"', "#term.nowrap", "function setPaused(on)",
-                   "function showLog()", "if (logPaused) return;", "const TOOL_LINE = /^\\[tool\\]|kr-guard BLOCKED|^kr: /;",
+    for needle in ('id="lTools"', 'id="lCopy"', "function showLog()", "const TOOL_LINE = /^\\[tool\\]|kr-guard BLOCKED|^kr: /;",
                    "logRaw.slice(-300000)", "copy(logRaw, 'the log (' + logRaw.length + ' characters)')",
                    "d.live ? 'live copy of the log, updated about once a minute'"):
         assert needle in text, needle
@@ -277,12 +267,12 @@ def test_new_text_colours_have_4_5_to_1_contrast():
                    ("#f2ead8", "#55426a")):
         assert _contrast(fg, bg) >= 4.5, (fg, bg)
 
-def test_page_polls_the_session_record_and_hints_about_an_idle_session():
+def test_page_polls_the_session_record_and_leaves_the_billed_warning_to_the_chip():
     text = page_text()
-    for needle in ("api('/api/session')", "IDLE_HINT_SECONDS = 300", "function updateHint()", "s.probably_alive",
-                   "probably still up with no job running", "Run: kr stop --all", 'id="hint" role="status" aria-live="polite" hidden'):
-        assert needle in text, needle
-    assert "if (alive.length && !active)" in text  # a running or blocked job means the session is in use
+    assert "api('/api/session')" in text and "updateHint" not in text and "IDLE_HINT_SECONDS" not in text
+    assert 'id="hint"' not in text and 'id="health"' not in text
+    chip = (STATIC / "m-helpdesk.js").read_text(encoding="utf-8")
+    assert "no job running" in chip and "api.jobs().some(startedAfterReport)" in chip
 
 
 def test_page_shows_the_server_message_for_a_failed_request():
@@ -303,10 +293,9 @@ def test_page_has_batch_chips_that_filter_and_a_timeline_that_does_not_rebuild_e
 
 def test_panel_and_pins_show_the_diffstat_tests_blocks_and_errors():
     text = page_text()
-    for needle in ("function diffText(d)", "row(dl, 'changes', changes)", "row(dl, 'last commit',", "'tests: ' + tests",
+    for needle in ("function diffText(d)", "row(dl, 'changes', changes)", "row(dl, 'last commit',",
                    "row(dl, 'last error', String(j.error_line))", "String(j.blocked) + (j.blocked_last ? ': ' + j.blocked_last : '')",
-                   "j.subagent_names.join('; ')", "parentRow(dl, String(j.resume_of))", "row(dl, 'model', String(j.model))",
-                   "d.className = 'diff'", "'tests: ' + tests"):
+                   "j.subagent_names.join('; ')", "parentRow(dl, String(j.resume_of))", "row(dl, 'model', String(j.model))"):
         assert needle in text, needle
 
 
@@ -352,7 +341,7 @@ def test_older_jobs_can_be_loaded_up_to_a_cap():
 def test_keys_follow_the_filters_and_escape_in_a_field_keeps_the_panel():
     text = page_text()
     assert "function navOrder() { return order.filter(id => jobMatches(" in text
-    assert "const nav = navOrder();\n  chars.forEach(c => drawOverlay(c, t, nav.indexOf(c.id)));" in text  # the numbers drawn are the numbers pressed
+    assert "chars.forEach(c => drawOverlay(c, t));" in text and "/^[1-9]$/" not in text  # no number before a desk id, no 1-9 keys
     keys = text.split("document.addEventListener('keydown'")[1].split("/* ----")[0]
     assert keys.index("isTyping(el)") < keys.index("closePanel()")  # a field handles Escape first
     assert "ev.key === '/'" in keys and "ev.key === 't'" in keys and "'j' || ev.key === 'k'" in keys
@@ -369,7 +358,7 @@ def test_old_data_after_a_failed_poll_is_marked():
 def test_empty_states_say_what_to_do():
     text = page_text()
     for needle in ("'No jobs for developer ' + developer + ' yet. Start one with kr run.'", 'id="emptyMsg"', 'id="bClear"',
-                   "$('bClear').hidden = !filterActive();", "'no match: clear the filters'", "'No jobs yet. Start one with kr run.'"):
+                   "$('bClear').hidden = !filterActive();", "'No jobs yet. Start one with kr run.'"):
         assert needle in text, needle
 
 
@@ -466,41 +455,38 @@ def test_counts_guard_summary_stats_and_exit_digest_are_in_the_page():
 
 def test_health_card_batch_hints_parent_link_and_tail_labels():
     text = page_text()
-    assert 'id="health"' in text and "function healthLines()" in text and "/api/session" in text
-    health = text.split("function healthLines()")[1].split("function updateHealth")[0]
-    assert "innerHTML" not in health and "fetch(" not in health and "probably_alive" in health
+    assert 'id="health"' not in text and 'id="hint"' not in text and "function healthLines()" not in text and "/api/session" in text
     for needle in ("'at least '", "(label reused?)", "BATCH_REUSE_SECONDS", "function parentRow(", "not in the loaded list",
                    "cover the whole log", "last 16 KB of the log' + (j.state === 'finished' ? '.' : ' so far.')"):
         assert needle in text, needle
     assert "innerHTML" not in text.split("function parentRow(")[1].split("let opener")[0]
 
 
-def test_the_world_is_the_office_and_the_settings_dialog_lives_in_the_core():
+def test_the_world_is_the_office_and_high_contrast_is_a_menu_toggle():
     js = (STATIC / "office.js").read_text(encoding="utf-8")
     assert "const OW = 800, H = 390;" in js and "const W = " not in js and "paintAnnex" not in js and "ROOM_DEFS" not in js
-    assert "const OPTIONAL = [['accountant'" in js and "['report'" in js and "['blueprint'" in js and "['triage'" in js
-    assert "const DEFAULT_OFF = new Set(['accountant']);" in js
+    for gone in ("OPTIONAL", "DEFAULT_OFF", "moduleWanted", "openSettings"):
+        assert gone not in js, gone
     assert "prefs.get('contrast', false)" in js and "REDUCED" in js
     html = PAGE.read_text(encoding="utf-8")
-    assert 'id="bSettings"' in html and "html.kr-contrast" in html and "kroExtras" not in html
+    assert 'id="bContrast"' in html and 'id="bSettings"' not in html and "html.kr-contrast" in html and "kroExtras" not in html
     for gone in ("Konami", "AudioContext", "december", "SEASON"):
         assert gone.lower() not in js.lower(), gone
 
 
-def test_one_function_counts_the_states_for_the_header_the_title_and_the_board():
+def test_one_function_counts_the_states_for_the_header_and_the_title():
     text = page_text()
     assert text.count("function stateCounts(") == 1
-    for fn in ("function updateHeader()", "function updateTitle()", "function renderBoards()"):
+    for fn in ("function updateHeader()", "function updateTitle()"):
         assert "stateCounts(" in text.split(fn)[1].split("\n}")[0], fn
-    assert "counts: list => stateCounts(list)" in text and "B.counts(" in (STATIC / "m-boards.js").read_text(encoding="utf-8")
-    assert "' loaded'" in text and "today" not in text.split("function stateCounts(")[1].split("\n}")[0]
+    assert "today" not in text.split("function stateCounts(")[1].split("\n}")[0]
 
 
 def test_attention_strip_is_failed_first_capped_and_hidden_without_problems():
     text = page_text()
-    assert "const ATTN_MAX = 5;" in text and "const rank = { failed: 0, blocked: 1 };" in text
+    assert "const attnMax = () => NARROW.matches ? 3 : 5;" in text and "const rank = { failed: 0, blocked: 1, stale: 2 };" in text
     assert "box.hidden = !list.length;" in text and "'+' + rest.length + ' more'" in text
-    assert 'id="attn"' in text and "setStateFilter(first)" in text
+    assert 'id="attn"' in text and "'attention'" in text
 
 
 def test_the_more_menu_and_the_legend_are_keyboard_reachable_and_there_is_no_tour():
