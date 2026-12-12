@@ -532,7 +532,7 @@ Resources:
                 - aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin ${IMAGE_REPO%%/*}
             build:
               commands:
-                - docker build --platform linux/arm64 -t $IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER -t $IMAGE_REPO:latest -f Dockerfile .
+                - DOCKER_BUILDKIT=1 docker build --platform linux/arm64 -t $IMAGE_REPO:build-$CODEBUILD_BUILD_NUMBER -t $IMAGE_REPO:latest -f Dockerfile .
                 - if [ -n "$GIT_IMAGE_TAG" ]; then docker tag $IMAGE_REPO:latest $IMAGE_REPO:$GIT_IMAGE_TAG; fi
             post_build:
               commands:
@@ -563,10 +563,13 @@ Resources:
                   fi
       Artifacts:
         Type: NO_ARTIFACTS
+      Cache:
+        Type: LOCAL
+        Modes: [LOCAL_DOCKER_LAYER_CACHE]
       Environment:
         Type: ARM_CONTAINER
         Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
-        ComputeType: BUILD_GENERAL1_SMALL
+        ComputeType: BUILD_GENERAL1_LARGE
         PrivilegedMode: true
         EnvironmentVariables:
           - Name: IMAGE_REPO

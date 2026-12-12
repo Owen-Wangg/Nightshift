@@ -33,6 +33,11 @@ def progress_stream():
     return sys.stdout if choice == "stdout" else sys.stderr
 
 
+def pool_topup_enabled() -> bool:
+    """The pool refills itself after a claim unless KR_POOL_TOPUP is 0, false, no or off."""
+    return os.environ.get("KR_POOL_TOPUP", "").strip().lower() not in ("0", "false", "no", "off")
+
+
 def config_dir() -> Path:
     return Path(os.environ.get("KR_CONFIG_DIR") or Path.home() / ".kiro-remote")
 
@@ -366,6 +371,18 @@ SESSION_MAX_SECONDS = 8 * 3600  # sessions.py imports this
 SESSION_MODES = ("run", "exec", "fan", "other")
 
 
+def _cap_jobs(jobs: list, now: float | None = None) -> list:
+    """Keep the newest MAX_JOBS records, but never drop one that may still run. Records carry no exit code, so
+    a job started within SESSION_MAX_SECONDS counts as possibly running (no session lives longer): only older
+    records are evicted, oldest first. A running job that fell out would make its VM look idle to `claim`."""
+    if len(jobs) <= MAX_JOBS:
+        return jobs
+    cutoff = (time.time() if now is None else now) - SESSION_MAX_SECONDS
+    recent = [job for job in jobs if job.started >= cutoff]
+    old = [job for job in jobs if job.started < cutoff]
+    return old[len(old) - max(MAX_JOBS - len(recent), 0):] + recent
+
+
 @dataclass
 class SessionRecord:
     """A session kr started. mode is the command that started it: run, exec, fan, or other (attach, sh, lookups)."""
@@ -527,7 +544,7 @@ class State:
             disk._refuse_to_overwrite_unreadable(path)
             by_id = {job.id: job for job in disk.jobs}
             by_id.update({job.id: job for job in self.jobs})
-            self.jobs = sorted(by_id.values(), key=lambda job: job.started)[-MAX_JOBS:]
+            self.jobs = _cap_jobs(sorted(by_id.values(), key=lambda job: job.started))
             self.stopped = list(dict.fromkeys([*disk.stopped, *self.stopped]))[-MAX_STOPPED:]
             merged: dict[str, SessionRecord] = {record.id: record for record in disk.sessions}
             for record in self.sessions:

@@ -68,6 +68,14 @@ def git_calls(monkeypatch):
         return real(args, *a, **kw)
 
     monkeypatch.setattr(subprocess, "run", counting)
+    capped = gitlocal._capped_git  # probe reads the diff through Popen (chunked, capped): count it as one git call
+
+    def counting_capped(root, args, *a, **kw):
+        with lock:
+            calls.append(["git", *args])
+        return capped(root, args, *a, **kw)
+
+    monkeypatch.setattr(gitlocal, "_capped_git", counting_capped)
     return calls
 
 
@@ -119,7 +127,8 @@ def test_clean_pushed_tree_sends_only_the_commit_id(repo, ctx, s3, monkeypatch, 
     assert body["bundle"] == {"commit": git(repo, "rev-parse", "HEAD")}, gitlocal.read_state(repo)
     assert s3.keys == []
     assert not any(call[1] == "bundle" for call in used)
-    assert len(used) <= 3, used  # config (remotes), status, for-each-ref --contains
+    # config (remotes), then one parallel round: status, for-each-ref --contains, diff, config core.autocrlf
+    assert len(used) <= 5, used
 
 
 def test_unpushed_head_still_uses_a_bundle(repo, ctx, s3, monkeypatch):  # noqa: F811
@@ -224,26 +233,27 @@ def test_dirty_exec_with_a_staged_secret_uses_the_bundle_in_at_most_eleven_git_c
     remote = OneShellRemote(exec_output=ok_stream())
     assert run_exec(ctx, monkeypatch, remote) == 0
     assert "patch_base" not in json.loads(remote.stdin[0])["bundle"]
-    assert len(git_calls) <= 11, [call[1] for call in git_calls]
+    assert len(git_calls) <= 12, [call[1] for call in git_calls]
 
 
 # ------------------------------------------------------------------ dirty tree on a pushed HEAD: commit id + patch
 
 
 def make_dirty_plain(repo):
-    (repo / "a.txt").write_text("changed\n")
+    # newline="\n": on Windows write_text writes CRLF, which (correctly) adds a git check-attr call.
+    (repo / "a.txt").write_text("changed\n", newline="\n")
     (repo / "b.txt").unlink()
-    (repo / "new.txt").write_text("fresh\n")
-    (repo / "run.sh").write_text("#!/bin/sh\n")
+    (repo / "new.txt").write_text("fresh\n", newline="\n")
+    (repo / "run.sh").write_text("#!/bin/sh\n", newline="\n")
     if os.name != "nt":
         (repo / "run.sh").chmod(0o755)
         os.symlink("a.txt", repo / "link")
     (repo / "sub").mkdir()
     (repo / "sub" / "deep.bin").write_bytes(b"\x00\x01\r\n\xff")
-    (repo / ".env").write_text("TOKEN=1\n")
-    (repo / "leak.txt").write_text(SECRET_KEY)
-    (repo / "ignored.log").write_text("x\n")
-    (repo / ".gitignore").write_text("*.log\n")
+    (repo / ".env").write_text("TOKEN=1\n", newline="\n")
+    (repo / "leak.txt").write_text(SECRET_KEY, newline="\n")
+    (repo / "ignored.log").write_text("x\n", newline="\n")
+    (repo / ".gitignore").write_text("*.log\n", newline="\n")
 
 
 def test_dirty_exec_on_a_pushed_head_runs_four_git_commands_and_sends_a_patch(
@@ -520,3 +530,32 @@ def test_runtime_refuses_anything_but_a_full_commit_id(kr_remote, bad):
     with pytest.raises(kr_remote.JobError, match="full lowercase hex commit id"):
         kr_remote.import_bundle("j20260101-000000-abcdef", {
             "repo": {"slug": "o/r", "remotes": []}, "bundle": {"commit": bad}})
+
+
+def test_probe_runs_status_pushed_diff_and_autocrlf_as_one_parallel_round(repo, monkeypatch):
+    """All four reads are in flight together: each waits at a barrier that only opens when all four have started
+    (a serial probe would time the barrier out)."""
+    from kiro_remote import gitlocal
+    make_dirty_plain(repo)
+    barrier = threading.Barrier(4, timeout=30)
+    started: list[list[str]] = []
+    real = subprocess.run
+
+    def gated(args, *a, **kw):
+        if isinstance(args, (list, tuple)) and args and args[0] == "git":
+            started.append(list(args))
+            barrier.wait()
+        return real(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", gated)
+    capped = gitlocal._capped_git  # the diff is read through Popen in chunks
+
+    def gated_capped(root, args, *a, **kw):
+        started.append(["git", *args])
+        barrier.wait()
+        return capped(root, args, *a, **kw)
+
+    monkeypatch.setattr(gitlocal, "_capped_git", gated_capped)
+    found = gitlocal.probe(repo)
+    assert sorted(call[1] for call in started) == ["config", "diff", "for-each-ref", "status"], started
+    assert found.pushed and found.diff and found.autocrlf == "" and not found.state.clean

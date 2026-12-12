@@ -94,6 +94,8 @@ everyday:
   kr logs [JOB]                      follow a job's output
   kr attach                          live agent session (Ctrl+B then D to detach)
   kr fan prompts.txt --stop-when-done   ... and stop the session once every job has finished
+  kr fan prompts.txt --wait --report    ... wait for them (session keeps running), print each result as it ends
+  kr wait JOB... --report [--tail N]    wait; per job print exit code, pushed branch, summary, last N log lines
   kr sessions                        list the sessions kr started and which are probably alive
   kr stop                            end the session so it stops billing (--all: every tracked session)
 
@@ -158,6 +160,12 @@ def _parser() -> argparse.ArgumentParser:
                    help="Refuse more than N prompts (default: 8; raise it on purpose)")
     p.add_argument("--stop-when-done", action="store_true",
                    help="Wait until every job has finished (reads S3, Ctrl+C stops waiting), then stop the session")
+    p.add_argument("--wait", action="store_true",
+                   help="Wait for the jobs it started (reads S3; the session keeps running); exit like kr wait")
+    p.add_argument("--report", action="store_true",
+                   help="With --wait: as each job ends print its id, exit code, pushed branch, summary line and log tail")
+    p.add_argument("--tail", type=_positive_int, default=20, metavar="N",
+                   help="With --report: log lines to print per job (default: 20)")
     p.add_argument("--timeout", type=_minutes, metavar="MINUTES",
                    help="With --stop-when-done: stop waiting after this long and leave the session running "
                    "(default: 480, a little over the 7 h 30 min job limit)")
@@ -258,6 +266,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--all-running", action="store_true", help="Also wait for every job that is running now")
     p.add_argument("--any", action="store_true", help="Return as soon as one job has ended")
     p.add_argument("--timeout", type=_minutes, metavar="MIN", help="Stop waiting after this many minutes (exit 124)")
+    p.add_argument("--report", action="store_true",
+                   help="As each job ends print once its id, exit code, pushed branch, first summary line and log tail")
+    p.add_argument("--tail", type=_positive_int, default=20, metavar="N",
+                   help="With --report: log lines to print per job (default: 20)")
 
     p = sub.add_parser("cancel", parents=[common], help="Stop one job (default: the latest); other jobs keep running")
     p.add_argument("job", nargs="?", help="Job ID or its last 4 characters")
@@ -406,6 +418,10 @@ def _wait_options(args: argparse.Namespace) -> dict:
         options["timeout_minutes"] = args.timeout
     if getattr(args, "allow_overlap", False):
         options["allow_overlap"] = True
+    if getattr(args, "wait", False):
+        options["wait"] = True
+        options["report"] = bool(args.report)
+        options["tail"] = args.tail
     return options
 
 
@@ -495,8 +511,10 @@ def _dispatch_rest(args: argparse.Namespace) -> int:
             engine, source = default_engine()
             print(f"{engine} ({source})")
         return 0
+    if args.command == "fan" and args.report and not args.wait:
+        raise KrError("--report only applies together with --wait.")
     if args.command == "fan" and args.timeout is not None:
-        if not args.stop_when_done:
+        if not args.stop_when_done and not args.wait:
             raise KrError("--timeout only applies together with --stop-when-done.")
         if args.timeout <= 0:
             raise KrError("--timeout must be more than 0 minutes.")
@@ -556,7 +574,7 @@ def _dispatch_rest(args: argparse.Namespace) -> int:
     if args.command == "wait":
         from .wait import cmd_wait
 
-        return cmd_wait(ctx, args.jobs, args.timeout, args.any, args.all_running)
+        return cmd_wait(ctx, args.jobs, args.timeout, args.any, args.all_running, report=args.report, tail=args.tail)
     if args.command == "office":
         return c.cmd_office(ctx, args.port, not args.no_browser, args.limit)
     if args.command == "fetch":

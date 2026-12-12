@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from guard_pyc import guard_hooks, use_compiled_hook  # noqa: F401  (guard_hooks is the fixture)
 
 ROOT = Path(__file__).resolve().parents[2]
 KIRO = ROOT / "kiro"
@@ -252,6 +253,13 @@ def _guard(command: str | None = None, *, tool: str = "execute_bash", tool_input
         env["KR_GUARD_PROTECT_TESTS"] = "1"
     return subprocess.run([sys.executable, str(GUARD_PY)], input=json.dumps(event), env=env,
                           capture_output=True, text=True, check=False)
+
+
+@pytest.fixture(autouse=True)
+def _compiled_hook(monkeypatch, request):
+    """Run the hook the way the image does: from a copy with a fresh guard.pyc (see guard_pyc.py)."""
+    use_compiled_hook(monkeypatch, sys.modules[__name__], request.getfixturevalue("guard_hooks"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 @pytest.fixture

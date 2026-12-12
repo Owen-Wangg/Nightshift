@@ -157,7 +157,7 @@ def branch_intents(ctx, slug: str, branches: list[str]) -> dict[str, str]:
         for job in c._jobs_from_s3(ctx, 50) or []:
             if job.get("mode") != "run" or job.get("repo") != slug:
                 continue
-            text = c._s3_text(s3, ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job["id"]) + "result.json")
+            text = c._s3_first(s3, ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job["id"]), ("result-live", "result.json"))
             try:
                 branch = json.loads(text or "").get("branch")
             except (ValueError, AttributeError):
@@ -189,7 +189,7 @@ def _with_urls(remotes: list[str], *urls: str | None) -> list[str]:
 
 
 def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str | None, resolve: bool,
-              repo_arg: str | None, new_session: bool = False, result_out: dict | None = None) -> int:
+              repo_arg: str | None, new_session: bool = False, result_out: dict | None = None, remote=None) -> int:
     """Run the merge job and return the CLI exit code.
 
     When `result_out` is a dict it is filled with the parsed KR_MERGE_RESULT (left empty when the log had none).
@@ -202,20 +202,52 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
     repo = c.resolve_repo(ctx, repo_arg)
     fork_url = repo.fork or repo.upstream
     root = repo_root()
-    exec_repo = c._exec_repo(ctx, root)
+    # A clean HEAD that is already pushed goes as a commit id, no bundle (the merge job only needs a git repo to
+    # run in: it fetches the base and the branches from the fork itself). Otherwise the bundle, as before.
+    commit, exec_repo = c._clean_commit(root, False, lambda: c._exec_repo(ctx, root))
     exec_repo["remotes"] = _with_urls(exec_repo["remotes"], repo.fork, repo.upstream)
     command = build_command(fork_url, base, into, patterns, test, push_partial=resolve)
-    remote = ctx.work_session(new_session, "exec")
+    before = getattr(getattr(ctx, "state", None), "session", None)
+    ours = remote is None
+    remote = remote or ctx.work_session(new_session, "exec")  # ship passes the session it already woke
     job_id = c.new_job_id()
-    c._import_changes(ctx, remote, root, job_id, exec_repo, False)
+    summary = f"merge {' '.join(patterns)} into {into} (base {base}) on {repo.slug}"  # shown as `Job ID: ...`
     spec = {"mode": "exec", "command": command, "repo": exec_repo, "subdir": None}
-    c._start_recorded(ctx, remote, job_id, "exec", exec_repo["slug"], command, spec)
-    say(f"Job {job_id}: merge {' '.join(patterns)} into {into} (base {base}) on {repo.slug}")
+    shell = c._OneShell(ctx, remote, job_id, "exec", exec_repo["slug"], summary, spec, False)
+    awake = not ours
+    # exec-run streams the job's output while the import call runs, so capture stdout from here on: the
+    # KR_MERGE_RESULT line can arrive before follow() is called.
     tee = _Tee(sys.stdout)
+    if ours:  # a session that is probably still up needs no wake: open the shell while the import is prepared
+        with contextlib.suppress(Exception):
+            awake = remote.session_id == before and ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
+    try:
+        if awake and remote.session_id not in c._NO_EXEC_RUN:
+            getattr(remote, "preopen", lambda: None)()
+        var = c._ONESHELL.set(shell)
+        try:
+            with contextlib.redirect_stdout(tee):  # type: ignore[type-var]
+                c._import_changes(ctx, remote, root, job_id, exec_repo, False, **({"commit": commit} if commit else {}))
+        finally:
+            c._ONESHELL.reset(var)
+        if not shell.recorded:  # a runtime without exec-run: import-bundle ran, now start
+            c._start_recorded(ctx, remote, job_id, "exec", exec_repo["slug"], summary, spec)
+    finally:
+        getattr(remote, "close_preopen", lambda: None)()
+    if shell.interrupted and shell.reader.exit is None:  # Ctrl+C during the streamed import: stop, as `kr exec` does
+        if shell.recorded:
+            ctx.state.touch_session(remote.session_id)
+            ctx.state.save()
+        say(f"\nStopped watching. The merge is still running: kr logs {job_id[-4:]}")
+        return 130
+    if not shell.announced:
+        say(f"Job {job_id}: {summary}")
     try:
         with contextlib.redirect_stdout(tee):  # type: ignore[type-var]
-            state = c.follow(remote, job_id)
+            state = c.follow(remote, job_id, reader=shell.reader) if shell.recorded else c.follow(remote, job_id)
     except KeyboardInterrupt:
+        ctx.state.touch_session(remote.session_id)
+        ctx.state.save()
         say(f"\nStopped watching. The merge is still running: kr logs {job_id[-4:]}")
         return 130
     ctx.state.touch_session(remote.session_id)

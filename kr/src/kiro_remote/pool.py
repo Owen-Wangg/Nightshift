@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 from .aws import parallel_map
-from .config import KrError, State, atomic_write, config_dir, file_lock
+from .config import KrError, State, atomic_write, config_dir, file_lock, pool_topup_enabled
+from .gitlocal import _join
 from .output import say
 from .remote import new_session_id
 from .sessions import _refuse_unreadable, duration, probably_alive, rejected_session_id
@@ -45,6 +49,18 @@ def _read() -> tuple[dict[str, float], dict[str, str]]:
     repos = data.get("repos")
     repos = {str(k): str(v) for k, v in repos.items() if v} if isinstance(repos, dict) else {}
     return sessions, repos
+
+
+def _size_path():
+    return config_dir() / "pool-size.json"
+
+
+def pool_size() -> int:
+    """The size the pool is refilled to after a claim (set by `kr pool start`); 0 when unknown."""
+    try:
+        return max(int(json.loads(_size_path().read_text(encoding="utf-8-sig"))["size"]), 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
 
 
 def _load() -> dict[str, float]:
@@ -146,13 +162,12 @@ def is_busy(ctx: Context, session_id: str, jobs=None) -> bool:
 def busy_sessions(ctx: Context, state: State, idle_timeout: int, now: float) -> frozenset[str]:
     """Ids of recorded sessions that look idle by kr's own clock but run a job without an exit code.
     Only those are looked up (one S3 read per job), so a listing of fresh sessions costs nothing."""
-    found = set()
-    for record in state.sessions:
-        if record.id in state.stopped or probably_alive(record, idle_timeout, now):
-            continue
-        if any(job.session == record.id for job in state.jobs) and is_busy(ctx, record.id, state.jobs):
-            found.add(record.id)
-    return frozenset(found)
+    ids = [r.id for r in state.sessions
+           if r.id not in state.stopped and not probably_alive(r, idle_timeout, now)
+           and any(job.session == r.id for job in state.jobs)]
+    # one round of S3 reads for all sessions together; an error counts as busy, like in is_busy
+    return frozenset(i for i, busy in zip(ids, parallel_map(lambda i: is_busy(ctx, i, state.jobs), ids))
+                     if busy is not False)
 
 
 @contextlib.contextmanager
@@ -172,7 +187,7 @@ def keep_claimed(session_id: str, every: float = CLAIM_SECONDS / 3):
         yield
     finally:
         done.set()
-        thread.join()
+        _join(thread)
 
 
 _HELD: dict[str, contextlib.ExitStack] = {}
@@ -266,10 +281,81 @@ def claim(ctx: Context, mode: str = "exec", repo: str | None = None, keep: bool 
                 ctx.state.track_session(session_id, mode)
                 if keep:
                     hold(session_id)
+                topup(ctx)
                 return session_id
     except Exception as error:  # noqa: BLE001
         say(f"Couldn't use the warm pool ({error}); starting a cold session.")
     return None
+
+
+TOPUP_WINDOW = 300  # seconds a requested top-up counts as still warming
+TOPUP_LOG_MAX = 1_000_000  # bytes; pool-topup.log is emptied before an append past this size
+TOPUP_ENV = "KR_POOL_TOPUP_CHILD"  # set on the detached `kr pool start`: it must not change the pool size
+
+
+def _spawn_topup(ctx: Context, count: int) -> None:
+    """Start `kr pool start count` detached, so the sessions warm while the claimed job runs."""
+    # --profile and --region are options of each subcommand, so they go after `pool start N` (seen live: before
+    # the subcommand the child failed with `invalid choice: 'dev'` and the pool was never refilled).
+    argv = [sys.executable, "-m", "kiro_remote.cli", "pool", "start", str(count)]
+    for flag in ("profile", "region"):
+        value = getattr(ctx.cfg, flag, None)
+        if isinstance(value, str) and value:
+            argv += [f"--{flag}", value]
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: DETACHED_PROCESS gives every git/aws child its own console window
+        kwargs["creationflags"] = 0x08000000 | 0x00000200
+    else:
+        kwargs["start_new_session"] = True
+    try:  # the child's output goes to a log: a broken profile or path is otherwise invisible
+        log_path = config_dir() / "pool-topup.log"
+        with contextlib.suppress(OSError):
+            if log_path.stat().st_size > TOPUP_LOG_MAX:
+                try:
+                    log_path.write_bytes(b"")  # the log is for the latest failure only
+                except OSError:  # held by a previous child or a viewer (Windows): move it aside instead
+                    os.replace(log_path, log_path.with_name("pool-topup.log.old"))
+        log = open(log_path, "ab")  # noqa: SIM115 - handed to the child, closed below
+    except OSError:
+        log = None
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
+                         stderr=subprocess.STDOUT if log else subprocess.DEVNULL,
+                         env={**os.environ, TOPUP_ENV: "1"}, **kwargs)
+    finally:
+        if log:
+            log.close()
+
+
+def topup(ctx: Context) -> int:
+    """After a claim: start one detached background warm that refills the pool to its size. Never raises.
+    Free sessions plus warm-ups already requested in the last TOPUP_WINDOW seconds count; the pool cap holds.
+    Off with KR_POOL_TOPUP=0. Returns how many sessions were requested."""
+    try:
+        size = pool_size()
+        if size <= 0 or not pool_topup_enabled():
+            return 0
+        stamp = _path().with_name("pool-topup.json")
+        with file_lock(_path().with_suffix(".lock")):
+            members, _ = _read()
+            now = time.time()
+            free = sum(1 for claimed in members.values() if now - claimed >= CLAIM_SECONDS)
+            since, pending = now, 0
+            try:
+                data = json.loads(stamp.read_text(encoding="utf-8-sig"))
+                if now - float(data["t"]) < TOPUP_WINDOW:
+                    since, pending = float(data["t"]), int(data["n"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            count = min(size - free - pending, MAX_POOL - len(members) - pending)
+            if count <= 0:
+                return 0
+            _spawn_topup(ctx, count)  # the stamp counts a warm-up only when it really started
+            atomic_write(stamp, json.dumps({"t": since, "n": pending + count}))
+        return count
+    except Exception:  # noqa: BLE001 - a missing refill only costs a cold start later
+        return 0
 
 
 def is_pooled(session_id: str) -> bool:
@@ -279,13 +365,21 @@ def is_pooled(session_id: str) -> bool:
 # ------------------------------------------------------------------ commands
 
 
-def _warm(ctx: Context, session_id: str, root, repo: dict, subdir) -> None:
-    """Run a trivial job that creates the exec workspace and syncs kr/.venv, and wait for it."""
+def _warm(ctx: Context, session_id: str, root, repo: dict, subdir, shared=None) -> None:
+    """Run a trivial job that creates the exec workspace and syncs kr/.venv, and wait for it.
+    The microVM boots in the background while the snapshot is built and uploaded (shared: one snapshot for
+    all the sessions of one `kr pool start`)."""
     from . import commands as c
 
     remote = ctx.remote(session_id)
     job_id = c.new_job_id()
-    c._import_changes(ctx, remote, root, job_id, repo, False)
+    waker = c._BackgroundWake(remote)
+    try:
+        c._import_changes(ctx, remote, root, job_id, repo, False, shared, waker.join)
+        waker.join()  # a no-op when _import_changes already joined (its error is raised once)
+    except BaseException:
+        _join(waker.thread)  # no wake may race the stop cmd_pool_start does for a failed warm-up
+        raise
     spec = {"mode": "exec", "command": WARM_COMMAND, "repo": repo, "subdir": None}
     c._start_recorded(ctx, remote, job_id, "exec", repo["slug"], "kr pool warm-up", spec)
     state = c.follow(remote, job_id)
@@ -324,6 +418,10 @@ def cmd_pool_start(ctx: Context, count: int) -> int:
     for session_id in ids:
         ctx.state.track_session(session_id, "exec")
     ctx.state.save()
+    if not os.environ.get(TOPUP_ENV):  # a top-up refills the pool; it does not resize it
+        with contextlib.suppress(OSError):
+            atomic_write(_size_path(), json.dumps({"size": min(len(live) + count, MAX_POOL)}))
+    shared = c.SharedSnapshots(ctx, root, f"pool-{c.new_job_id()}")  # one snapshot for every session
     ctx.s3()  # create the client before the threads share the AWS session
     say(f"Starting and warming {count} session(s) in parallel (about 25 s each, longer for the first uv sync).")
 
@@ -334,7 +432,7 @@ def cmd_pool_start(ctx: Context, count: int) -> int:
     def one(session_id: str):
         """(warm-up error, stop error): both None when the session is in the pool."""
         try:
-            _warm(ctx, session_id, root, repo, None)
+            _warm(ctx, session_id, root, repo, None, shared)
             with lock:
                 if interrupted.is_set():
                     raise KrError("interrupted")
@@ -408,8 +506,9 @@ def cmd_pool_status(ctx: Context) -> int:
     now = time.time()
     jobs = State.load().jobs
     print(f"{'SESSION':<40} {'AGE':>6} {'IDLE':>6}  STATE")
-    for record in records:
-        if is_busy(ctx, record.id, jobs):
+    busy = parallel_map(lambda record: is_busy(ctx, record.id, jobs), records)
+    for record, is_b in zip(records, busy):
+        if is_b is not False:  # True, or an error while reading: busy
             label = "busy"
         elif not probably_alive(record, ctx.cfg.idle_timeout, now):
             label = "probably ended"
@@ -446,6 +545,8 @@ def cmd_pool_stop(ctx: Context) -> int:
         if readable:
             ctx.state.forget_session(session_id)
         forget([session_id])
+    with contextlib.suppress(OSError):
+        _size_path().unlink(missing_ok=True)
     if readable:
         ctx.state.save()
     return 1 if failed else 0

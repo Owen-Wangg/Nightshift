@@ -82,7 +82,7 @@ def test_registry_uses_pool_first_and_never_stops_it(monkeypatch):
     cold = registry.new()
     assert cold != SID
     registry.stop_all()
-    assert ctx.stopped == [cold]
+    assert ctx.stopped == [] and cold in pool.pool_ids()  # a healthy cold session joins the pool
     registry.stop(SID)
     assert SID not in ctx.stopped
 

@@ -663,6 +663,21 @@ def _fetch_commit(job_id: str, spec: dict, commit, log, messages: List[str]):
 
 PATCH_MAX_FILES = 100000
 PATCH_FILE_MODES = {"100644", "100755", "120000"}
+PATCH_MAX_BYTES = 512 * 1024 * 1024  # all members of one patch tar together, checked on the headers before any read
+GITLINK_MODE_LINE = re.compile(r"\s*(?:(?:create|delete) mode|mode change \d+ =>) 160000 |\s*mode change 160000 =>")
+GITLINK_HEADER = re.compile(rb"^(?:index \S+ 160000|(?:new|old|deleted file|new file) mode 160000)", re.MULTILINE)
+
+
+def _unsafe_patch_path(path: str) -> bool:
+    """A path the snapshot must not carry: empty, dot or `..` parts, any case or trailing dot/space variant of
+    `.git`, and `.gitmodules` (a symlink of that name could later steer a submodule command)."""
+    if "\0" in path or "\n" in path:
+        return True
+    for part in path.split("/"):
+        lowered = part.rstrip(" .").lower()
+        if part in ("", ".", "..") or lowered in (".git", ".gitmodules"):
+            return True
+    return False
 
 
 def _git_bytes(args: List[str], cwd: Path, data: bytes = b"", env: Optional[dict] = None, check: bool = True):
@@ -671,6 +686,28 @@ def _git_bytes(args: List[str], cwd: Path, data: bytes = b"", env: Optional[dict
     if check and result.returncode != 0:
         raise JobError(f"git {args[0]} failed: {result.stderr.decode('utf-8', 'replace').strip()}")
     return result
+
+
+def _numstat_paths(text: str) -> List[str]:
+    """The paths in `git apply --numstat -z` output: `added\\tdeleted\\tpath\\0`, a rename has an empty path and
+    then `old\\0new\\0`."""
+    fields = text.split("\0")
+    paths: List[str] = []
+    i = 0
+    while i < len(fields):
+        field = fields[i]
+        i += 1
+        if not field:
+            continue
+        parts = field.split("\t", 2)
+        if len(parts) == 3 and parts[2] == "":
+            paths.extend(fields[i:i + 2])
+            i += 2
+        elif len(parts) == 3:
+            paths.append(parts[2])
+        else:
+            paths.append(field)  # unexpected shape: judge it as a path, which fails closed on a bad name
+    return paths
 
 
 def import_patch(job_id: str, spec: dict, log, messages: List[str]) -> dict:
@@ -697,11 +734,19 @@ def import_patch(job_id: str, spec: dict, log, messages: List[str]) -> dict:
         count = 0
         patch = b""
         manifest: object = []
+        seen_names = set()
+        total_size = 0
         try:
             with tarfile.open(str(local), "r:") as archive:
                 for member in archive:
                     if not member.isfile():
                         return invalid(f"unexpected entry {member.name!r}")
+                    if member.name in seen_names:
+                        return invalid(f"duplicate entry {member.name!r}")
+                    seen_names.add(member.name)
+                    total_size += member.size
+                    if member.size < 0 or total_size > PATCH_MAX_BYTES:
+                        return invalid("patch archive is too big")
                     data = archive.extractfile(member).read()
                     if member.name == "patch.diff":
                         patch = data
@@ -712,15 +757,15 @@ def import_patch(job_id: str, spec: dict, log, messages: List[str]) -> dict:
                         count += 1
                     else:
                         return invalid(f"unexpected entry {member.name!r}")
-        except (tarfile.TarError, ValueError, OSError) as error:
-            return invalid(f"not a patch archive: {error}")
+        except (tarfile.TarError, ValueError, OSError, MemoryError, RecursionError) as error:
+            return invalid(f"not a patch archive: {type(error).__name__} {error}")
         if not isinstance(manifest, list) or len(manifest) > PATCH_MAX_FILES or len(manifest) != count:
             return invalid("manifest does not match the files")
         entries = []
         for i, item in enumerate(manifest):
             path = item.get("path") if isinstance(item, dict) else None
             if (not isinstance(path, str) or item.get("mode") not in PATCH_FILE_MODES or "\0" in path
-                    or "\n" in path or any(part in ("", ".", "..", ".git") for part in path.split("/"))
+                    or _unsafe_patch_path(path)
                     or not (tmp_dir / f"files-{i}").is_file()):
                 return invalid("bad manifest entry")
             entries.append((item["mode"], path, tmp_dir / f"files-{i}"))
@@ -728,7 +773,19 @@ def import_patch(job_id: str, spec: dict, log, messages: List[str]) -> dict:
                    GIT_AUTHOR_EMAIL="kr@localhost", GIT_COMMITTER_NAME="kr", GIT_COMMITTER_EMAIL="kr@localhost")
         _git_bytes(["read-tree", base], cache, env=env)
         if patch.strip():
+            if GITLINK_HEADER.search(patch):
+                return invalid("patch touches a submodule entry (mode 160000)")
             (tmp_dir / "changes.diff").write_bytes(patch)
+            diff_file = str(tmp_dir / "changes.diff")
+            numstat = _git_bytes(["apply", "--numstat", "-z", "--binary", diff_file], tmp_dir, env=env, check=False)
+            summary = _git_bytes(["apply", "--summary", "--binary", diff_file], tmp_dir, env=env, check=False)
+            for listed in (numstat, summary):
+                if listed.returncode != 0:
+                    return invalid(listed.stderr.decode("utf-8", "replace"))
+            if any(_unsafe_patch_path(name) for name in _numstat_paths(numstat.stdout.decode("utf-8", "replace"))):
+                return invalid("patch touches a path that is not allowed (.git or .gitmodules)")
+            if any(GITLINK_MODE_LINE.match(line) for line in summary.stdout.decode("utf-8", "replace").split("\n")):
+                return invalid("patch adds or changes a submodule entry (mode 160000)")
             applied = _git_bytes(["apply", "--cached", "--binary", "--whitespace=nowarn",
                                   str(tmp_dir / "changes.diff")], cache, env=env, check=False)
             if applied.returncode != 0:
@@ -930,6 +987,37 @@ def prune_finished_worktrees(keep_seconds: float = WORKTREE_KEEP_SECONDS) -> Non
             pass
 
 
+EXEC_SLOT_KEEP_SECONDS = 24 * 3600
+EXEC_SLOT_PATTERN = re.compile(r"^exec-.+~[1-7]$")  # slot 0 (no suffix) is never swept
+
+
+def prune_exec_slots(keep_seconds: float = EXEC_SLOT_KEEP_SECONDS, now: Optional[float] = None) -> int:
+    """Remove exec workspaces 1..7 unused for keep_seconds (each is a full checkout plus dependencies). A slot goes
+    only while its lock is free (taken without waiting and held during the removal). Returns how many went. Never raises."""
+    cutoff = (time.time() if now is None else now) - keep_seconds
+    removed = 0
+    try:
+        slots = [p for p in WORK_ROOT.iterdir() if EXEC_SLOT_PATTERN.match(p.name) and p.is_dir()]
+    except OSError:
+        return 0
+    for slot in slots:
+        lock_path = Path(str(slot) + ".lock")
+        try:
+            used = max(slot.stat().st_mtime, lock_path.stat().st_mtime if lock_path.exists() else 0)
+            if used >= cutoff:
+                continue
+            with open(str(lock_path), "a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                shutil.rmtree(str(slot), ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _remove_worktree(workdir: Path, folder: Path) -> None:
     """git worktree remove, holding the worktree's resume lock so a resume that starts now waits or fails cleanly."""
     try:
@@ -957,6 +1045,7 @@ def housekeeping() -> None:
     """Both prune passes, in one place so the detached `_prune` command and tests share them."""
     prune_old_jobs()
     prune_finished_worktrees()
+    prune_exec_slots()
 
 
 def spawn_housekeeping() -> None:
@@ -1265,6 +1354,15 @@ def _note_github_fetch(remotes: dict, origin_fetched: bool) -> None:
         str(url).startswith("https://github.com/") for url in remotes.values())
 
 
+EXEC_SLOTS = 8  # shared exec workspaces per repository: one lock each, so concurrent jobs all keep warm caches
+
+
+def exec_slot_name(base: str, number: int) -> str:
+    """Folder of exec slot `number`: slot 0 keeps the old name (its caches stay warm after an upgrade). The `~` cannot
+    be in a repository name, so slot 1 of `o/r` never collides with the workspace of a repository `o/r-1`."""
+    return base if number == 0 else f"{base}~{number}"
+
+
 def prepare(job_id: str, spec: dict, log):
     """Set up the job's workspace. Returns (workdir, lock); keep the lock open until the job ends."""
     mode = spec["mode"]
@@ -1344,17 +1442,28 @@ def prepare(job_id: str, spec: dict, log):
     # between runs; fall back to a fresh one when another exec job holds it.
     cache = cache_path(repo["slug"])
     commit = git("rev-parse", f"refs/kr/jobs/{job_id}", cwd=cache).stdout.strip()
-    shared = WORK_ROOT / ("exec-" + repo["slug"].replace("/", "__"))
+    base = "exec-" + repo["slug"].replace("/", "__")
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
-    lock = open(str(shared) + ".lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        workdir = shared
-    except BlockingIOError:
-        lock.close()
-        lock = None
+    workdir, lock = None, None
+    for number in range(EXEC_SLOTS):
+        candidate = WORK_ROOT / exec_slot_name(base, number)
+        handle = open(str(candidate) + ".lock", "w")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            continue
+        workdir, lock = candidate, handle
+        try:
+            os.utime(str(candidate) + ".lock")  # "last used" for prune_exec_slots
+        except OSError:
+            pass
+        if number:
+            log(f"another kr exec is using the shared workspace; using warm workspace {candidate.name}")
+        break
+    if workdir is None:
         workdir = WORK_ROOT / job_id
-        log("another kr exec is using the shared workspace; using a fresh one (dependencies are not cached)")
+        log(f"all {EXEC_SLOTS} shared workspaces are in use; using a fresh one (dependencies are not cached)")
     try:
         if not (workdir / ".git").exists():
             raise FileNotFoundError(".git")
@@ -2138,6 +2247,41 @@ def heartbeat(path: Path, stop: threading.Event, log=None) -> None:
                     pass
 
 
+MARKER_FRESH_SECONDS = 60  # a stopped job's marker this young still counts (a job still starting); older ones do not
+
+
+def running_jobs(marker_dir: Optional[Path] = None, now: Optional[float] = None) -> int:
+    """How many jobs run on this VM (at least 1: the caller). A marker counts when its job is alive (fresh
+    heartbeat or live process), or when it is younger than MARKER_FRESH_SECONDS and the job has not finished.
+    A crashed job's leftover marker (OOM, SIGKILL) stops counting after a minute: a job that is alive shows
+    a fresh heartbeat or a live process, so only a job still starting needs the grace."""
+    marker_dir = MARKER_DIR if marker_dir is None else marker_dir
+    now = time.time() if now is None else now
+    count = 0
+    try:
+        for entry in marker_dir.iterdir():
+            try:
+                age = now - entry.stat().st_mtime
+                try:
+                    state = job_state(entry.name)
+                except (JobError, OSError):  # not a job id: judge by age alone
+                    state = "stopped"
+                if state == "running" or (age <= MARKER_FRESH_SECONDS and not state.startswith("finished")):
+                    count += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return max(1, count)
+
+
+def xdist_workers(cpus: Optional[int] = None, jobs: Optional[int] = None) -> int:
+    """pytest-xdist workers for `-n auto` in one job: the cpus shared by the jobs on the VM, at least 2."""
+    cpus = (os.cpu_count() or 1) if cpus is None else cpus
+    jobs = running_jobs() if jobs is None else jobs
+    return max(2, -(-cpus // max(1, jobs)))
+
+
 def heartbeat_live_key(job_id: str) -> str:
     """Where the live heartbeat goes: next to the job folder the mount syncs, under a name the mount never writes."""
     developer = os.environ.get("KR_DEVELOPER", "")
@@ -2179,8 +2323,10 @@ def put_output_final_live(job_id: str, log=None) -> bool:
         data = read_log_tail(job_id, OUTPUT_FINAL_MAX_BYTES)
         if data is None:
             return False
-        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=output_final_live_key(job_id), Body=scrub_bytes(data[0]),
-                               Metadata={"log-size": str(data[1])})
+        # Scrubbing can shorten the text: a whole log then has log-size len(body), or readers see a false cap.
+        body = scrub_bytes(data[0])
+        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=output_final_live_key(job_id), Body=body,
+                               Metadata={"log-size": str(len(body) if data[1] == len(data[0]) else data[1])})
         return True
     except BaseException as error:  # noqa: BLE001 - nothing here may keep the job from finishing
         if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
@@ -2191,6 +2337,50 @@ def put_output_final_live(job_id: str, log=None) -> bool:
             except Exception:  # noqa: BLE001
                 pass
         return False
+
+
+def live_key(job_id: str, name: str) -> str:
+    """The S3 key of a live object `name` in the job's folder, beside heartbeat-live."""
+    return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/" + name
+
+
+def put_live_file(job_id: str, name: str, data: bytes, what: str, log=None) -> bool:
+    """Put `data` (scrubbed) to S3 as the live object `name` of the job, so readers need not wait about a minute
+    for the mount to export the file. Best effort: never raises. Skipped quietly without KR_BUCKET."""
+    if not os.environ.get("KR_BUCKET"):
+        return False
+    try:
+        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=live_key(job_id, name), Body=scrub_bytes(data))
+        return True
+    except BaseException as error:  # noqa: BLE001 - nothing here may keep the job from running or finishing
+        if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+            raise
+        if log is not None:
+            try:
+                log(f"live {what} put failed ({error!r})")
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def put_start_live(job_id: str, d: Path, log=None) -> None:
+    """At job start: put spec.json as spec-live and started_at as started_at-live, so `kr status` and `kr wait
+    --all-running` see the job at once. Best effort, never raises. Run on a thread: an S3 call must not delay the job."""
+    for name, source in ((SPEC_LIVE_FILE, "spec.json"), (STARTED_LIVE_FILE, "started_at")):
+        try:
+            data = (d / source).read_bytes()
+        except OSError:
+            continue
+        put_live_file(job_id, name, data, name, log)
+
+
+def put_result_live(job_id: str, d: Path, log=None) -> bool:
+    """Put the final result.json as result-live, after its last phase update and before exit_code-live."""
+    try:
+        data = (d / RESULT_FILE).read_bytes()
+    except OSError:
+        return False
+    return put_live_file(job_id, RESULT_LIVE_FILE, data, "result", log)
 
 
 def put_exit_code_live(job_id: str, code: int, log=None) -> bool:
@@ -2215,6 +2405,9 @@ def put_exit_code_live(job_id: str, code: int, log=None) -> bool:
         return False
 
 
+SPEC_LIVE_FILE = "spec-live"  # in the job's S3 folder: spec.json, put at job start (the mount exports it ~1 min late)
+STARTED_LIVE_FILE = "started_at-live"  # likewise started_at
+RESULT_LIVE_FILE = "result-live"  # likewise the final result.json
 ENGINE_UNAVAILABLE_FILE = "engine-unavailable-live"  # in the job's S3 folder: the JSON of result.json's engine_unavailable
 ENGINE_UNAVAILABLE_TAIL_BYTES = 6000  # the end of output.log that classify_engine_unavailable reads
 # Exit codes that are never an engine problem: 5 commits not pushed, 6 guard stop, 124 timeout; 128+ signals (cancel).
@@ -2499,6 +2692,22 @@ def heartbeat_live(job_id: str, stop: threading.Event, log=None, interval: float
             return
 
 
+def _foreign_id(ident: int) -> bool:
+    """True when ident may be signalled as a process group or session id of a job: at least 2 (0 is our own
+    group, 1 is init, negatives are other calls' conventions) and not our own pid, group or session."""
+    try:
+        ident = int(ident)
+    except (TypeError, ValueError):
+        return False
+    if ident < 2:
+        return False
+    try:
+        own = {os.getpid(), os.getpgrp(), os.getsid(0)}
+    except (OSError, AttributeError):
+        own = {os.getpid()}
+    return ident not in own
+
+
 def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE_SECONDS) -> int:
     """Stop processes the job left behind that left its process group (setsid, double fork).
 
@@ -2509,8 +2718,14 @@ def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE
     session. Returns how many processes were signalled."""
     if not sys.platform.startswith("linux"):
         return 0
+    if not _foreign_id(leader_pid):
+        return 0  # session 0, 1 or our own would match processes outside the job
     marker = f"KR_JOB_ID={job_id}".encode()
     me = os.getpid()
+    try:
+        mine_groups = {os.getpgrp(), os.getsid(0)}
+    except (OSError, AttributeError):
+        mine_groups = set()
 
     def find() -> List[int]:
         found = []
@@ -2519,7 +2734,7 @@ def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE
         except OSError:
             return found
         for name in names:
-            if not name.isdigit() or int(name) == me:
+            if not name.isdigit() or int(name) < 2 or int(name) == me:
                 continue
             pid = int(name)
             try:
@@ -2528,6 +2743,8 @@ def sweep_job_processes(job_id: str, leader_pid: int, grace: float = SWEEP_GRACE
                 fields = stat[stat.rindex(b")") + 2:].split()
                 if fields[0] == b"Z":
                     continue  # already dead; only waiting to be reaped
+                if int(fields[2]) in mine_groups or int(fields[3]) in mine_groups:
+                    continue  # shares our group or session: not the job's, whatever its environment says
                 mine = int(fields[3]) == leader_pid
             except (OSError, ValueError, IndexError):
                 continue
@@ -2622,9 +2839,13 @@ def group_has_only_zombies(pgid: int) -> bool:
     return True
 
 
-def kill_process_group(proc: subprocess.Popen, grace: float = KILL_GRACE_SECONDS) -> None:
+def kill_process_group(proc: subprocess.Popen, grace: Optional[float] = None) -> None:
     """SIGTERM the job's whole process group, wait up to `grace` seconds, then SIGKILL what is left. A group
     with only zombies left counts as empty."""
+    if grace is None:
+        grace = KILL_GRACE_SECONDS  # read at call time so tests can shorten it
+    if not _foreign_id(proc.pid):
+        return  # never signal group 0/1 or our own group or session
     saved = {}
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         try:
@@ -2685,9 +2906,9 @@ def _kill_new_sessions_of_ours() -> None:
             ppid, sid = int(fields[1]), int(fields[3])
         except (OSError, IndexError, ValueError):
             continue
-        if ppid != me:
+        if ppid != me or int(entry) < 2:
             continue
-        if sid == int(entry):
+        if sid == int(entry) and _foreign_id(int(entry)):
             try:
                 os.killpg(int(entry), signal.SIGKILL)
             except OSError:
@@ -2722,6 +2943,8 @@ def run_job_process(cmd: List[str], timeout: float, job_id: Optional[str] = None
         raise
     # The job exited by itself: stop what it left running in the group (background servers, watchers).
     try:
+        if not _foreign_id(proc.pid):
+            raise OSError
         os.killpg(proc.pid, 0)
     except OSError:
         pass
@@ -3081,6 +3304,7 @@ def cmd_run(job_id: str) -> int:
                     log(message)
 
         threading.Thread(target=heartbeat_live, args=(job_id, stop, live_log), daemon=True).start()
+        threading.Thread(target=put_start_live, args=(job_id, d, live_log), daemon=True).start()
 
         try:
             # The first statement of the try that ends in the exit_code write: a SIGTERM or SIGHUP from here on
@@ -3117,6 +3341,8 @@ def cmd_run(job_id: str) -> int:
                     log(f"folder {subdir!r} isn't in the workspace; running at its root")
             env = dict(os.environ, KIRO_WORKDIR=str(start_dir), KR_JOB_ID=job_id)  # the marker sweep_job_processes looks for
             env.pop("KR_GITHUB_FETCH_OK", None)
+            if "PYTEST_XDIST_AUTO_NUM_WORKERS" not in env:  # `-n auto` would use every cpu in each of the jobs sharing the VM
+                env["PYTEST_XDIST_AUTO_NUM_WORKERS"] = str(xdist_workers())
             if GITHUB_FETCH_OK and spec["mode"] == "run":
                 env["KR_GITHUB_FETCH_OK"] = "1"  # run.sh need not wait for its GitHub check
             env["KR_PHASE_FILE"] = str(d / PHASE_FILE)  # run.sh appends `name epoch_ms` lines (an older run.sh ignores it)
@@ -3295,9 +3521,11 @@ def cmd_run(job_id: str) -> int:
                 write_exit_code(d, job_id, code, log)
                 # The log is complete: later problems go to stderr so its last line stays the exit code.
                 put_output_final_live(job_id, late_log)
-                put_exit_code_live(job_id, code, late_log)
                 phase_mark("final_puts")
                 finish_phases(d, late_log)
+                # result.json is final: readers that see the exit code find the result beside it.
+                put_result_live(job_id, d, late_log)
+                put_exit_code_live(job_id, code, late_log)
             finally:
                 if lock is not None:
                     lock.close()
@@ -3334,15 +3562,21 @@ def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
     position = offset = min(offset, path.stat().st_size)  # an offset past the end must not be echoed back
     with open(str(path), "rb") as f:
         f.seek(offset)
+        next_state_check, running = 0.0, False
         while True:
             chunk = f.read(BLOCK_BYTES)
             if chunk:
                 write_block(out, position, chunk)
                 position += len(chunk)
                 continue
-            if follow and job_state(job_id) == "running":
-                time.sleep(0.5)
-                continue
+            if follow:
+                now = time.monotonic()
+                if now >= next_state_check:  # poll the job state about every 0.5 s, the log every 0.1 s
+                    next_state_check = now + 0.5
+                    running = job_state(job_id) == "running"
+                if running:
+                    time.sleep(0.1)
+                    continue
             rest = f.read()  # the job's last log line may land just after exit_code
             while rest:
                 write_block(out, position, rest[:BLOCK_BYTES])
@@ -3364,15 +3598,21 @@ def cmd_logs(job_id: str, follow: bool, offset: int) -> int:
     out = sys.stdout.buffer
     with open(path, "rb") as f:
         f.seek(offset)
+        next_state_check, running = 0.0, False
         while True:
             chunk = f.read(65536)
             if chunk:
                 out.write(chunk)
                 out.flush()
                 continue
-            if follow and job_state(job_id) == "running":
-                time.sleep(0.5)
-                continue
+            if follow:
+                now = time.monotonic()
+                if now >= next_state_check:  # poll the job state about every 0.5 s, the log every 0.1 s
+                    next_state_check = now + 0.5
+                    running = job_state(job_id) == "running"
+                if running:
+                    time.sleep(0.1)
+                    continue
             # The job's last log line may land just after exit_code; drain anything left.
             out.write(f.read())
             break
@@ -3457,7 +3697,7 @@ def cmd_fetch(job_id: str, key: str, paths: List[str]) -> int:
     archive = Path(archive_name)
     missing = []
     try:
-        with tarfile.open(str(archive), "w:gz") as tar:
+        with tarfile.open(str(archive), "w:gz", compresslevel=1) as tar:
             for index, rel in enumerate(paths):
                 target = resolve_fetch_path(root, rel)
                 if not target.exists():
@@ -3525,80 +3765,117 @@ def claude_doctor_report() -> dict:
     return out
 
 
-def cmd_doctor() -> int:
-    """Health of this runtime. Reports whether keys work, never the keys themselves."""
+def doctor_version(cmd: List[str]) -> str:
+    """First line of `cmd`'s output; an error text instead of raising, so one broken tool never fails the report."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False).stdout.strip().splitlines()[0]
+    except Exception as error:  # report, don't fail the whole check
+        return f"error: {error}"
+
+
+def doctor_kiro_key(workload) -> dict:
+    """The Kiro key check: {"kiro_key": bool} plus kiro_key_error. `workload()` gives (client, token) or raises."""
+    try:
+        client, token = workload()
+        key = client.get_resource_api_key(
+            workloadIdentityToken=token,
+            resourceCredentialProviderName=os.environ.get("AGENTCORE_CREDENTIAL_PROVIDER", "kiro-api-key"))["apiKey"]
+        return {"kiro_key": bool(key)}
+    except Exception as error:
+        return {"kiro_key": False, "kiro_key_error": type(error).__name__}  # the message may carry request details
+
+
+def doctor_github(workload) -> dict:
+    """The GitHub check, straight from Token Vault like the Kiro key (the credential helper answers only for the job
+    repositories, and the doctor has no job): github_token, github_login, github_token_expires or github_token_error."""
     import urllib.error
     import urllib.request
 
-    load_runtime_env()
-    report = {"ok": True}
-
-    def version(cmd: List[str]) -> str:
-        try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False).stdout.strip().splitlines()[0]
-        except Exception as error:  # report, don't fail the whole check
-            return f"error: {error}"
-
-    report["kiro_cli"] = version(["kiro-cli", "--version"])
-    report["node"] = version(["node", "--version"])
-    report["cpus"] = os.cpu_count()
-    try:
-        mem_kb = int(next(line for line in Path("/proc/meminfo").read_text().splitlines()
-                          if line.startswith("MemTotal")).split()[1])
-        report["memory_gb"] = round(mem_kb / 1048576)
-    except (OSError, StopIteration, ValueError):
-        report["memory_gb"] = None
-    report["storage_mounted"] = os.path.ismount("/mnt/s3files")
-    report["developer"] = os.environ.get("KR_DEVELOPER")
-
-    report.update(claude_doctor_report())
-
-    try:
-        import boto3
-
-        client = boto3.client("bedrock-agentcore", region_name=os.environ.get("AWS_REGION"))
-        workload = client.get_workload_access_token(
-            workloadName=os.environ.get("AGENTCORE_WORKLOAD_NAME", "kiro-coding-agent"))["workloadAccessToken"]
-        key = client.get_resource_api_key(
-            workloadIdentityToken=workload,
-            resourceCredentialProviderName=os.environ.get("AGENTCORE_CREDENTIAL_PROVIDER", "kiro-api-key"))["apiKey"]
-        report["kiro_key"] = bool(key)
-    except Exception as error:
-        report["kiro_key"] = False
-        report["kiro_key_error"] = type(error).__name__  # the message may carry request details
-
-    # The runner fetches the GitHub token straight from Token Vault, like the Kiro key above. The credential
-    # helper is not used: it answers only for the job repositories (useHttpPath), and the doctor has no job.
+    out: dict = {}
     token, github_error = "", ""
     try:
-        import boto3
-        from botocore.config import Config
-
-        client = boto3.client("bedrock-agentcore", region_name=os.environ.get("AWS_REGION"),
-                              config=Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2}))
-        workload = client.get_workload_access_token(
-            workloadName=os.environ.get("AGENTCORE_WORKLOAD_NAME", "kiro-coding-agent"))["workloadAccessToken"]
+        client, access = workload()
         token = client.get_resource_api_key(
-            workloadIdentityToken=workload,
+            workloadIdentityToken=access,
             resourceCredentialProviderName=os.environ.get("AGENTCORE_GITHUB_CREDENTIAL", "github-pat"))["apiKey"]
         token = (token or "").strip()
     except Exception as error:
         github_error = f"Token Vault lookup failed: {type(error).__name__}"  # the message may carry request details
-    report["github_token"] = bool(token)
+    out["github_token"] = bool(token)
     if not token:
-        report["github_token_error"] = github_error or "no GitHub token stored"
-    else:
-        request = urllib.request.Request("https://api.github.com/user", headers={
-            "Authorization": f"Bearer {token}", "User-Agent": "kr-doctor", "Accept": "application/vnd.github+json"})
+        out["github_token_error"] = github_error or "no GitHub token stored"
+        return out
+    request = urllib.request.Request("https://api.github.com/user", headers={
+        "Authorization": f"Bearer {token}", "User-Agent": "kr-doctor", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:  # nosec B310 - fixed https://api.github.com URL
+            out["github_login"] = json.load(response).get("login")
+            out["github_token_expires"] = response.headers.get("github-authentication-token-expiration")
+    except urllib.error.HTTPError as error:
+        out["github_token_error"] = f"GitHub rejected the token (HTTP {error.code})"
+    except Exception as error:
+        out["github_token_error"] = f"couldn't reach GitHub: {error}"
+    return out
+
+
+def cmd_doctor() -> int:
+    """Health of this runtime. Reports whether keys work, never the keys themselves.
+
+    The checks are independent and each catches its own errors, so they run in a thread pool: the report takes
+    as long as the slowest one, not the sum. The Token Vault workload token is fetched once and shared."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    load_runtime_env()
+    report = {"ok": True}
+
+    token_lock = threading.Lock()
+    shared: dict = {}
+
+    def workload():
+        """(client, workload access token): one Token Vault client and one token for both vault checks. A failure
+        is kept too, so the second check does not repeat the slow failing call."""
+        from botocore.config import Config
+        import boto3
+
+        with token_lock:
+            if "error" in shared:
+                raise shared["error"]
+            if "value" not in shared:
+                try:
+                    client = boto3.client("bedrock-agentcore", region_name=os.environ.get("AWS_REGION"),
+                                          config=Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2}))
+                    token = client.get_workload_access_token(
+                        workloadName=os.environ.get("AGENTCORE_WORKLOAD_NAME", "kiro-coding-agent"))["workloadAccessToken"]
+                    shared["value"] = (client, token)
+                except Exception as error:
+                    shared["error"] = error
+                    raise
+            return shared["value"]
+
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="doctor") as pool:
+        kiro_cli = pool.submit(doctor_version, ["kiro-cli", "--version"])
+        node = pool.submit(doctor_version, ["node", "--version"])
+        claude = pool.submit(claude_doctor_report)
+        kiro_key = pool.submit(doctor_kiro_key, workload)
+        github = pool.submit(doctor_github, workload)
+        # Local reads while the slow checks run.
+        cpus = os.cpu_count()
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:  # nosec B310 - fixed https://api.github.com URL
-                report["github_login"] = json.load(response).get("login")
-                report["github_token_expires"] = response.headers.get("github-authentication-token-expiration")
-        except urllib.error.HTTPError as error:
-            report["github_token_error"] = f"GitHub rejected the token (HTTP {error.code})"
-        except Exception as error:
-            report["github_token_error"] = f"couldn't reach GitHub: {error}"
-    del token
+            mem_kb = int(next(line for line in Path("/proc/meminfo").read_text().splitlines()
+                              if line.startswith("MemTotal")).split()[1])
+            memory_gb = round(mem_kb / 1048576)
+        except (OSError, StopIteration, ValueError):
+            memory_gb = None
+        mounted = os.path.ismount("/mnt/s3files")
+        report["kiro_cli"] = kiro_cli.result()
+        report["node"] = node.result()
+        report["cpus"] = cpus
+        report["memory_gb"] = memory_gb
+        report["storage_mounted"] = mounted
+        report["developer"] = os.environ.get("KR_DEVELOPER")
+        report.update(claude.result())
+        report.update(kiro_key.result())
+        report.update(github.result())
     print(json.dumps(report))
     return 0
 

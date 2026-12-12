@@ -13,6 +13,7 @@ same requests `advance` builds, and `advance` takes those jobs over when its bat
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fnmatch
 import json
@@ -22,6 +23,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -30,14 +32,14 @@ from typing import Protocol
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .aws import parallel_map, poll_delay
+from .aws import QUICK_POLL_FIRST_SECONDS, parallel_map, poll_delay
 from .config import ENGINES, KrError
 
 DEFAULT_MAX_JOBS = 8
 DEFAULT_FIX_ROUNDS = 2
 HARD_MAX_FIX_ROUNDS = 5
-POLL_SECONDS = 15.0  # longest wait between polls while more than FEW_JOBS jobs run
-POLL_FEW_SECONDS = 6.0  # longest wait while at most FEW_JOBS jobs run
+POLL_SECONDS = 4.0  # longest wait between polls while more than FEW_JOBS jobs run
+POLL_FEW_SECONDS = 2.0  # longest wait while at most FEW_JOBS jobs run
 FEW_JOBS = 4
 
 
@@ -1276,19 +1278,20 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
     polls = 0
     while waiting:
         items = list(waiting.items())
+        pass_error: KrError | None = None
         for (key, job_id), found in zip(items, parallel_map(lambda item: reader.read(item[1]), items)):
             if isinstance(found, KrError):
-                # One throttled or dropped S3 read must not abort a multi-hour flow; give up after repeats.
-                read_errors += 1
-                if read_errors >= MAX_READ_ERRORS:
-                    raise found
+                pass_error = pass_error or found  # counted once per poll pass, below
                 continue
             if isinstance(found, Exception):
                 raise found
-            read_errors = 0
             if found is not None:
                 results[key] = dataclasses.replace(found, job_id=job_id)
                 del waiting[key]
+        # One throttled or dropped S3 moment fails every read of a pass: that is one error, not one per job.
+        read_errors = read_errors + 1 if pass_error is not None else 0
+        if read_errors >= MAX_READ_ERRORS and pass_error is not None:
+            raise pass_error
         if not waiting:
             break
         if monotonic() >= deadline:
@@ -1296,7 +1299,7 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
                 results[key] = JobResult(job_id, None, "", f"no exit code after {timeout / 60:g} minutes")
             break
         cap = poll_seconds(len(waiting)) if poll is None else poll
-        sleep(min(cap, poll_delay(polls, cap)))
+        sleep(min(cap, poll_delay(polls, cap, QUICK_POLL_FIRST_SECONDS)))
         polls += 1
     return results
 
@@ -1364,8 +1367,13 @@ class _Pipeline:
         waiting = sum(1 for r in state.pending if r.kind in ("work", "fix")  # tests still to come in this batch
                       and r.key not in self.digested and r.key != request.key)
         if request.kind == "test":
-            if result.job_id is None and state.start_retries < MAX_START_RETRIES:
-                return None  # advance starts it again without a fix round
+            if result.job_id is None:
+                if state.start_retries >= MAX_START_RETRIES or not self._room(1 + waiting + TAIL_JOBS):
+                    return None  # advance decides (it stops or retries within its own limits)
+                # Start it again at once, without a fix round: the key advance would use for this retry, so the
+                # batch takes the job over; advance counts the retry (start_retries) once, as before.
+                return _test_request(dataclasses.replace(scratch, fix_rounds=rnd), request.task,
+                                     state.start_retries + 1)
             scratch = self.scratch = _apply_test(scratch, request, result)
             failing = bool(_issues(_task(scratch, request.task)))
         else:
@@ -1401,21 +1409,22 @@ class _Pipeline:
         done = []
         open_jobs = [(key, info) for key, (_, info) in list(self.jobs.items())
                      if key not in self.results and info.job_id is not None]
+        pass_error: KrError | None = None
         for (key, info), found in zip(open_jobs, parallel_map(lambda item: self.reader.read(item[1].job_id), open_jobs)):
             if isinstance(found, KrError):
-                # One throttled or dropped S3 read must not abort a multi-hour flow; give up after repeats.
-                self.read_errors += 1
-                if self.read_errors >= MAX_READ_ERRORS:
-                    raise found
+                pass_error = pass_error or found  # counted once per poll pass, below
                 continue
             if isinstance(found, Exception):
                 raise found
-            self.read_errors = 0
             if found is not None:
                 self.results[key] = dataclasses.replace(found, job_id=info.job_id)
                 done.append(key)
                 if self.on_finish:
                     self.on_finish(info.job_id)
+        if open_jobs:  # one throttled S3 moment fails every read of a pass: that is one error, not one per job
+            self.read_errors = self.read_errors + 1 if pass_error is not None else 0
+            if pass_error is not None and self.read_errors >= MAX_READ_ERRORS:
+                raise pass_error
         return done
 
     def run_batch(self, state: FlowState) -> dict[str, JobResult]:
@@ -1450,7 +1459,7 @@ class _Pipeline:
             if cap is None:
                 cap = poll_seconds(sum(1 for key, (_, info) in self.jobs.items()
                                        if key not in self.results and info.job_id is not None))
-            self.sleep(min(cap, poll_delay(polls, cap)))
+            self.sleep(min(cap, poll_delay(polls, cap, QUICK_POLL_FIRST_SECONDS)))
             polls += 1
         return {key: self.results[key] for key in keys}
 
@@ -1540,10 +1549,16 @@ class S3Reader:
         except (BotoCoreError, ClientError):
             final = None
         complete = bool(final and final[1] is None)
-        log = final[0] if complete else self._get(prefix + "output.log") or ""
         if complete:
             # The runtime puts output-final.log before the exit code, so a whole copy needs no wait.
-            return JobResult(job_id, exit_code, condense_log(log))
+            return JobResult(job_id, exit_code, condense_log(final[0]))
+        log = self._get(prefix + "output.log") or ""
+        if final is not None:
+            # A capped final log is the TAIL of the job's log: it holds the markers printed last, which the
+            # mount copy (about a minute behind) may not have yet. Prefer it when it is the one that is whole.
+            done = f"[kr] finished with exit code {exit_code}"
+            if done not in log[-2000:] and (done in final[0][-2000:] or len(final[0]) > len(log)):
+                return JobResult(job_id, exit_code, condense_log(final[0]))
         # exit_code is written before the last log line, and the S3 copy can lag. Wait a few polls for the
         # runner's final line so the markers the agent printed last are not cut off.
         if f"[kr] finished with exit code {exit_code}" not in log[-2000:]:
@@ -1608,6 +1623,34 @@ def step_dependencies(kind: str, task: str | None, latest: Mapping[tuple[str, st
     return list(dict.fromkeys(found))[:20]
 
 
+START_WORKERS = 4  # command jobs started at once by RuntimeStarter
+
+
+@contextlib.contextmanager
+def _locked_state(state):
+    """Make save, add_job and discard_job of `state` run one at a time, for the length of the block."""
+    lock = threading.RLock()
+
+    def locked(fn):
+        def call(*args, **kwargs):
+            with lock:
+                return fn(*args, **kwargs)
+        return call
+
+    names = ("save", "add_job", "discard_job")
+    own = {name: vars(state)[name] for name in names if name in vars(state)}  # instance attributes to put back
+    for name in names:
+        setattr(state, name, locked(getattr(state, name)))
+    try:
+        yield
+    finally:
+        for name in names:
+            if name in own:
+                setattr(state, name, own[name])
+            else:
+                delattr(state, name)
+
+
 class RuntimeStarter:
     """Starts jobs through the same helpers as kr fan (agent jobs) and kr exec (command jobs)."""
 
@@ -1653,23 +1696,42 @@ class RuntimeStarter:
             self._start_agents(c, agents, jobs, out)
             for request, started in zip(agents, (out.get(r.key) for r in agents)):
                 self._remember(request, started.job_id if started else None)
-        for request in requests:
-            if request.command is None:
-                continue
-            job_id = c.new_job_id()
+        commands = [r for r in requests if r.command is not None]
+        if commands:
+            for request, started in zip(commands, self._start_commands(c, commands)):
+                out[request.key] = started
+                self._remember(request, started.job_id)
+        return out
+
+    def _start_commands(self, c, commands: list[JobRequest]) -> list[Started]:
+        """Start the command jobs on a small thread pool; the results keep the order of `commands`.
+
+        Each job is still recorded before its start call. The shared state is saved under one lock."""
+        job_ids = [c.new_job_id() for _ in commands]
+        specs = []
+        for request in commands:  # built in order, here: _structure reads what earlier batches set
+            spec = {"mode": "exec", "command": request.command, "repo": self.exec_repo, "subdir": None}
+            if self.batch:
+                spec["batch"] = self.batch
+            spec.update(self._structure(request))
+            specs.append(spec)
+
+        def start_one(index: int) -> Started:
+            request, job_id = commands[index], job_ids[index]
             try:
                 c._import_changes(self.ctx, self.remote, self.root, job_id, self.exec_repo, False)
-                spec = {"mode": "exec", "command": request.command, "repo": self.exec_repo, "subdir": None}
-                if self.batch:
-                    spec["batch"] = self.batch
-                spec.update(self._structure(request))
                 c._start_recorded(self.ctx, self.remote, job_id, "exec", self.exec_repo["slug"],
-                                  request.command, spec)
-                out[request.key] = Started(job_id)
-                self._remember(request, job_id)
+                                  request.command, specs[index])
+                return Started(job_id)
             except KrError as error:
-                out[request.key] = Started(None, str(error).splitlines()[0])
-        return out
+                return Started(None, str(error).splitlines()[0])
+
+        with _locked_state(self.ctx.state):
+            found = parallel_map(start_one, list(range(len(commands))), workers=START_WORKERS)
+        for item in found:
+            if isinstance(item, BaseException):
+                raise item
+        return found
 
     def _start_agents(self, c, agents, jobs, out) -> None:
         slug = self.repo.slug

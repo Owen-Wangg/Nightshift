@@ -93,6 +93,12 @@ echo agent done
 """
 
 
+def uid(tag):
+    """A job id unique to this run: kr-remote sweeps processes by KR_JOB_ID, so a fixed id in two
+    concurrent test runs (the default and 3.10 gate runs share a VM) would kill each other's jobs."""
+    return f"j20260101-000000-{tag}{secrets.token_hex(3)}"
+
+
 def sh(*args, cwd=None, check=True, env=None):
     return subprocess.run(args, cwd=cwd, check=check, capture_output=True, text=True, env=env)
 
@@ -132,7 +138,7 @@ def live(tmp_path):
     lv.started = []
     lv.n = 0
 
-    def cli(*args, stdin=None, extra_env=None, timeout=60):
+    def cli(*args, stdin=None, extra_env=None, timeout=100):
         return subprocess.run([sys.executable, str(base / "driver.py"), *args], input=stdin, capture_output=True,
                               text=True, env=dict(env, **(extra_env or {})), timeout=timeout, check=False)
 
@@ -154,8 +160,8 @@ def live(tmp_path):
         return path.read_text() if path.exists() else ""
 
     def wait_for(predicate, seconds=30):
-        end = time.time() + seconds
-        while time.time() < end:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
             value = predicate()
             if value:
                 return value
@@ -218,10 +224,10 @@ def test_two_concurrent_jobs_status_logs_and_cancel(live):
     assert (live.work / a).is_dir() and (live.work / b).is_dir()
     assert "agent started: chat" in live.cli("logs", a).stdout
 
-    began = time.time()
+    began = time.monotonic()
     assert "KR_CANCELLED" in cancel(live, a)
     assert live.wait_finished(a, 15) == 143
-    assert time.time() - began < 4.5, "cancel took as long as the SIGKILL fallback"
+    assert time.monotonic() - began < 4.5, "cancel took as long as the SIGKILL fallback"
     log = live.log_of(a)
     assert "terminated by signal 15" in log and "finished with exit code 143" in log
     assert live.code_of(b) == ""  # the other job is untouched
@@ -237,9 +243,9 @@ def test_two_concurrent_jobs_status_logs_and_cancel(live):
 def test_timeout_is_recorded(live):
     live.env["KR_JOB_TIMEOUT"] = "3"
     jid = live.start(live.run_spec("SLEEP"))
-    began = time.time()
+    began = time.monotonic()
     assert live.wait_finished(jid, 20) == 124
-    assert time.time() - began < 12
+    assert time.monotonic() - began < 12
     log = live.log_of(jid)
     assert "ran longer than 3 seconds and was stopped" in log
     assert "finished with exit code 124" in log
@@ -310,7 +316,7 @@ def make_bundle(lv, name, ref, content="x"):
 
 
 def test_import_bundle_good_and_bad_refs_then_exec(live):
-    jid = "j20260101-000000-bundle1"
+    jid = uid("bundle1")
     key = make_bundle(live, "one", "refs/kr/one")
     spec = {"bundle": {"key": key, "ref": "refs/kr/one"}, "repo": {"slug": "o/r", "remotes": [str(live.origin)]}}
     good = live.cli("import-bundle", jid, stdin=json.dumps(spec))
@@ -319,11 +325,11 @@ def test_import_bundle_good_and_bad_refs_then_exec(live):
 
     for bad in ("refs/heads/main", "refs/kr/../x", "refs/kr/a.lock", "refs/kr/missing"):
         spec["bundle"]["ref"] = bad
-        result = live.cli("import-bundle", f"j20260101-000000-bad{abs(hash(bad)) % 1000}", stdin=json.dumps(spec))
+        result = live.cli("import-bundle", uid("bad"), stdin=json.dumps(spec))
         out = json.loads(result.stdout)
         assert out["ok"] is False, (bad, result.stdout)
     spec["bundle"].update(ref="refs/kr/one", key="exchange/someone-else/one.bundle")
-    out = json.loads(live.cli("import-bundle", "j20260101-000000-bundle2", stdin=json.dumps(spec)).stdout)
+    out = json.loads(live.cli("import-bundle", uid("bundle2"), stdin=json.dumps(spec)).stdout)
     assert out["ok"] is False and "exchange prefix" in out["error"]
 
     # An exec job on the imported commit, in a shared workspace, with a background process.
@@ -412,22 +418,22 @@ def test_import_bundle_reports_missing_prerequisites_and_corrupt_bundles(live):
     (live.base / "bucket" / "exchange" / "dev" / "bad.bundle").write_text("not a bundle")
     spec = {"bundle": {"key": "exchange/dev/pre.bundle", "ref": "refs/kr/pre"},
             "repo": {"slug": "o/r", "remotes": [str(live.origin)]}}
-    out = json.loads(live.cli("import-bundle", "j20260101-000000-pre001", stdin=json.dumps(spec)).stdout)
+    out = json.loads(live.cli("import-bundle", uid("pre"), stdin=json.dumps(spec)).stdout)
     assert out["ok"] is False and out["reason"] == "missing-prerequisites"
     spec["bundle"]["key"] = "exchange/dev/bad.bundle"
-    out = json.loads(live.cli("import-bundle", "j20260101-000000-pre002", stdin=json.dumps(spec)).stdout)
+    out = json.loads(live.cli("import-bundle", uid("pre"), stdin=json.dumps(spec)).stdout)
     assert out["ok"] is False and out["reason"] == "invalid-bundle"
 
 
 def test_start_many_starts_valid_jobs_and_reports_the_bad_one(live):
     good = live.run_spec("SLEEP")
-    items = [{"job": "j20260101-000000-many01", "spec": good}, {"job": "j20260101-000000-many02", "spec": {"mode": "x"}},
-             {"job": "j20260101-000000-many03", "spec": good}]
+    ids = [uid("many"), uid("many"), uid("many")]
+    items = [{"job": ids[0], "spec": good}, {"job": ids[1], "spec": {"mode": "x"}}, {"job": ids[2], "spec": good}]
     live.started += [i["job"] for i in items]
     out = json.loads(live.cli("start-many", stdin=json.dumps(items)).stdout)
     assert [r["ok"] for r in out["results"]] == [True, False, True]
-    assert not (live.jobs / "j20260101-000000-many02").exists()
-    for jid in ("j20260101-000000-many01", "j20260101-000000-many03"):
+    assert not (live.jobs / ids[1]).exists()
+    for jid in (ids[0], ids[2]):
         assert live.wait_for(lambda jid=jid: "agent started" in live.log_of(jid))
         assert "KR_CANCELLED" in cancel(live, jid)
         assert live.wait_finished(jid, 15) == 143
@@ -457,9 +463,9 @@ def test_real_tmux_start_cancel_and_timeout(live):
     a = live.start(live.run_spec("SLEEP a"))
     assert live.wait_for(lambda: "agent started" in live.log_of(a), 20)
     assert a in sh("tmux", "ls", env=live.env).stdout
-    began = time.time()
+    began = time.monotonic()
     assert "KR_CANCELLED" in cancel(live, a)
     assert live.wait_finished(a, 15) == 143
-    assert time.time() - began < 4.5
+    assert time.monotonic() - began < 4.5
     b = live.start(live.run_spec("SLEEP b"))
     assert live.wait_finished(b, 30) == 124

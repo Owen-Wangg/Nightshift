@@ -405,11 +405,22 @@ def _retry_call(call: Callable[[], Any], tries: int = 4) -> Any:
     raise AssertionError("unreachable")
 
 
+def poll_interval(elapsed: float) -> float:
+    """Seconds to sleep after `elapsed` seconds of waiting: fast at first, then 5 s."""
+    if elapsed < 30:
+        return 2
+    return 5
+
+
 def _wait(cf, stack: str, since: float, timeout: float = WAIT_TIMEOUT_SECONDS) -> None:
     seen: set[str] = set()
-    deadline = time.monotonic() + timeout
+    begun = time.monotonic()
+    deadline = begun + timeout
+    first = True
     while True:
-        time.sleep(10)
+        if not first:
+            time.sleep(poll_interval(time.monotonic() - begun))
+        first = False
         if time.monotonic() > deadline:
             raise KrError(f"Stopped waiting for stack {stack} after {int(timeout) // 60} minutes. The change keeps "
                           f"running in CloudFormation; check it with "
@@ -609,6 +620,16 @@ def _poll_build(codebuild, build_id: str, tries: int = 4) -> dict:
     raise AssertionError("unreachable")
 
 
+def _phase_lines(build: dict) -> list[str]:
+    """One line per finished CodeBuild phase with its seconds (the measurement every build leaves)."""
+    out = []
+    for item in build.get("phases") or []:
+        seconds = item.get("durationInSeconds")
+        if isinstance(seconds, (int, float)) and item.get("phaseType") != "COMPLETED":
+            out.append(f"  {item.get('phaseType', '?')}: {int(seconds)} s")
+    return out
+
+
 def admin_build_image(profile: str | None, region: str | None, prefix: str, source: str | None,
                       allow_dirty: bool = False, team_steering: str | None = None) -> int:
     from botocore.exceptions import BotoCoreError, ClientError
@@ -644,7 +665,7 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
         session.client("s3").upload_file(str(tmp), outputs["BucketName"], key)
     finally:
         tmp.unlink(missing_ok=True)
-    say(f"Uploaded {files} files. Building on CodeBuild (arm64), usually 2 to 3 minutes...")
+    say(f"Uploaded {files} files. Building on CodeBuild (arm64); the seconds per phase are printed at the end...")
 
     if git_tag is None:
         say("Note: the image source isn't in a git repository, so the image gets no git tag.")
@@ -659,15 +680,16 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
         start["environmentVariablesOverride"] = [{"name": "GIT_IMAGE_TAG", "value": git_tag, "type": "PLAINTEXT"}]
     build_id = codebuild.start_build(**start)["build"]["id"]
     phase = ""
+    begun = time.monotonic()
     try:
         while True:
-            time.sleep(10)
             build = _poll_build(codebuild, build_id)
             if build["currentPhase"] != phase:
                 phase = build["currentPhase"]
                 say(f"  {phase}")
             if build["buildStatus"] != "IN_PROGRESS":
                 break
+            time.sleep(poll_interval(time.monotonic() - begun))
     except (KeyboardInterrupt, ClientError, BotoCoreError):
         say(f"\nStopped waiting. Build {build_id} keeps running on CodeBuild, and when it succeeds it "
             f"publishes the image itself. Follow it with `aws codebuild batch-get-builds --ids {build_id}`.")
@@ -686,6 +708,8 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
             say("  | " + event["message"].rstrip())
         raise KrError(f"Image build {build['buildStatus']}. The last log lines are above.")
 
+    for line in _phase_lines(build):
+        say(line)
     uri = f"{outputs['ImageRepositoryUri']}:build-{build['buildNumber']}"
     _record_published_image(session, prefix, uri)
     say(f"\nPublished {uri}.")
@@ -1157,6 +1181,55 @@ def pinned_image_uri(latest: str, tag: str) -> str:
     return f"{latest.rpartition(':')[0]}:{tag}"
 
 
+RUNTIME_READY_POLLS = 30  # 30 polls x 2 s = the 60 s cap
+RUNTIME_READY_URI_POLLS = 10  # READY with a differently spelled URI: accept after 10 x 2 s = 20 s
+
+
+def _image_ref(uri: str) -> tuple[str, str]:
+    """(repository path, tag) of an image URI, ignoring the registry host; a digest form has an empty tag."""
+    name = uri.split("@", 1)[0]
+    first, sep, rest = name.partition("/")
+    if sep and ("." in first or ":" in first or first == "localhost"):
+        name = rest
+    repo, _, tag = name.partition(":")
+    return repo, tag
+
+
+def _wait_runtime_image(session: boto3.Session, runtime_arn: str, image: str,
+                        sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Wait (up to about 60 s) until the runtime is READY on `image`; the stack can finish first.
+
+    Best effort: a runtime that can't be read is not a failure of the upgrade. Returns True when confirmed."""
+    try:
+        control = session.client("bedrock-agentcore-control")
+        runtime_id = runtime_arn.rsplit("/", 1)[-1]
+        first_updated = None
+        for attempt in range(RUNTIME_READY_POLLS):
+            found = control.get_agent_runtime(agentRuntimeId=runtime_id)
+            if attempt == 0:
+                first_updated = found.get("lastUpdatedAt")
+            status = found["status"]
+            uri = found["agentRuntimeArtifact"]["containerConfiguration"]["containerUri"]
+            if not isinstance(status, str) or not isinstance(uri, str):
+                return False
+            if status == "READY":
+                if uri == image or _image_ref(uri) == _image_ref(image):
+                    return True
+                # Another spelling of the URI (a digest): READY and changed since the first poll is enough.
+                updated = found.get("lastUpdatedAt")
+                if attempt >= RUNTIME_READY_URI_POLLS and updated is not None and updated != first_updated:
+                    return True
+            if status.endswith("FAILED"):
+                break
+            if attempt < RUNTIME_READY_POLLS - 1:
+                sleep(2)
+    except Exception:  # noqa: BLE001 - best effort
+        return False
+    say("  The stack is updated but the runtime isn't READY on the new image yet. "
+        "Run `kr doctor` in a minute before your next job.")
+    return False
+
+
 def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None = None,
                 monthly_budget: float | None = None, budget_email: str | None = None,
                 image_tag: str | None = None, wait: bool = True) -> int:
@@ -1201,6 +1274,7 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
     if not getattr(result, "changed", True):
         say("Nothing to change: your runtime is already up to date.")
         return 0
+    _wait_runtime_image(session, cfg.runtime_arn, image)
     say("Done. New sessions use the new image; stop the current one with `kr stop` to switch now.")
     return 0
 
