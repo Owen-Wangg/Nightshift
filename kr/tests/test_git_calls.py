@@ -14,12 +14,17 @@ import sys
 import threading
 
 import pytest
+from conftest import unique_job_id
 from test_commands import ctx, use_remote  # noqa: F401  (fixtures and helpers)
 from test_durable_results import load_kr_remote  # noqa: F401  (fixture kr_remote)
 from test_exec_one_shell import IMPORT_OK, START_OK, OneShellRemote, stream
 
 from kiro_remote import commands as c
 from kiro_remote import gitlocal
+
+# Unique per process: kr-remote sweeps processes by KR_JOB_ID, so a fixed id could kill another run's job.
+JOB_1 = unique_job_id()
+
 
 REAL_CLEAN_COMMIT = c._clean_commit  # tests/conftest.py replaces it for every test; the tests here put it back
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="kr-remote runs on Linux")
@@ -316,20 +321,20 @@ def test_runtime_builds_the_same_tree_from_commit_and_patch(repo, ctx, s3, kr_re
         "download_file": staticmethod(lambda bucket, key, dest: shutil.copyfile(s3.dir / "latest.bundle", dest))})())
     monkeypatch.setenv("KR_BUCKET", "b")
     spec = {"repo": {"slug": "o/r", "remotes": []}, "bundle": dict(body["bundle"], key="exchange/x/changes.patch")}
-    result = kr_remote.import_bundle("j20260101-000000-abcdef", spec)
+    result = kr_remote.import_bundle(JOB_1, spec)
     assert result["ok"] is True, result
-    got = git(cache, "ls-tree", "-r", "refs/kr/jobs/j20260101-000000-abcdef").splitlines()
+    got = git(cache, "ls-tree", "-r", f"refs/kr/jobs/{JOB_1}").splitlines()
     names = sorted(line.split("\t", 1)[1] for line in got)
     assert names == sorted([".gitignore", "a.txt", "new.txt", "run.sh", "sub/deep.bin"] + ([] if os.name == "nt" else ["link"]))
     modes = {line.split("\t", 1)[1]: line.split()[0] for line in got}
     assert modes["run.sh"] == "100755" and modes["link"] == "120000"
-    blob = subprocess.run(["git", "cat-file", "blob", "refs/kr/jobs/j20260101-000000-abcdef:sub/deep.bin"], cwd=str(cache),
+    blob = subprocess.run(["git", "cat-file", "blob", f"refs/kr/jobs/{JOB_1}:sub/deep.bin"], cwd=str(cache),
                           capture_output=True, check=True).stdout
     assert blob == b"\x00\x01\r\n\xff"
     # the snapshot equals what git add -A would store locally
     git(repo, "add", "-A")
     git(repo, "reset", "-q", "--", ".env", "leak.txt")
-    assert git(repo, "write-tree") == git(cache, "rev-parse", "refs/kr/jobs/j20260101-000000-abcdef^{tree}")
+    assert git(repo, "write-tree") == git(cache, "rev-parse", f"refs/kr/jobs/{JOB_1}^{{tree}}")
 
 
 @linux_only
@@ -356,7 +361,7 @@ def test_runtime_refuses_a_patch_with_a_path_outside_the_tree(kr_remote, tmp_pat
     monkeypatch.setattr(kr_remote, "s3_client", lambda: type("S", (), {
         "download_file": staticmethod(lambda bucket, key, dest: shutil.copyfile(archive_path, dest))})())
     monkeypatch.setenv("KR_BUCKET", "b")
-    result = kr_remote.import_bundle("j20260101-000000-abcdef", {
+    result = kr_remote.import_bundle(JOB_1, {
         "repo": {"slug": "o/r", "remotes": []},
         "bundle": {"key": "exchange/x/p", "ref": "refs/kr/patch", "patch_base": git(work, "rev-parse", "HEAD")}})
     assert result["ok"] is False and result["reason"] == "invalid-patch"
@@ -507,10 +512,10 @@ def test_runtime_imports_a_commit_that_the_cache_has(kr_remote, tmp_path, monkey
     subprocess.run(["git", "clone", "-q", "--bare", str(work), str(cache)], check=True)
     monkeypatch.setattr(kr_remote, "ensure_cache", lambda slug, repos, log: cache)
     monkeypatch.setattr(kr_remote, "allow_job_repos", lambda remotes, log: None)
-    result = kr_remote.import_bundle("j20260101-000000-abcdef", {
+    result = kr_remote.import_bundle(JOB_1, {
         "repo": {"slug": "o/r", "remotes": []}, "bundle": {"commit": commit}})
     assert result["ok"] is True and result["commit"] == commit
-    assert git(cache, "rev-parse", "refs/kr/jobs/j20260101-000000-abcdef") == commit
+    assert git(cache, "rev-parse", f"refs/kr/jobs/{JOB_1}") == commit
 
 
 @linux_only
@@ -519,7 +524,7 @@ def test_runtime_reports_a_commit_it_cannot_find(kr_remote, tmp_path, monkeypatc
     subprocess.run(["git", "init", "-q", "--bare", str(cache)], check=True)
     monkeypatch.setattr(kr_remote, "ensure_cache", lambda slug, repos, log: cache)
     monkeypatch.setattr(kr_remote, "allow_job_repos", lambda remotes, log: None)
-    result = kr_remote.import_bundle("j20260101-000000-abcdef", {
+    result = kr_remote.import_bundle(JOB_1, {
         "repo": {"slug": "o/r", "remotes": []}, "bundle": {"commit": "a" * 40}})
     assert result["ok"] is False and result["reason"] == "missing-commit"
 
@@ -528,7 +533,7 @@ def test_runtime_reports_a_commit_it_cannot_find(kr_remote, tmp_path, monkeypatc
 @pytest.mark.parametrize("bad", ["--upload-pack=x", "HEAD", "abc", "A" * 40, 7])
 def test_runtime_refuses_anything_but_a_full_commit_id(kr_remote, bad):
     with pytest.raises(kr_remote.JobError, match="full lowercase hex commit id"):
-        kr_remote.import_bundle("j20260101-000000-abcdef", {
+        kr_remote.import_bundle(JOB_1, {
             "repo": {"slug": "o/r", "remotes": []}, "bundle": {"commit": bad}})
 
 

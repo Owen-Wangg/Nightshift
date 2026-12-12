@@ -14,6 +14,16 @@ from pathlib import Path
 
 import pytest
 import test_runtime
+from conftest import unique_job_id
+
+# Unique per process: kr-remote sweeps processes by KR_JOB_ID, so a fixed id could kill another run's job.
+JOB_1 = unique_job_id()
+JOB_2 = unique_job_id()
+JOB_3 = unique_job_id()
+JOB_4 = unique_job_id()
+JOB_5 = unique_job_id()
+JOB_6 = unique_job_id()
+
 
 KIRO = Path(__file__).resolve().parents[2] / "kiro"
 RUN_SH = KIRO / "run.sh"
@@ -318,21 +328,21 @@ def _old_job(kr_remote, job_id, engine):
 
 @linux_only
 def test_resume_refuses_an_engine_mismatch(kr_remote):
-    _old_job(kr_remote, "j20261209-000001-aaaaa1", "claude")
-    _old_job(kr_remote, "j20261209-000002-aaaaa2", None)
-    resume = {"mode": "resume", "prompt": "go", "resume_job": "j20261209-000001-aaaaa1"}
+    _old_job(kr_remote, JOB_1, "claude")
+    _old_job(kr_remote, JOB_2, None)
+    resume = {"mode": "resume", "prompt": "go", "resume_job": JOB_1}
     with pytest.raises(kr_remote.JobError, match="same engine"):
         kr_remote.validate_spec(dict(resume, engine="kiro"))
     with pytest.raises(kr_remote.JobError, match="same engine"):
-        kr_remote.validate_spec(dict(resume, resume_job="j20261209-000002-aaaaa2", engine="claude"))
+        kr_remote.validate_spec(dict(resume, resume_job=JOB_2, engine="claude"))
     kr_remote.validate_spec(dict(resume, engine="claude"))
-    kr_remote.validate_spec(dict(resume, resume_job="j20261209-000002-aaaaa2"))
+    kr_remote.validate_spec(dict(resume, resume_job=JOB_2))
 
 
 @linux_only
 def test_resume_without_engine_takes_the_jobs_engine(kr_remote):
-    _old_job(kr_remote, "j20261209-000003-aaaaa3", "claude")
-    spec = {"mode": "resume", "prompt": "go", "resume_job": "j20261209-000003-aaaaa3"}
+    _old_job(kr_remote, JOB_3, "claude")
+    spec = {"mode": "resume", "prompt": "go", "resume_job": JOB_3}
     kr_remote.validate_spec(spec)
     assert spec["engine"] == "claude"
 
@@ -345,7 +355,7 @@ def _claude_home(kr_remote, tmp_path, monkeypatch):
 @linux_only
 def test_claude_state_is_saved_and_restored_under_the_new_workdir(kr_remote, tmp_path, monkeypatch):
     projects = _claude_home(kr_remote, tmp_path, monkeypatch)
-    old_dir = projects / kr_remote.claude_project_name(Path("/work/j20261209-000004-aaaaa4"))
+    old_dir = projects / kr_remote.claude_project_name(Path("/work/" + JOB_4))
     (old_dir / "sess-1").mkdir(parents=True)
     (old_dir / "sess-1.jsonl").write_text('{"a":1}\n')
     (old_dir / "sess-1" / "sub.jsonl").write_text("{}\n")
@@ -354,7 +364,7 @@ def test_claude_state_is_saved_and_restored_under_the_new_workdir(kr_remote, tmp
     old_file = other / "old.jsonl"
     old_file.write_text("x")
     os.utime(old_file, (1, 1))  # another session's old conversation is left out
-    job = kr_remote.JOBS_DIR / "j20261209-000004-aaaaa4"
+    job = kr_remote.JOBS_DIR / JOB_4
     job.mkdir(parents=True)
     (job / "claude-session-id").write_text("sess-1")
     assert kr_remote.save_claude_state(job, time.time() - 10, lambda m: None) == 2
@@ -362,8 +372,8 @@ def test_claude_state_is_saved_and_restored_under_the_new_workdir(kr_remote, tmp
     assert not (job / "claude-state" / "-other").exists()
     shutil.rmtree(str(tmp_path / "claude"))
     messages = []
-    new_workdir = Path("/work/j20261209-000005-aaaaa5")
-    assert kr_remote.restore_claude_state("j20261209-000004-aaaaa4", new_workdir, messages.append) == 2
+    new_workdir = Path("/work/" + JOB_5)
+    assert kr_remote.restore_claude_state(JOB_4, new_workdir, messages.append) == 2
     new_dir = projects / kr_remote.claude_project_name(new_workdir)
     assert (new_dir / "sess-1.jsonl").read_text() == '{"a":1}\n'
     assert (new_dir / "sess-1" / "sub.jsonl").exists()
@@ -373,7 +383,7 @@ def test_claude_state_is_saved_and_restored_under_the_new_workdir(kr_remote, tmp
 @linux_only
 def test_claude_restore_skips_an_incomplete_save(kr_remote, tmp_path, monkeypatch):
     _claude_home(kr_remote, tmp_path, monkeypatch)
-    job = kr_remote.JOBS_DIR / "j20261209-000006-aaaaa6"
+    job = kr_remote.JOBS_DIR / JOB_6
     (job / "claude-state" / "-p").mkdir(parents=True)
     (job / "claude-state" / "-p" / "s.jsonl").write_text("{}")
     (job / "claude-state" / "state-incomplete").write_text("1")
@@ -447,12 +457,12 @@ def test_only_this_jobs_claude_conversations_are_saved(kr_remote, tmp_path, monk
         folder = projects / kr_remote.claude_project_name(workdir)
         folder.mkdir(parents=True)
         (folder / f"{name}.jsonl").write_text("{}\n")
-    job = kr_remote.JOBS_DIR / "j20261209-000004-aaaaa4"
+    job = kr_remote.JOBS_DIR / JOB_4
     job.mkdir(parents=True)
     assert kr_remote.save_claude_state(job, time.time() - 10, lambda m: None, set(), mine) == 1
     assert (job / "claude-state" / kr_remote.claude_project_name(mine) / "a.jsonl").exists()
     assert not (job / "claude-state" / kr_remote.claude_project_name(other)).exists()
     # without a workdir only the wanted session ids are saved
-    job2 = kr_remote.JOBS_DIR / "j20261209-000005-aaaaa5"
+    job2 = kr_remote.JOBS_DIR / JOB_5
     job2.mkdir(parents=True)
     assert kr_remote.save_claude_state(job2, time.time() - 10, lambda m: None, {"b"}) == 1

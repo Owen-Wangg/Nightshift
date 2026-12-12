@@ -66,7 +66,7 @@ def _check_stack(session, stack: str, runtime_image: str | None, result: _Result
         if "does not exist" in str(error):
             _report("FAIL", f"Stack {stack} not found", "Run `kr onboard` to create it.", result)
         else:
-            _report("warn", f"Couldn't read stack {stack}: {error}", None, result)
+            _report("warn", f"Couldn't read stack {stack}: {error}", "Run `kr doctor` again.", result)
         return {}
     values = {p["ParameterKey"]: p.get("ParameterValue", "") for p in found.get("Parameters", [])}
     status = found["StackStatus"]
@@ -189,8 +189,9 @@ def _run_checks(session, cfg: Config, profile: str | None, result: _Result) -> d
             s3.delete_object(Bucket=cfg.bucket, Key=key)
             report("ok", f"Upload access to s3://{cfg.bucket}/exchange/{cfg.developer}/")
         except Exception as error:
-            report("FAIL", "Upload access for kr exec",
-                   f"{error}. Your AWS role needs s3:PutObject and s3:DeleteObject on that prefix.")
+            report("FAIL", "Upload access for kr exec", login_hint(error, profile) or
+                   f"{error}. Ask an AWS admin for s3:PutObject and s3:DeleteObject on that prefix, "
+                   "then run `kr doctor`.")
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         ssm_future = pool.submit(published_image)
@@ -294,7 +295,7 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
         return 1
 
     report("ok" if shutil.which("git") else "FAIL", "git installed", None if shutil.which("git") else
-            "Install git (needed for kr exec and to detect your repository).")
+            "Install git (kr exec needs it), then run `kr doctor`. macOS: `xcode-select --install`.")
 
     # The runtime check boots a microVM (about 10 s) and does not depend on the AWS checks: start it now that the
     # login works (a failed login never boots one) and join it after them. Output order is unchanged.
@@ -313,7 +314,7 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     say("Checking the runtime itself (starts a short-lived session, about 10 seconds)...")
     data, error = probe()
     if error is not None:
-        report("FAIL", "Runtime session", login_hint(error, profile) or str(error))
+        report("FAIL", "Runtime session", login_hint(error, profile) or f"{error}. Run `kr doctor` again.")
         return _summary(result)
 
     report("ok", f"Session: {data.get('cpus')} vCPU, {data.get('memory_gb')} GB, "
@@ -321,27 +322,34 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     engines = developer_engines(cfg)
     _report_claude(data, engines, report, stack_params)
     report("ok" if data.get("storage_mounted") else "FAIL", "Shared storage mounted at /mnt/s3files",
-            None if data.get("storage_mounted") else "Check the developer stack's access point and runtime role.")
+            None if data.get("storage_mounted") else "Run `kr upgrade`; if it still fails, check the developer stack's access point and runtime role.")
     _report_kiro_key(data, engines, report)
     if not data.get("github_token"):
-        report("FAIL", "GitHub token in Token Vault", f"{data.get('github_token_error', '')} Run `kr keys` to store a GitHub token.".strip())
+        report("FAIL", f"GitHub token (github-pat in Token Vault): {data.get('github_token_error') or 'not found'}",
+               "Run `kr keys` and paste a GitHub token.")
     elif data.get("github_token_error"):
-        report("FAIL", f"GitHub token: {data['github_token_error']}", "Create a new token and run `kr keys`.")
+        problem = data["github_token_error"]
+        if "couldn't reach" in problem:  # GitHub or the runtime's network, not the token
+            report("warn", f"GitHub token: {problem}", "Run `kr doctor` again in a minute.")
+        else:
+            report("FAIL", f"GitHub token: {problem}",
+                   "Create a new token at github.com/settings/tokens, then run `kr keys`.")
     else:
         expires = data.get("github_token_expires")
         days = _days_until(expires) if expires else None
         if expires and days is None:
             report("warn", f"GitHub token for {data.get('github_login')}: couldn't read its expiry date "
-                            f"({expires!r})", "Check the expiry on github.com > Settings > Developer settings.")
+                            f"({expires!r})", "Run `kr keys` to store a fresh token.")
         elif days is not None and days < 0:
             report("FAIL", f"GitHub token ({data.get('github_login')}) expired {expires}",
-                    "Create a new token and run `kr keys`.")
+                    "Create a new token at github.com/settings/tokens, then run `kr keys`.")
         elif days is not None and days < 14:
             report("warn", f"GitHub token ({data.get('github_login')}) expires in {days} days", "kr keys")
         else:
             report("ok", f"GitHub token for {data.get('github_login')}" + (f", expires {expires}" if expires else ""))
     if data.get("github_login") and data["github_login"].lower() != cfg.github_user.lower():
-        report("warn", f"Token is for {data['github_login']} but kr is configured for {cfg.github_user}", "kr keys")
+        report("warn", f"Token is for {data['github_login']} but kr is configured for {cfg.github_user}",
+               "Run `kr keys` with a token for that account.")
 
     state = State.load()
     try:
@@ -424,9 +432,11 @@ def _report_kiro_key(data: dict, engines: tuple[str, ...], report) -> None:
     elif data.get("kiro_key"):
         report("ok", "Kiro engine: API key in Token Vault")
     else:
-        report("FAIL", "Kiro engine: no API key in Token Vault",
-               f"{data.get('kiro_key_error', '')} Run `kr keys` to store a Kiro API key, or use only claude "
-               "(`kr engine claude`).".strip())
+        why = data.get("kiro_key_error")
+        report("FAIL", "Kiro API key (kiro-api-key in Token Vault) is missing or can't be read"
+               + (f" ({why})" if why else ""),
+               "Run `kr keys` and paste a new Kiro API key from app.kiro.dev, or use only claude: "
+               "`kr engine claude`.")
 
 
 def _check_results_read(session, cfg: Config, report) -> None:
@@ -438,8 +448,9 @@ def _check_results_read(session, cfg: Config, report) -> None:
     except Exception as error:
         code = getattr(error, "response", {}).get("Error", {}).get("Code") if hasattr(error, "response") else None
         level = "FAIL" if code in ("AccessDenied", "AllAccessDisabled", "403") else "warn"
-        report(level, "Read access to job results",
-               f"{error}. Your AWS role needs s3:ListBucket and s3:GetObject on that prefix.")
+        report(level, "Read access to job results", login_hint(error, cfg.profile) or
+               f"{error}. Ask an AWS admin for s3:ListBucket and s3:GetObject on that prefix, "
+               "then run `kr doctor`.")
 
 
 def _check_malformed_sessions(report) -> None:
@@ -463,7 +474,7 @@ def _check_log_retention(session, runtime_arn: str, result: _Result | None = Non
         _report("info", f"Couldn't look at the runtime log group: {error}", None, result)
         return
     if found and not found[0].get("retentionInDays"):
-        _report("warn", "Runtime logs are kept forever (and billed)", "kr upgrade sets 30-day retention", result)
+        _report("warn", "Runtime logs are kept forever (and billed)", "Run `kr upgrade` to set 30-day retention.", result)
 
 
 def _summary(result: _Result, quick: bool = False) -> int:

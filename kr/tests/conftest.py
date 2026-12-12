@@ -2,7 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
+import itertools
+import os
+import time
+
 import pytest
+
+# Tests must never write to the developer's real job bucket. An AgentCore microVM always sets KR_BUCKET, and
+# kiro/kr-remote then puts its *-live files (heartbeat, result, exit code) to S3 through the API, so tests that
+# ran there with fake job ids (pt2, job-r10a, ...) showed up in kr status and kr office. It is removed for the
+# whole session, not per test: a heartbeat thread can outlive its test and put again after monkeypatch has put
+# the variable back. A test that needs a bucket sets KR_BUCKET itself, with a stub client. CI has no KR_BUCKET.
+os.environ.pop("KR_BUCKET", None)
+
+
+@pytest.fixture(autouse=True)
+def no_real_bucket(monkeypatch):
+    """Also drop a KR_BUCKET that an earlier test or helper set and did not undo."""
+    monkeypatch.delenv("KR_BUCKET", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -134,3 +152,17 @@ def _reset_module_state():
     reset()
     yield
     reset()
+
+
+_job_id_counter = itertools.count()
+
+
+def unique_job_id(later_by: int = 0) -> str:
+    """A valid job id (j + 8 digits + - + 6 digits + - + 6 hex) that no other test run shares.
+
+    kiro/kr-remote sweeps every process on the VM whose environment holds KR_JOB_ID=<job> when a job ends, so a
+    fixed id in two suites run at once on one VM can kill the other's processes (exit 143). The time gives the
+    date and clock parts; the hex part hashes the pid, a per-process counter and the clock in nanoseconds."""
+    now = time.gmtime(time.time() + later_by)  # later_by: seconds, for a job that must sort after another
+    seed = f"{os.getpid()}-{next(_job_id_counter)}-{time.time_ns()}".encode()
+    return time.strftime("j%Y%m%d-%H%M%S", now) + "-" + hashlib.sha256(seed).hexdigest()[:6]
