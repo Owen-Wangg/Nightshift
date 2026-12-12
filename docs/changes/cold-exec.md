@@ -1,0 +1,2 @@
+### Changed (faster first `kr exec`)
+- The build warm-up (`kiro/warmup.py`) now also pre-reads what the first `kr exec` job uses: it creates the repo cache and work folders, builds the S3 and Token Vault boto3 clients (botocore service models), and runs the exec git calls (bare init, bundle verify and fetch, update-ref, checkout, clean) on a throwaway repository. No real repository is cloned and no network call is made; a failing step is logged and skipped. Needs `kr admin build-image` and `kr upgrade`. See `docs/research/cold-exec.md`.

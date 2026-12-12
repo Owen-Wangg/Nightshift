@@ -1433,7 +1433,7 @@ def _exec_repo(ctx: Context, root: Path) -> dict:
 def _clean_commit(root: Path, history: bool, find_repo) -> tuple[str | None, dict]:
     """(commit, repo): HEAD's commit id when the work tree is clean and HEAD is already on a remote-tracking
     branch (then no bundle is needed), and the repository description from find_repo().
-    `git status` runs on a thread while the remotes are read.
+    `git status`, the pushed check and the diff run in parallel on threads while the remotes are read.
 
     With uncommitted changes the status is kept for snapshot_bundle, which would otherwise ask git again."""
     if history:  # --history asks for the full history in a bundle
@@ -1442,9 +1442,9 @@ def _clean_commit(root: Path, history: bool, find_repo) -> tuple[str | None, dic
 
     def read() -> None:
         try:
-            outcome["state"] = gitlocal.read_state(root)
+            outcome["probe"] = gitlocal.probe(root)
         except Exception:  # noqa: BLE001 - snapshot_bundle reads it again and reports the real error
-            outcome["state"] = None
+            outcome["probe"] = None
 
     thread = threading.Thread(target=read)
     thread.start()
@@ -1452,13 +1452,14 @@ def _clean_commit(root: Path, history: bool, find_repo) -> tuple[str | None, dic
         repo = find_repo()
     finally:
         thread.join()
-    state = outcome.get("state")
-    if state is None:
+    found = outcome.get("probe")
+    if found is None:
         return None, repo
-    commit = gitlocal.clean_pushed_commit(root, state)
-    if commit is None:
-        gitlocal.prime_state(root, state)
-    return commit, repo
+    if found.state.clean and found.pushed:
+        return found.state.head, repo
+    gitlocal.prime_state(root, found.state)
+    gitlocal.prime_probe(root, found)
+    return None, repo
 
 
 def _upload_snapshot(ctx: Context, root: Path, key: str, kind: str):
@@ -1537,6 +1538,7 @@ def _stop_woken(ctx: Context, remote: Remote, waker: _BackgroundWake) -> None:
 
 _ONESHELL: contextvars.ContextVar[_OneShell | None] = contextvars.ContextVar("kr_oneshell", default=None)
 _NO_EXEC_RUN: set[str] = set()  # sessions whose runtime image has no `exec-run` yet (older image)
+_NO_PATCH_SPEC: set[str] = set()  # sessions whose runtime image can't import a pushed commit plus a patch
 _NO_COMMIT_SPEC: set[str] = set()  # sessions whose runtime image can't import a commit id without a bundle
 
 
@@ -1604,11 +1606,15 @@ class _OneShell:
 
 
 def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo: dict, history: bool,
-                    shared: SharedSnapshots | None = None, ready=None, commit: str | None = None) -> None:
+                    shared: SharedSnapshots | None = None, ready=None, commit: str | None = None,
+                    patch: bool = False) -> None:
     """Get the working tree onto the runtime, falling back to bigger, self-contained bundles.
 
     0. With `commit` (a clean tree whose HEAD is already on GitHub): just the commit id, no bundle at all.
        A runtime that can't use it (older image, commit not fetchable) answers not-ok and step 1 follows.
+    0b. With `patch` (a dirty tree whose HEAD is already on GitHub): that commit id plus a small tar of your
+       changes (`git diff --binary` and the untracked files), built without any git process. The runtime applies
+       it. An older image or a patch that doesn't apply: step 1 follows.
     1. Just your changes; the runtime fetches the rest from GitHub (fails for repos it can't read).
     2. Full history (fails for shallow clones).
     3. The files alone, as one commit without history (always works).
@@ -1622,11 +1628,25 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
     tried: set[str] = set()
     result: dict = {}
     attempts: list[str | None] = [None] if commit is not None and remote.session_id not in _NO_COMMIT_SPEC else []
+    if patch and shared is None and remote.session_id not in _NO_PATCH_SPEC:
+        attempts.append("patch")
     attempts += order
     for kind in attempts:
         if kind is None:  # the commit id alone
             snap_kind = "commit"
             bundle = {"commit": commit}
+        elif kind == "patch":
+            snap = gitlocal.snapshot_patch(root)
+            if snap is None:  # something only the bundle path handles
+                continue
+            patch_key = key.replace("changes.bundle", "changes.patch")
+            try:
+                ctx.s3().upload_file(str(snap.path), ctx.cfg.bucket, patch_key)
+            finally:
+                snap.path.unlink(missing_ok=True)
+            say(f"Uploaded {snap.size / 1024:.0f} KB (your changes on top of a commit that is on GitHub)")
+            snap_kind = "patch"
+            bundle = {"key": patch_key, "ref": "refs/kr/patch", "patch_base": snap.commit}
         else:
             if kind in tried:  # snapshot_bundle may already have upgraded to a later kind
                 continue
@@ -1659,6 +1679,10 @@ def _import_changes(ctx: Context, remote: Remote, root: Path, job_id: str, repo:
         if snap_kind == "commit":  # an older image rejects the spec; otherwise the commit isn't on GitHub
             if "bundle ref must be" in str(result.get("error", "")):
                 _NO_COMMIT_SPEC.add(remote.session_id)
+            continue  # send the bundle instead
+        if snap_kind == "patch":  # an older image can't read it (invalid-bundle); otherwise it didn't apply
+            if result.get("reason") == "invalid-bundle":
+                _NO_PATCH_SPEC.add(remote.session_id)
             continue  # send the bundle instead
         if snap_kind == "files" or result.get("reason") not in ("missing-prerequisites", "invalid-bundle"):
             break  # a bigger bundle can't help (and costs another upload)
@@ -1727,6 +1751,8 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
         try:
             extra = (None, waker.join) if waker else ()  # (shared, ready)
             more = {"commit": commit} if commit else {}
+            if not commit and not history and gitlocal.patch_base(root):
+                more["patch"] = True
             oneshell_var = _ONESHELL.set(shell)
             try:
                 with gitlocal.deferred_cleanup():  # the snapshot's temporary ref goes while the bundle uploads

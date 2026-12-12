@@ -88,6 +88,7 @@ def s3(ctx, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(ctx, "s3", lambda: fake)
     c._NO_EXEC_RUN.clear()
     c._NO_COMMIT_SPEC.clear()
+    c._NO_PATCH_SPEC.clear()
     return fake
 
 
@@ -216,12 +217,139 @@ def test_dirty_tree_uploads_the_same_files_and_skips_the_same_secrets(repo, ctx,
     assert git(repo, "status", "--porcelain=v1", "--untracked-files=all").count("\n") == 7  # your tree is untouched
 
 
-def test_dirty_exec_runs_at_most_nine_git_commands(repo, ctx, s3, monkeypatch, git_calls):  # noqa: F811
+def test_dirty_exec_with_a_staged_secret_uses_the_bundle_in_at_most_eleven_git_commands(
+        repo, ctx, s3, monkeypatch, git_calls):  # noqa: F811
     make_dirty(repo)
     git_calls.clear()  # count only kr's own commands, not the ones that set the tree up
     remote = OneShellRemote(exec_output=ok_stream())
     assert run_exec(ctx, monkeypatch, remote) == 0
-    assert len(git_calls) <= 9, [call[1] for call in git_calls]
+    assert "patch_base" not in json.loads(remote.stdin[0])["bundle"]
+    assert len(git_calls) <= 11, [call[1] for call in git_calls]
+
+
+# ------------------------------------------------------------------ dirty tree on a pushed HEAD: commit id + patch
+
+
+def make_dirty_plain(repo):
+    (repo / "a.txt").write_text("changed\n")
+    (repo / "b.txt").unlink()
+    (repo / "new.txt").write_text("fresh\n")
+    (repo / "run.sh").write_text("#!/bin/sh\n")
+    if os.name != "nt":
+        (repo / "run.sh").chmod(0o755)
+        os.symlink("a.txt", repo / "link")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "deep.bin").write_bytes(b"\x00\x01\r\n\xff")
+    (repo / ".env").write_text("TOKEN=1\n")
+    (repo / "leak.txt").write_text(SECRET_KEY)
+    (repo / "ignored.log").write_text("x\n")
+    (repo / ".gitignore").write_text("*.log\n")
+
+
+def test_dirty_exec_on_a_pushed_head_runs_four_git_commands_and_sends_a_patch(
+        repo, ctx, s3, monkeypatch, git_calls, capsys):  # noqa: F811
+    make_dirty_plain(repo)
+    git_calls.clear()
+    before = git(repo, "status", "--porcelain=v1", "--untracked-files=all")
+    git_calls.clear()
+    remote = OneShellRemote(exec_output=ok_stream())
+    assert run_exec(ctx, monkeypatch, remote) == 0
+    used = [call[1] for call in git_calls]
+    # config (remotes), status, for-each-ref --contains, diff --binary, config core.autocrlf (untracked files)
+    assert len(used) <= 5, used
+    assert not {"add", "write-tree", "commit-tree", "update-ref", "bundle"} & set(used), used
+    body = json.loads(remote.stdin[0])["bundle"]
+    assert body["patch_base"] == git(repo, "rev-parse", "HEAD") and "commit" not in body
+    assert body["key"].endswith("changes.patch") and len(s3.keys) == 1
+    err = capsys.readouterr().err
+    assert "not sending 2 untracked file(s)" in err and ".env" in err and "leak.txt" in err
+    assert git(repo, "status", "--porcelain=v1", "--untracked-files=all") == before  # your tree is untouched
+    assert git(repo, "for-each-ref", "refs/kr") == ""
+
+
+def test_an_older_image_rejects_the_patch_and_gets_the_bundle(repo, ctx, s3, monkeypatch):  # noqa: F811
+    make_dirty_plain(repo)
+    old = json.dumps({"ok": False, "reason": "invalid-bundle", "detail": "not a bundle"})
+
+    class Remote(OneShellRemote):
+        def run(self, command, on_text=None, stdin=None, **kw):
+            self.exec_output = [old + "\n"] if not self.commands else ok_stream()
+            return super().run(command, on_text=on_text, stdin=stdin, **kw)
+
+    remote = use_remote(ctx, monkeypatch, Remote())
+    assert c.cmd_exec(ctx, "true", False, False, [], False) == 0
+    bodies = [json.loads(body)["bundle"] for body in remote.stdin]
+    assert "patch_base" in bodies[0] and "ref" in bodies[1] and "patch_base" not in bodies[1]
+    assert c._NO_PATCH_SPEC  # remembered: the next exec skips the patch
+
+
+def test_untracked_files_with_autocrlf_use_the_bundle(repo, ctx, s3, monkeypatch):  # noqa: F811
+    make_dirty_plain(repo)
+    git(repo, "config", "core.autocrlf", "true")
+    remote = OneShellRemote(exec_output=ok_stream())
+    assert run_exec(ctx, monkeypatch, remote) == 0
+    assert "patch_base" not in json.loads(remote.stdin[0])["bundle"]
+
+
+@linux_only
+def test_runtime_builds_the_same_tree_from_commit_and_patch(repo, ctx, s3, kr_remote, tmp_path, monkeypatch):  # noqa: F811
+    make_dirty_plain(repo)
+    cache = tmp_path / "cache.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(cache)], check=True)
+    remote = OneShellRemote(exec_output=ok_stream())
+    assert run_exec(ctx, monkeypatch, remote) == 0
+    body = json.loads(remote.stdin[0])
+    monkeypatch.setattr(kr_remote, "ensure_cache", lambda slug, repos, log: cache)
+    monkeypatch.setattr(kr_remote, "allow_job_repos", lambda remotes, log: None)
+    monkeypatch.setattr(kr_remote, "exchange_prefix", lambda: "exchange/")
+    monkeypatch.setattr(kr_remote, "s3_client", lambda: type("S", (), {
+        "download_file": staticmethod(lambda bucket, key, dest: shutil.copyfile(s3.dir / "latest.bundle", dest))})())
+    monkeypatch.setenv("KR_BUCKET", "b")
+    spec = {"repo": {"slug": "o/r", "remotes": []}, "bundle": dict(body["bundle"], key="exchange/x/changes.patch")}
+    result = kr_remote.import_bundle("j20260101-000000-abcdef", spec)
+    assert result["ok"] is True, result
+    got = git(cache, "ls-tree", "-r", "refs/kr/jobs/j20260101-000000-abcdef").splitlines()
+    names = sorted(line.split("\t", 1)[1] for line in got)
+    assert names == sorted([".gitignore", "a.txt", "new.txt", "run.sh", "sub/deep.bin"] + ([] if os.name == "nt" else ["link"]))
+    modes = {line.split("\t", 1)[1]: line.split()[0] for line in got}
+    assert modes["run.sh"] == "100755" and modes["link"] == "120000"
+    blob = subprocess.run(["git", "cat-file", "blob", "refs/kr/jobs/j20260101-000000-abcdef:sub/deep.bin"], cwd=str(cache),
+                          capture_output=True, check=True).stdout
+    assert blob == b"\x00\x01\r\n\xff"
+    # the snapshot equals what git add -A would store locally
+    git(repo, "add", "-A")
+    git(repo, "reset", "-q", "--", ".env", "leak.txt")
+    assert git(repo, "write-tree") == git(cache, "rev-parse", "refs/kr/jobs/j20260101-000000-abcdef^{tree}")
+
+
+@linux_only
+def test_runtime_refuses_a_patch_with_a_path_outside_the_tree(kr_remote, tmp_path, monkeypatch):
+    import io
+    import tarfile
+    cache = tmp_path / "cache.git"
+    work = tmp_path / "w"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    (work / "f").write_text("x\n")
+    git(work, "add", ".")
+    git(work, "commit", "-q", "-m", "one")
+    subprocess.run(["git", "clone", "-q", "--bare", str(work), str(cache)], check=True)
+    archive_path = tmp_path / "evil.tar"
+    with tarfile.open(str(archive_path), "w") as archive:
+        for name, data in (("manifest.json", b'[{"path": "../x", "mode": "100644"}]'), ("files/0", b"y")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    monkeypatch.setattr(kr_remote, "ensure_cache", lambda slug, repos, log: cache)
+    monkeypatch.setattr(kr_remote, "allow_job_repos", lambda remotes, log: None)
+    monkeypatch.setattr(kr_remote, "exchange_prefix", lambda: "exchange/")
+    monkeypatch.setattr(kr_remote, "s3_client", lambda: type("S", (), {
+        "download_file": staticmethod(lambda bucket, key, dest: shutil.copyfile(archive_path, dest))})())
+    monkeypatch.setenv("KR_BUCKET", "b")
+    result = kr_remote.import_bundle("j20260101-000000-abcdef", {
+        "repo": {"slug": "o/r", "remotes": []},
+        "bundle": {"key": "exchange/x/p", "ref": "refs/kr/patch", "patch_base": git(work, "rev-parse", "HEAD")}})
+    assert result["ok"] is False and result["reason"] == "invalid-patch"
 
 
 def test_a_warning_names_a_modified_tracked_secret(repo, capsys):

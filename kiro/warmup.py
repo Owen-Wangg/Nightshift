@@ -18,6 +18,19 @@ STEP_SECONDS = 30.0
 KR_PYTHON = "/opt/kr/bin/python"
 KR_REMOTE = "/app/kr-remote"
 IMPORTS = "import ssl, json, sqlite3, asyncio"
+# Where kr-remote keeps its repo cache, workspaces and job folders (the same defaults as kiro/kr-remote).
+REPO_CACHE = os.environ.get("KR_REPO_CACHE", "/home/agent/repos")
+WORK_ROOT = os.environ.get("KR_WORK_ROOT", "/home/agent/work")
+JOBS_DIR = os.environ.get("KR_JOBS_DIR", "/mnt/s3files/jobs")
+# What the first `kr exec` job runs in Python: both boto3 clients (the S3 one in kr-remote, the Token Vault one in
+# the git credential helper) are built, which reads the botocore service models and endpoint rules from disk.
+BOTO_CLIENTS = (
+    "import os, boto3, urllib3, tarfile, zlib\n"
+    "from concurrent.futures import ThreadPoolExecutor\n"
+    "region = os.environ.get('AWS_REGION') or 'us-west-2'\n"
+    "boto3.client('s3', region_name=region)\n"
+    "boto3.client('bedrock-agentcore', region_name=region)\n"
+)
 _deadline = time.monotonic() + BUDGET_SECONDS
 
 
@@ -81,6 +94,56 @@ def warm_job_start(tmp: str) -> bool:
     return True
 
 
+def warm_cold_dirs() -> bool:
+    """Create the folders the first job would create, and touch the shared job folder (a network mount)."""
+    for path in (REPO_CACHE, WORK_ROOT):
+        os.makedirs(path, exist_ok=True)
+    try:
+        with os.scandir(JOBS_DIR) as entries:
+            next(entries, None)
+    except OSError:
+        pass  # not mounted yet: the first job pays for it, as before
+    return True
+
+
+def warm_boto_clients() -> bool:
+    return run([KR_PYTHON, "-s", "-E", "-c", BOTO_CLIENTS])
+
+
+def warm_exec_git(tmp: str) -> bool:
+    """The git calls of an exec job (bare cache, bundle verify and import, update-ref, checkout, clean) on a
+    throwaway repository, and the files git reads for an https fetch. No network and no real repository."""
+    git = ["git", "-c", "user.name=warmup", "-c", "user.email=warmup@localhost"]
+    src, cache, tree = (os.path.join(tmp, name) for name in ("src", "cache.git", "exec-tree"))
+    bundle = os.path.join(tmp, "job.bundle")
+    run(["git", "init", "-q", src])
+    run(git + ["-C", src, "commit", "-q", "--allow-empty", "-m", "warmup"])
+    run(git + ["-C", src, "branch", "-f", "kr-warm"])
+    run(["git", "init", "--bare", "--quiet", cache])
+    run(["git", "remote", "add", "upstream", "https://github.com/warmup/warmup"], cwd=cache)
+    run(["git", "config", "remote.upstream.followRemoteHEAD", "always"], cwd=cache)
+    run(["git", "remote"], cwd=cache)
+    run(["git", "-C", src, "bundle", "create", "-q", bundle, "kr-warm"])
+    run(["git", "bundle", "verify", bundle], cwd=cache)
+    run(["git", "fetch", "--quiet", bundle, "+kr-warm:refs/kr/jobs/warm"], cwd=cache)
+    run(["git", "rev-parse", "refs/kr/jobs/warm"], cwd=cache)
+    run(["git", "cat-file", "-e", "refs/kr/jobs/warm^{commit}"], cwd=cache)
+    run(["git", "update-ref", "refs/kr/jobs/warm2", "refs/kr/jobs/warm"], cwd=cache)
+    run(git + ["worktree", "add", "-q", "--detach", "--force", tree, "refs/kr/jobs/warm"], cwd=cache)
+    run(["git", "checkout", "--quiet", "--force", "--detach", "refs/kr/jobs/warm"], cwd=tree)
+    run(["git", "clean", "-ffdxq"], cwd=tree)
+    run(["git", "worktree", "remove", "--force", tree], cwd=cache)
+    # The https transport is only read, never started: it would need the network.
+    exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True,  # nosec B603 B607
+                               timeout=10, check=False).stdout.strip()
+    for name in ("git-remote-https", "git-http-fetch", "git-fetch-pack", "git-index-pack"):
+        try:
+            read_file(os.path.join(exec_path, name))
+        except OSError:
+            pass
+    return True
+
+
 def warm_python(version: str) -> bool:
     return run(["uv", "run", "--no-project", "--python", version, "python", "-c", IMPORTS])
 
@@ -96,6 +159,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="kr-warmup-") as tmp:
         step("claude", warm_claude)
         step("job-start", lambda: warm_job_start(tmp))
+        step("cold-dirs", warm_cold_dirs)
+        step("cold-boto", warm_boto_clients)
+        step("cold-git", lambda: warm_exec_git(tmp))
         step("python3.12", lambda: warm_python("3.12"))
         step("python3.10", lambda: warm_python("3.10"))
         step("tmux", warm_tmux)

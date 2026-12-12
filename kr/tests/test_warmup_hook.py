@@ -118,7 +118,7 @@ def test_warmup_script_logs_steps_and_always_exits_zero(monkeypatch, capsys):
     monkeypatch.setattr(wu, "KR_REMOTE", "/nonexistent/kr-remote")
     assert wu.main() == 0
     err = capsys.readouterr().err
-    for name in ("claude", "job-start", "python3.12", "python3.10", "tmux", "node", "kiro-cli"):
+    for name in ("claude", "job-start", "cold-dirs", "cold-boto", "cold-git", "python3.12", "python3.10", "tmux", "node", "kiro-cli"):
         assert f"[warmup] {name} " in err
     assert "[warmup] done" in err
 

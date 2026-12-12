@@ -5,10 +5,14 @@ from __future__ import annotations
 import atexit
 import contextlib
 import contextvars
+import io
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -450,6 +454,10 @@ _STATE: dict[str, TreeState] = {}  # read at the start of kr exec, used by snaps
 def read_state(root: Path | str) -> TreeState:
     out = _git("status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--no-renames",
                cwd=root, strip=False)
+    return _parse_state(out)
+
+
+def _parse_state(out: str) -> TreeState:
     head: str | None = None
     changed: list[tuple[str, str, str]] = []
     untracked: list[str] = []
@@ -482,6 +490,163 @@ def clean_pushed_commit(root: Path | str, state: TreeState) -> str | None:
     found = _git("for-each-ref", "--contains", state.head, "--count=1", "--format=%(refname)", "refs/remotes",
                  cwd=root, check=False)
     return state.head if found else None
+
+
+# ------------------------------------------------------------------ one round of git calls, and the patch snapshot
+
+
+MAX_PATCH_BYTES = 32 * 1024 * 1024  # a bigger `git diff` is sent as a bundle (git packs and compresses it)
+_DIFF_ARGS = ("diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
+              "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "HEAD")
+
+
+@dataclass
+class Probe:
+    """What the first round of git calls at the start of kr exec found."""
+    state: TreeState
+    pushed: bool            # a remote-tracking branch contains HEAD
+    diff: bytes | None      # `git diff --binary HEAD`, read only for a dirty tree on a pushed HEAD; else None
+
+
+_PROBE: dict[str, Probe] = {}
+
+
+def probe(root: Path | str) -> Probe:
+    """`git status` and `for-each-ref --contains HEAD` at the same time (each is a process that costs 0.3 to
+    0.5 s on Windows; run apart they add up), then, only for a dirty tree on a pushed HEAD, `git diff --binary
+    HEAD`. A clean tree costs the same two calls as before. Raises like read_state when `git status` fails."""
+    if shutil.which("git") is None:
+        raise KrError("git isn't installed or isn't on PATH.")
+    out: dict[str, object] = {}
+
+    def run(name: str, args: tuple[str, ...], extra: dict | None = None) -> None:
+        try:
+            out[name] = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False, **(extra or {}))
+        except Exception as error:  # noqa: BLE001 - reported for status, ignored for the rest
+            out[name] = error
+
+    calls = {
+        "status": ("status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--no-renames"),
+        "pushed": ("for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)", "refs/remotes"),
+    }
+    threads = [threading.Thread(target=run, args=(n, a)) for n, a in calls.items()]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    status = out["status"]
+    if isinstance(status, Exception):
+        raise status
+    if status.returncode != 0:  # the same error read_state would give
+        message = status.stderr.decode("utf-8", "surrogateescape").strip()
+        raise KrError(f"git status failed: {_printable(message)}")
+    state = _parse_state(status.stdout.decode("utf-8", "surrogateescape"))
+    found = out["pushed"]
+    pushed = bool(state.head) and not isinstance(found, Exception) and found.returncode == 0 and bool(found.stdout.strip())
+    diff = None
+    if pushed and not state.clean and not any(sub.startswith("S") for _, sub, _ in state.changed):
+        # No opportunistic index refresh: the user's index is never written by kr.
+        run("diff", _DIFF_ARGS, {"env": dict(os.environ, GIT_OPTIONAL_LOCKS="0")})
+        raw = out["diff"]
+        if not isinstance(raw, Exception) and raw.returncode == 0 and len(raw.stdout) <= MAX_PATCH_BYTES:
+            diff = raw.stdout
+    return Probe(state, pushed, diff)
+
+
+def prime_probe(root: Path | str, found: Probe) -> None:
+    _PROBE[str(root)] = found
+
+
+def patch_base(root: Path | str) -> str | None:
+    """HEAD's commit id when the primed probe says kr exec can send HEAD plus a patch: the tree is dirty,
+    HEAD is on a remote-tracking branch, nothing needs the bundle path (submodule changes)."""
+    found = _PROBE.get(str(root))
+    if found is None or not found.pushed or found.diff is None or found.state.clean:
+        return None
+    if any(sub.startswith("S") for _, sub, _ in found.state.changed):
+        return None
+    return found.state.head
+
+
+@dataclass
+class PatchSnapshot:
+    path: Path      # the tar file
+    commit: str     # the pushed commit the patch applies to
+    size: int
+    skipped: list[str] = field(default_factory=list)
+
+
+def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
+                   max_untracked_total: int = MAX_UNTRACKED_TOTAL_BYTES) -> PatchSnapshot | None:
+    """The uncommitted changes as a tar: patch.diff (`git diff --binary HEAD`), manifest.json and files/<n> for
+    the untracked files that pass the same filters as snapshot_bundle. No git process: the probe made the diff.
+
+    None when the tree needs the bundle path: no primed probe, a staged secret (needs `git rm --cached` on a
+    temporary index), or untracked files with core.autocrlf (git add would rewrite their line endings)."""
+    base = patch_base(root)
+    found = _PROBE.get(str(root))
+    if base is None or found is None or found.diff is None:
+        return None
+    state = found.state
+    _, added, modified, _ = _classify(state)
+    if any(_should_skip(root, rel, max_untracked_bytes) for rel in added):
+        return None
+    skipped: list[str] = []
+    wanted: list[tuple[str, str, bytes]] = []  # (path, mode, content)
+    total = 0
+    for rel in state.untracked:
+        if rel.endswith("/"):  # a nested repository: git would record only a bare gitlink
+            skipped.append(rel)
+            continue
+        size = _file_size(root, rel)
+        if _should_skip(root, rel, max_untracked_bytes) or total + size > max_untracked_total:
+            skipped.append(rel)
+            continue
+        full = root / rel
+        try:
+            rel.encode("utf-8")  # a name that is not UTF-8 cannot go through the JSON manifest
+            info = full.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                mode, data = "120000", os.fsencode(os.readlink(full))
+            elif stat.S_ISREG(info.st_mode):
+                mode = "100755" if os.name != "nt" and info.st_mode & 0o111 else "100644"
+                data = full.read_bytes()
+            else:
+                skipped.append(rel)
+                continue
+        except (OSError, UnicodeEncodeError):
+            skipped.append(rel)
+            continue
+        wanted.append((rel, mode, data))
+        total += size
+    if wanted and _git("config", "--get", "core.autocrlf", cwd=root, check=False).lower() in ("true", "input"):
+        return None  # git add would rewrite their line endings; the bundle path does that
+    _warn_secret_paths(root, modified)
+    bundle_dir = Path(tempfile.mkdtemp(prefix="kr-bundle-"))  # private (0700), like the bundle's
+    atexit.register(shutil.rmtree, bundle_dir, True)
+    path = bundle_dir / f"kr-{uuid.uuid4().hex[:12]}.tar"
+
+    def add(archive: tarfile.TarFile, name: str, data: bytes) -> None:
+        member = tarfile.TarInfo(name)
+        member.size = len(data)
+        member.mode = 0o600
+        archive.addfile(member, io.BytesIO(data))
+
+    try:
+        with tarfile.open(str(path), "w") as archive:
+            add(archive, "patch.diff", found.diff)
+            manifest = [{"path": rel, "mode": mode} for rel, mode, _ in wanted]
+            add(archive, "manifest.json", json.dumps(manifest).encode("utf-8", "surrogateescape"))
+            for i, (_, _, data) in enumerate(wanted):
+                add(archive, f"files/{i}", data)
+    except BaseException:
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        raise
+    if skipped:
+        shown = _printable(", ".join(skipped[:5])) + (f" and {len(skipped) - 5} more" if len(skipped) > 5 else "")
+        say(f"kr: not sending {len(skipped)} untracked file(s) (secret names, nested repositories, files over "
+            f"{max_untracked_bytes // 1024 // 1024} MB or over {max_untracked_total // 1024 // 1024} MB in total): {shown}")
+    return PatchSnapshot(path=path, commit=base, size=path.stat().st_size, skipped=skipped)
 
 
 # ------------------------------------------------------------------ snapshot cleanup
@@ -547,6 +712,26 @@ def _bundle_has_prerequisites(path: Path) -> bool:
     return True
 
 
+def _classify(state: TreeState) -> tuple[list[str], list[str], list[str], list[str]]:
+    """(to_add, added, modified, submodules) from the tracked entries of `git status`."""
+    to_add: list[str] = []
+    added: list[str] = []      # new since HEAD and staged by you (a staged secret is seen too)
+    modified: list[str] = []
+    submodules: list[str] = []
+    for xy, sub, path in state.changed:
+        if xy[1] != ".":
+            to_add.append(path)
+        if sub.startswith("S"):
+            submodules.append(path)
+        if "D" in xy and "A" not in xy:
+            continue
+        if xy[0] == "A" and xy[1] != "D" or xy == ".A":
+            added.append(path)
+        elif any(c in xy for c in "MTU"):
+            modified.append(path)
+    return to_add, added, modified, submodules
+
+
 def _add_paths(root: Path, env: dict, paths: list[str]) -> None:
     """git add the paths in as few commands as the command line allows (Windows: about 32,000 characters)."""
     batch: list[str] = []
@@ -610,21 +795,7 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
         env["GIT_INDEX_FILE"] = str(tmp_index)
         # `git status` already listed what differs from HEAD. Stage the tracked changes, then only the
         # untracked files that pass the filter, so secrets and huge files are never written to the object store.
-        to_add: list[str] = []
-        added: list[str] = []      # new since HEAD and staged by you (a staged secret is seen too)
-        modified: list[str] = []
-        submodules: list[str] = []
-        for xy, sub, path in state.changed:
-            if xy[1] != ".":
-                to_add.append(path)
-            if sub.startswith("S"):
-                submodules.append(path)
-            if "D" in xy and "A" not in xy:
-                continue
-            if xy[0] == "A" and xy[1] != "D" or xy == ".A":
-                added.append(path)
-            elif any(c in xy for c in "MTU"):
-                modified.append(path)
+        to_add, added, modified, submodules = _classify(state)
         _warn_secret_paths(root, modified)
         skipped, wanted, total = [], [], 0
         for rel in state.untracked:
