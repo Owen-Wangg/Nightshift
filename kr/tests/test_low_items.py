@@ -10,10 +10,21 @@ import sys
 import time
 
 import pytest
+from conftest import unique_job_id
 from test_commands import BASE, JOB, FakeS3
 
 from kiro_remote import commands as c
 from kiro_remote.config import SESSION_MAX_SECONDS
+
+# Unique per process: kr-remote sweeps processes by KR_JOB_ID, so a fixed id could kill another run's job.
+JOB_1 = unique_job_id()
+JOB_2 = unique_job_id()
+JOB_3 = unique_job_id()
+JOB_4 = unique_job_id()
+JOB_5 = unique_job_id()
+JOB_6 = unique_job_id(3 * 3600)  # the resume sorts after the first job
+JOB_7 = unique_job_id(5 * 3600)
+
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "kiro", "kr-remote")
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="kr-remote runs on Linux")
@@ -61,7 +72,7 @@ def _worktree(rem, name):
 
 @linux_only
 def test_old_finished_worktree_is_removed(rem):
-    tree = _worktree(rem, "j20260101-000000-aaaa")
+    tree = _worktree(rem, JOB_1)
     _job(rem, tree.name, tree, ended_ago=3 * 3600)
     rem.prune_finished_worktrees()
     assert not tree.exists()
@@ -70,36 +81,36 @@ def test_old_finished_worktree_is_removed(rem):
 
 @linux_only
 def test_recent_running_or_unsaved_worktrees_are_kept(rem):
-    recent = _worktree(rem, "j20260101-000000-aaaa")
+    recent = _worktree(rem, JOB_1)
     _job(rem, recent.name, recent, ended_ago=600)
-    running = _worktree(rem, "j20260101-000000-bbbb")
+    running = _worktree(rem, JOB_2)
     _job(rem, running.name, running)
-    unsaved = _worktree(rem, "j20260101-000000-cccc")
+    unsaved = _worktree(rem, JOB_3)
     _job(rem, unsaved.name, unsaved, ended_ago=3 * 3600, result=False)
-    orphan = _worktree(rem, "j20260101-000000-dddd")  # no job folder names it
+    orphan = _worktree(rem, JOB_4)  # no job folder names it
     shared = _worktree(rem, "exec-a__b")
-    _job(rem, "j20260101-000000-eeee", shared, ended_ago=3 * 3600)
+    _job(rem, JOB_5, shared, ended_ago=3 * 3600)
     rem.prune_finished_worktrees()
     assert all(p.is_dir() for p in (recent, running, unsaved, orphan, shared))
 
 
 @linux_only
 def test_a_resume_chain_keeps_the_worktree_until_every_job_is_old(rem):
-    tree = _worktree(rem, "j20260101-000000-aaaa")
+    tree = _worktree(rem, JOB_1)
     _job(rem, tree.name, tree, ended_ago=5 * 3600)
-    _job(rem, "j20260101-030000-bbbb", tree, ended_ago=600)  # the resume ended recently
+    _job(rem, JOB_6, tree, ended_ago=600)  # the resume ended recently
     rem.prune_finished_worktrees()
     assert tree.is_dir()
-    os.utime(str(rem.JOBS_DIR / "j20260101-030000-bbbb" / "exit_code"), (0, 0))
+    os.utime(str(rem.JOBS_DIR / JOB_6 / "exit_code"), (0, 0))
     rem.prune_finished_worktrees()
     assert not tree.exists()
 
 
 @linux_only
 def test_a_starting_resume_keeps_its_worktree(rem):
-    tree = _worktree(rem, "j20260101-000000-aaaa")
+    tree = _worktree(rem, JOB_1)
     _job(rem, tree.name, tree, ended_ago=5 * 3600)
-    folder = rem.JOBS_DIR / "j20260101-050000-bbbb"  # placed, no workdir file yet
+    folder = rem.JOBS_DIR / JOB_7  # placed, no workdir file yet
     folder.mkdir()
     (folder / "spec.json").write_text(json.dumps({"mode": "resume", "resume_job": tree.name}))
     rem.prune_finished_worktrees()
@@ -110,7 +121,7 @@ def test_a_starting_resume_keeps_its_worktree(rem):
 def test_a_held_resume_lock_keeps_the_worktree(rem):
     import fcntl
 
-    tree = _worktree(rem, "j20260101-000000-aaaa")
+    tree = _worktree(rem, JOB_1)
     _job(rem, tree.name, tree, ended_ago=5 * 3600)
     with open(str(rem.WORK_ROOT / f".resume-{tree.name}.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

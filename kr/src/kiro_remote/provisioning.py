@@ -9,6 +9,7 @@ from __future__ import annotations
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -753,7 +754,8 @@ def check_github_token(token: str) -> tuple[str, str | None]:
             return json.load(response)["login"], response.headers.get("github-authentication-token-expiration")
     except urllib.error.HTTPError as error:
         if error.code == 401:
-            raise KrError("GitHub rejected that token (HTTP 401). Check it and try again.") from None
+            raise KrError("GitHub rejected that token (HTTP 401): it is wrong, revoked or expired. "
+                          "Create a new one at github.com/settings/tokens, then run `kr keys` again.") from None
         raise KrError(f"GitHub answered HTTP {error.code} (rate limit, an organization that requires SSO "
                       "authorization, or an outage). Try again later or authorize the token.") from None
     except (urllib.error.URLError, OSError) as error:  # URLError covers DNS failures; socket.timeout is an OSError
@@ -957,7 +959,29 @@ def cost_guardrail_params(monthly_budget: float | None, budget_email: str | None
         raise KrError("--monthly-budget needs an email address for the alerts: add --budget-email you@example.com.")
     if float(amount) == 0 and email:
         raise KrError("--budget-email needs a monthly amount: add --monthly-budget <USD>.")
-    return {"MonthlyBudgetUsd": amount, "BudgetAlertEmail": email}
+    params = {"MonthlyBudgetUsd": amount, "BudgetAlertEmail": email}
+    was_on = _float_or_zero(current.get("MonthlyBudgetUsd")) > 0
+    if float(amount) > 0 and not was_on and current.get("MemoryMiB"):
+        # Switching the guardrails on: fit both alarms to this stack's memory. Thresholds left from an
+        # older template (for example 32 and 192) never fire for one session below 8192 MiB.
+        params.update(alarm_thresholds(current["MemoryMiB"]))
+    return params
+
+
+def _float_or_zero(value: str | None) -> float:
+    try:
+        return float(value or 0)
+    except ValueError:
+        return 0.0
+
+
+def alarm_thresholds(memory_mib: str | int) -> dict[str, str]:
+    """Alarm thresholds in GB-hours for one session of memory_mib, the same ratios as the template defaults
+    at 8192 MiB: the hourly alarm at 1.5x one session's hour (12), the daily one at two thirds of a full day
+    (128). Rounded up, at least 1."""
+    gb = int(memory_mib) / 1024
+    return {"ActivityAlarmHourlyGbHours": str(max(1, math.ceil(gb * 1.5))),
+            "ActivityAlarmGbHours": str(max(1, math.ceil(gb * 24 * 2 / 3)))}
 
 
 SUGGESTED_MONTHLY_BUDGET_USD = 100

@@ -263,7 +263,7 @@ def test_doctor_claude_only_is_healthy_without_a_kiro_key(env, remote, capsys): 
 def test_doctor_kiro_engine_without_key_fails_naming_the_engine(env, remote, capsys):  # noqa: F811
     code, out = doctor_out(env, remote, capsys, ["kiro", "claude"], kiro_key=False, kiro_key_error="No key.")
     assert code == 1
-    assert "[FAIL] Kiro engine: no API key in Token Vault" in out and "No key." in out
+    assert "[FAIL] Kiro API key (kiro-api-key in Token Vault) is missing" in out and "No key." in out
 
 
 def test_doctor_claude_access_denied_fails_and_names_the_engine(env, remote, capsys):  # noqa: F811

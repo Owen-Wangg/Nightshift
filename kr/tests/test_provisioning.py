@@ -980,6 +980,25 @@ def test_cost_guardrail_params():
     assert cost_guardrail_params(0, None, current) == {"MonthlyBudgetUsd": "0", "BudgetAlertEmail": ""}
 
 
+def test_switching_guardrails_on_fits_the_alarms_to_memory():
+    from kiro_remote.provisioning import alarm_thresholds, cost_guardrail_params
+
+    assert alarm_thresholds(8192) == {"ActivityAlarmHourlyGbHours": "12", "ActivityAlarmGbHours": "128"}
+    assert alarm_thresholds("4096") == {"ActivityAlarmHourlyGbHours": "6", "ActivityAlarmGbHours": "64"}
+    assert alarm_thresholds(512) == {"ActivityAlarmHourlyGbHours": "1", "ActivityAlarmGbHours": "8"}
+    # Off -> on on an existing stack replaces leftover thresholds (the old 32 and 192).
+    old = {"MonthlyBudgetUsd": "0", "BudgetAlertEmail": "", "MemoryMiB": "4096",
+           "ActivityAlarmHourlyGbHours": "32", "ActivityAlarmGbHours": "192"}
+    assert cost_guardrail_params(50, "a@example.com", old) == {
+        "MonthlyBudgetUsd": "50", "BudgetAlertEmail": "a@example.com",
+        "ActivityAlarmHourlyGbHours": "6", "ActivityAlarmGbHours": "64"}
+    # Already on: the stack's own (maybe tuned) thresholds are kept.
+    on = dict(old, MonthlyBudgetUsd="20", BudgetAlertEmail="a@example.com")
+    assert cost_guardrail_params(30, None, on) == {"MonthlyBudgetUsd": "30", "BudgetAlertEmail": "a@example.com"}
+    # Switching off never touches them.
+    assert "ActivityAlarmGbHours" not in cost_guardrail_params(0, None, on)
+
+
 @pytest.mark.parametrize("budget,email", [(50, None), (None, "a@example.com"), (0, "a@example.com"),
                                           (-1, "a@example.com"), (2_000_000, "a@example.com"), (50, "not-an-email")])
 def test_cost_guardrail_params_reject_incomplete_or_bad_input(budget, email):

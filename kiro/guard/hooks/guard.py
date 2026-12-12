@@ -81,6 +81,7 @@ RUNNER_PLAIN_TOOLS = {"pytest", "py.test", "ruff", "mypy", "black", "isort", "fl
                       "coverage", "vitest", "jest", "tsc", "eslint", "prettier"}
 RUNNER_PLAIN_FLAGS = {"-q", "--quiet", "--frozen", "--locked", "--no-sync", "--offline", "--no-project", "--isolated"}
 RUNNER_ARG_VAR = re.compile(r"\$(\w+|\{\w+\})")
+PYTHON_INSTALLERS = {"uv", "pipx", "pdm", "poetry", "pipenv", "hatch", "rye", "bundle", "conda", "mamba", "micromamba"}
 PYTHON_RUNNERS = {"uv", "uvx", "pipx"}  # these start a .py file with python, never with a shell
 # Package managers whose dependency fetch can run git for a git URL in a manifest or lock file (package.json
 # "github:o/r", Cargo.toml git = ..., requirements.txt git+https://...), so the command line names no git.
@@ -1670,6 +1671,9 @@ def check_segment(seg, cwd, depth, indirect=False):
                     if "anthropic-ai/claude-code" in args[j]:
                         check_claude_args(args[j + 1:])
                     continue  # `npm install @scope/pkg`: a package name, not a script path
+                if cmd in PYTHON_INSTALLERS and args[j] in PACKAGE_SUBCOMMANDS | {"sync"} and all(
+                        a.startswith("-") or is_op(a) or a in ("pip", "tool") for a in args[:j]):
+                    break  # `uv pip install git+https://x/y`, `pipx install ./pkg`: the rest are package specs, not commands
                 if cmd in PACKAGE_MANAGERS and args[j] in PACKAGE_SUBCOMMANDS and not any(
                         not a.startswith("-") and not is_op(a) for a in args[:j]):
                     continue  # `npm install x`: install is the subcommand here, not coreutils install

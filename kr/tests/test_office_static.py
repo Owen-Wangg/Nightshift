@@ -233,7 +233,25 @@ def test_tab_title_counts_and_exit_code_meanings():
     long_ = re.search(r"const EXIT_LONG = \{(.*?)\};", text, re.DOTALL).group(1)
     for code in ("0", "1", "2", "3", "4", "5", "6", "124", "130", "143"):
         assert re.search(rf"\b{code}: '", long_), code
-    assert "exitShort(j.exit_code)" in text and "exitLong(j.exit_code)" in text
+    assert "exitShort(j.exit_code, j.mode)" in text and "exitLong(j.exit_code, j.mode)" in text
+
+
+def test_an_exec_job_exit_code_is_the_command_code_not_a_kr_meaning():
+    """kr exec returns the command's own exit code: exit 3 is not 'no API key' there, but 143 is still a cancel."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    text = page_text()
+    block = text[text.index("const EXIT_SHORT"):text.index("function stateKey(")]
+    probe = ("const r = c => [exitShort(c, 'exec'), exitLong(c, 'exec'), exitNext(c, 'exec'), exitShort(c, 'run'), exitLong(c, 'run')];"
+             " console.log(JSON.stringify({ three: r(3), cancel: r(143), zero: exitLong(0, 'exec') }));")
+    done = subprocess.run([node, "-e", block + probe], check=False, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    out = json.loads(done.stdout)
+    assert out["three"][:3] == ["exit 3", "the command exited with 3", "read the end of the log (kr logs); the command failed"]
+    assert out["three"][3:] == ["no key", "no API key for the engine (for kiro, run kr keys)"]  # a kr run job keeps the kr meaning
+    assert out["cancel"][0] == "cancelled" and out["cancel"][1].startswith("cancelled")
+    assert out["zero"] == "finished"
 
 
 def test_panel_shows_clocks_result_and_copy_buttons_for_cancel_and_resume():
@@ -443,7 +461,7 @@ def test_notifications_fire_only_when_granted_and_in_the_background(js_run):
 def test_counts_guard_summary_stats_and_exit_digest_are_in_the_page():
     text = page_text()
     for needle in ("cover the whole log", "last 16 KB of the log", "'guard block x'", "g.blocked + ' guard blocks'",
-                   "function exitNext(code)", "'what to do: '"):
+                   "function exitNext(code, mode)", "'what to do: '"):
         assert needle in text, needle
     assert 'id="stats"' not in text and "renderStats" not in text  # the per-role median and longest line is gone from the page
     # every exit code the digest names has a row in the troubleshooting table

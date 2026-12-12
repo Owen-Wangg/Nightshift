@@ -225,7 +225,10 @@ def test_random_garbage_never_crashes_or_hangs(guard, repo, seed):
     lambda: "cat " + "/proc/self/./" * 20000 + "environ",
 ])
 def test_long_inputs_neither_crash_nor_hang(guard, repo, make):
-    v = verdict(guard, make(), repo, seconds=7)
+    # Measured on the 8-core VM: the slowest input (50,000 quoted words) takes about 1.7 s of CPU on Python 3.10,
+    # linear in its size. A GitHub runner is several times slower, so 7 s failed there now and then. 20 s still
+    # catches a runaway (super-linear) parse, which would take minutes on these sizes.
+    v = verdict(guard, make(), repo, seconds=20, wall_seconds=60)
     assert v in ("allow", "block"), v
 
 

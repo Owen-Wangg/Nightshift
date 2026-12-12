@@ -220,7 +220,7 @@ def test_upload_failure_fails_with_permissions_hint(env, capsys):
     assert run() == 1
     out = capsys.readouterr().out
     assert "[FAIL] Upload access for kr exec" in out
-    assert "AccessDenied. Your AWS role needs s3:PutObject and s3:DeleteObject" in out
+    assert "Ask an AWS admin for s3:PutObject and s3:DeleteObject" in out
 
 
 def test_log_group_without_retention_warns(env, capsys):
@@ -322,9 +322,9 @@ def test_missing_storage_and_kiro_key_fail(env, remote, capsys):
     assert run(quick=False) == 1
     out = capsys.readouterr().out
     assert "[FAIL] Shared storage mounted at /mnt/s3files" in out
-    assert "Check the developer stack's access point and runtime role." in out
-    assert "[FAIL] Kiro engine: no API key in Token Vault" in out
-    assert "No key. Run `kr keys` to store a Kiro API key" in out
+    assert "Run `kr upgrade`; if it still fails, check the developer stack's access point and runtime role." in out
+    assert "[FAIL] Kiro API key (kiro-api-key in Token Vault) is missing" in out
+    assert "Run `kr keys` and paste a new Kiro API key" in out
     assert "2 problem(s) found." in out
 
 
@@ -332,8 +332,8 @@ def test_missing_github_token_fails(env, remote, capsys):
     remote["report"] = healthy_report(github_token=False, github_token_error="Not stored.")
     assert run(quick=False) == 1
     out = capsys.readouterr().out
-    assert "[FAIL] GitHub token in Token Vault" in out
-    assert "fix: Not stored. Run `kr keys` to store a GitHub token." in out
+    assert "[FAIL] GitHub token (github-pat in Token Vault)" in out
+    assert "fix: Run `kr keys` and paste a GitHub token." in out
 
 
 def test_rejected_github_token_fails(env, remote, capsys):
@@ -341,7 +341,7 @@ def test_rejected_github_token_fails(env, remote, capsys):
     assert run(quick=False) == 1
     out = capsys.readouterr().out
     assert "[FAIL] GitHub token: Bad credentials" in out
-    assert "Create a new token and run `kr keys`." in out
+    assert "then run `kr keys`." in out
 
 
 def test_github_token_expiring_soon_warns(env, remote, capsys):
@@ -358,7 +358,7 @@ def test_github_token_unreadable_expiry_warns(env, remote, capsys):
     assert run(quick=False) == 0
     out = capsys.readouterr().out
     assert "couldn't read its expiry date ('someday')" in out
-    assert "Developer settings" in out
+    assert "Run `kr keys` to store a fresh token" in out
 
 
 def test_github_token_without_expiry_is_ok(env, remote, capsys):

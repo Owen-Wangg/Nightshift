@@ -191,8 +191,8 @@ def job_prefix(developer: str, job_id: str | None = None) -> str:
     return f"{base}{job_id}/" if job_id else base
 
 
-NETWORK_HINT = ("You appear to be offline, or DNS is failing: couldn't reach AWS ({error}). Check your internet "
-                "connection and try again. Jobs that already started keep running; check them with `kr status`.")
+NETWORK_HINT = ("AWS could not be reached ({error}). You may be offline: check your internet connection or VPN and try again. "
+                "Jobs that already started keep running; check them with `kr status`.")
 ONBOARD_HINT = "The kr stack or runtime was not found in this account and region. Run: kr onboard"
 
 
@@ -205,6 +205,7 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
         return f"AWS profile '{profile}' not found. Set it with `kr onboard --profile` or $AWS_PROFILE."
     if isinstance(error, be.NoRegionError):
         return "No AWS region is set. Set it with `kr onboard --region` or $AWS_DEFAULT_REGION."
+    login_cmd = f"aws sso login --profile {profile}"
     login_errors = (be.TokenRetrievalError, be.SSOTokenLoadError, be.UnauthorizedSSOTokenError,
                     be.SSOError, be.NoCredentialsError, be.LoginError)
     text = str(error).lower()
@@ -212,10 +213,9 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
     if code in ("UnrecognizedClientException", "InvalidClientTokenId", "RequestExpired", "InvalidAccessKeyId",
                 "SignatureDoesNotMatch", "InvalidSignatureException", "AuthFailure") or isinstance(
             error, (be.PartialCredentialsError, be.CredentialRetrievalError)):
-        return (f"AWS rejected your credentials (profile '{profile}'). Sign in again "
-                f"(`aws sso login --profile {profile}` or `aws login`) or refresh your access keys.")
+        return f"AWS rejected your credentials (profile '{profile}'). Sign in again: {login_cmd}"
     if isinstance(error, login_errors) or "token has expired" in text or "expiredtoken" in text:
-        return f"Your AWS login has expired or is missing (profile '{profile}'). Run: aws sso login --profile {profile}"
+        return f"Your AWS login has expired or is missing (profile '{profile}'). Run: {login_cmd}"
     if isinstance(error, (be.InvalidRegionError, be.EndpointResolutionError, be.UnknownEndpointError)):
         return (f"AWS region looks wrong ({error}). Set it with `kr onboard --region` or $AWS_DEFAULT_REGION.")
     message = ((getattr(error, "response", None) or {}).get("Error") or {}).get("Message", "").lower()

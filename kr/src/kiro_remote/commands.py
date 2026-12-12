@@ -2101,11 +2101,38 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
             last = beat or _utc_seconds((get("started_at") or "").strip())
             if last and now - last > SESSION_MAX_SECONDS + HEARTBEAT_STALE_SECONDS:
                 state = "stopped"
+    ends_at = _time_limit_end(get("time-limit-live")) if state == "running" else None
     slug = repo.get("slug") if isinstance(repo, dict) else None
-    return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], "mode": mode if isinstance(mode, str) else None, "engine": engine,
+    return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], **({"ends_at": ends_at} if ends_at else {}), "mode": mode if isinstance(mode, str) else None, "engine": engine,
             "repo": slug if isinstance(slug, str) else None,
             "summary": summary[:120],
             "started_at": _started_from_id(prefix) or (get("started_at") or "").strip(), "state": state}
+
+
+TIME_LIMIT_NOTE_SECONDS = 30 * 60  # kr status notes a running job this close to its time limit
+
+
+def _time_limit_end(text: str | None) -> int | None:
+    """ends_at of a time-limit-live object (unix time), None when missing or malformed."""
+    try:
+        value = json.loads(text or "").get("ends_at")
+    except (ValueError, AttributeError):
+        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def time_limit_note(job: dict, now: float) -> str | None:
+    """A short note for a running job within 30 minutes of its time limit, else None."""
+    ends_at = job.get("ends_at")
+    if job.get("state") != "running" or not isinstance(ends_at, int):
+        return None
+    left = ends_at - now
+    if left > TIME_LIMIT_NOTE_SECONDS:
+        return None
+    if left <= 0:
+        return f"job {job['id'][-4:]}: past its time limit; it is being stopped and its work saved"
+    return (f"job {job['id'][-4:]}: time limit in {max(1, int(left // 60))}m; it is then stopped and its work "
+            "saved to a safety branch. Commit and push before then")
 
 
 def _jobs_from_s3(ctx: Context, limit: int = 20) -> list[dict] | None:
@@ -2180,6 +2207,7 @@ def _clean_rows(rows) -> list[dict]:
         clean.append({"id": row["id"], "state": row["state"], "started_at": started if isinstance(started, str) else "",
                       **({"engine": row["engine"]} if row.get("engine") in ("kiro", "claude") else {}),
                       "mode": row["mode"] if isinstance(row.get("mode"), str) else None,
+                      **({"ends_at": row["ends_at"]} if isinstance(row.get("ends_at"), int) else {}),
                       "repo": row["repo"] if isinstance(row.get("repo"), str) else None,
                       "summary": row["summary"] if isinstance(row.get("summary"), str) else ""})
     return clean
@@ -2269,6 +2297,11 @@ def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: s
                   f"{(job['repo'] or '')[:24]:<24} {summary}", flush=True)
     if select is not None and not shown and none_note:
         say(none_note)
+    if not as_json:
+        for job in shown:
+            note = time_limit_note(job, time.time())
+            if note:
+                say(note)
     hinted = next((job for job in shown if job.get("engine_unavailable")), None)
     if hinted:  # one line, for the newest job the engine stopped
         print_handoff_hint(hinted["id"], hinted["engine_unavailable"])
