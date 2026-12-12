@@ -141,7 +141,10 @@ def test_fork_heads(repos):
 # ---------------------------------------------------------------- mocked gh and git
 
 
-def fake_run(calls, gh_view=None, prs="[]", fail=None, default="main", pr_base="main", pr_head="abc123"):
+def fake_run(calls, gh_view=None, prs="[]", fail=None, default="main", pr_base="main", pr_head="abc123",
+             trees=None, subjects="", merge_commit="sq1"):
+    trees = {"abc123": "T1", "sq1": "T1"} if trees is None else trees
+
     def run(args, cwd=None, check=True):
         calls.append(list(args))
         out = ""
@@ -154,6 +157,8 @@ def fake_run(calls, gh_view=None, prs="[]", fail=None, default="main", pr_base="
                               "defaultBranchRef": {"name": default}})
         elif args[:3] == ["gh", "pr", "list"]:
             out = prs
+        elif args[:3] == ["gh", "pr", "view"] and args[-1] == "mergeCommit":
+            out = json.dumps({"mergeCommit": {"oid": merge_commit} if merge_commit else None})
         elif args[:3] == ["gh", "pr", "view"]:
             out = json.dumps({"baseRefName": pr_base, "headRefOid": pr_head})
         elif args[:3] == ["gh", "pr", "create"]:
@@ -162,6 +167,11 @@ def fake_run(calls, gh_view=None, prs="[]", fail=None, default="main", pr_base="
             out = "abc\trefs/heads/agent/x\nabc\trefs/heads/main\n"
         elif args[:3] == ["git", "rev-parse", "--abbrev-ref"]:
             out = "main"
+        elif args[:2] == ["git", "log"]:
+            out = subjects
+        elif args[:2] == ["git", "rev-parse"] and args[-1].endswith("^{tree}"):
+            tree = trees.get(args[-1][:-len("^{tree}")])
+            return subprocess.CompletedProcess(args, 0 if tree else 1, tree or "", "")
         return subprocess.CompletedProcess(args, 0, out, "")
     return run
 
@@ -212,7 +222,8 @@ def test_ship_happy_path_order(monkeypatch):
     assert order == sorted(order)
     assert any(c.startswith("git merge --ff-only") for c in flat)
     assert all("--force" not in c and " -f" not in c for c in flat)
-    assert any(c.endswith("--merge --match-head-commit abc123") for c in flat)
+    assert any(" --squash --match-head-commit abc123 --subject T --body " in c for c in flat)
+    assert not any("--merge " in c for c in flat if c.startswith("gh pr merge"))
 
 
 def test_ship_deletes_only_merged_branches_and_into(monkeypatch):
@@ -261,7 +272,7 @@ def test_ship_head_falls_back_to_ls_remote(monkeypatch):
     calls: list = []
     patch_common(monkeypatch, calls, result={}, pr_head="abc")
     ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
-    assert any(" ".join(c).endswith("--match-head-commit abc") for c in calls)
+    assert any("--match-head-commit" in c and c[c.index("--match-head-commit") + 1] == "abc" for c in calls)
 
 
 def test_detect_names_origin_slug_in_gh_repo_view(monkeypatch):
@@ -432,8 +443,8 @@ def test_ship_does_not_view_a_pr_it_just_created(monkeypatch):
     calls: list = []
     patch_common(monkeypatch, calls, pr_head="zzz", result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0})
     assert ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None) == 0
-    assert not any(c[:3] == ["gh", "pr", "view"] for c in calls)
-    assert any(c[-2:] == ["--match-head-commit", "abc123"] for c in calls)
+    assert not any(c[:3] == ["gh", "pr", "view"] and c[-1] != "mergeCommit" for c in calls)
+    assert any("--match-head-commit" in c and c[c.index("--match-head-commit") + 1] == "abc123" for c in calls)
 
 
 def test_ship_pushes_main_and_the_deletes_in_one_push(monkeypatch):
@@ -477,3 +488,79 @@ def test_delete_merged_with_push_main_pushes_main_when_nothing_is_deleted(repos)
     commit(repos.clone, "ahead")
     assert ship.delete_merged(repos.clone, "origin", ["agent/gone"], push_main=True) == ([], [])
     assert g(repos.fork, "rev-parse", "main") == g(repos.clone, "rev-parse", "main")
+
+
+def merge_call(calls):
+    return next(c for c in calls if c[:3] == ["gh", "pr", "merge"])
+
+
+def test_squash_body_lists_unique_subjects_and_pr_number(monkeypatch):
+    calls: list = []
+    patch_common(monkeypatch, calls, subjects="Add a\nFix b\nAdd a\n\nCo-Authored-By: X\n")
+    ship.cmd_ship(None, ["agent/*"], "integration/x", None, "My title", None, no_test=True)
+    merge = merge_call(calls)
+    assert merge[merge.index("--subject") + 1] == "My title"
+    body = merge[merge.index("--body") + 1]
+    assert body == "PR #7\n\n- Add a\n- Fix b"
+    assert "co-authored" not in " ".join(merge).lower() and "claude" not in " ".join(merge).lower()
+    log = next(c for c in calls if c[:2] == ["git", "log"])
+    assert "--no-merges" in log and log[-2:] == ["--not", "refs/remotes/upstream/main"]
+
+
+def test_squash_body_caps_bullets_at_25(monkeypatch):
+    calls: list = []
+    patch_common(monkeypatch, calls, subjects="\n".join(f"s{i}" for i in range(30)))
+    ship.cmd_ship(None, ["agent/*"], "integration/x", None, None, None, no_test=True)
+    lines = merge_call(calls)[merge_call(calls).index("--body") + 1].splitlines()
+    assert lines[2:] == [f"- s{i}" for i in range(25)] + ["- and 5 more"]
+
+
+def test_ship_passed_needs_equal_trees(monkeypatch, capsys):
+    patch_common(monkeypatch, [], result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0},
+                 trees={"abc123": "T1", "sq1": "T2"})
+    ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
+    err = capsys.readouterr().err
+    assert "Tests: passed" not in err and "not verified on the merged sha" in err
+
+
+def test_ship_not_verified_when_squash_commit_unknown(monkeypatch, capsys):
+    patch_common(monkeypatch, [], result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0}, merge_commit="")
+    ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
+    err = capsys.readouterr().err
+    assert "Tests: passed" not in err and "not verified" in err
+
+
+def test_ship_passed_when_trees_equal(monkeypatch, capsys):
+    patch_common(monkeypatch, [], result={"merged": ["agent/x"], "head": "abc123", "test_exit": 0})
+    ship.cmd_ship(None, ["agent/*"], "integration/x", "t", None, None)
+    err = capsys.readouterr().err
+    assert "Tests: passed" in err and "squash sha: sq1" in err
+
+
+def test_delete_merged_counts_ancestors_of_the_squashed_head(repos):
+    g(repos.clone, "checkout", "-b", "integration/x", "main")
+    commit(repos.clone, "file-a")
+    g(repos.clone, "checkout", "-b", "agent/a", "integration/x")  # a source branch inside the integration head
+    g(repos.clone, "checkout", "-b", "agent/later", "integration/x")
+    commit(repos.clone, "file-later")  # pushed after the tested head
+    g(repos.clone, "checkout", "integration/x")
+    head = g(repos.clone, "rev-parse", "HEAD")
+    for name in ("integration/x", "agent/a", "agent/later"):
+        g(repos.clone, "push", "origin", name)
+    g(repos.clone, "checkout", "main")
+    g(repos.clone, "merge", "--squash", "integration/x")  # squash: the branches are not ancestors of main
+    g(repos.clone, "commit", "-m", "squashed")
+    deleted, kept = ship.delete_merged(repos.clone, "origin", ["agent/a", "agent/later"], "integration/x", head=head)
+    assert (sorted(deleted), kept) == (["agent/a"], ["agent/later"])
+    assert "agent/later" in ship.fork_heads(repos.clone, "origin")
+    assert "main" in ship.fork_heads(repos.clone, "origin")
+
+
+def test_delete_merged_without_head_keeps_squashed_branches(repos):
+    g(repos.clone, "checkout", "-b", "agent/a", "main")
+    commit(repos.clone, "file-a")
+    g(repos.clone, "push", "origin", "agent/a")
+    g(repos.clone, "checkout", "main")
+    g(repos.clone, "merge", "--squash", "agent/a")
+    g(repos.clone, "commit", "-m", "squashed")
+    assert ship.delete_merged(repos.clone, "origin", ["agent/a"]) == ([], ["agent/a"])

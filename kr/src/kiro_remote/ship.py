@@ -1,8 +1,8 @@
-"""kr ship: kr merge, then PR, merge, fast-forward main, push main and clean up branches.
+"""kr ship: kr merge, then PR, squash-merge, fast-forward main, push main and clean up branches.
 
 The merge itself is `merge.cmd_merge`. Only when it exits 0 does this module run gh and git on the local clone.
 Nothing is forced: main moves by fast-forward only, and a branch is deleted on the fork only after
-`git merge-base --is-ancestor` says it is in main. Only branches kr merge reported as merged, and the
+`git merge-base --is-ancestor` says it is in the tested head that was squash-merged. Only branches kr merge reported as merged, and the
 integration branch, are candidates.
 """
 
@@ -161,11 +161,12 @@ def plan_steps(det: dict, patterns: list[str], into: str, test: str | None, titl
         f"kr merge {' '.join(patterns)} --into {into}" + (f" --test {test!r}" if test else "") + f" (fork {det['fork']})",
         f"only if the merge exited 0: gh pr create --repo {det['upstream']} --head {into} --base {MAIN} --title {title!r}",
         "refuse if the PR (new or reused) does not target main or its head is not the tested sha",
-        "gh pr merge <PR> --merge --match-head-commit <tested head sha> (an open PR for the same head is reused)",
+        ("gh pr merge <PR> --squash --match-head-commit <tested head sha> --subject <PR title> --body <summary> "
+         "(an open PR for the same head is reused; main gets one commit, no merge commit)"),
         f"update local {MAIN} from {ur}/{MAIN} (fast-forward only)",
         f"git push {fr} {MAIN}:{MAIN} (no force)",
         (f"for each branch kr merge reported as merged and {into}: delete on {fr} only if git merge-base "
-         f"--is-ancestor says it is in {MAIN}"),
+         f"--is-ancestor says it is in the tested head that was squash-merged"),
         "print a summary",
     ]
 
@@ -213,6 +214,50 @@ def check_pr(root: Path, det: dict, url: str) -> str:
     return str(info.get("headRefOid") or "")
 
 
+MAX_BULLETS = 25
+
+
+def squash_body(root: Path, det: dict, into: str, head: str, url: str) -> str:
+    """The squash commit body: the PR number, then one bullet per unique non-merge commit subject of the
+    tested branch (at most MAX_BULLETS, then "and N more"). Only commit subjects; no trailers, no credits."""
+    number = url.rstrip("/").rsplit("/", 1)[-1]
+    lines = [f"PR #{number}" if number.isdigit() else f"PR {url}"]
+    fr, ur = det["fork_remote"], det["upstream_remote"]
+    if run(["git", "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}"], cwd=root, check=False).returncode != 0:
+        run(["git", "fetch", fr, into], cwd=root, check=False)
+    res = run(["git", "log", "--no-merges", "--format=%s", head, "--not", f"refs/remotes/{ur}/{MAIN}"],
+              cwd=root, check=False)
+    subjects = []
+    if res.returncode == 0:
+        for subject in (res.stdout or "").splitlines():
+            subject = subject.strip()
+            if subject and not subject.lower().startswith("co-authored-by") and subject not in subjects:
+                subjects.append(subject)
+    if subjects:
+        lines.append("")
+        lines += [f"- {s}" for s in subjects[:MAX_BULLETS]]
+        if len(subjects) > MAX_BULLETS:
+            lines.append(f"- and {len(subjects) - MAX_BULLETS} more")
+    return "\n".join(lines)
+
+
+def landed_tree_matches(root: Path, det: dict, url: str, head: str) -> tuple[bool, str]:
+    """(True when the tested head's tree equals the tree of the squash commit on main, that commit's sha).
+    Call after the upstream's main was fetched. Anything unreadable counts as not equal."""
+    try:
+        out = run(["gh", "pr", "view", url, "--repo", det["upstream"], "--json", "mergeCommit"], cwd=root).stdout
+        oid = str((json.loads(out or "{}").get("mergeCommit") or {}).get("oid") or "")
+    except (KrError, ValueError):
+        return False, ""
+    if not oid:
+        return False, ""
+    trees = []
+    for sha in (head, oid):
+        res = run(["git", "rev-parse", f"{sha}^{{tree}}"], cwd=root, check=False)
+        trees.append((res.stdout or "").strip() if res.returncode == 0 else "")
+    return bool(trees[0]) and trees[0] == trees[1], oid
+
+
 def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str, test_exit: int | None = 0,
                       no_test: bool = False) -> str:
     owner = det["fork"].split("/")[0]
@@ -244,7 +289,8 @@ def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str, t
     if pr_head and pr_head != head:
         raise KrError(f"The PR {url} has head {pr_head}, but the tested head is {head}. Not merging it.")
     try:
-        run(["gh", "pr", "merge", url, "--merge", "--match-head-commit", head], cwd=root)
+        run(["gh", "pr", "merge", url, "--squash", "--match-head-commit", head, "--subject", title,
+             "--body", squash_body(root, det, into, head, url)], cwd=root)
     except KrError:
         say(f"PR open: {url}. It was not merged. Merge it (the tested head is {head}), then run kr ship again.")
         raise
@@ -349,9 +395,10 @@ def _already_gone(res) -> bool:
 
 def delete_merged(root: Path, remote: str, branches: list[str], into: str = "",
                   prefetched: tuple[str, list[str]] | None = None,
-                  push_main: bool = False) -> tuple[list[str], list[str]]:
+                  push_main: bool = False, head: str = "") -> tuple[list[str], list[str]]:
     """(deleted, kept). A branch goes only when it is an agent/* branch or the integration branch, is not the
-    fork's default branch, and the fork's copy is an ancestor of local main.
+    fork's default branch, and the fork's copy is an ancestor of `head` (the tested integration head that was
+    squash-merged; a squash leaves it out of main's history) or, as well, of local main.
 
     `prefetched` is the result of prefetch_deletable. With `push_main`, main is pushed in the same `git push`
     as the deletes (one push, one connection); it is pushed even when nothing is deleted."""
@@ -363,7 +410,8 @@ def delete_merged(root: Path, remote: str, branches: list[str], into: str = "",
         ref = f"refs/remotes/{remote}/{name}"
         if run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=root, check=False).returncode != 0:
             continue  # already gone on the fork
-        if run(["git", "merge-base", "--is-ancestor", ref, f"refs/heads/{MAIN}"], cwd=root, check=False).returncode == 0:
+        if any(run(["git", "merge-base", "--is-ancestor", ref, target], cwd=root, check=False).returncode == 0
+               for target in ([head] if head else []) + [f"refs/heads/{MAIN}"]):
             gone.append(name)
         else:
             kept.append(name)
@@ -482,14 +530,16 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
     finally:
         pool.shutdown(wait=False)
     wait_polling([early])
-    # Tests count as passed only if they ran, exited 0, and ran on the head that was merged (checked above).
     tested_sha = str(result.get("head") or "")
     passed = bool(test) and result.get("test_exit") == 0 and tested_sha == head
     say(f"Merged {url}")
     try:
         fast_forward_main(root, det, push=False)
+        # Tests count as passed only if they ran, exited 0 and the tested tree is the tree that landed on main.
+        same_tree, squash_sha = landed_tree_matches(root, det, url, head)
+        passed = passed and same_tree
         deleted, kept = delete_merged(root, fr, [*result.get("merged", []), into], into,
-                                      prefetched=early.result(), push_main=True)
+                                      prefetched=early.result(), push_main=True, head=head)
     except KrError as err:
         say(f"The PR {url} is already merged; only the local clean-up failed: {err}")
         say("Recover with:")
@@ -500,9 +550,9 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
     say("\nkr ship summary")
     say(f"  PR: {url}")
     say("  Tests: " + ("passed" if passed else "not run" if not test else "not verified on the merged sha"))
-    say(f"  tested sha: {tested_sha if passed else '(none)'}; merged sha: {head}")
+    say(f"  tested sha: {tested_sha if passed else '(none)'}; squash sha: {squash_sha or '(unknown)'}")
     say(f"  {MAIN}: fast-forwarded from {det['upstream_remote']} and pushed to {det['fork_remote']}")
     say(f"  deleted on {det['fork_remote']}: {', '.join(deleted) or '(none)'}")
     if kept:
-        say(f"  kept (not in {MAIN}): {', '.join(kept)}")
+        say(f"  kept (not in the squash-merged head): {', '.join(kept)}")
     return 0
