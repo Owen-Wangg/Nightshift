@@ -248,7 +248,8 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
 
 
 _PUSH_TARGET = re.compile(r"->\s*(?:refs/heads/)?(\S+)\s*$")
-_AGENT_BRANCH = re.compile(r"\bagent/[A-Za-z0-9._/-]*[A-Za-z0-9_]")
+# Not inside a path: the VM workspace /home/agent/work/... must not read as a branch named agent/work/...
+_AGENT_BRANCH = re.compile(r"(?<![\w/.~-])agent/[A-Za-z0-9._/-]*[A-Za-z0-9_]")
 
 
 def log_branch(lines: list[str]) -> str:
