@@ -51,7 +51,7 @@ def test_boto_step_builds_both_clients_and_fails_soft(monkeypatch):
     assert wu.warm_boto_clients() is False
 
 
-def test_cold_steps_run_in_main_after_the_job_start_step(monkeypatch, capsys):
+def test_cold_steps_run_in_main_and_git_steps_stay_in_order(monkeypatch, capsys):
     wu = _load()
     monkeypatch.setattr(wu.shutil, "which", lambda name: None)
     monkeypatch.setattr(wu, "KR_PYTHON", "/nonexistent/python")
@@ -59,5 +59,6 @@ def test_cold_steps_run_in_main_after_the_job_start_step(monkeypatch, capsys):
     monkeypatch.setattr(wu, "warm_cold_dirs", lambda: (_ for _ in ()).throw(OSError("read-only")))
     assert wu.main() == 0
     err = capsys.readouterr().err
-    assert err.index("] job-start ") < err.index("] cold-dirs ") < err.index("] cold-boto ") < err.index("] cold-git ")
+    assert err.index("] job-start ") < err.index("] cold-git ")  # the git steps share one worker; the rest run in parallel
+    assert "] cold-boto " in err
     assert "cold-dirs" in err and "failed: OSError" in err

@@ -13,6 +13,7 @@ same requests `advance` builds, and `advance` takes those jobs over when its bat
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fnmatch
 import json
@@ -22,6 +23,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -30,7 +32,7 @@ from typing import Protocol
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .aws import parallel_map, poll_delay
+from .aws import QUICK_POLL_FIRST_SECONDS, parallel_map, poll_delay
 from .config import ENGINES, KrError
 
 DEFAULT_MAX_JOBS = 8
@@ -1296,7 +1298,7 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
                 results[key] = JobResult(job_id, None, "", f"no exit code after {timeout / 60:g} minutes")
             break
         cap = poll_seconds(len(waiting)) if poll is None else poll
-        sleep(min(cap, poll_delay(polls, cap)))
+        sleep(min(cap, poll_delay(polls, cap, QUICK_POLL_FIRST_SECONDS)))
         polls += 1
     return results
 
@@ -1450,7 +1452,7 @@ class _Pipeline:
             if cap is None:
                 cap = poll_seconds(sum(1 for key, (_, info) in self.jobs.items()
                                        if key not in self.results and info.job_id is not None))
-            self.sleep(min(cap, poll_delay(polls, cap)))
+            self.sleep(min(cap, poll_delay(polls, cap, QUICK_POLL_FIRST_SECONDS)))
             polls += 1
         return {key: self.results[key] for key in keys}
 
@@ -1608,6 +1610,34 @@ def step_dependencies(kind: str, task: str | None, latest: Mapping[tuple[str, st
     return list(dict.fromkeys(found))[:20]
 
 
+START_WORKERS = 4  # command jobs started at once by RuntimeStarter
+
+
+@contextlib.contextmanager
+def _locked_state(state):
+    """Make save, add_job and discard_job of `state` run one at a time, for the length of the block."""
+    lock = threading.RLock()
+
+    def locked(fn):
+        def call(*args, **kwargs):
+            with lock:
+                return fn(*args, **kwargs)
+        return call
+
+    names = ("save", "add_job", "discard_job")
+    own = {name: vars(state)[name] for name in names if name in vars(state)}  # instance attributes to put back
+    for name in names:
+        setattr(state, name, locked(getattr(state, name)))
+    try:
+        yield
+    finally:
+        for name in names:
+            if name in own:
+                setattr(state, name, own[name])
+            else:
+                delattr(state, name)
+
+
 class RuntimeStarter:
     """Starts jobs through the same helpers as kr fan (agent jobs) and kr exec (command jobs)."""
 
@@ -1653,23 +1683,42 @@ class RuntimeStarter:
             self._start_agents(c, agents, jobs, out)
             for request, started in zip(agents, (out.get(r.key) for r in agents)):
                 self._remember(request, started.job_id if started else None)
-        for request in requests:
-            if request.command is None:
-                continue
-            job_id = c.new_job_id()
+        commands = [r for r in requests if r.command is not None]
+        if commands:
+            for request, started in zip(commands, self._start_commands(c, commands)):
+                out[request.key] = started
+                self._remember(request, started.job_id)
+        return out
+
+    def _start_commands(self, c, commands: list[JobRequest]) -> list[Started]:
+        """Start the command jobs on a small thread pool; the results keep the order of `commands`.
+
+        Each job is still recorded before its start call. The shared state is saved under one lock."""
+        job_ids = [c.new_job_id() for _ in commands]
+        specs = []
+        for request in commands:  # built in order, here: _structure reads what earlier batches set
+            spec = {"mode": "exec", "command": request.command, "repo": self.exec_repo, "subdir": None}
+            if self.batch:
+                spec["batch"] = self.batch
+            spec.update(self._structure(request))
+            specs.append(spec)
+
+        def start_one(index: int) -> Started:
+            request, job_id = commands[index], job_ids[index]
             try:
                 c._import_changes(self.ctx, self.remote, self.root, job_id, self.exec_repo, False)
-                spec = {"mode": "exec", "command": request.command, "repo": self.exec_repo, "subdir": None}
-                if self.batch:
-                    spec["batch"] = self.batch
-                spec.update(self._structure(request))
                 c._start_recorded(self.ctx, self.remote, job_id, "exec", self.exec_repo["slug"],
-                                  request.command, spec)
-                out[request.key] = Started(job_id)
-                self._remember(request, job_id)
+                                  request.command, specs[index])
+                return Started(job_id)
             except KrError as error:
-                out[request.key] = Started(None, str(error).splitlines()[0])
-        return out
+                return Started(None, str(error).splitlines()[0])
+
+        with _locked_state(self.ctx.state):
+            found = parallel_map(start_one, list(range(len(commands))), workers=START_WORKERS)
+        for item in found:
+            if isinstance(item, BaseException):
+                raise item
+        return found
 
     def _start_agents(self, c, agents, jobs, out) -> None:
         slug = self.repo.slug

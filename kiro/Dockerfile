@@ -184,6 +184,8 @@ RUN find /opt/kr/guard -type f -exec sed -i 's/\r$//' {} + \
     && chown -R root:root /opt/kr/guard \
     && chmod -R go-w,a+rX /opt/kr/guard \
     && chmod 0755 /opt/kr/guard/hooks/run-guard.sh /opt/kr/guard/hooks/guard.py /opt/kr/guard/test-guard.sh \
+    && /usr/bin/python3 -c "import py_compile; py_compile.compile('/opt/kr/guard/hooks/guard.py', cfile='/opt/kr/guard/hooks/guard.pyc', doraise=True)" \
+    && chmod 0644 /opt/kr/guard/hooks/guard.pyc \
     && test -x /opt/kr/guard/hooks/run-guard.sh
 
 # Claude Code engine files (kr-claude-log and friends), root-owned like the guard. The managed settings

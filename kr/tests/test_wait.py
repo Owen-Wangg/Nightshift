@@ -87,7 +87,7 @@ def test_waits_until_job_ends():
         s3.objects[key(J1, "exit_code-live")] = "0"
 
     assert wait.cmd_wait(ctx_for(s3), ["aa11"], sleep=sleep, clock=clock) == 0
-    assert calls == [3.0] and wait.POLL_SECONDS <= 15
+    assert calls == [1.0] and wait.POLL_SECONDS <= 15
 
 
 def test_any_returns_on_first_end(capsys):

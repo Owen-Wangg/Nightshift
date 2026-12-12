@@ -2622,9 +2622,11 @@ def group_has_only_zombies(pgid: int) -> bool:
     return True
 
 
-def kill_process_group(proc: subprocess.Popen, grace: float = KILL_GRACE_SECONDS) -> None:
+def kill_process_group(proc: subprocess.Popen, grace: Optional[float] = None) -> None:
     """SIGTERM the job's whole process group, wait up to `grace` seconds, then SIGKILL what is left. A group
     with only zombies left counts as empty."""
+    if grace is None:
+        grace = KILL_GRACE_SECONDS  # read at call time so tests can shorten it
     saved = {}
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         try:
@@ -3334,15 +3336,21 @@ def cmd_logs_framed(job_id: str, follow: bool, offset: int) -> int:
     position = offset = min(offset, path.stat().st_size)  # an offset past the end must not be echoed back
     with open(str(path), "rb") as f:
         f.seek(offset)
+        next_state_check, running = 0.0, False
         while True:
             chunk = f.read(BLOCK_BYTES)
             if chunk:
                 write_block(out, position, chunk)
                 position += len(chunk)
                 continue
-            if follow and job_state(job_id) == "running":
-                time.sleep(0.5)
-                continue
+            if follow:
+                now = time.monotonic()
+                if now >= next_state_check:  # poll the job state about every 0.5 s, the log every 0.1 s
+                    next_state_check = now + 0.5
+                    running = job_state(job_id) == "running"
+                if running:
+                    time.sleep(0.1)
+                    continue
             rest = f.read()  # the job's last log line may land just after exit_code
             while rest:
                 write_block(out, position, rest[:BLOCK_BYTES])
@@ -3364,15 +3372,21 @@ def cmd_logs(job_id: str, follow: bool, offset: int) -> int:
     out = sys.stdout.buffer
     with open(path, "rb") as f:
         f.seek(offset)
+        next_state_check, running = 0.0, False
         while True:
             chunk = f.read(65536)
             if chunk:
                 out.write(chunk)
                 out.flush()
                 continue
-            if follow and job_state(job_id) == "running":
-                time.sleep(0.5)
-                continue
+            if follow:
+                now = time.monotonic()
+                if now >= next_state_check:  # poll the job state about every 0.5 s, the log every 0.1 s
+                    next_state_check = now + 0.5
+                    running = job_state(job_id) == "running"
+                if running:
+                    time.sleep(0.1)
+                    continue
             # The job's last log line may land just after exit_code; drain anything left.
             out.write(f.read())
             break
@@ -3457,7 +3471,7 @@ def cmd_fetch(job_id: str, key: str, paths: List[str]) -> int:
     archive = Path(archive_name)
     missing = []
     try:
-        with tarfile.open(str(archive), "w:gz") as tar:
+        with tarfile.open(str(archive), "w:gz", compresslevel=1) as tar:
             for index, rel in enumerate(paths):
                 target = resolve_fetch_path(root, rel)
                 if not target.exists():

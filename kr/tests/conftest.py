@@ -57,3 +57,20 @@ def clean_tree_fast_path_off(monkeypatch):
     monkeypatch.setattr(commands, "_clean_commit", lambda root, history, find_repo: (None, find_repo()))
     yield
     gitlocal.clear_caches()
+
+
+@pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    """Tests that run the kr-remote job runner in-process leave SIGTERM, SIGINT and SIGHUP ignored (the real
+    runner exits right after). Children started later would inherit that and survive SIGTERM, so restore them."""
+    import signal
+
+    signums = [getattr(signal, name) for name in ("SIGTERM", "SIGINT", "SIGHUP") if hasattr(signal, name)]
+    before = {s: signal.getsignal(s) for s in signums}
+    yield
+    for s, handler in before.items():
+        if signal.getsignal(s) != handler and handler is not None:
+            try:
+                signal.signal(s, handler)
+            except (ValueError, OSError):
+                pass

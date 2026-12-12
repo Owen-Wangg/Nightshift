@@ -8,8 +8,10 @@ integration branch, are candidates.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import merge as mg
@@ -58,11 +60,19 @@ def detect(root: Path, upstream_arg: str | None) -> dict:
     if not parsed:
         raise KrError("The git remote origin is missing or not a GitHub URL, so the fork cannot be named.")
     origin_slug = f"{parsed[0]}/{parsed[1]}"
+    views: dict[str, tuple[str, str]] = {}
+    defaults: dict[str, str] = {}
+
     def view(slug: str) -> tuple[str, str]:
-        info = json.loads(run(["gh", "repo", "view", slug, "--json", "nameWithOwner,parent"], cwd=root).stdout or "{}")
-        parent = info.get("parent") or {}
-        return info.get("nameWithOwner") or "", (f"{parent['owner']['login']}/{parent['name']}"
-                                                  if parent.get("name") else "")
+        # One call also names the default branch, so check_base needs no second `gh repo view` of the same repo.
+        if slug.lower() not in views:
+            info = json.loads(run(["gh", "repo", "view", slug, "--json", "nameWithOwner,parent,defaultBranchRef"],
+                                  cwd=root).stdout or "{}")
+            parent = info.get("parent") or {}
+            views[slug.lower()] = (info.get("nameWithOwner") or "", (f"{parent['owner']['login']}/{parent['name']}"
+                                                                    if parent.get("name") else ""))
+            defaults[(info.get("nameWithOwner") or slug).lower()] = (info.get("defaultBranchRef") or {}).get("name") or ""
+        return views[slug.lower()]
 
     fork, parent_slug = view(origin_slug)
     upstream = upstream_arg or parent_slug
@@ -85,8 +95,11 @@ def detect(root: Path, upstream_arg: str | None) -> dict:
         raise KrError(f"No git remote points at the fork {fork}.")
     if not up_remote:
         raise KrError(f"No git remote points at the upstream {upstream}. Add one: git remote add upstream <url>")
-    return {"fork": fork, "upstream": upstream, "fork_remote": fork_remote, "upstream_remote": up_remote,
-            "fork_url": found[fork_remote]}
+    det = {"fork": fork, "upstream": upstream, "fork_remote": fork_remote, "upstream_remote": up_remote,
+           "fork_url": found[fork_remote]}
+    if upstream.lower() in defaults:
+        det["upstream_default"] = defaults[upstream.lower()]
+    return det
 
 
 def check_clean(root: Path) -> None:
@@ -101,10 +114,16 @@ def check_main(root: Path, det: dict) -> None:
     tree is the one that lands upstream.
     """
     fr, ur = det["fork_remote"], det["upstream_remote"]
-    if run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{MAIN}"], cwd=root, check=False).returncode != 0:
+    with ThreadPoolExecutor(max_workers=2) as pool:  # the two fetches are independent; errors keep their order
+        fetches = [pool.submit(git, root, "fetch", remote, MAIN) for remote in (fr, ur)]
+        has_main = run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{MAIN}"], cwd=root,
+                       check=False).returncode == 0
+        errors = [f.exception() for f in fetches]
+    if not has_main:
         raise KrError(f"There is no local {MAIN} branch.")
-    git(root, "fetch", fr, MAIN)
-    git(root, "fetch", ur, MAIN)
+    for err in errors:
+        if err:
+            raise err
     for remote in (fr, ur):
         ref = f"refs/remotes/{remote}/{MAIN}"
         if run(["git", "merge-base", "--is-ancestor", f"refs/heads/{MAIN}", ref], cwd=root, check=False).returncode != 0:
@@ -161,15 +180,18 @@ def open_prs(root: Path, det: dict, into: str) -> list[dict]:
     """Open PRs of the upstream whose head is the fork's integration branch."""
     owner = det["fork"].split("/")[0]
     out = run(["gh", "pr", "list", "--repo", det["upstream"], "--head", into, "--state", "open",
-               "--json", "url,headRepositoryOwner,baseRefName"], cwd=root).stdout or "[]"
+               "--json", "url,headRepositoryOwner,baseRefName,headRefOid"], cwd=root).stdout or "[]"
     return [pr for pr in json.loads(out) if pr.get("url")
             and ((pr.get("headRepositoryOwner") or {}).get("login") or "").lower() == owner.lower()]
 
 
 def check_base(root: Path, det: dict) -> None:
     """Refuse unless the upstream's default branch is the base kr ship targets (MAIN)."""
-    out = run(["gh", "repo", "view", det["upstream"], "--json", "defaultBranchRef"], cwd=root).stdout or "{}"
-    default = ((json.loads(out).get("defaultBranchRef") or {}).get("name") or "")
+    if "upstream_default" in det:  # detect already asked gh
+        default = det["upstream_default"]
+    else:
+        out = run(["gh", "repo", "view", det["upstream"], "--json", "defaultBranchRef"], cwd=root).stdout or "{}"
+        default = ((json.loads(out).get("defaultBranchRef") or {}).get("name") or "")
     if default != MAIN:
         raise KrError(f"The default branch of {det['upstream']} is {default or 'unknown'}, not {MAIN}. "
                       f"kr ship only targets {MAIN}; nothing was shipped.")
@@ -208,7 +230,10 @@ def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str, t
         url = out.splitlines()[-1].strip() if out else ""
         if not url:
             raise KrError("gh pr create printed no PR URL.")
-    pr_head = check_pr(root, det, url)
+    if existing and existing[0].get("headRefOid"):  # the list already told base (checked above) and head
+        pr_head = str(existing[0]["headRefOid"])
+    else:
+        pr_head = check_pr(root, det, url)
     if pr_head and pr_head != head:
         raise KrError(f"The PR {url} has head {pr_head}, but the tested head is {head}. Not merging it.")
     try:
@@ -277,6 +302,38 @@ def delete_merged(root: Path, remote: str, branches: list[str], into: str = "") 
     return deleted, kept
 
 
+def preflight(root: Path, upstream: str | None, wake=None, stop=None) -> dict:
+    """detect, check_clean, check_main and check_base, run concurrently where they do not depend on each other.
+
+    detect and check_clean run together, then check_main and check_base. Errors surface in the sequential order
+    (detect, clean, main, base), so the first KrError is the one the sequential flow raised. `wake` (optional) runs
+    alongside; its own failure is ignored (the merge job wakes the session again). When a check fails, `stop`
+    (optional) is called after wake finished, so a session woken only for this ship does not idle.
+    """
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        wake_f = pool.submit(wake) if wake else None
+        try:
+            det_f, clean_f = pool.submit(detect, root, upstream), pool.submit(check_clean, root)
+            clean_err = clean_f.exception()
+            det = det_f.result()
+            if clean_err:
+                raise clean_err
+            main_f, base_f = pool.submit(check_main, root, det), pool.submit(check_base, root, det)
+            main_err, base_err = main_f.exception(), base_f.exception()
+            if main_err or base_err:
+                raise main_err or base_err
+            return det
+        except BaseException:
+            if wake_f is not None:
+                wake_f.exception()
+            if stop:
+                stop()
+            raise
+    finally:
+        pool.shutdown(wait=True)
+
+
 def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str | None, upstream: str | None,
              dry_run: bool = False, new_session: bool = False, no_test: bool = False) -> int:
     mg.check_patterns(patterns)
@@ -288,18 +345,31 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
     if upstream:
         check_slug(upstream)
     root = repo_root()
-    det = detect(root, upstream)
     title = title or f"Merge {into}"
     if dry_run:
+        det = detect(root, upstream)
         say(f"kr ship (dry run): {det['fork']} ({det['fork_remote']}) -> {det['upstream']} ({det['upstream_remote']})")
         for number, step in enumerate(plan_steps(det, patterns, into, test, title), 1):
             say(f"{number}. {step}")
         return 0
-    check_clean(root)
-    check_main(root, det)
-    check_base(root, det)
+    remote, stop, wake = None, None, None
+    if ctx is not None and hasattr(ctx, "work_session"):
+        before = getattr(getattr(ctx, "state", None), "session", None)
+        remote = ctx.work_session(new_session, "exec")  # the session the merge job will use; wake it meanwhile
+        created = new_session or before != remote.session_id
+
+        def stop() -> None:
+            if created:  # never stop a session other jobs may be using
+                with contextlib.suppress(Exception):  # best effort; the original error matters
+                    remote.stop()
+
+        def wake() -> None:
+            with contextlib.suppress(Exception):  # the merge job wakes the session again and reports it
+                remote.wake()
+    det = preflight(root, upstream, wake, stop)
     result: dict = {}
-    code = mg.cmd_merge(ctx, patterns, MAIN, into, test, False, det["fork"], new_session, result)
+    extra = {"remote": remote} if remote is not None else {}
+    code = mg.cmd_merge(ctx, patterns, MAIN, into, test, False, det["fork"], new_session, result, **extra)
     if code != 0:
         say(f"kr merge exited {code}; nothing was shipped.")
         return code

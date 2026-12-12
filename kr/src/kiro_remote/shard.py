@@ -443,10 +443,14 @@ def _start_shard(run: Run, result: ShardResult, command: str) -> None:
         result.session, result.job_id = session, c.new_job_id()
         try:
             remote = run.ctx.remote(session)
+            # Boot the microVM while the snapshot is built and uploaded (a remote that cannot wake has nothing to boot).
+            waker = c._BackgroundWake(remote) if hasattr(remote, "wake") else None
             spec = {"mode": "exec", "command": command, "repo": run.repo, "subdir": run.subdir}
             with run.sessions.holding(session):  # a parallel claim must not take it while the import runs
                 c._import_changes(run.ctx, remote, run.root, result.job_id, run.repo, run.history,
                                  shared=run.snapshots)
+                if waker:
+                    waker.join()
                 c._start_recorded(run.ctx, remote, result.job_id, "exec", run.repo["slug"], command, spec)
             run.sessions.recorded(session)
             return

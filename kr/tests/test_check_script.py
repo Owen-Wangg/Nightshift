@@ -50,3 +50,11 @@ def test_separate_py310_venv_and_bucket_unset():
 def test_gitignore_has_py310_venv():
     gi = (SCRIPT.parents[1] / ".gitignore").read_text()
     assert ".venv-py310/" in gi
+
+
+def test_skip_logic_and_all_overrides():
+    text = SCRIPT.read_text(encoding="utf-8")
+    for needle in ("--all", "KR_CHECK_ALL", "CI:-", "upstream/main", "origin/main", "merge-base", "skipped %s"):
+        assert needle in text
+    for step in ("test-guard", "shellcheck", "cfn-lint", "bandit", "pytest-py310"):
+        assert f"skip_step {step} " in text

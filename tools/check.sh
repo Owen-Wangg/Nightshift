@@ -1,29 +1,88 @@
 #!/usr/bin/env bash
 # Run every project check in parallel. One output file per step, one summary
 # line per step, the tail of each failed step, non-zero exit if any failed.
-# Tuning: KR_CHECK_NDEFAULT / KR_CHECK_N310 set the pytest -n values (default 5 / 3).
+# Steps whose inputs did not change are skipped (and listed). Changed paths come
+# from git diff against the merge base with upstream/main (then origin/main).
+# --all, CI=true or KR_CHECK_ALL=1 runs every step in full; so does no merge base.
+# Tuning: KR_CHECK_NDEFAULT / KR_CHECK_N310 set the pytest -n values (default: the
+# cores split about 5:3 so the two pytest runs do not oversubscribe).
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 2
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/kr-check.XXXXXX")"
-NDEFAULT="${KR_CHECK_NDEFAULT:-5}"
-N310="${KR_CHECK_N310:-3}"
 TAIL_LINES="${KR_CHECK_TAIL:-30}"
 
-STEPS=(
-  pytest-default
-  pytest-py310
-  ruff-kr
-  ruff-kiro
-  cfn-lint
-  bandit
-  test-guard
-  shellcheck
-)
+RUN_ALL=0
+for a in "$@"; do [ "$a" = "--all" ] && RUN_ALL=1; done
+[ "${CI:-}" = "true" ] && RUN_ALL=1
+[ "${KR_CHECK_ALL:-}" = "1" ] && RUN_ALL=1
+
+CORES="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+
+# Changed paths: committed since the merge base plus working tree and untracked.
+CHANGED=""
+if [ "$RUN_ALL" -eq 0 ]; then
+  BASE=""
+  for ref in upstream/main origin/main; do
+    BASE="$(git merge-base HEAD "$ref" 2>/dev/null)" && [ -n "$BASE" ] && break
+    BASE=""
+  done
+  if [ -n "$BASE" ]; then
+    CHANGED="$( { git diff --name-only "$BASE"; git ls-files -o --exclude-standard; } 2>/dev/null | sort -u)"
+  else
+    RUN_ALL=1
+    echo "check: no merge base with upstream/main or origin/main, running every step"
+  fi
+fi
+
+# changed REGEX: true when a changed path matches (always true with RUN_ALL).
+changed() { [ "$RUN_ALL" -eq 1 ] || printf '%s\n' "$CHANGED" | grep -Eq "$1"; }
+
+STEPS=()
+SKIPPED=()
+PY310_FILES=()
+add_step() { STEPS+=("$1"); }
+skip_step() { SKIPPED+=("$1: $2"); }
+
+# Longest steps first so they overlap the short ones.
+add_step pytest-default
+
+if changed '^kr/(tests/(conftest\.py|__init__\.py)|pyproject\.toml|uv\.lock)$'; then
+  add_step pytest-py310
+else
+  while IFS= read -r f; do
+    case "$f" in kr/tests/test_*.py) [ -f "$f" ] && PY310_FILES+=("${f#kr/}") ;; esac
+  done <<<"$CHANGED"
+  if [ "${#PY310_FILES[@]}" -gt 0 ]; then
+    add_step pytest-py310
+  else
+    skip_step pytest-py310 "no kr/tests/test_*.py changed (--all runs the full 3.10 suite)"
+  fi
+fi
+
+if changed '^(kr/src/|kiro/|ci/)'; then add_step bandit; else skip_step bandit "no file under kr/src, kiro or ci changed"; fi
+if changed '^(kiro/guard/|kiro/run\.sh$)'; then add_step test-guard; else skip_step test-guard "no file under kiro/guard changed"; fi
+if changed '^(kr/src/kiro_remote/templates/|ci/)'; then add_step cfn-lint; else skip_step cfn-lint "no CloudFormation template changed"; fi
+add_step ruff-kr
+add_step ruff-kiro
+if changed '^kiro/(run\.sh|git-credential-tokenvault|guard/hooks/run-guard\.sh|guard/test-guard\.sh)$'; then add_step shellcheck; else skip_step shellcheck "none of the checked shell scripts changed"; fi
+
+# Split the cores between the two pytest runs (about 5:3), unless overridden.
+N310_DEF=0
+case " ${STEPS[*]} " in
+  *" pytest-py310 "*)
+    N310_DEF=$(( CORES * 3 / 8 )); [ "$N310_DEF" -lt 1 ] && N310_DEF=1
+    if [ "${#PY310_FILES[@]}" -gt 0 ] && [ "$N310_DEF" -gt "${#PY310_FILES[@]}" ]; then N310_DEF="${#PY310_FILES[@]}"; fi
+    ;;
+esac
+ND_DEF=$(( CORES - N310_DEF )); [ "$ND_DEF" -lt 1 ] && ND_DEF=1
+NDEFAULT="${KR_CHECK_NDEFAULT:-$ND_DEF}"
+N310="${KR_CHECK_N310:-$N310_DEF}"
+[ "$N310" -lt 1 ] && N310=1
 
 cmd_pytest-default() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER uv run --frozen pytest -q -n "$NDEFAULT"); }
 # Own virtualenv so the two pytest runs do not rebuild each other's environment.
-cmd_pytest-py310() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 pytest -q -n "$N310"); }
+cmd_pytest-py310() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 pytest -q -n "$N310" ${PY310_FILES[@]+"${PY310_FILES[@]}"}); }
 cmd_ruff-kr() { (cd kr && uv run --frozen ruff check .); }
 cmd_ruff-kiro() { (cd kr && uv run --frozen ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py); }
 cmd_cfn-lint() { uv run --frozen --project ci cfn-lint kr/src/kiro_remote/templates/*.yaml; }
@@ -40,6 +99,7 @@ run_step() {
 }
 
 total_start=$(date +%s)
+for sk in ${SKIPPED[@]+"${SKIPPED[@]}"}; do printf 'skipped %s\n' "$sk"; done
 for s in "${STEPS[@]}"; do
   run_step "$s" &
 done

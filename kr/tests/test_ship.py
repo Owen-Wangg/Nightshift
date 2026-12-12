@@ -147,10 +147,11 @@ def fake_run(calls, gh_view=None, prs="[]", fail=None, default="main", pr_base="
         out = ""
         if fail and " ".join(args).startswith(fail):
             raise KrError("boom")
-        if args[:3] == ["gh", "repo", "view"] and "defaultBranchRef" in args:
+        if args[:3] == ["gh", "repo", "view"] and args[-1] == "defaultBranchRef":
             out = json.dumps({"defaultBranchRef": {"name": default}})
         elif args[:3] == ["gh", "repo", "view"]:
-            out = json.dumps(gh_view or {"nameWithOwner": "me/r", "parent": {"name": "r", "owner": {"login": "o"}}})
+            out = json.dumps({**(gh_view or {"nameWithOwner": "me/r", "parent": {"name": "r", "owner": {"login": "o"}}}),
+                              "defaultBranchRef": {"name": default}})
         elif args[:3] == ["gh", "pr", "list"]:
             out = prs
         elif args[:3] == ["gh", "pr", "view"]:

@@ -20,8 +20,23 @@ err="$(/usr/bin/mktemp 2>/dev/null)" || { echo "guard: mktemp failed, blocking" 
 trap '/usr/bin/rm -f "$err"' EXIT
 clean_env=("PATH=/usr/bin:/bin" "HOME=${HOME:-/home/agent}" "KR_GUARD_JOB_PATH=$job_path")
 if [ -n "${KR_GUARD_PROTECT_TESTS+x}" ]; then clean_env+=("KR_GUARD_PROTECT_TESTS=$KR_GUARD_PROTECT_TESTS"); fi
-/usr/bin/env -i "${clean_env[@]}" /usr/bin/timeout 8 /usr/bin/python3 -I -S "$dir/guard.py" 2>"$err"
-rc=$?
+# guard.pyc is precompiled at image build with this same /usr/bin/python3. It is used only when it
+# is newer than guard.py; a missing or stale pyc, or one this python cannot load (exit other than
+# 0, 2 or 124), falls back to the source, so the check is never skipped. stdin is kept in a file
+# so the fallback sees the same event.
+target="$dir/guard.py"
+in="$err.in"
+trap '/usr/bin/rm -f "$err" "$in"' EXIT
+/usr/bin/cat >"$in" 2>/dev/null || { echo "guard: cannot read the event, blocking" >&2; exit 2; }
+if [ -f "$dir/guard.pyc" ] && [ "$dir/guard.pyc" -nt "$dir/guard.py" ]; then
+  /usr/bin/env -i "${clean_env[@]}" /usr/bin/timeout 8 /usr/bin/python3 -I -S "$dir/guard.pyc" <"$in" 2>"$err"
+  rc=$?
+  case "$rc" in 0|2|124) target="" ;; esac
+fi
+if [ -n "$target" ]; then
+  /usr/bin/env -i "${clean_env[@]}" /usr/bin/timeout 8 /usr/bin/python3 -I -S "$target" <"$in" 2>"$err"
+  rc=$?
+fi
 if [ "$rc" -eq 0 ]; then exit 0; fi
 if [ "$rc" -eq 2 ]; then /usr/bin/cat "$err" >&2; exit 2; fi
 echo "guard: hook failed closed (exit $rc, 124 = timeout): $(/usr/bin/head -c 300 "$err")" >&2

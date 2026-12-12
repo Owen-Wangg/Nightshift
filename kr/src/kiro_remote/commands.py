@@ -1846,8 +1846,8 @@ def _final_log(s3, bucket: str, prefix: str) -> tuple[str, int | None] | None:
 
 
 LOG_SETTLE_WINDOW = 60  # seconds after the exit code within which the synced log may still be growing
-LOG_SETTLE_SECONDS = 3
-LOG_SETTLE_ROUNDS = 3
+LOG_SETTLE_SECONDS = 0.5
+LOG_SETTLE_ROUNDS = 18  # 18 x 0.5 s: the same 9 s worst case as 3 x 3 s, but it stops as soon as two reads agree
 
 
 def _s3_failed(ctx: Context, error: BaseException, what: str) -> None:
@@ -1857,6 +1857,28 @@ def _s3_failed(ctx: Context, error: BaseException, what: str) -> None:
     if hint and not isinstance(error, ReadTimeoutError):
         raise KrError(strip_urls(hint)) from error
     say(f"Couldn't read {what} from S3 ({strip_urls(str(error))}); asking the session instead.")
+
+
+def _read_job_end(s3, bucket: str, prefix: str):
+    """(exit code, its modified time, output-final.log, output.log) read in parallel. The output.log read is
+    only needed when output-final.log is missing, so its errors are dropped when the final log exists."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        code_f = pool.submit(read_exit_code, lambda key: _s3_get(s3, bucket, key), prefix)
+        final_f = pool.submit(_final_log, s3, bucket, prefix)
+        log_f = pool.submit(_s3_text, s3, bucket, prefix + "output.log")
+        code, finished = code_f.result()
+        if not code:
+            return code, finished, None, None
+        final = final_f.result()
+        try:
+            log = log_f.result()
+        except (BotoCoreError, ClientError):
+            if final is None:
+                raise
+            log = None
+    return code, finished, final, log
 
 
 def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
@@ -1869,11 +1891,11 @@ def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
     settled = True
     try:
         s3 = ctx.s3()
-        code, finished = read_exit_code(lambda key: _s3_get(s3, bucket, key), prefix)
+        code, finished, final, log = _read_job_end(s3, bucket, prefix)
         if not code:
             return None  # no exit code yet: the job is running (or its copy isn't synced); follow it live
-        final = _final_log(s3, bucket, prefix)  # put by the runtime when the job ends; the mounted copy lags
-        log = final[0] if final else _s3_text(s3, bucket, prefix + "output.log")
+        if final is not None:
+            log = final[0]
         if final is None and log is not None and finished is not None and time.time() - finished < LOG_SETTLE_WINDOW:
             for _ in range(LOG_SETTLE_ROUNDS):
                 time.sleep(LOG_SETTLE_SECONDS)

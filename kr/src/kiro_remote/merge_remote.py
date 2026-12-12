@@ -483,13 +483,21 @@ class Merger:
         if publish:
             started = time.time()
             say(f"[merge] pushing {args.into}")
-            git.run("push", "--quiet", args.remote, result["head"] + ":refs/heads/" + args.into,
-                    cwd=wt, timeout=600)
-            seen = git.out("ls-remote", "--heads", args.remote, "refs/heads/" + args.into)
-            say(seen)
-            result["pushed"] = result["head"] in seen
+            done = git.run("push", "--porcelain", args.remote, result["head"] + ":refs/heads/" + args.into,
+                           cwd=wt, timeout=600)
+            ref = "refs/heads/" + args.into
+            rejected, accepted = [], False
+            for line in done.stdout.splitlines():  # porcelain: <flag> TAB <from>:<to> TAB <summary>
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[1].split(":")[-1] == ref:
+                    if parts[0].strip() == "!":
+                        rejected.append(line.strip())
+                    else:
+                        accepted = True
+            result["pushed"] = accepted and not rejected
             if not result["pushed"]:
-                raise Failure(f"the push of {args.into} could not be confirmed with git ls-remote")
+                raise Failure(f"the push of {args.into} was rejected or could not be confirmed"
+                              + (": " + "; ".join(rejected) if rejected else ""))
             self.timed("push", started)
 
     def finish(self, result):

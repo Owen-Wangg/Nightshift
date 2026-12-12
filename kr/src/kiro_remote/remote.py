@@ -246,12 +246,31 @@ class OutputFilter:
             self.rc = int(match.group(1))
             self.pending = ""
             return True
-        # Hold back a tail that could be the start of the RC marker.
-        safe = len(self.pending) - (len(self.rc_prefix) + 8)
+        # Hold back only a tail that could still become the RC marker.
+        safe = len(self.pending) - self._held_tail_len()
         if safe > 0:
             self._emit(self.pending[:safe])
             self.pending = self.pending[safe:]
         return False
+
+    def _held_tail_len(self) -> int:
+        """Length of the pending suffix that may still turn into the RC marker."""
+        pending = self.pending
+        prefix = self.rc_prefix
+        # A full prefix followed only by digits: the marker waits for its newline.
+        idx = pending.rfind(prefix)
+        if idx >= 0:
+            after = pending[idx + len(prefix):]
+            if after == "" or after.isdigit():
+                if idx > 0 and pending[idx - 1] == "\n":
+                    idx -= 1
+                return len(pending) - idx
+        # Otherwise the longest suffix that is a proper prefix of "\n" + prefix.
+        full = "\n" + prefix
+        for n in range(min(len(pending), len(full) - 1), 0, -1):
+            if full.startswith(pending[-n:]) or prefix.startswith(pending[-n:]):
+                return n
+        return 0
 
     def _emit(self, text: str) -> None:
         if not text:

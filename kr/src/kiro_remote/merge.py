@@ -189,7 +189,7 @@ def _with_urls(remotes: list[str], *urls: str | None) -> list[str]:
 
 
 def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str | None, resolve: bool,
-              repo_arg: str | None, new_session: bool = False, result_out: dict | None = None) -> int:
+              repo_arg: str | None, new_session: bool = False, result_out: dict | None = None, remote=None) -> int:
     """Run the merge job and return the CLI exit code.
 
     When `result_out` is a dict it is filled with the parsed KR_MERGE_RESULT (left empty when the log had none).
@@ -205,7 +205,7 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
     exec_repo = c._exec_repo(ctx, root)
     exec_repo["remotes"] = _with_urls(exec_repo["remotes"], repo.fork, repo.upstream)
     command = build_command(fork_url, base, into, patterns, test, push_partial=resolve)
-    remote = ctx.work_session(new_session, "exec")
+    remote = remote or ctx.work_session(new_session, "exec")  # ship passes the session it already woke
     job_id = c.new_job_id()
     c._import_changes(ctx, remote, root, job_id, exec_repo, False)
     spec = {"mode": "exec", "command": command, "repo": exec_repo, "subdir": None}

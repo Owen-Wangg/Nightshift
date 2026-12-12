@@ -7,7 +7,16 @@ import time
 from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError, ReadTimeoutError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
-from .aws import HEARTBEAT_STALE_SECONDS, job_prefix, login_hint, parallel_map, poll_delay, read_beat, read_exit_code
+from .aws import (
+    HEARTBEAT_STALE_SECONDS,
+    QUICK_POLL_FIRST_SECONDS,
+    job_prefix,
+    login_hint,
+    parallel_map,
+    poll_delay,
+    read_beat,
+    read_exit_code,
+)
 from .config import STOPPED_EXIT, KrError, strip_urls
 from .output import say
 
@@ -137,7 +146,7 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                 _print(ids, states)
                 say(f"Timed out after {timeout_min:g} min. The jobs keep running.")
                 return TIMEOUT_EXIT
-            sleep(poll_delay(polls, POLL_SECONDS))
+            sleep(poll_delay(polls, POLL_SECONDS, QUICK_POLL_FIRST_SECONDS))
             polls += 1
     except KeyboardInterrupt:
         say("\nStopped waiting. The jobs keep running.")

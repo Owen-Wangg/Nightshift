@@ -59,7 +59,9 @@ With the Kiro engine, the built-in `general-task-execution` sub-agent works unde
 These make a task finish sooner. They never replace the Guard, Git Workflow, Restrictions or Finishing rules.
 
 - Read only the files the task names and the files they import. Do not re-read large docs; search with `grep` and read the matching lines.
-- Batch related edits into one pass per file instead of many small edits.
+- Batch related edits into one pass per file instead of many small edits. Use the edit tool for changes; do not rewrite whole files or run `python - <<EOF` replace scripts.
+- Put independent tool calls (reads, searches, test runs) in the same turn so they run together.
+- Start long checks in the background and write the report or changelog while they run. Rerun only if you edited files after the run started.
 - While iterating, run targeted tests: `<test command> path/to/test_file.py::test_name` (with pytest and xdist, add `-n0`) or `-k expr`. `-n0` skips the xdist start-up cost for a few tests.
 - Run the project's full test suite once, just before pushing, with the command the repo documents (in this repo `cd kr && uv run pytest -n auto -q`, about 40 s on the 8-core VM), and only when the change touches `kr/src` or `kiro/`. Do not repeat full runs; after a failure, rerun only the failing tests, then the full suite once more at most.
 - Python 3.10 check (`uv run --python 3.10 ...`): run only the test files you touched or added. `kr ship` and CI run the full 3.10 suite.
