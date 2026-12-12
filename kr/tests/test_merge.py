@@ -569,10 +569,11 @@ def _fake_job(monkeypatch, log, state="7", resolve_calls=None):
                                                                       "https://github.com/me/r.git"))
     monkeypatch.setattr(c, "_exec_repo", lambda ctx, root: {"slug": "o/r", "upstream": None, "remotes": []})
     monkeypatch.setattr(c, "_import_changes", lambda *a, **k: None)
-    monkeypatch.setattr(c, "_start_recorded", lambda ctx, remote, job, mode, repo, summary, spec: started.update(spec=spec))
+    monkeypatch.setattr(c, "_clean_commit", lambda root, history, find: (None, find()))
+    monkeypatch.setattr(c, "_start_recorded", lambda ctx, remote, job, mode, repo, summary, spec: started.update(spec=spec, summary=summary))
     monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda: Path("."))
 
-    def follow(remote, job_id):
+    def follow(remote, job_id, reader=None):
         import sys as _sys
 
         _sys.stdout.write(log)
@@ -670,3 +671,21 @@ def test_test_command_that_commits_is_not_pushed(fork):
     assert code == 2 and result["status"] == "error" and result["pushed"] is False
     assert result["test_head"] != result["head"] and "moved HEAD" in result["error"]
     assert "agent/integration-t" not in fork.heads()
+
+
+def test_cmd_merge_reads_a_result_streamed_during_the_import(monkeypatch, capsys):
+    """exec-run prints the whole job output while _import_changes runs (one shell); the result must still count."""
+    from kiro_remote import commands as c
+
+    ctx, _ = _fake_job(monkeypatch, "")
+
+    def streaming_import(*a, **k):
+        import sys as _sys
+
+        _sys.stdout.write("KR_MERGE_RESULT " + json.dumps(RESULT) + "\n")
+
+    monkeypatch.setattr(c, "_import_changes", streaming_import)
+    assert m.cmd_merge(ctx, ["agent/*"], "main", "agent/integration-x", "make t", False, None) == 7
+    captured = capsys.readouterr()
+    assert "agent/c  conflict" in captured.out
+    assert "No KR_MERGE_RESULT line" not in captured.err

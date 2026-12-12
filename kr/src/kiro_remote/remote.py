@@ -246,12 +246,31 @@ class OutputFilter:
             self.rc = int(match.group(1))
             self.pending = ""
             return True
-        # Hold back a tail that could be the start of the RC marker.
-        safe = len(self.pending) - (len(self.rc_prefix) + 8)
+        # Hold back only a tail that could still become the RC marker.
+        safe = len(self.pending) - self._held_tail_len()
         if safe > 0:
             self._emit(self.pending[:safe])
             self.pending = self.pending[safe:]
         return False
+
+    def _held_tail_len(self) -> int:
+        """Length of the pending suffix that may still turn into the RC marker."""
+        pending = self.pending
+        prefix = self.rc_prefix
+        # A full prefix followed only by digits: the marker waits for its newline.
+        idx = pending.rfind(prefix)
+        if idx >= 0:
+            after = pending[idx + len(prefix):]
+            if after == "" or after.isdigit():
+                if idx > 0 and pending[idx - 1] == "\n":
+                    idx -= 1
+                return len(pending) - idx
+        # Otherwise the longest suffix that is a proper prefix of "\n" + prefix.
+        full = "\n" + prefix
+        for n in range(min(len(pending), len(full) - 1), 0, -1):
+            if full.startswith(pending[-n:]) or prefix.startswith(pending[-n:]):
+                return n
+        return 0
 
     def _emit(self, text: str) -> None:
         if not text:
@@ -418,7 +437,7 @@ class Remote:
         client = self._http_client()
         start = time.monotonic()
         deadline = start + WAKE_RETRY_SECONDS if deadline is None else min(deadline, start + WAKE_RETRY_SECONDS)
-        delay = 1.0
+        delay = None  # the first pause: 0.5 s for a start conflict (it clears fast), 1 s for throttling
         while True:
             try:
                 client.invoke_agent_runtime(agentRuntimeArn=self.runtime_arn, runtimeSessionId=self.session_id,
@@ -429,6 +448,10 @@ class Remote:
                     busy = error.response.get("Error", {}).get("Code") in _WAKE_RETRY_CODES
                 else:  # ReadTimeout, ConnectionError and similar: the same backoff and deadline
                     busy = _transient(error) and not isinstance(error, KrError)
+                if delay is None:
+                    conflict = isinstance(error, ClientError) and \
+                        error.response.get("Error", {}).get("Code") == "RetryableConflictException"
+                    delay = 0.5 if conflict else 1.0
                 pause = delay + random.random()  # jitter, so parallel commands don't retry in step
                 if _unreachable(error):  # never got an answer from AWS: fail fast
                     deadline = min(deadline, start + WAKE_OFFLINE_SECONDS)

@@ -129,14 +129,16 @@ RUN set -eu; \
     cd /tmp/kr-lock; \
     if [ -s pyproject.toml ] && [ -s uv.lock ]; then \
       mkdir -p src/kiro_remote; touch src/kiro_remote/__init__.py; \
-      for py in 3.12 3.10; do uv sync --locked --python "$py"; done; \
+      pids=""; \
+      for py in 3.12 3.10; do UV_PROJECT_ENVIRONMENT="/tmp/kr-venv-$py" uv sync --locked --python "$py" & pids="$pids $!"; done; \
+      for pid in $pids; do wait "$pid"; done; \
     elif [ "$KR_LOCK_REQUIRED" = "0" ]; then \
       echo "WARNING: kiro/kr-lock/ has no pyproject.toml and uv.lock, uv cache not warmed" >&2; \
     else \
       echo "ERROR: kiro/kr-lock/pyproject.toml and kiro/kr-lock/uv.lock are missing. Copy kr/pyproject.toml and kr/uv.lock into kiro/kr-lock/ before docker build (kr admin build-image does it), or build with --build-arg KR_LOCK_REQUIRED=0 to skip the uv cache warm-up." >&2; \
       exit 1; \
     fi; \
-    cd /; rm -rf /tmp/kr-lock; \
+    cd /; rm -rf /tmp/kr-lock /tmp/kr-venv-*; \
     du -sh "$UV_CACHE_DIR" || true
 # Fail the build if the agent user cannot run the browser CLI the steering tells it to use.
 RUN playwright-cli --version
@@ -184,6 +186,8 @@ RUN find /opt/kr/guard -type f -exec sed -i 's/\r$//' {} + \
     && chown -R root:root /opt/kr/guard \
     && chmod -R go-w,a+rX /opt/kr/guard \
     && chmod 0755 /opt/kr/guard/hooks/run-guard.sh /opt/kr/guard/hooks/guard.py /opt/kr/guard/test-guard.sh \
+    && /usr/bin/python3 -c "import py_compile; py_compile.compile('/opt/kr/guard/hooks/guard.py', cfile='/opt/kr/guard/hooks/guard.pyc', doraise=True)" \
+    && chmod 0644 /opt/kr/guard/hooks/guard.pyc \
     && test -x /opt/kr/guard/hooks/run-guard.sh
 
 # Claude Code engine files (kr-claude-log and friends), root-owned like the guard. The managed settings

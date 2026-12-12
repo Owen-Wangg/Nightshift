@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -137,7 +138,8 @@ def _find_toplevel(start: Path) -> Path | None:
     if any(os.environ.get(name) for name in _GIT_ENV_OVERRIDES):
         return None
     try:
-        here = start.resolve()
+        # win32: no resolve(); it turns subst drives, junctions and mapped drives into a spelling git does not use
+        here = Path(os.path.abspath(start)) if sys.platform == "win32" else start.resolve()
     except OSError:
         return None
     if ".git" in here.parts:
@@ -176,6 +178,7 @@ def clear_caches() -> None:
     with _REMOTES_LOCK:
         _REMOTES_CACHE.clear()
     _STATE.clear()
+    _PROBE.clear()
 
 
 def remotes(root: Path) -> dict[str, str]:
@@ -500,40 +503,84 @@ _DIFF_ARGS = ("diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff
               "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "HEAD")
 
 
+def _capped_git(root, args, limit: int, env) -> object:
+    """`git args` with stdout read in chunks. Past `limit` bytes only this git child is killed; the result has
+    returncode -1 and no stdout (the caller sends a bundle instead). An Exception is returned, not raised."""
+    try:
+        proc = subprocess.Popen(["git", *args], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    except Exception as error:  # noqa: BLE001
+        return error
+    errors: list[bytes] = []
+    reader = threading.Thread(target=lambda: errors.append(proc.stderr.read()), daemon=True)  # no pipe deadlock
+    reader.start()
+    chunks, size, over = [], 0, False
+    try:
+        while True:
+            chunk = proc.stdout.read(1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                over = True
+                proc.kill()
+                break
+            chunks.append(chunk)
+    except Exception as error:  # noqa: BLE001
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+        return error
+    code = proc.wait()
+    _join(reader)
+    proc.stdout.close()
+    proc.stderr.close()
+    return subprocess.CompletedProcess(proc.args, -1 if over else code, b"" if over else b"".join(chunks),
+                                       b"".join(errors))
+
+
 @dataclass
 class Probe:
     """What the first round of git calls at the start of kr exec found."""
     state: TreeState
     pushed: bool            # a remote-tracking branch contains HEAD
-    diff: bytes | None      # `git diff --binary HEAD`, read only for a dirty tree on a pushed HEAD; else None
+    diff: bytes | None      # `git diff --binary HEAD`, kept only for a dirty tree on a pushed HEAD; else None
+    autocrlf: str | None = None  # `git config --get core.autocrlf` (lower case, "" when unset); None: not read
 
 
 _PROBE: dict[str, Probe] = {}
 
 
 def probe(root: Path | str) -> Probe:
-    """`git status` and `for-each-ref --contains HEAD` at the same time (each is a process that costs 0.3 to
-    0.5 s on Windows; run apart they add up), then, only for a dirty tree on a pushed HEAD, `git diff --binary
-    HEAD`. A clean tree costs the same two calls as before. Raises like read_state when `git status` fails."""
+    """`git status`, `for-each-ref --contains HEAD`, `git diff --binary HEAD` and `config core.autocrlf` as one
+    parallel round (each is a process that costs 0.3 to 0.5 s on Windows; run apart they add up). The diff is
+    kept only for a dirty tree on a pushed HEAD. Raises like read_state when `git status` fails."""
     if shutil.which("git") is None:
         raise KrError("git isn't installed or isn't on PATH.")
     out: dict[str, object] = {}
 
-    def run(name: str, args: tuple[str, ...], extra: dict | None = None) -> None:
+    def run(name: str, args: tuple[str, ...]) -> None:
+        # No opportunistic index refresh for the diff: the user's index is never written by kr.
+        extra = {"env": dict(os.environ, GIT_OPTIONAL_LOCKS="0")} if name == "diff" else {}
+        if name == "diff":
+            out[name] = _capped_git(root, args, MAX_PATCH_BYTES, extra["env"])
+            return
         try:
-            out[name] = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False, **(extra or {}))
+            out[name] = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False, **extra)
         except Exception as error:  # noqa: BLE001 - reported for status, ignored for the rest
             out[name] = error
 
     calls = {
         "status": ("status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--no-renames"),
         "pushed": ("for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)", "refs/remotes"),
+        "diff": _DIFF_ARGS,
+        "autocrlf": ("config", "--get", "core.autocrlf"),
     }
     threads = [threading.Thread(target=run, args=(n, a)) for n, a in calls.items()]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        _join(thread)
     status = out["status"]
     if isinstance(status, Exception):
         raise status
@@ -545,12 +592,13 @@ def probe(root: Path | str) -> Probe:
     pushed = bool(state.head) and not isinstance(found, Exception) and found.returncode == 0 and bool(found.stdout.strip())
     diff = None
     if pushed and not state.clean and not any(sub.startswith("S") for _, sub, _ in state.changed):
-        # No opportunistic index refresh: the user's index is never written by kr.
-        run("diff", _DIFF_ARGS, {"env": dict(os.environ, GIT_OPTIONAL_LOCKS="0")})
         raw = out["diff"]
         if not isinstance(raw, Exception) and raw.returncode == 0 and len(raw.stdout) <= MAX_PATCH_BYTES:
             diff = raw.stdout
-    return Probe(state, pushed, diff)
+    crlf = out["autocrlf"]
+    autocrlf = "" if isinstance(crlf, Exception) or crlf.returncode != 0 else \
+        crlf.stdout.decode("utf-8", "surrogateescape").strip().lower()
+    return Probe(state, pushed, diff, autocrlf)
 
 
 def prime_probe(root: Path | str, found: Probe) -> None:
@@ -574,6 +622,45 @@ class PatchSnapshot:
     commit: str     # the pushed commit the patch applies to
     size: int
     skipped: list[str] = field(default_factory=list)
+
+
+def _needs_git_add(root: Path, wanted: list[tuple[str, str, bytes]]) -> bool:
+    """True when `git add` could change an untracked file's bytes, so only the bundle path ships what git would
+    commit. Only a text file holding a carriage return can change (CRLF to LF on add; a file with a NUL byte is
+    binary and left alone). core.autocrlf true or input is handled by the caller; otherwise .gitattributes decides,
+    so ask `git check-attr` (one process, only when such a file exists)."""
+    crlf_files = [rel for rel, mode, data in wanted if mode != "120000" and b"\r" in data and b"\0" not in data]
+    if not crlf_files:
+        return False
+    out = _git("check-attr", "-z", "text", "eol", "--", *crlf_files, cwd=root, check=False, strip=False)
+    fields = out.split("\0")
+    values = [fields[i + 2] for i in range(0, len(fields) - 2, 3)]
+    return len(values) < 2 * len(crlf_files) or any(value != "unspecified" for value in values)
+
+
+def _join(thread: threading.Thread) -> None:
+    """Join in short slices: an untimed join blocks Ctrl+C on Windows until the thread ends."""
+    while thread.is_alive():
+        thread.join(0.2)
+
+
+def _link_target(full: Path) -> str | None:
+    """A symlink's target as git stores it: Windows paths use `\\`, POSIX names may contain it.
+    None on Windows for an absolute target (`\\?\\C:\\...`, a drive or a UNC path): it names a path on this
+    machine only and would be a dangling link on the VM, so the caller skips the link."""
+    target = os.readlink(full)
+    if os.name != "nt":
+        return target
+    for prefix in ("\\\\?\\", "\\??\\", "//?/"):
+        if target.startswith(prefix):
+            target = target[len(prefix):]
+            if target.upper().startswith("UNC\\"):
+                return None
+            break
+    target = target.replace("\\", "/")
+    if target.startswith("/") or re.match(r"[A-Za-z]:", target):
+        return None
+    return target
 
 
 def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
@@ -607,7 +694,11 @@ def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
             rel.encode("utf-8")  # a name that is not UTF-8 cannot go through the JSON manifest
             info = full.lstat()
             if stat.S_ISLNK(info.st_mode):
-                mode, data = "120000", os.fsencode(os.readlink(full))
+                target = _link_target(full)
+                if target is None:
+                    skipped.append(rel)
+                    continue
+                mode, data = "120000", os.fsencode(target)
             elif stat.S_ISREG(info.st_mode):
                 mode = "100755" if os.name != "nt" and info.st_mode & 0o111 else "100644"
                 data = full.read_bytes()
@@ -619,8 +710,12 @@ def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
             continue
         wanted.append((rel, mode, data))
         total += size
-    if wanted and _git("config", "--get", "core.autocrlf", cwd=root, check=False).lower() in ("true", "input"):
+    crlf = found.autocrlf if found.autocrlf is not None else _git("config", "--get", "core.autocrlf", cwd=root,
+                                                                    check=False).lower()
+    if wanted and crlf in ("true", "input"):
         return None  # git add would rewrite their line endings; the bundle path does that
+    if _needs_git_add(root, wanted):
+        return None
     _warn_secret_paths(root, modified)
     bundle_dir = Path(tempfile.mkdtemp(prefix="kr-bundle-"))  # private (0700), like the bundle's
     atexit.register(shutil.rmtree, bundle_dir, True)
@@ -666,7 +761,7 @@ def deferred_cleanup():
     finally:
         _DEFER_CLEANUP.reset(token)
         for thread in threads:
-            thread.join()
+            _join(thread)
 
 
 def _other_snapshot_refs(root: Path, own: str) -> bool | None:

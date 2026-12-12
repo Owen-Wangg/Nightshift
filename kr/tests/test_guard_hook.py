@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from guard_pyc import SRC_HOOKS, guard_hooks, use_compiled_hook  # noqa: F401  (guard_hooks is the fixture)
 
 KIRO = Path(__file__).resolve().parents[2] / "kiro"
 HOOK = KIRO / "guard" / "hooks" / "run-guard.sh"
@@ -18,6 +19,13 @@ posix_only = pytest.mark.skipif(
     not sys.platform.startswith("linux") or shutil.which("bash") is None or shutil.which("git") is None,
     reason="needs bash and git on a POSIX system",
 )
+
+
+@pytest.fixture(autouse=True)
+def _compiled_hook(monkeypatch, request):
+    """Run the hook the way the image does: from a copy with a fresh guard.pyc (see guard_pyc.py)."""
+    use_compiled_hook(monkeypatch, sys.modules[__name__], request.getfixturevalue("guard_hooks"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 @pytest.fixture
@@ -158,6 +166,9 @@ ALLOWED = [
     "git clone https://github.com/a/b $D && cd $D && touch foo",
     "sed -i 's/foo$/bar/' .gitignore",
     "uv run pytest -q",
+    "uv run pytest -q $F",
+    "uv run --frozen pytest $F -x",
+    "uv run ruff check ${FILES}",
     "python3 -c 'import json;print(1)'",
     "git push -u origin agent/x",
     "git push --follow-tags origin agent/x",
@@ -259,7 +270,7 @@ def test_hook_blocks_edits_to_existing_tests_only_in_strict_mode(repo, strict, e
 def _hook_copy(tmp_path: Path, guard_py: str | None) -> Path:
     """A copy of the hooks directory whose guard.py is replaced (the wrapper takes no override from the environment)."""
     hooks = tmp_path / "hooks"
-    shutil.copytree(HOOK.parent, hooks)
+    shutil.copytree(SRC_HOOKS, hooks)  # the source dir: a pyc would outlive the guard.py this replaces
     target = hooks / "guard.py"
     target.unlink()
     if guard_py is not None:
@@ -275,6 +286,27 @@ def test_wrapper_fails_closed_when_guard_py_crashes_or_is_missing(tmp_path, scri
     assert result.returncode == 2
     if script == "crash":
         assert "failed closed" in result.stderr
+
+
+@posix_only
+@pytest.mark.parametrize("command", [
+    "uv run $CMD", "uvx $F", "npx $F x", "uv run --with requests $CMD", "uv run --env-file x $CMD",
+    "uv run env $CMD", "uv run pytest -q; $CMD", "uv run bash $F", "uv run python $F",
+])
+def test_hook_still_blocks_a_runner_whose_command_is_a_variable(repo, command):
+    assert _shell(repo, command).returncode == 2
+
+
+@posix_only
+def test_wrapper_event_file_is_owner_only_under_a_loose_umask(tmp_path):
+    """The event holds tool input (commands, file contents, tokens): the temp copy must not be group/world readable."""
+    out = tmp_path / "mode.txt"
+    probe = f"import os\nopen({str(out)!r}, 'w').write(oct(os.fstat(0).st_mode & 0o777))\n"
+    hook = _hook_copy(tmp_path, probe)
+    r = subprocess.run(["bash", "-c", f"umask 022; exec bash {hook}"], input="{}", capture_output=True,
+                       text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    assert out.read_text() == "0o600"
 
 
 @posix_only

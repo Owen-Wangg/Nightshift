@@ -31,6 +31,7 @@ def guard():
 @pytest.fixture()
 def repo(tmp_path, monkeypatch):
     monkeypatch.delenv("KR_GUARD_PROTECT_TESTS", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     subprocess.run(["git", "init", "-q", "-b", "agent/x", str(tmp_path)], check=True)
     wf = tmp_path / (".git" + "hub") / "workflows"
     wf.mkdir(parents=True)

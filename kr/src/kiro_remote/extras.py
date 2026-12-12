@@ -56,6 +56,23 @@ def cancel_script(job_id: str, jobs_dir: str = JOBS_DIR) -> str:
     )
 
 
+def _exit_code_in_s3(ctx, job_id: str) -> bool:
+    """True when the job's exit code is already in S3, so no shell is needed. Any S3 problem means False
+    and the session path decides, as before."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from .aws import job_prefix, read_exit_code
+    from .commands import _s3_get
+
+    try:
+        s3 = ctx.s3()
+        bucket = ctx.cfg.bucket
+        code, _ = read_exit_code(lambda key: _s3_get(s3, bucket, key), job_prefix(ctx.cfg.developer, job_id))
+    except (BotoCoreError, ClientError, KrError, AttributeError):
+        return False
+    return bool(code)
+
+
 def cmd_cancel(ctx, job_ref: str | None) -> int:
     """Stop one job and leave the rest of the session alone."""
     from .sessions import session_ended
@@ -64,6 +81,9 @@ def cmd_cancel(ctx, job_ref: str | None) -> int:
     if session_ended(ctx.state, job.session, ctx.cfg.idle_timeout, time.time()):
         say(f"Job {job.id[-4:]}: its session has ended, so nothing is running. "
             "kr did not start a session to check.")
+        return 0
+    if _exit_code_in_s3(ctx, job.id):
+        say(f"Job {job.id[-4:]} had already finished.")
         return 0
     with ctx.tool_session(job.session) as remote:
         _, out = remote.run(cancel_script(job.id))

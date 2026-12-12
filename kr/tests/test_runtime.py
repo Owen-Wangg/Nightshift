@@ -745,16 +745,17 @@ def test_exec_jobs_share_one_workspace_per_repository_while_nobody_holds_it(kr_r
     lock.close()
 
 
-def test_a_second_exec_job_gets_a_fresh_workspace_and_no_lock(kr_remote, tmp_path, monkeypatch):
+def test_a_second_exec_job_gets_the_next_numbered_slot_and_its_own_lock(kr_remote, tmp_path, monkeypatch):
     _exec_prepare_setup(kr_remote, tmp_path, monkeypatch)
     messages = []
     spec = {"mode": "exec", "repo": {"slug": "a/b"}}
     first, first_lock = kr_remote.prepare("job-v", spec, messages.append)
     second, second_lock = kr_remote.prepare("job-w", spec, messages.append)
-    assert second == tmp_path / "work" / "job-w" and second != first
-    assert second_lock is None
-    assert any("another kr exec is using the shared workspace" in m for m in messages)
+    assert second == tmp_path / "work" / "exec-a__b~1" and second != first
+    assert second_lock is not None
+    assert any("using warm workspace exec-a__b~1" in m for m in messages)
     first_lock.close()
+    second_lock.close()
 
 
 def test_a_reused_exec_workspace_is_cleaned_but_keeps_dependency_folders(kr_remote, tmp_path, monkeypatch):

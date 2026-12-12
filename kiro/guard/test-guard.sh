@@ -105,7 +105,12 @@ printf 'git status\n' > ok.sh
 printf 'git push origin main\n' > push-exec.sh; chmod +x push-exec.sh
 mkdir -p "$T/other" && git clone -q "$T/remote.git" "$T/other/clone" 2>/dev/null
 
-HOOK="$GUARD_DIR/hooks/run-guard.sh"
+# Test what ships: the image runs a precompiled guard.pyc (kiro/Dockerfile), the repo has none, so the
+# wrapper would compile guard.py on every case. Compile into a temp copy of hooks/ and run that.
+cp -R "$GUARD_DIR/hooks" "$T/hooks"
+/usr/bin/python3 -c "import py_compile,sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)" \
+  "$T/hooks/guard.py" "$T/hooks/guard.pyc" || { echo "test-guard: cannot compile guard.py" >&2; exit 1; }
+HOOK="$T/hooks/run-guard.sh"
 STRICT=0   # 1 = run the hook with KR_GUARD_PROTECT_TESTS=1
 export Q HOOK
 export -f rd MODE_ENV run_job
@@ -811,6 +816,10 @@ for c in 'cat /proc/self/status' 'cat ~/.aws/config' 'set -e' 'ls /proc/self'; d
 done
 flush; printf 'echo `unterminated\n' > "$T/repo/tests/odd.py"
 sh_case allow "uv run pytest <python file> does not parse the file as shell" "uv run pytest -q tests/odd.py"
+sh_case allow "uv run pytest -q F: a variable after a test tool"   "uv run pytest -q \$F"
+sh_case block "uv run CMD stays blocked"                           "uv run \$CMD"
+sh_case block "uv run --with x CMD stays blocked"                  "uv run --with requests \$CMD"
+sh_case block "npx F x stays blocked"                              "npx \$F x"
 
 # ---------------------------------------------------------------- e2e
 hdr "== r5 security review: noexec shells, proxy scoping, shfmt flag forms"

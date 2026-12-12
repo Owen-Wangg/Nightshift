@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import glob
+import hashlib
 import itertools
 import json
 import os
@@ -24,8 +26,10 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
+import urllib.parse
 
 EXIT_OK = 0
 EXIT_ERROR = 2
@@ -193,6 +197,243 @@ class Git:
 def git_version(git):
     match = re.search(r"(\d+)\.(\d+)", git.out("--version", cwd=os.getcwd()))
     return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
+
+def venv_key(lock_bytes, python_tag, extra=""):
+    """The cache key of a warm venv: the sha256 of the uv.lock plus the python it runs on. `extra` (uv version and
+    platform tag) is hashed in, so a new uv or another platform never reuses an older venv."""
+    digest = hashlib.sha256(lock_bytes + (b"\0" + extra.encode("utf-8") if extra else b""))
+    return f"{digest.hexdigest()[:24]}-{python_tag}"
+
+
+def _uv_version(uv, env):
+    """`uv --version` text, or "" when it cannot be read (short timeout, never raises)."""
+    try:
+        done = subprocess.run([uv, "--version"], env=env, capture_output=True, text=True, timeout=10, check=False)
+        return done.stdout.strip() if done.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+
+
+def warm_venv_path(wt, git, env, cache_root=None):
+    """Where `uv run` in the test command should keep its venv so it survives between merges, or None.
+
+    Only when the tree has exactly one tracked uv.lock (two projects would fight over one venv), uv is on the PATH
+    and the caller did not choose UV_PROJECT_ENVIRONMENT. A different lock hash is a different directory, so a venv
+    is never reused across lock files."""
+    uv = None if env.get("UV_PROJECT_ENVIRONMENT") else shutil.which("uv", path=env.get("PATH"))
+    if not uv:
+        return None
+    try:
+        names = [n for n in git.out("ls-files", "-z", "--", "uv.lock", "*/uv.lock", cwd=wt).split("\0") if n]
+        if len(names) != 1:
+            return None
+        with open(os.path.join(wt, names[0]), "rb") as handle:
+            lock = handle.read()
+    except (OSError, Failure):
+        return None
+    root = cache_root or env.get("KR_VENV_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kr-venvs")
+    extra = f"{_uv_version(uv, env)}|{sysconfig.get_platform()}"
+    return os.path.join(root, venv_key(lock, f"py{sys.version_info[0]}.{sys.version_info[1]}", extra))
+
+
+LOCK_WAIT_SECONDS = float(os.environ.get("KR_VENV_LOCK_WAIT", "120"))
+LOCK_POLL_SECONDS = 0.5
+
+
+def _editable_files(site, name):
+    """The `.pth` and finder files of exactly this project: `__editable__.<name>-<version>.pth` and
+    `__editable___<name>_<version>_finder.py`, never another project whose name merely contains it."""
+    pattern = "[-_.]+".join(re.escape(part) for part in re.split(r"[-_.]+", name))
+    wanted = re.compile(rf"__editable__\.{pattern}-.*|__editable___{pattern}_\d.*", re.IGNORECASE)
+    try:
+        return [os.path.join(site, f) for f in os.listdir(site) if wanted.fullmatch(f)]
+    except OSError:
+        return []
+
+
+def drop_stale_editables(venv, exists=os.path.exists):
+    """Remove the install records of editable projects whose source folder is gone (the worktree of an earlier
+    merge). Without this the next `uv run` finds a dangling .pth and a dist-info that claims the project is
+    installed. Returns the names removed; never raises."""
+    removed = []
+    try:
+        dists = glob.glob(os.path.join(venv, "lib*", "python*", "site-packages", "*.dist-info"))
+        dists += glob.glob(os.path.join(venv, "Lib", "site-packages", "*.dist-info"))
+        for dist in dists:
+            try:
+                with open(os.path.join(dist, "direct_url.json"), encoding="utf-8") as handle:
+                    info = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            url = info.get("url", "") if isinstance(info, dict) else ""
+            dir_info = info.get("dir_info") if isinstance(info, dict) else None
+            if not (isinstance(dir_info, dict) and dir_info.get("editable") and url.startswith("file://")):
+                continue
+            source = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+            if os.name == "nt" and re.match(r"^/[A-Za-z]:", source):
+                source = source[1:]
+            if exists(source):
+                continue
+            site = os.path.dirname(dist)
+            name = os.path.basename(dist)[: -len(".dist-info")].rsplit("-", 1)[0].replace("-", "_").lower()
+            shutil.rmtree(dist, ignore_errors=True)
+            for leftover in _editable_files(site, name):
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
+            removed.append(name)
+    except OSError:
+        pass
+    return removed
+
+
+_STARTUP_FILES = ("sitecustomize.py", "usercustomize.py")
+
+
+def _site_dirs(venv):
+    return glob.glob(os.path.join(glob.escape(venv), "lib*", "python*", "site-packages")) + glob.glob(
+        os.path.join(glob.escape(venv), "Lib", "site-packages"))
+
+
+def _recorded_files(site):
+    """Every path named in a dist-info RECORD of `site` (a file a package install owns)."""
+    owned = set()
+    for dist in glob.glob(os.path.join(glob.escape(site), "*.dist-info")):
+        try:
+            with open(os.path.join(dist, "RECORD"), encoding="utf-8", errors="replace") as handle:
+                owned.update(line.split(",", 1)[0].replace("\\", "/") for line in handle)
+        except OSError:
+            continue
+    return owned
+
+
+def unowned_startup_files(venv):
+    """Startup hooks no installed package owns: a `.pth`, `sitecustomize.py` or `usercustomize.py` in site-packages
+    that is in no dist-info RECORD. Python runs these on every start, so one planted by a branch's tests would run
+    in every later merge with the same lock."""
+    found = []
+    for site in _site_dirs(venv):
+        try:
+            names = [n for n in os.listdir(site) if n.endswith(".pth") or n in _STARTUP_FILES]
+        except OSError:
+            continue
+        if names:
+            owned = _recorded_files(site)
+            found += [os.path.join(site, n) for n in names if n not in owned]
+    return found
+
+
+def site_packages_hash(venv):
+    """sha256 of the sorted top-level site-packages entry names (cheap: one listdir). `.pth` and sitecustomize
+    files are entries, so a planted one changes it."""
+    names = []
+    for site in _site_dirs(venv):
+        try:
+            names += [os.path.relpath(os.path.join(site, n), venv) for n in os.listdir(site)]
+        except OSError:
+            continue
+    return hashlib.sha256("\0".join(sorted(names)).encode("utf-8", "replace")).hexdigest()
+
+
+def venv_is_trusted(venv):
+    """False when the warm venv changed since the hash recorded beside it, or holds a startup hook no package
+    owns. A venv with no recorded hash (a run that crashed) is not trusted; no venv at all is."""
+    if not os.path.isdir(venv):
+        return True
+    try:
+        with open(venv + ".files", encoding="utf-8") as handle:
+            recorded = handle.read().strip()
+    except OSError:
+        return False
+    return recorded == site_packages_hash(venv) and not unowned_startup_files(venv)
+
+
+def discard_venv(venv):
+    shutil.rmtree(venv, ignore_errors=True)
+    try:
+        os.remove(venv + ".files")
+    except OSError:
+        pass
+
+
+def seal_venv(venv):
+    """After a test run: record the file-list hash, or delete the venv when the run left an unowned startup hook
+    (a poisoned venv is never hashed). Never raises."""
+    try:
+        if not os.path.isdir(venv):
+            return
+        if unowned_startup_files(venv):
+            say("[merge] test run left an unknown startup hook in the warm venv: dropping the venv")
+            discard_venv(venv)
+            return
+        with open(venv + ".files", "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(site_packages_hash(venv) + "\n")
+    except OSError:
+        discard_venv(venv)
+
+
+def acquire_venv_lock(lock, wait=None, clock=time.monotonic, sleep=time.sleep, out=None):
+    """Take the flock without blocking forever: poll LOCK_NB, say once that another test run holds it, and give up
+    after `wait` seconds (False). `clock` and `sleep` are injectable."""
+    import fcntl
+
+    limit = LOCK_WAIT_SECONDS if wait is None else wait
+    out = out or say
+    started, told = clock(), False
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except (BlockingIOError, PermissionError):
+            pass
+        waited = clock() - started
+        if waited >= limit:
+            return False
+        if not told:
+            out("[merge] waiting for another test run (venv lock)")
+            told = True
+        sleep(min(LOCK_POLL_SECONDS, max(0.0, limit - waited)))
+
+
+def run_test_command(command, wt, git, env=None, cache_root=None, lock_wait=None, clock=time.monotonic,
+                     sleep=time.sleep):
+    """Run the --test command in `wt` and return its exit code (pipefail: "pytest | tail" must fail when pytest
+    fails). With a warm venv path the command sees UV_PROJECT_ENVIRONMENT, and a flock keeps two merges on the
+    same VM from syncing one venv at the same time. The wait for the flock is capped (LOCK_WAIT_SECONDS); after
+    that the command runs with a fresh private venv that is deleted afterwards. Editable installs that point at a
+    deleted worktree are dropped before the run."""
+    env = dict(os.environ if env is None else env)
+    venv, lock, private = warm_venv_path(wt, git, env, cache_root), None, None
+    if venv:
+        try:
+            os.makedirs(os.path.dirname(venv), exist_ok=True)
+            lock = open(venv + ".lock", "a")  # noqa: SIM115 - held across the test run
+            if acquire_venv_lock(lock, lock_wait, clock, sleep):
+                if not venv_is_trusted(venv):
+                    say("[merge] warm venv changed since its last run: rebuilding it")
+                    discard_venv(venv)
+                drop_stale_editables(venv)
+                env["UV_PROJECT_ENVIRONMENT"] = venv
+            else:
+                lock.close()
+                lock = None
+                say("[merge] venv lock still busy: using a fresh venv for this run")
+                private = tempfile.mkdtemp(prefix="kr-venv-")
+                env["UV_PROJECT_ENVIRONMENT"] = os.path.join(private, "venv")
+        except (OSError, ImportError):
+            if lock:
+                lock.close()
+            lock = None
+    try:
+        return subprocess.call([shutil.which("bash") or "bash", "-o", "pipefail", "-c", command], cwd=wt, env=env)
+    finally:
+        if lock:
+            seal_venv(venv)
+            lock.close()  # closing releases the flock
+        if private:
+            shutil.rmtree(private, ignore_errors=True)
 
 
 def ls_heads(git, remote):
@@ -464,7 +705,7 @@ class Merger:
             say("[merge] running tests: " + args.test)
             sys.stdout.flush()
             # pipefail: "pytest | tail" must fail when pytest fails
-            code = subprocess.call([shutil.which("bash") or "bash", "-o", "pipefail", "-c", args.test], cwd=wt)
+            code = run_test_command(args.test, wt, git)
             result["test_exit"] = code
             self.timed("test", started)
             moved = git.run("rev-parse", "HEAD", cwd=wt, check=False).stdout.strip()
@@ -483,13 +724,21 @@ class Merger:
         if publish:
             started = time.time()
             say(f"[merge] pushing {args.into}")
-            git.run("push", "--quiet", args.remote, result["head"] + ":refs/heads/" + args.into,
-                    cwd=wt, timeout=600)
-            seen = git.out("ls-remote", "--heads", args.remote, "refs/heads/" + args.into)
-            say(seen)
-            result["pushed"] = result["head"] in seen
+            done = git.run("push", "--porcelain", args.remote, result["head"] + ":refs/heads/" + args.into,
+                           cwd=wt, timeout=600)
+            ref = "refs/heads/" + args.into
+            rejected, accepted = [], False
+            for line in done.stdout.splitlines():  # porcelain: <flag> TAB <from>:<to> TAB <summary>
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[1].split(":")[-1] == ref:
+                    if parts[0].strip() == "!":
+                        rejected.append(line.strip())
+                    else:
+                        accepted = True
+            result["pushed"] = accepted and not rejected
             if not result["pushed"]:
-                raise Failure(f"the push of {args.into} could not be confirmed with git ls-remote")
+                raise Failure(f"the push of {args.into} was rejected or could not be confirmed"
+                              + (": " + "; ".join(rejected) if rejected else ""))
             self.timed("push", started)
 
     def finish(self, result):
