@@ -51,6 +51,7 @@ With the Kiro engine, the built-in `general-task-execution` sub-agent works unde
 - Conventional Commits: `<type>(<scope>): <Subject>`. Types: feat, fix, docs, style, refactor, perf, test, chore, ci.
 - Imperative mood, capitalized subject, no trailing period, subject at most 50 characters, body wrapped at 72.
 - Reference issues in the body when applicable: `Refs #N`.
+- Never add a `Co-Authored-By` trailer (or any other credit line) for Claude, Anthropic or any AI tool, in commit messages or PR text. The owner is the only author.
 - Build and run the relevant tests before every commit.
 - Use `git -P` for log, diff, show and blame so output never pages.
 
