@@ -9,6 +9,7 @@
 # it selects what runs here: absolute /usr/bin paths, a fixed PATH, no KR_GUARD_PY override,
 # and a clean environment for python. Only KR_GUARD_PROTECT_TESTS (set by kr-remote)
 # and HOME pass through, and the job's PATH as plain data for guard.py to read.
+umask 077  # the event file holds tool input (commands, file contents, maybe tokens): owner only
 job_path="${PATH:-}"
 PATH=/usr/bin:/bin
 export PATH

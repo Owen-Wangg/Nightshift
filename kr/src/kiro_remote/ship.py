@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -26,9 +27,11 @@ MAIN = "main"
 
 def run(args: list[str], cwd: Path | str | None = None, check: bool = True) -> subprocess.CompletedProcess:
     """One external command (git or gh). The single place the module starts processes."""
+    # A push is read for English text (`_already_gone`); git translates it per locale otherwise.
+    env = {**os.environ, "LC_ALL": "C", "LANGUAGE": "C"} if args[:2] == ["git", "push"] else None
     try:
         result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", check=False)
+                                errors="replace", check=False, env=env)
     except FileNotFoundError:
         raise KrError(f"{args[0]} isn't installed or isn't on PATH.") from None
     if check and result.returncode != 0:
@@ -291,12 +294,37 @@ def prefetch_deletable(root: Path, remote: str, branches: list[str], into: str) 
     return default, names
 
 
+def _push_once(root: Path, remote: str, names: list[str]) -> subprocess.CompletedProcess:
+    # --atomic: when main is refused, no delete lands either. `:ref` deletes; --delete would hit main too.
+    args = ["git", "push", "--atomic", "--porcelain", remote, f"{MAIN}:{MAIN}"] + [f":refs/heads/{n}" for n in names]
+    return run(args, cwd=root, check=False)
+
+
+def _live_on_fork(root: Path, remote: str, names: list[str]) -> set[str] | None:
+    """The names the fork still has, or None when it cannot be read."""
+    res = run(["git", "ls-remote", "--heads", remote, *[f"refs/heads/{n}" for n in names]], cwd=root, check=False)
+    if res.returncode != 0:
+        return None
+    live = set()
+    for line in (res.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].startswith("refs/heads/"):
+            live.add(parts[1].removeprefix("refs/heads/"))
+    return live
+
+
 def _push_main(root: Path, remote: str, gone: list[str]) -> set[str]:
-    """One `git push` that sends main and deletes `gone`. Returns the deleted names. A main that did not go
-    raises the same error `git push remote main:main` did. Not --atomic: a branch the fork already deleted
-    makes its delete fail, and that must not hold main back."""
-    args = ["git", "push", "--porcelain", remote, f"{MAIN}:{MAIN}"] + [f":refs/heads/{n}" for n in gone]  # `:ref` deletes; --delete would hit main too
-    res = run(args, cwd=root, check=False)
+    """One atomic `git push` that sends main and deletes `gone`. Returns the deleted names. A main that did not
+    go raises the same error `git push remote main:main` did, and no delete lands with it. A branch the fork
+    already deleted makes the delete fail ("does not exist"), which fails the atomic push: the push is then
+    retried once without the names the fork no longer has, and those count as deleted."""
+    res = _push_once(root, remote, gone)
+    dropped: set[str] = set()
+    if res.returncode != 0 and gone and _already_gone(res):
+        live = _live_on_fork(root, remote, gone)
+        if live is not None and len(live) < len(gone):
+            dropped = set(gone) - live
+            res = _push_once(root, remote, [n for n in gone if n in live])
     ok, main_ok = set(), res.returncode == 0
     for line in (res.stdout or "").splitlines():
         parts = line.split("\t")
@@ -309,8 +337,8 @@ def _push_main(root: Path, remote: str, gone: list[str]) -> set[str]:
     if not main_ok:
         raise KrError(f"git push {remote} {MAIN}:{MAIN} failed: {(res.stderr or res.stdout).strip()}")
     if res.returncode == 0 and not ok:
-        ok = set(gone)  # no porcelain lines to read; git reported success
-    return ok
+        ok = set(gone) - dropped  # no porcelain lines to read; git reported success
+    return ok | dropped
 
 
 def _already_gone(res) -> bool:

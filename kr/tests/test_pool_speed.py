@@ -128,7 +128,7 @@ def test_warm_starts_the_wake_before_the_import_and_shares_the_snapshot(monkeypa
     class Waker:
         def __init__(self, remote):
             order.append("wake")
-            self.thread = types.SimpleNamespace(join=lambda: None)
+            self.thread = types.SimpleNamespace(join=lambda *a: None, is_alive=lambda: False)
 
         def join(self):
             order.append("join")
@@ -150,7 +150,7 @@ def test_warm_starts_the_wake_before_the_import_and_shares_the_snapshot(monkeypa
 def test_warm_failed_wake_surfaces_and_skips_the_start(monkeypatch):
     class Waker:
         def __init__(self, remote):
-            self.thread = types.SimpleNamespace(join=lambda: None)
+            self.thread = types.SimpleNamespace(join=lambda *a: None, is_alive=lambda: False)
 
         def join(self):
             raise KrError("wake failed")

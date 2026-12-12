@@ -5,9 +5,13 @@
 # from git diff against the merge base with upstream/main (then origin/main).
 # --all, CI=true or KR_CHECK_ALL=1 runs every step in full; so does no merge base.
 # Every step starts at once and the results print in step order (lint first).
-# A docs-only diff (every changed path under docs/ or *.md) skips pytest-default.
+# A diff where every changed path is under docs/changes/ or docs/research/ skips pytest-default. Any other
+# .md or docs/ file (steering, user guide, flag table) is read by tests, so it keeps the run.
+# Lint (ruff-kr, ruff-kiro) runs first; a lint failure prints and exits before the test steps start.
+# --all and CI=true start every step at once. When kr/src changed but no 3.10 pytest run is due, a quick
+# py310-import step imports every kiro_remote module on Python 3.10 (catches tomllib, 3.11-only APIs).
 # Tuning: KR_CHECK_NDEFAULT / KR_CHECK_N310 set the pytest -n values and KR_GUARD_TEST_JOBS
-# the guard workers (default: the cores split 3 / 3 / 2 of 8 so the runs do not oversubscribe).
+# the guard workers (default: cores * 5 / 8 each when two or more of them run, all cores for a lone one).
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 2
@@ -48,12 +52,12 @@ skip_step() { SKIPPED+=("$1: $2"); }
 
 # Docs-only diff: nothing changed that the default test suite reads.
 DOCS_ONLY=0
-if [ "$RUN_ALL" -eq 0 ] && [ -n "$CHANGED" ] && ! printf '%s\n' "$CHANGED" | grep -Evq '^docs/|\.md$'; then
+if [ "$RUN_ALL" -eq 0 ] && [ -n "$CHANGED" ] && ! printf '%s\n' "$CHANGED" | grep -Evq '^docs/(changes|research)/'; then
   DOCS_ONLY=1
 fi
 
 if [ "$DOCS_ONLY" -eq 1 ]; then
-  skip_step pytest-default "docs-only change (--all runs it)"
+  skip_step pytest-default "docs-only change under docs/changes or docs/research (--all runs it)"
 else
   add_step pytest-default
 fi
@@ -68,35 +72,33 @@ else
     add_step pytest-py310
   else
     skip_step pytest-py310 "no kr/tests/test_*.py changed (--all runs the full 3.10 suite)"
+    if changed '^kr/src/'; then add_step py310-import; fi
   fi
 fi
 
 if changed '^(kr/src/|kiro/|ci/)'; then add_step bandit; else skip_step bandit "no file under kr/src, kiro or ci changed"; fi
 if changed '^(kiro/guard/|kiro/run\.sh$)'; then add_step test-guard; else skip_step test-guard "no file under kiro/guard changed"; fi
 if changed '^(kr/src/kiro_remote/templates/|ci/)'; then add_step cfn-lint; else skip_step cfn-lint "no CloudFormation template changed"; fi
+LINT_STEPS=(ruff-kr ruff-kiro)
 add_step ruff-kr
 add_step ruff-kiro
 if changed '^kiro/(run\.sh|git-credential-tokenvault|guard/hooks/run-guard\.sh|guard/test-guard\.sh)$'; then add_step shellcheck; else skip_step shellcheck "none of the checked shell scripts changed"; fi
 
-# Split the cores by measured cpu cost: the default run, the 3.10 run and the guard test cost about
-# 150, 150 and 105 cpu-s, so with all three running the workers are 3 / 3 / 2 on 8 cores and they
-# finish together. A pytest run that is alone gets every core.
+# Split the cores: the default run, the 3.10 run and the guard test spend much of their time waiting on
+# sleeps, tmux and subprocess starts, so about CORES * 5 / 8 workers each (5 / 5 / 5 on 8 cores) fill
+# that idle time. Measured about 9 s faster than 3 / 3 / 2; 8 / 8 / 4 gave timing failures, so never give
+# every run every core while another runs. A pytest run that is alone gets every core.
 HAVE_DEFAULT=0; HAVE_310=0; HAVE_GUARD=0
 case " ${STEPS[*]} " in *" pytest-default "*) HAVE_DEFAULT=1 ;; esac
 case " ${STEPS[*]} " in *" pytest-py310 "*) HAVE_310=1 ;; esac
 case " ${STEPS[*]} " in *" test-guard "*) HAVE_GUARD=1 ;; esac
-GUARD_DEF=$CORES
-N310_DEF=$CORES
-if [ "$HAVE_GUARD" -eq 1 ] && [ $(( HAVE_DEFAULT + HAVE_310 )) -gt 0 ]; then GUARD_DEF=$(( CORES / 4 )); fi
-[ "$GUARD_DEF" -lt 1 ] && GUARD_DEF=1
-if [ "$HAVE_310" -eq 1 ] && [ "$HAVE_DEFAULT" -eq 1 ]; then N310_DEF=$(( CORES * 3 / 8 ));
-elif [ "$HAVE_310" -eq 1 ] && [ "$HAVE_GUARD" -eq 1 ]; then N310_DEF=$(( CORES - GUARD_DEF )); fi
-[ "$N310_DEF" -lt 1 ] && N310_DEF=1
+SHARE=$CORES
+if [ $(( HAVE_DEFAULT + HAVE_310 + HAVE_GUARD )) -ge 2 ]; then SHARE=$(( CORES * 5 / 8 )); fi
+[ "$SHARE" -lt 1 ] && SHARE=1
+GUARD_DEF=$SHARE
+N310_DEF=$SHARE
+ND_DEF=$SHARE
 if [ "${#PY310_FILES[@]}" -gt 0 ] && [ "$N310_DEF" -gt "${#PY310_FILES[@]}" ]; then N310_DEF="${#PY310_FILES[@]}"; fi
-ND_DEF=$CORES
-if [ "$HAVE_310" -eq 1 ]; then ND_DEF=$(( CORES - N310_DEF )); if [ "$HAVE_GUARD" -eq 1 ]; then ND_DEF=$(( ND_DEF - GUARD_DEF )); fi
-elif [ "$HAVE_GUARD" -eq 1 ]; then ND_DEF=$(( CORES - GUARD_DEF )); fi
-[ "$ND_DEF" -lt 1 ] && ND_DEF=1
 NDEFAULT="${KR_CHECK_NDEFAULT:-$ND_DEF}"
 N310="${KR_CHECK_N310:-$N310_DEF}"
 [ "$N310" -lt 1 ] && N310=1
@@ -105,6 +107,8 @@ GUARD_JOBS="${KR_GUARD_TEST_JOBS:-$GUARD_DEF}"
 cmd_pytest-default() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER uv run --frozen pytest -q -n "$NDEFAULT"); }
 # Own virtualenv so the two pytest runs do not rebuild each other's environment.
 cmd_pytest-py310() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 pytest -q -n "$N310" ${PY310_FILES[@]+"${PY310_FILES[@]}"}); }
+# Import every kiro_remote module on Python 3.10 (own virtualenv): a 3.11-only import or API fails here.
+cmd_py310-import() { (cd kr && UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 python -c 'import importlib, pkgutil, kiro_remote; [importlib.import_module(m.name) for m in pkgutil.walk_packages(kiro_remote.__path__, "kiro_remote.")]'); }
 cmd_ruff-kr() { (cd kr && uv run --frozen ruff check .); }
 cmd_ruff-kiro() { (cd kr && uv run --frozen ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py); }
 cmd_cfn-lint() { uv run --frozen --project ci cfn-lint kr/src/kiro_remote/templates/*.yaml; }
@@ -122,9 +126,35 @@ run_step() {
 
 total_start=$(date +%s)
 for sk in ${SKIPPED[@]+"${SKIPPED[@]}"}; do printf 'skipped %s\n' "$sk"; done
-# One phase: lint, both pytest runs and the guard test start together (lint is short and light, so
-# starting it first only left cores idle). Results print in step order afterwards.
+# Lint first: it takes a few seconds, and a lint failure makes the test results moot, so print it and
+# exit before the test steps start. --all and CI=true start every step at once and report everything.
+# A failed lint step always exits non-zero here; nothing turns a failure into a pass.
+if [ "$RUN_ALL" -eq 0 ]; then
+  for s in "${LINT_STEPS[@]}"; do run_step "$s" & done
+  wait
+  lint_failed=0
+  for s in "${LINT_STEPS[@]}"; do
+    read -r rc _ <"$OUT/$s.res" || rc=1
+    [ "$rc" -ne 0 ] && lint_failed=1
+  done
+  if [ "$lint_failed" -eq 1 ]; then
+    for s in "${LINT_STEPS[@]}"; do
+      read -r rc secs _ <"$OUT/$s.res" || { rc=1; secs=0; }
+      if [ "$rc" -eq 0 ]; then
+        printf '%-14s %6ss  pass\n' "$s" "$secs"
+      else
+        printf '%-14s %6ss  FAIL (exit %s)\n' "$s" "$secs" "$rc"
+        printf '\n--- %s: last %s lines of %s ---\n' "$s" "$TAIL_LINES" "$OUT/$s.log"
+        tail -n "$TAIL_LINES" "$OUT/$s.log"
+      fi
+    done
+    printf '\nlint failed, test steps not started; total %ss, step output in %s\n' "$(( $(date +%s) - total_start ))" "$OUT"
+    exit 1
+  fi
+fi
+# Then every other step starts together. Results print in step order afterwards.
 for s in "${STEPS[@]}"; do
+  case " ${LINT_STEPS[*]} " in *" $s "*) [ "$RUN_ALL" -eq 0 ] && continue ;; esac
   run_step "$s" &
 done
 wait

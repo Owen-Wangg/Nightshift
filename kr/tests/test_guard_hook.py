@@ -166,6 +166,9 @@ ALLOWED = [
     "git clone https://github.com/a/b $D && cd $D && touch foo",
     "sed -i 's/foo$/bar/' .gitignore",
     "uv run pytest -q",
+    "uv run pytest -q $F",
+    "uv run --frozen pytest $F -x",
+    "uv run ruff check ${FILES}",
     "python3 -c 'import json;print(1)'",
     "git push -u origin agent/x",
     "git push --follow-tags origin agent/x",
@@ -283,6 +286,27 @@ def test_wrapper_fails_closed_when_guard_py_crashes_or_is_missing(tmp_path, scri
     assert result.returncode == 2
     if script == "crash":
         assert "failed closed" in result.stderr
+
+
+@posix_only
+@pytest.mark.parametrize("command", [
+    "uv run $CMD", "uvx $F", "npx $F x", "uv run --with requests $CMD", "uv run --env-file x $CMD",
+    "uv run env $CMD", "uv run pytest -q; $CMD", "uv run bash $F", "uv run python $F",
+])
+def test_hook_still_blocks_a_runner_whose_command_is_a_variable(repo, command):
+    assert _shell(repo, command).returncode == 2
+
+
+@posix_only
+def test_wrapper_event_file_is_owner_only_under_a_loose_umask(tmp_path):
+    """The event holds tool input (commands, file contents, tokens): the temp copy must not be group/world readable."""
+    out = tmp_path / "mode.txt"
+    probe = f"import os\nopen({str(out)!r}, 'w').write(oct(os.fstat(0).st_mode & 0o777))\n"
+    hook = _hook_copy(tmp_path, probe)
+    r = subprocess.run(["bash", "-c", f"umask 022; exec bash {hook}"], input="{}", capture_output=True,
+                       text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    assert out.read_text() == "0o600"
 
 
 @posix_only

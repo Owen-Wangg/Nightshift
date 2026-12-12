@@ -236,6 +236,12 @@ The `kr office` page has three kinds of test, all in `kr/tests`:
 
   The first Chromium launch can take up to 240 s. The CI definition is protected from agents, so a person has to change the step.
 
+### Running all checks: `tools/check.sh`
+
+`bash tools/check.sh` runs every project check in parallel and prints one line per step. It compares your changes with the merge base with `upstream/main` (then `origin/main`) and skips steps whose inputs did not change; each skip is listed with its reason. `--all`, `CI=true` or `KR_CHECK_ALL=1` runs every step in full, and so does a checkout with no merge base. A diff in which every changed path is under `docs/` or ends in `.md` skips the default pytest step, including when a test reads the changed file (`README.md`, `docs/*.md`, `kiro/steering/*.md`): run the matching test files yourself in that case. `KR_CHECK_NDEFAULT`, `KR_CHECK_N310` and `KR_GUARD_TEST_JOBS` set the worker counts of the default pytest run, the 3.10 pytest run and the guard test (by default the cores are split 3 / 3 / 2 of 8). Inside a job, kr sets `PYTEST_XDIST_AUTO_NUM_WORKERS` (the cpus shared by the jobs on the VM, at least 2), so `-n auto` does not use every cpu in each of several jobs.
+
+**Exec workspaces.** `kr exec` keeps a checkout per repository on the session's disk, with its dependencies. Concurrent jobs on one session use numbered slots (`exec-...~1` to `~7` next to the first workspace). A slot unused for 24 hours is removed when the next job starts. The first workspace is never removed, which is why `node_modules` and `.venv` persist between `kr exec` runs.
+
 ### Running the Chromium tests fast
 
 The Chromium suite (`tests/test_office_browser*.py`, 89 tests) took 20 min 45 s when every test launched its own Chromium and every wait polled from Python. Where the time goes: each `playwright-cli` call is a new Node process and costs 0.5 to 1 s, and a test makes 15 to 25 calls; launching Chromium is about 1 s; the fixed sleeps add up to less than 15 s in all.

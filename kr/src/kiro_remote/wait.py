@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import datetime, timezone
 
 from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError, ReadTimeoutError
 from botocore.exceptions import ConnectionError as BotoConnectionError
@@ -27,7 +28,9 @@ TIMEOUT_EXIT = 124  # like timeout(1), so a script can tell "still running" from
 SETTLE_CAP_SECONDS = 10  # a missing output-final.log (new runtime only) is retried until the exit code is this old
 MAX_READ_FAILURES = 5  # S3 reads that fail in a row before kr gives up ...
 READ_FAILURE_TICK = 3  # a failure counts once per this many seconds, so MAX_READ_FAILURES keeps its 12 to 15 s
-SESSION_ASK_SECONDS = 20  # a session's job states are asked again after this long
+SESSION_ASK_SECONDS = 20  # a session's job states are asked again after this long (the first back-off step)
+SESSION_ASK_BACKOFF = (20, 60, 180)  # seconds between asks of one session: the longer it says nothing new, the rarer
+YOUNG_JOB_SECONDS = 5  # a job this young has no heartbeat to read yet: its heartbeat is not asked for
 REPORT_WORKERS = 16  # parallel log reads for --report
 OUTPUT_FINAL_MAX_BYTES = 8 * 1024 * 1024  # kiro-remote keeps only this much of a longer log (see put_output_final_live)
 NEW_RUNTIME_MARKERS = ("result-live", "spec-live")  # objects only a runtime that writes output-final.log promptly has
@@ -38,20 +41,33 @@ def poll_wait(elapsed: float) -> float:
     return FIRST_POLL_SECONDS if elapsed < FAST_POLL_WINDOW else POLL_SECONDS
 
 
-def job_state(s3, bucket: str, prefix: str, now: float) -> str:
+def job_age(job_id: str, now: float) -> float | None:
+    """Seconds since the job's id timestamp (`20260101T000000Z-xxxxxx`), or None when the id has none."""
+    try:
+        started = datetime.strptime(job_id[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return now - started.timestamp()
+
+
+def job_state(s3, bucket: str, prefix: str, now: float, age: float | None = None) -> str:
     """"finished:N", "running", "stale" (no exit code, old heartbeat: stopped, or the S3 copy is behind) or
     "stopped" (no exit code, and the last heartbeat is older than FAN_DEAD_SECONDS, the limit `kr fan` uses)."""
     from .commands import FAN_DEAD_SECONDS, _s3_get, _s3_text
 
     # The exit code and the heartbeat are read in the same round: a running job costs one round trip, not two.
-    code_r, beat_r = parallel_map(lambda read: read(), [
-        lambda: read_exit_code(lambda key: _s3_get(s3, bucket, key), prefix)[0],
-        lambda: read_beat(lambda key: _s3_text(s3, bucket, key), prefix),
-    ])
+    # A job younger than YOUNG_JOB_SECONDS (`age`) has no heartbeat yet: only its exit code is read.
+    reads = [lambda: read_exit_code(lambda key: _s3_get(s3, bucket, key), prefix)[0]]
+    if age is None or age >= YOUNG_JOB_SECONDS:
+        reads.append(lambda: read_beat(lambda key: _s3_text(s3, bucket, key), prefix))
+    code_r, *beat_rs = parallel_map(lambda read: read(), reads)
     if isinstance(code_r, BaseException):
         raise code_r
     if code_r:
         return f"finished:{code_r}"
+    if not beat_rs:
+        return "running"
+    beat_r = beat_rs[0]
     if isinstance(beat_r, BaseException):
         raise beat_r
     beat = beat_r
@@ -65,12 +81,25 @@ def job_state(s3, bucket: str, prefix: str, now: float) -> str:
     return "stopped" if now - beat > FAN_DEAD_SECONDS else "stale"
 
 
+def _ask_session(ctx, session: str) -> dict[str, str]:
+    from .commands import session_job_states
+
+    try:
+        return session_job_states(ctx.remote(session))
+    except Exception:  # noqa: BLE001 - no way to ask: keep waiting
+        return {}
+
+
 def session_ended(ctx, job_id: str, states: dict[str, dict[str, str]], *, now: float | None = None,
-                  asked_at: dict[str, float] | None = None) -> bool:
+                  asked_at: dict[str, float] | None = None, pending: dict | None = None,
+                  asks: dict[str, int] | None = None) -> bool:
     """True if kr knows the job's session is stopped or past its 8 hour life (asking it would only start an empty
     microVM), or the live session itself reports the job "stopped". A session that can't be reached, or doesn't
     list the job, proves nothing: the heartbeat limit decides. `states` caches each session's answer; with
-    `asked_at` (session -> time) an answer older than SESSION_ASK_SECONDS is asked again."""
+    `asked_at` (session -> time) an answer older than SESSION_ASK_SECONDS is asked again. With `pending` (session ->
+    Future) the ask runs on a daemon thread, so a session that must first boot (about 25 s, billed) never stalls
+    the caller: the answer is False until it arrives. `asks` counts the answers per session: the next ask comes
+    20, then 60, then 180 s after the last answer (SESSION_ASK_BACKOFF)."""
     state = ctx.state
     job = next((j for j in getattr(state, "jobs", []) if j.id == job_id), None)
     session = getattr(job, "session", None)
@@ -83,15 +112,27 @@ def session_ended(ctx, job_id: str, states: dict[str, dict[str, str]], *, now: f
 
         if not within_lifetime(state, session, now):
             return True
+    if pending is not None and now is not None:
+        asks = {} if asks is None else asks
+        future = pending.get(session)
+        if future is not None and future.done():
+            del pending[session]
+            states[session] = future.result()
+            asks[session] = asks.get(session, 0) + 1
+            if asked_at is not None:
+                asked_at[session] = now
+        if session not in pending:
+            steps = SESSION_ASK_BACKOFF
+            step = steps[min(max(asks.get(session, 1) - 1, 0), len(steps) - 1)]
+            if session not in states or (asked_at is not None and now - asked_at.get(session, now) >= step):
+                from .aws import start_daemon
+
+                pending[session] = start_daemon(lambda: _ask_session(ctx, session))
+        return states.get(session, {}).get(job_id) == "stopped"
     if asked_at is not None and now is not None and now - asked_at.get(session, now) >= SESSION_ASK_SECONDS:
         states.pop(session, None)
     if session not in states:
-        from .commands import session_job_states
-
-        try:
-            states[session] = session_job_states(ctx.remote(session))
-        except Exception:  # noqa: BLE001 - no way to ask: keep waiting
-            states[session] = {}
+        states[session] = _ask_session(ctx, session)
         if asked_at is not None and now is not None:
             asked_at[session] = now
     return states[session].get(job_id) == "stopped"
@@ -115,10 +156,13 @@ def _row(job_id: str, state: str) -> str:
 
 
 def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bool = False,
-             all_running: bool = False, *, report: bool = False, tail: int = REPORT_TAIL_LINES, sleep=time.sleep, clock=time.time) -> int:
+             all_running: bool = False, *, report: bool = False, tail: int = REPORT_TAIL_LINES, sleep=time.sleep, clock=None) -> int:
     """Wait for the jobs. Exit codes: 0 when every job that ended exited 0 (with --any: the first to end did),
     1 when a job failed, 125 when none failed but a job was stopped (its session ended before it finished),
     124 on timeout, 130 on Ctrl+C, 2 on an error (expired login, S3 unreadable). Jobs are never cancelled."""
+    wall = clock or time.time  # compared with S3 times (epoch seconds)
+    # Durations (timeout, pace, failure ticks) use a clock that never steps back; a test's own clock is used as is.
+    clock = time.monotonic if clock is None else clock
     if timeout_min is not None and timeout_min <= 0:
         raise KrError("--timeout must be more than 0 minutes.")
     if not refs and not all_running:
@@ -145,15 +189,17 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
     started = clock()
     asked: dict[str, dict[str, str]] = {}  # session -> its job states, kept across polls (SESSION_ASK_SECONDS)
     asked_at: dict[str, float] = {}
+    ask_futures: dict = {}  # session -> Future of an ask running on a daemon thread
+    asks: dict[str, int] = {}  # session -> answers received (the back-off step)
     reported: set[str] = set()
     first_seen: dict[str, float] = {}
     try:
         while True:
             try:
-                now = clock()
+                now = wall()
                 open_ids = [j for j in ids if not is_done(states[j])]
                 found = parallel_map(
-                    lambda j, now=now: job_state(s3, bucket, job_prefix(ctx.cfg.developer, j), now),
+                    lambda j, now=now: job_state(s3, bucket, job_prefix(ctx.cfg.developer, j), now, job_age(j, now)),
                     open_ids,
                 )
                 for job_id, state in zip(open_ids, found):
@@ -162,12 +208,13 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                     # A stale heartbeat alone proves nothing (the S3 copy lags): only a session that is gone,
                     # or a heartbeat older than FAN_DEAD_SECONDS (job_state), ends the wait.
                     if (state == "stale" or (state == "running" and job_id in known_stopped(ctx))) \
-                            and session_ended(ctx, job_id, asked, now=now, asked_at=asked_at):
+                            and session_ended(ctx, job_id, asked, now=now, asked_at=asked_at,
+                                         pending=ask_futures, asks=asks):
                         state = "stopped"
                     states[job_id] = state
                 failures, last_counted = 0, None
                 if report:
-                    _report_new(ctx, s3, bucket, ids, states, reported, tail, clock=clock, first_seen=first_seen)
+                    _report_new(ctx, s3, bucket, ids, states, reported, tail, clock=wall, first_seen=first_seen)
             except (BotoCoreError, ClientError) as error:
                 hint = login_hint(error, getattr(ctx.cfg, "profile", None))
                 if hint and not isinstance(error, (BotoConnectionError, HTTPClientError, ReadTimeoutError)):
@@ -284,14 +331,22 @@ def _read_report(s3, bucket: str, prefix: str, finished: bool, stopped: bool):
             new_runtime = any(_s3_get(s3, bucket, prefix + name)[0] is not None for name in NEW_RUNTIME_MARKERS)
         except (BotoCoreError, ClientError):
             modified = None
+        if not new_runtime:  # an older image: its output-final.log comes a minute late, so show the live log's tail
+            found, note = _output_tail(s3, bucket, prefix, note)
     elif found is None and stopped:
-        try:
-            text = _s3_get(s3, bucket, prefix + "output.log")[0]
-        except (BotoCoreError, ClientError):
-            text = None
-        if text:
-            found, note = (text, False), ""
+        found, note = _output_tail(s3, bucket, prefix, note)
     return found, note, failed, modified, new_runtime
+
+
+def _output_tail(s3, bucket: str, prefix: str, note: str):
+    """((text, False), "") from output.log, or (None, note) when it is missing or unreadable."""
+    from .commands import _s3_get
+
+    try:
+        text = _s3_get(s3, bucket, prefix + "output.log")[0]
+    except (BotoCoreError, ClientError):
+        text = None
+    return ((text, False), "") if text else (None, note)
 
 
 def _final_log(s3, bucket: str, prefix: str):
@@ -329,6 +384,8 @@ def _report_new(ctx, s3, bucket: str, ids: list[str], states: dict[str, str], re
             seen = first_seen.setdefault(job_id, now)
             if now - (modified or seen) < SETTLE_CAP_SECONDS and now - seen < SETTLE_CAP_SECONDS:
                 continue  # not reported yet: try again on the next poll
+        if finished and not failed and found is None and new_runtime:  # the settle time is over: show what there is
+            found, note = _output_tail(s3, bucket, job_prefix(ctx.cfg.developer, job_id), note)
         reported.add(job_id)
         lines = clean_log_lines(found[0]) if found else []
         if lines and not lines[-1]:

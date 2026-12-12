@@ -138,7 +138,7 @@ RUN set -eu; \
       echo "ERROR: kiro/kr-lock/pyproject.toml and kiro/kr-lock/uv.lock are missing. Copy kr/pyproject.toml and kr/uv.lock into kiro/kr-lock/ before docker build (kr admin build-image does it), or build with --build-arg KR_LOCK_REQUIRED=0 to skip the uv cache warm-up." >&2; \
       exit 1; \
     fi; \
-    cd /; rm -rf /tmp/kr-lock; \
+    cd /; rm -rf /tmp/kr-lock /tmp/kr-venv-*; \
     du -sh "$UV_CACHE_DIR" || true
 # Fail the build if the agent user cannot run the browser CLI the steering tells it to use.
 RUN playwright-cli --version

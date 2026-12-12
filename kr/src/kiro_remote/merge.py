@@ -234,7 +234,10 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
             c._start_recorded(ctx, remote, job_id, "exec", exec_repo["slug"], summary, spec)
     finally:
         getattr(remote, "close_preopen", lambda: None)()
-    if shell.interrupted:  # Ctrl+C during the streamed import: stop, as `kr exec` does
+    if shell.interrupted and shell.reader.exit is None:  # Ctrl+C during the streamed import: stop, as `kr exec` does
+        if shell.recorded:
+            ctx.state.touch_session(remote.session_id)
+            ctx.state.save()
         say(f"\nStopped watching. The merge is still running: kr logs {job_id[-4:]}")
         return 130
     if not shell.announced:
@@ -243,6 +246,8 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
         with contextlib.redirect_stdout(tee):  # type: ignore[type-var]
             state = c.follow(remote, job_id, reader=shell.reader) if shell.recorded else c.follow(remote, job_id)
     except KeyboardInterrupt:
+        ctx.state.touch_session(remote.session_id)
+        ctx.state.save()
         say(f"\nStopped watching. The merge is still running: kr logs {job_id[-4:]}")
         return 130
     ctx.state.touch_session(remote.session_id)

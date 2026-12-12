@@ -816,6 +816,10 @@ for c in 'cat /proc/self/status' 'cat ~/.aws/config' 'set -e' 'ls /proc/self'; d
 done
 flush; printf 'echo `unterminated\n' > "$T/repo/tests/odd.py"
 sh_case allow "uv run pytest <python file> does not parse the file as shell" "uv run pytest -q tests/odd.py"
+sh_case allow "uv run pytest -q F: a variable after a test tool"   "uv run pytest -q \$F"
+sh_case block "uv run CMD stays blocked"                           "uv run \$CMD"
+sh_case block "uv run --with x CMD stays blocked"                  "uv run --with requests \$CMD"
+sh_case block "npx F x stays blocked"                              "npx \$F x"
 
 # ---------------------------------------------------------------- e2e
 hdr "== r5 security review: noexec shells, proxy scoping, shfmt flag forms"

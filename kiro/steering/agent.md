@@ -69,6 +69,10 @@ These make a task finish sooner. They never replace the Guard, Git Workflow, Res
 - Never wait with `sleep N` followed by a read, and do not poll a run with `sleep N; tail` (those polls took 27% of agent time): run a short test in the foreground with a `timeout`, a long one in the background and wait for its notification.
 - If a test run hits its timeout, do not rerun the whole suite. Rerun only the failing test once, then report.
 - Browser (Chromium) tests are the slowest thing you can run: a serial run of every browser file takes about 18 min. Run only the browser test files your change touches, with `-n 6`, and never every browser file; the all-file run happens after the merge.
+- Write targets and heredocs: no `$var` in a write target, and no heredoc that only names a secret; use the edit tool with literal paths.
+- Changelog: one fragment `docs/changes/<slug>.md` that starts with a `### ` heading and has a bullet list; do not edit `docs/changelog.md`.
+- Checks: run ruff first, then `tools/check.sh` once; run it again only after a failure.
+- Test runs: `-n0` for 1 to 3 test files, `-n 4` above that.
 - Push as soon as the checks pass, verify with `git ls-remote --heads origin <branch>`, and print a short final summary.
 
 ## Finishing a task

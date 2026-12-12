@@ -752,7 +752,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     if wait and stop_when_done:
         raise KrError("--wait and --stop-when-done both wait for the jobs; use one (--stop-when-done also stops the session).")
     if timeout_minutes is not None and not stop_when_done and not wait:
-        raise KrError("--timeout only applies together with --stop-when-done.")
+        raise KrError("--timeout only applies together with --stop-when-done or --wait.")
     if timeout_minutes is not None and not (math.isfinite(timeout_minutes) and timeout_minutes > 0):
         raise KrError("--timeout must be more than 0 minutes.")
     default_role = normalize_role(role)
@@ -1488,6 +1488,12 @@ def _exec_repo(ctx: Context, root: Path) -> dict:
     return {"slug": slug, "upstream": upstream, "remotes": github_remote_urls(root)}
 
 
+def _join_thread(thread: threading.Thread) -> None:
+    """Join in short slices: an untimed join cannot be interrupted by Ctrl+C on Windows."""
+    while thread.is_alive():
+        thread.join(0.2)
+
+
 def _clean_commit(root: Path, history: bool, find_repo) -> tuple[str | None, dict]:
     """(commit, repo): HEAD's commit id when the work tree is clean and HEAD is already on a remote-tracking
     branch (then no bundle is needed), and the repository description from find_repo().
@@ -1509,7 +1515,7 @@ def _clean_commit(root: Path, history: bool, find_repo) -> tuple[str | None, dic
     try:
         repo = find_repo()
     finally:
-        thread.join()
+        _join_thread(thread)
     found = outcome.get("probe")
     if found is None:
         return None, repo
@@ -1567,7 +1573,7 @@ class _BackgroundWake:
             self.error = error
 
     def join(self) -> None:
-        self.thread.join()
+        _join_thread(self.thread)
         error, self.error = self.error, None
         if error is None:
             return
@@ -1580,7 +1586,7 @@ class _BackgroundWake:
 
 def _stop_woken(ctx: Context, remote: Remote, waker: _BackgroundWake) -> None:
     """Stop a session that was woken for a job that will not start, unless a job of yours runs on it. Never raises."""
-    waker.thread.join()
+    _join_thread(waker.thread)
     if not remote._woken:
         return
     try:
@@ -1795,12 +1801,27 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
     if not command.strip():
         raise KrError("The command is empty.")
     root = repo_root()
-    commit, repo = _clean_commit(root, history, lambda: _exec_repo(ctx, root))
     was_fresh = ctx.state.session_is_fresh(ctx.cfg.idle_timeout) and not new_session
     current = ctx.state.session
-    remote = ctx.work_session(new_session, "exec", repo["slug"], hold=True)
-    # A session that probably ended boots a microVM: do that while the snapshot is built and uploaded.
-    waker = None if was_fresh and remote.session_id == current else _BackgroundWake(remote)
+    started: dict = {}
+
+    def start_session(found: dict) -> None:
+        # A session that probably ended boots a microVM: start that while the git probe still runs (it is joined when
+        # this returns) and while the snapshot is built and uploaded. Only the wake moves earlier: the snapshot step
+        # still waits for the probe and the secret scan.
+        remote = ctx.work_session(new_session, "exec", found["slug"], hold=True)
+        started["remote"] = remote
+        started["waker"] = None if was_fresh and remote.session_id == current else _BackgroundWake(remote)
+
+    def find_and_start() -> dict:
+        found = _exec_repo(ctx, root)
+        start_session(found)
+        return found
+
+    commit, repo = _clean_commit(root, history, find_and_start)
+    if "remote" not in started:  # a find_repo that was never called
+        start_session(repo)
+    remote, waker = started["remote"], started["waker"]
     try:
         job_id = new_job_id()
         spec = {"mode": "exec", "command": command, "repo": repo, "subdir": _subdir(root)}
@@ -2176,23 +2197,37 @@ def _mark_engine_unavailable(ctx: Context, jobs: list[dict]) -> None:
         job["engine_unavailable"] = None if isinstance(record, Exception) else record
 
 
+_NEW_JOB_SECONDS = 60  # a job this young may not have its S3 copy yet: ask the live session instead
+
+
 def _s3_rows_miss_local(ctx: Context, rows: list[dict]) -> bool:
     """True when a job this machine recorded on the current session is newer than the oldest S3 row but absent
-    from the rows (an image without `spec-live` shows a new job in S3 only after the mount syncs)."""
+    from the rows (an image without `spec-live` shows a new job in S3 only after the mount syncs).
+    Ids already confirmed absent (the live session was asked once) are not asked about again."""
     seen = {row["id"] for row in rows}
     if not seen or len(rows) < 1:
         return True
     oldest = min(seen)  # job ids start with a UTC timestamp
-    return any(job.session == ctx.state.session and job.id > oldest and job.id not in seen
+    absent = getattr(ctx, "_s3_absent", ())
+    return any(job.session == ctx.state.session and job.id > oldest and job.id not in seen and job.id not in absent
                for job in ctx.state.jobs)
+
+
+def _newest_local_job_is_new(ctx: Context) -> bool:
+    now = time.time()
+    return any(job.session == ctx.state.session and 0 <= now - job.started < _NEW_JOB_SECONDS for job in ctx.state.jobs)
 
 
 def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: str | None = None) -> int:
     """List recent jobs. select: keep only jobs it accepts (among the latest 20). as_json: JSON array on stdout."""
     fresh = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
-    jobs = _jobs_from_s3(ctx)
+    # A job started under a minute ago on this session may have no S3 copy yet: skip the listing that would be thrown away.
+    jobs = None if fresh and _newest_local_job_is_new(ctx) else _jobs_from_s3(ctx)
     if jobs is not None and fresh and _s3_rows_miss_local(ctx, jobs):
-        jobs = None  # an old image's job has no live copy yet: the live session knows it
+        # an old image's job has no live copy yet: the live session knows it, and is not asked about these ids by S3 again
+        ctx._s3_absent = set(getattr(ctx, "_s3_absent", ())) | {job.id for job in ctx.state.jobs
+                                                                  if job.session == ctx.state.session}
+        jobs = None
     if jobs is not None:
         jobs = _clean_rows(jobs)
     if jobs is None:

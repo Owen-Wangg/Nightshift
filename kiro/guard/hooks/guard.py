@@ -76,6 +76,11 @@ SCOPED_PACKAGE = re.compile(r"@[a-z0-9][a-z0-9._~-]*/[a-z0-9][a-z0-9._~-]*(@[\w.
 CLAUDE_UNSAFE_OPTS = {"--settings", "--setting-sources", "--dangerously-skip-permissions",
                       "--allow-dangerously-skip-permissions", "--permission-mode", "--mcp-config", "--bare",
                       "--plugin-dir", "--permission-prompt-tool"}
+# Test and lint tools that never run their arguments as commands; a plain `$VAR` after one is a file or option.
+RUNNER_PLAIN_TOOLS = {"pytest", "py.test", "ruff", "mypy", "black", "isort", "flake8", "pylint", "pyright",
+                      "coverage", "vitest", "jest", "tsc", "eslint", "prettier"}
+RUNNER_PLAIN_FLAGS = {"-q", "--quiet", "--frozen", "--locked", "--no-sync", "--offline", "--no-project", "--isolated"}
+RUNNER_ARG_VAR = re.compile(r"\$(\w+|\{\w+\})")
 PYTHON_RUNNERS = {"uv", "uvx", "pipx"}  # these start a .py file with python, never with a shell
 # Package managers whose dependency fetch can run git for a git URL in a manifest or lock file (package.json
 # "github:o/r", Cargo.toml git = ..., requirements.txt git+https://...), so the command line names no git.
@@ -1656,8 +1661,11 @@ def check_segment(seg, cwd, depth, indirect=False):
                 block("heredoc script mentions test files, workflows or kr-managed paths")
     if cmd in RUNNERS:
         # uv run, npx, poetry run ...: the command to run follows. Check every later word as a command start.
+        tool_seen = False
         for j in range(len(args)):
             if not args[j].startswith("-") and not is_op(args[j]):
+                if tool_seen and RUNNER_ARG_VAR.fullmatch(args[j]):
+                    continue  # `uv run pytest -q $F`: a plain variable after a known tool is its argument
                 if SCOPED_PACKAGE.fullmatch(args[j]) and not os.path.exists(resolve(expand_home(args[j]), cwd)):
                     if "anthropic-ai/claude-code" in args[j]:
                         check_claude_args(args[j + 1:])
@@ -1675,6 +1683,9 @@ def check_segment(seg, cwd, depth, indirect=False):
                             cmd in PYTHON_RUNNERS and args[j].lower().endswith(".py")):
                         continue
                 check_segment(args[j:], cwd, depth + 1, indirect)
+                if (not tool_seen and os.path.basename(args[j]) in RUNNER_PLAIN_TOOLS
+                        and all(a in RUNNER_SUBCOMMANDS or a in RUNNER_PLAIN_FLAGS for a in args[:j])):
+                    tool_seen = True  # only directly after the subcommand and flags that take no value
                 if is_linter(args[j], cwd) and not (j > 0 and args[j - 1] in RUNNER_VALUE_OPTS):
                     break  # `uvx --from shellcheck-py shellcheck f.sh`: the rest are files the linter reads
                     # (not when the word is an option's value: `uv run --directory shellcheck bash -c ...`)

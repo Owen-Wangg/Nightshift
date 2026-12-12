@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from .aws import parallel_map
 from .config import KrError, State, atomic_write, config_dir, file_lock, pool_topup_enabled
+from .gitlocal import _join
 from .output import say
 from .remote import new_session_id
 from .sessions import _refuse_unreadable, duration, probably_alive, rejected_session_id
@@ -186,7 +187,7 @@ def keep_claimed(session_id: str, every: float = CLAIM_SECONDS / 3):
         yield
     finally:
         done.set()
-        thread.join()
+        _join(thread)
 
 
 _HELD: dict[str, contextlib.ExitStack] = {}
@@ -310,7 +311,10 @@ def _spawn_topup(ctx: Context, count: int) -> None:
         log_path = config_dir() / "pool-topup.log"
         with contextlib.suppress(OSError):
             if log_path.stat().st_size > TOPUP_LOG_MAX:
-                log_path.write_bytes(b"")  # the log is for the latest failure only
+                try:
+                    log_path.write_bytes(b"")  # the log is for the latest failure only
+                except OSError:  # held by a previous child or a viewer (Windows): move it aside instead
+                    os.replace(log_path, log_path.with_name("pool-topup.log.old"))
         log = open(log_path, "ab")  # noqa: SIM115 - handed to the child, closed below
     except OSError:
         log = None
@@ -373,7 +377,7 @@ def _warm(ctx: Context, session_id: str, root, repo: dict, subdir, shared=None) 
         c._import_changes(ctx, remote, root, job_id, repo, False, shared, waker.join)
         waker.join()  # a no-op when _import_changes already joined (its error is raised once)
     except BaseException:
-        waker.thread.join()  # no wake may race the stop cmd_pool_start does for a failed warm-up
+        _join(waker.thread)  # no wake may race the stop cmd_pool_start does for a failed warm-up
         raise
     spec = {"mode": "exec", "command": WARM_COMMAND, "repo": repo, "subdir": None}
     c._start_recorded(ctx, remote, job_id, "exec", repo["slug"], "kr pool warm-up", spec)

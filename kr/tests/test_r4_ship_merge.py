@@ -1,4 +1,4 @@
-"""R4 ship/merge/gitlocal fixes: push without --atomic, Ctrl+C in merge, exact editable match, symlink targets,
+"""R4 ship/merge/gitlocal fixes: push of a branch the fork already deleted, Ctrl+C in merge, exact editable match, symlink targets,
 probe cache, and the merge result line on all three streaming paths."""
 from __future__ import annotations
 

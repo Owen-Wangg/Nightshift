@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import shlex
 import shutil
 import threading
@@ -225,6 +226,18 @@ def _report_image(report, runtime_image: str | None, latest: str, describe) -> N
         report("ok", f"Image: {describe(runtime_image)} (latest)")
 
 
+def _end_temporary(box: dict) -> None:
+    """Stop the short-lived session the probe started (not a session of yours that was already up). Never raises."""
+    remote, ctx = box.get("remote"), box.get("ctx")
+    if remote is None or ctx is None or remote.session_id == box.get("before"):
+        return
+    with contextlib.suppress(Exception):  # best effort; the idle timeout ends it anyway
+        if getattr(remote, "_woken", False):
+            remote.stop()
+        ctx.state.forget_session(remote.session_id)
+        ctx.state.save()
+
+
 def _start_runtime_probe(profile: str | None, region: str | None):
     """Start the runtime check on a thread. Returns a function that waits for it and gives (data, error)."""
     from .commands import KR_REMOTE, Context
@@ -234,7 +247,9 @@ def _start_runtime_probe(profile: str | None, region: str | None):
     def work() -> None:
         try:
             ctx = Context(profile, region)
+            box["ctx"], box["before"] = ctx, getattr(getattr(ctx, "state", None), "session", None)
             with ctx.tool_session() as remote:
+                box["remote"] = remote
                 box["data"] = remote.run_json(f"{KR_REMOTE} doctor")
         except BaseException as error:  # reported as a FAIL line by the caller
             box["error"] = error
@@ -243,9 +258,15 @@ def _start_runtime_probe(profile: str | None, region: str | None):
     thread.start()
 
     def join():
-        thread.join()
+        try:
+            while thread.is_alive():  # short slices: an untimed join ignores Ctrl+C on Windows
+                thread.join(0.2)
+        except BaseException:
+            _end_temporary(box)  # the worker is a daemon thread: its own `finally` may never run
+            raise
         return box.get("data"), box.get("error")
 
+    join.cancel = lambda: _end_temporary(box)  # type: ignore[attr-defined]
     return join
 
 
@@ -278,8 +299,13 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     # The runtime check boots a microVM (about 10 s) and does not depend on the AWS checks: start it now that the
     # login works (a failed login never boots one) and join it after them. Output order is unchanged.
     probe = None if quick else _start_runtime_probe(profile, region)
-    stack_params = _run_checks(session, cfg, profile, result)
-    _check_malformed_sessions(report)
+    try:
+        stack_params = _run_checks(session, cfg, profile, result)
+        _check_malformed_sessions(report)
+    except BaseException:  # Ctrl+C or an error while the probe runs: end its short-lived session
+        if probe is not None:
+            probe.cancel()
+        raise
 
     if probe is None:
         return _summary(result, quick=True)

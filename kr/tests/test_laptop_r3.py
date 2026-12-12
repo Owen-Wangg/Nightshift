@@ -27,7 +27,7 @@ def _patch_checks(monkeypatch, **fns):
 # ---------------------------------------------------------------- push main
 
 
-def test_push_main_is_not_atomic_and_rejected_main_raises(monkeypatch):
+def test_push_main_is_atomic_and_rejected_main_raises(monkeypatch):
     seen = []
 
     def fake(args, cwd=None, check=True):
@@ -39,7 +39,7 @@ def test_push_main_is_not_atomic_and_rejected_main_raises(monkeypatch):
     monkeypatch.setattr(ship, "run", fake)
     with pytest.raises(KrError, match="failed"):
         ship._push_main("/r", "origin", ["agent/a"])
-    assert "--atomic" not in seen[0]  # a branch the fork already deleted must not hold main back
+    assert "--atomic" in seen[0]  # a refused main must not let the deletes land
 
 
 # ---------------------------------------------------------------- Ctrl+C latency

@@ -168,7 +168,7 @@ This guide gives no prices. They change and differ by Region, and this repositor
 - A runtime log group created by AgentCore. `kr onboard` and `kr upgrade` set 30-day retention. Until then it is kept forever. `kr offboard` deletes it.
 - Two Token Vault API key providers and one workload identity. This repository does not say what they cost.
 
-**Per image build** (`kr admin build-image`): one source zip in the bucket's `build/` prefix (expires after 7 days) and one CodeBuild run on `BUILD_GENERAL1_SMALL` with `aws/codebuild/amazonlinux-aarch64-standard:3.0`, with a 30-minute timeout. The Dockerfile downloads Node.js, uv, the Playwright CLI and the Kiro CLI, and installs system packages, so builds use outbound traffic.
+**Per image build** (`kr admin build-image`): one source zip in the bucket's `build/` prefix (expires after 7 days) and one CodeBuild run on `BUILD_GENERAL1_LARGE` with `aws/codebuild/amazonlinux-aarch64-standard:3.0`, with a 30-minute timeout and a local Docker layer cache (`LOCAL_DOCKER_LAYER_CACHE`), so a rebuild after a small change reuses earlier layers. The LARGE size and the cache exist only after `kr admin deploy-base` has updated the stack, so run it once after upgrading kr; until then builds use the old settings. `kr admin build-image` prints the seconds each CodeBuild phase took. The Dockerfile downloads Node.js, uv, the Playwright CLI and the Kiro CLI, and installs system packages, so builds use outbound traffic.
 
 **Jobs:** `kr exec` uses no AI (no Bedrock or Kiro usage) but still uses session time. A job stops after 7 h 30 min by default (`JobTimeoutSeconds`, at most 8 hours).
 

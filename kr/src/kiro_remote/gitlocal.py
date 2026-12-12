@@ -532,7 +532,7 @@ def _capped_git(root, args, limit: int, env) -> object:
         proc.stderr.close()
         return error
     code = proc.wait()
-    reader.join()
+    _join(reader)
     proc.stdout.close()
     proc.stderr.close()
     return subprocess.CompletedProcess(proc.args, -1 if over else code, b"" if over else b"".join(chunks),
@@ -580,7 +580,7 @@ def probe(root: Path | str) -> Probe:
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        _join(thread)
     status = out["status"]
     if isinstance(status, Exception):
         raise status
@@ -638,10 +638,29 @@ def _needs_git_add(root: Path, wanted: list[tuple[str, str, bytes]]) -> bool:
     return len(values) < 2 * len(crlf_files) or any(value != "unspecified" for value in values)
 
 
-def _link_target(full: Path) -> str:
-    """A symlink's target as git stores it: Windows paths use `\\`, POSIX names may contain it."""
+def _join(thread: threading.Thread) -> None:
+    """Join in short slices: an untimed join blocks Ctrl+C on Windows until the thread ends."""
+    while thread.is_alive():
+        thread.join(0.2)
+
+
+def _link_target(full: Path) -> str | None:
+    """A symlink's target as git stores it: Windows paths use `\\`, POSIX names may contain it.
+    None on Windows for an absolute target (`\\?\\C:\\...`, a drive or a UNC path): it names a path on this
+    machine only and would be a dangling link on the VM, so the caller skips the link."""
     target = os.readlink(full)
-    return target.replace("\\", "/") if os.name == "nt" else target
+    if os.name != "nt":
+        return target
+    for prefix in ("\\\\?\\", "\\??\\", "//?/"):
+        if target.startswith(prefix):
+            target = target[len(prefix):]
+            if target.upper().startswith("UNC\\"):
+                return None
+            break
+    target = target.replace("\\", "/")
+    if target.startswith("/") or re.match(r"[A-Za-z]:", target):
+        return None
+    return target
 
 
 def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
@@ -675,7 +694,11 @@ def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
             rel.encode("utf-8")  # a name that is not UTF-8 cannot go through the JSON manifest
             info = full.lstat()
             if stat.S_ISLNK(info.st_mode):
-                mode, data = "120000", os.fsencode(_link_target(full))
+                target = _link_target(full)
+                if target is None:
+                    skipped.append(rel)
+                    continue
+                mode, data = "120000", os.fsencode(target)
             elif stat.S_ISREG(info.st_mode):
                 mode = "100755" if os.name != "nt" and info.st_mode & 0o111 else "100644"
                 data = full.read_bytes()
@@ -738,7 +761,7 @@ def deferred_cleanup():
     finally:
         _DEFER_CLEANUP.reset(token)
         for thread in threads:
-            thread.join()
+            _join(thread)
 
 
 def _other_snapshot_refs(root: Path, own: str) -> bool | None:

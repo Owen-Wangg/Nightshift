@@ -63,6 +63,7 @@ def test_skip_logic_and_all_overrides():
 def test_docs_only_skips_default():
     text = SCRIPT.read_text(encoding="utf-8")
     assert 'skip_step pytest-default "docs-only change' in text
+    assert "'^docs/(changes|research)/'" in text
     assert "DOCS_ONLY" in text
 
 
@@ -82,7 +83,7 @@ def test_test_guard_runs_the_precompiled_pyc():
 
 @pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell and nproc")
 @pytest.mark.parametrize("cores", ["8", "4"])
-def test_all_split_is_3_3_2_on_8_cores(cores, tmp_path):
+def test_all_split_is_5_5_5_on_8_cores(cores, tmp_path):
     """Extract the split block and run it with fake step lists: workers must not oversubscribe the cores."""
     text = SCRIPT.read_text(encoding="utf-8")
     start = text.index("HAVE_DEFAULT=0")
@@ -99,5 +100,5 @@ def test_all_split_is_3_3_2_on_8_cores(cores, tmp_path):
     r = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, check=False)
     nd, n310, gj = (int(x) for x in r.stdout.split())
     if cores == "8":
-        assert (nd, n310, gj) == (3, 3, 2)
-    assert nd + n310 + gj <= int(cores) + 1
+        assert (nd, n310, gj) == (5, 5, 5)
+    assert max(nd, n310, gj) < int(cores)  # never every core for each run (8 / 8 / 4 gave timing failures)

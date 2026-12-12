@@ -50,7 +50,9 @@ def client_config() -> BotoConfig:
         load_sdk()
         from botocore.config import Config as BotoConfig
 
-        _client_config = BotoConfig(connect_timeout=5, read_timeout=60,
+        # One pool connection per parallel read (POLL_WORKERS jobs x 3 reads, REPORT_WORKERS logs): botocore's
+        # default of 10 discards connections ("Connection pool is full") and pays a new TLS handshake for each.
+        _client_config = BotoConfig(connect_timeout=5, read_timeout=60, max_pool_connections=32,
                                     retries={"mode": "standard", "total_max_attempts": 3})
     return _client_config
 

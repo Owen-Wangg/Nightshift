@@ -437,7 +437,7 @@ class Remote:
         client = self._http_client()
         start = time.monotonic()
         deadline = start + WAKE_RETRY_SECONDS if deadline is None else min(deadline, start + WAKE_RETRY_SECONDS)
-        delay = 1.0
+        delay = None  # the first pause: 0.5 s for a start conflict (it clears fast), 1 s for throttling
         while True:
             try:
                 client.invoke_agent_runtime(agentRuntimeArn=self.runtime_arn, runtimeSessionId=self.session_id,
@@ -448,6 +448,10 @@ class Remote:
                     busy = error.response.get("Error", {}).get("Code") in _WAKE_RETRY_CODES
                 else:  # ReadTimeout, ConnectionError and similar: the same backoff and deadline
                     busy = _transient(error) and not isinstance(error, KrError)
+                if delay is None:
+                    conflict = isinstance(error, ClientError) and \
+                        error.response.get("Error", {}).get("Code") == "RetryableConflictException"
+                    delay = 0.5 if conflict else 1.0
                 pause = delay + random.random()  # jitter, so parallel commands don't retry in step
                 if _unreachable(error):  # never got an answer from AWS: fail fast
                     deadline = min(deadline, start + WAKE_OFFLINE_SECONDS)
