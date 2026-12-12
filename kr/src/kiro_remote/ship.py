@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import merge as mg
 from . import merge_remote as mr
+from .aws import start_daemon, wait_polling
 from .config import KrError
 from .gitlocal import parse_github, remotes, repo_root
 from .output import say
@@ -118,6 +119,7 @@ def check_main(root: Path, det: dict) -> None:
         fetches = [pool.submit(git, root, "fetch", remote, MAIN) for remote in (fr, ur)]
         has_main = run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{MAIN}"], cwd=root,
                        check=False).returncode == 0
+        wait_polling(fetches)
         errors = [f.exception() for f in fetches]
     if not has_main:
         raise KrError(f"There is no local {MAIN} branch.")
@@ -292,7 +294,7 @@ def prefetch_deletable(root: Path, remote: str, branches: list[str], into: str) 
 def _push_main(root: Path, remote: str, gone: list[str]) -> set[str]:
     """One `git push` that sends main and deletes `gone`. Returns the deleted names. A main that did not go
     raises the same error `git push remote main:main` did."""
-    args = ["git", "push", "--porcelain", remote, f"{MAIN}:{MAIN}"] + [f":refs/heads/{n}" for n in gone]  # `:ref` deletes; --delete would hit main too
+    args = ["git", "push", "--porcelain", "--atomic", remote, f"{MAIN}:{MAIN}"] + [f":refs/heads/{n}" for n in gone]  # `:ref` deletes; --delete would hit main too
     res = run(args, cwd=root, check=False)
     ok, main_ok = set(), res.returncode == 0
     for line in (res.stdout or "").splitlines():
@@ -360,28 +362,32 @@ def preflight(root: Path, upstream: str | None, wake=None, stop=None) -> dict:
     alongside; its own failure is ignored (the merge job wakes the session again). When a check fails, `stop`
     (optional) is called after wake finished, so a session woken only for this ship does not idle.
     """
-    pool = ThreadPoolExecutor(max_workers=4)
+    pool = ThreadPoolExecutor(max_workers=3)
+    wake_f = start_daemon(wake) if wake else None  # a daemon thread: Ctrl+C never waits for a 150 s wake
     try:
-        wake_f = pool.submit(wake) if wake else None
-        try:
-            det_f, clean_f = pool.submit(detect, root, upstream), pool.submit(check_clean, root)
-            clean_err = clean_f.exception()
-            det = det_f.result()
-            if clean_err:
-                raise clean_err
-            main_f, base_f = pool.submit(check_main, root, det), pool.submit(check_base, root, det)
-            main_err, base_err = main_f.exception(), base_f.exception()
-            if main_err or base_err:
-                raise main_err or base_err
-            return det
-        except BaseException:
-            if wake_f is not None:
-                wake_f.exception()
-            if stop:
-                stop()
-            raise
+        det_f, clean_f = pool.submit(detect, root, upstream), pool.submit(check_clean, root)
+        wait_polling([det_f, clean_f])
+        clean_err = clean_f.exception()
+        det = det_f.result()
+        if clean_err:
+            raise clean_err
+        main_f, base_f = pool.submit(check_main, root, det), pool.submit(check_base, root, det)
+        wait_polling([main_f, base_f])
+        main_err, base_err = main_f.exception(), base_f.exception()
+        if main_err or base_err:
+            raise main_err or base_err
+        if wake_f is not None:
+            wait_polling([wake_f])
+        return det
+    except BaseException as error:
+        pool.shutdown(wait=False, cancel_futures=True)
+        if wake_f is not None and isinstance(error, Exception):
+            wait_polling([wake_f])  # a failed check: let the wake end first; Ctrl+C here is not blocked
+        if stop:
+            stop()
+        raise
     finally:
-        pool.shutdown(wait=True)
+        pool.shutdown(wait=False)
 
 
 def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str | None, upstream: str | None,
@@ -426,12 +432,19 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
     head = tested_head(root, det, into, result)
     fr, ur = det["fork_remote"], det["upstream_remote"]
     # Reads the clean-up needs (the fork's default branch, the branches to delete) run while the PR is merged.
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        early = pool.submit(prefetch_deletable, root, fr, [*result.get("merged", []), into], into)
-        try:
-            url = open_and_merge_pr(root, det, into, title, head, result.get("test_exit"), no_test)
-        finally:
-            early.exception()  # never leave the fetch running into the next git call
+    pool = ThreadPoolExecutor(max_workers=1)
+    early = pool.submit(prefetch_deletable, root, fr, [*result.get("merged", []), into], into)
+    try:
+        url = open_and_merge_pr(root, det, into, title, head, result.get("test_exit"), no_test)
+    except BaseException as error:
+        if isinstance(error, Exception):
+            wait_polling([early])  # never leave the fetch running into the next git call
+        else:
+            pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        pool.shutdown(wait=False)
+    wait_polling([early])
     # Tests count as passed only if they ran, exited 0, and ran on the head that was merged (checked above).
     tested_sha = str(result.get("head") or "")
     passed = bool(test) and result.get("test_exit") == 0 and tested_sha == head

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import glob
 import hashlib
 import itertools
 import json
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 EXIT_OK = 0
 EXIT_ERROR = 2
@@ -221,20 +223,92 @@ def warm_venv_path(wt, git, env, cache_root=None):
     return os.path.join(root, venv_key(lock, f"py{sys.version_info[0]}.{sys.version_info[1]}"))
 
 
-def run_test_command(command, wt, git, env=None, cache_root=None):
+LOCK_WAIT_SECONDS = float(os.environ.get("KR_VENV_LOCK_WAIT", "120"))
+LOCK_POLL_SECONDS = 0.5
+
+
+def drop_stale_editables(venv, exists=os.path.exists):
+    """Remove the install records of editable projects whose source folder is gone (the worktree of an earlier
+    merge). Without this the next `uv run` finds a dangling .pth and a dist-info that claims the project is
+    installed. Returns the names removed; never raises."""
+    removed = []
+    try:
+        dists = glob.glob(os.path.join(venv, "lib*", "python*", "site-packages", "*.dist-info"))
+        dists += glob.glob(os.path.join(venv, "Lib", "site-packages", "*.dist-info"))
+        for dist in dists:
+            try:
+                with open(os.path.join(dist, "direct_url.json"), encoding="utf-8") as handle:
+                    info = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            url = info.get("url", "") if isinstance(info, dict) else ""
+            dir_info = info.get("dir_info") if isinstance(info, dict) else None
+            if not (isinstance(dir_info, dict) and dir_info.get("editable") and url.startswith("file://")):
+                continue
+            source = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+            if os.name == "nt" and re.match(r"^/[A-Za-z]:", source):
+                source = source[1:]
+            if exists(source):
+                continue
+            site = os.path.dirname(dist)
+            name = os.path.basename(dist)[: -len(".dist-info")].rsplit("-", 1)[0].replace("-", "_").lower()
+            shutil.rmtree(dist, ignore_errors=True)
+            for leftover in glob.glob(os.path.join(site, "__editable__*" + glob.escape(name) + "*")):
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
+            removed.append(name)
+    except OSError:
+        pass
+    return removed
+
+
+def acquire_venv_lock(lock, wait=None, clock=time.monotonic, sleep=time.sleep, out=None):
+    """Take the flock without blocking forever: poll LOCK_NB, say once that another test run holds it, and give up
+    after `wait` seconds (False). `clock` and `sleep` are injectable."""
+    import fcntl
+
+    limit = LOCK_WAIT_SECONDS if wait is None else wait
+    out = out or say
+    started, told = clock(), False
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except (BlockingIOError, PermissionError):
+            pass
+        waited = clock() - started
+        if waited >= limit:
+            return False
+        if not told:
+            out("[merge] waiting for another test run (venv lock)")
+            told = True
+        sleep(min(LOCK_POLL_SECONDS, max(0.0, limit - waited)))
+
+
+def run_test_command(command, wt, git, env=None, cache_root=None, lock_wait=None, clock=time.monotonic,
+                     sleep=time.sleep):
     """Run the --test command in `wt` and return its exit code (pipefail: "pytest | tail" must fail when pytest
     fails). With a warm venv path the command sees UV_PROJECT_ENVIRONMENT, and a flock keeps two merges on the
-    same VM from syncing one venv at the same time."""
+    same VM from syncing one venv at the same time. The wait for the flock is capped (LOCK_WAIT_SECONDS); after
+    that the command runs with a fresh private venv that is deleted afterwards. Editable installs that point at a
+    deleted worktree are dropped before the run."""
     env = dict(os.environ if env is None else env)
-    venv, lock = warm_venv_path(wt, git, env, cache_root), None
+    venv, lock, private = warm_venv_path(wt, git, env, cache_root), None, None
     if venv:
         try:
-            import fcntl
-
             os.makedirs(os.path.dirname(venv), exist_ok=True)
             lock = open(venv + ".lock", "a")  # noqa: SIM115 - held across the test run
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            env["UV_PROJECT_ENVIRONMENT"] = venv
+            if acquire_venv_lock(lock, lock_wait, clock, sleep):
+                drop_stale_editables(venv)
+                env["UV_PROJECT_ENVIRONMENT"] = venv
+            else:
+                lock.close()
+                lock = None
+                say("[merge] venv lock still busy: using a fresh venv for this run")
+                private = tempfile.mkdtemp(prefix="kr-venv-")
+                env["UV_PROJECT_ENVIRONMENT"] = os.path.join(private, "venv")
         except (OSError, ImportError):
             if lock:
                 lock.close()
@@ -244,6 +318,8 @@ def run_test_command(command, wt, git, env=None, cache_root=None):
     finally:
         if lock:
             lock.close()  # closing releases the flock
+        if private:
+            shutil.rmtree(private, ignore_errors=True)
 
 
 def ls_heads(git, remote):

@@ -157,7 +157,7 @@ def branch_intents(ctx, slug: str, branches: list[str]) -> dict[str, str]:
         for job in c._jobs_from_s3(ctx, 50) or []:
             if job.get("mode") != "run" or job.get("repo") != slug:
                 continue
-            text = c._s3_text(s3, ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job["id"]) + "result.json")
+            text = c._s3_first(s3, ctx.cfg.bucket, job_prefix(ctx.cfg.developer, job["id"]), ("result-live", "result.json"))
             try:
                 branch = json.loads(text or "").get("branch")
             except (ValueError, AttributeError):
@@ -215,6 +215,9 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
     spec = {"mode": "exec", "command": command, "repo": exec_repo, "subdir": None}
     shell = c._OneShell(ctx, remote, job_id, "exec", exec_repo["slug"], summary, spec, False)
     awake = not ours
+    # exec-run streams the job's output while the import call runs, so capture stdout from here on: the
+    # KR_MERGE_RESULT line can arrive before follow() is called.
+    tee = _Tee(sys.stdout)
     if ours:  # a session that is probably still up needs no wake: open the shell while the import is prepared
         with contextlib.suppress(Exception):
             awake = remote.session_id == before and ctx.state.session_is_fresh(ctx.cfg.idle_timeout)
@@ -223,7 +226,8 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
             getattr(remote, "preopen", lambda: None)()
         var = c._ONESHELL.set(shell)
         try:
-            c._import_changes(ctx, remote, root, job_id, exec_repo, False, **({"commit": commit} if commit else {}))
+            with contextlib.redirect_stdout(tee):  # type: ignore[type-var]
+                c._import_changes(ctx, remote, root, job_id, exec_repo, False, **({"commit": commit} if commit else {}))
         finally:
             c._ONESHELL.reset(var)
         if not shell.recorded:  # a runtime without exec-run: import-bundle ran, now start
@@ -232,7 +236,6 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
         getattr(remote, "close_preopen", lambda: None)()
     if not shell.announced:
         say(f"Job {job_id}: {summary}")
-    tee = _Tee(sys.stdout)
     try:
         with contextlib.redirect_stdout(tee):  # type: ignore[type-var]
             state = c.follow(remote, job_id, reader=shell.reader) if shell.recorded else c.follow(remote, job_id)

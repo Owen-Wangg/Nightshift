@@ -731,14 +731,16 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             timeout_minutes: float | None = None, allow_overlap: bool = False,
             engine: str | None = None, max_usd: float | None = None, _session: str | None = None,
             _indexes: list[int] | None = None, _ready: threading.Event | None = None,
-            wait: bool = False, report: bool = False, tail: int = 20) -> int:
+            wait: bool = False, report: bool = False, tail: int = 20,
+            _started_out: list[str] | None = None) -> int:
     """Start one background job per prompt line, all with the same repo and base.
 
     With --new-session and idle warm pool sessions, the jobs are spread over them (round robin, at most
     pool.FAN_JOBS_PER_VM per session) instead of all going to one microVM; groups without an idle pool
     session get a new session id, so every group has its own microVM and the cold starts run in parallel.
     _session and _indexes are the spread's own calls: one session and the prompt lines it takes. _ready is
-    set once the jobs are started (before any --stop-when-done wait).
+    set once the jobs are started (before any --stop-when-done wait). _started_out collects the started job
+    ids for the spread, which waits once for all groups in the main thread.
 
     Wakes the session once and starts every job in a single `kr-remote start-many` call. A runtime
     image without that command gets one `kr run` per prompt instead.
@@ -767,6 +769,9 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
         cap = max_usd if max_usd is not None else DEFAULT_JOB_MAX_USD
         say(f"Worst case: {len(entries)} jobs x ${cap:g} per job = ${len(entries) * cap:,.2f} of Claude spend"
             + ("" if max_usd is not None else " (the stack's default cap, JobMaxUsd; lower it with --max-usd)") + ".")
+    if not new_session and _session is None and len(entries) > FAN_JOBS_PER_VM:
+        say(f"Hint: {len(entries)} jobs on one microVM share its CPUs and memory. --new-session spreads them "
+            f"(at most {FAN_JOBS_PER_VM} per VM); for one test suite, kr shard splits it over several microVMs.")
     if new_session and _session is None:
         groups = fan_groups(ctx, len(entries), repo.slug)
         needed = -(-len(entries) // FAN_JOBS_PER_VM)
@@ -894,7 +899,9 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
         else:
             code = _stop_when_done(ctx, remote, started,
                                    FAN_TIMEOUT_MINUTES if timeout_minutes is None else timeout_minutes)
-    if wait and started:
+    if _started_out is not None:
+        _started_out.extend(started)
+    elif wait and started:
         from .wait import cmd_wait
 
         code = cmd_wait(ctx, started, timeout_minutes, report=report, tail=tail)
@@ -951,11 +958,22 @@ def _fan_spread(ctx: Context, groups: list[tuple[str, list[int]]], kwargs: dict)
         f"(at most {FAN_JOBS_PER_VM} per session).")
     results: list[tuple[int, str | None]] = [(0, None)] * len(groups)
     ready = [threading.Event() for _ in groups]
+    kwargs = dict(kwargs)
+    wait = bool(kwargs.pop("wait", False))  # one wait for all groups, in the main thread, after the join
+    report, tail = kwargs.pop("report", False), kwargs.pop("tail", 20)
+    started: list[str] = []
+    started_lock = threading.Lock()
+
+    class _Sink(list):
+        def extend(self, items):
+            with started_lock:
+                started.extend(items)
 
     def run(slot: int) -> None:
         session, indexes = groups[slot]
         try:
-            results[slot] = (cmd_fan(ctx, _session=session, _indexes=indexes, _ready=ready[slot], **kwargs), None)
+            results[slot] = (cmd_fan(ctx, _session=session, _indexes=indexes, _ready=ready[slot],
+                                       _started_out=_Sink(), **kwargs), None)
         except KrError as error:
             results[slot] = (0, str(error))
         except BaseException as error:  # noqa: BLE001 - a thread must report, not vanish
@@ -986,10 +1004,15 @@ def _fan_spread(ctx: Context, groups: list[tuple[str, list[int]]], kwargs: dict)
             _release_hold(session)
     if interrupted:
         return 130
+    codes = [code for code, _ in results]
+    if wait and started:
+        from .wait import cmd_wait
+
+        codes.append(cmd_wait(ctx, started, kwargs.get("timeout_minutes"), report=report, tail=tail))
     problems = [problem for _, problem in results if problem]
     if problems:
         raise KrError("\n".join(problems))
-    return max(code for code, _ in results)
+    return 1 if 1 in codes else max(codes)  # a failed job (1) is not hidden by a stopped group (125)
 
 
 def _record_started_after_interrupt(ctx: Context, remote: Remote, slug: str, jobs: list[tuple[str, dict]],
@@ -1252,7 +1275,7 @@ def _keep_old_guards(ctx: Context, old_job: str, protect_tests: bool, role: str 
     """A handoff starts a new job: it keeps protect_tests and the role of the old job's spec.json (read from S3),
     so the handoff is not less guarded than the job it continues. Flags given on the command line still apply."""
     try:
-        text = _s3_text(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, old_job) + "spec.json")
+        text = _s3_first(ctx.s3(), ctx.cfg.bucket, job_prefix(ctx.cfg.developer, old_job), ("spec-live", "spec.json"))
         old = json.loads(text) if text else {}
     except Exception as error:  # noqa: BLE001 - S3 or a malformed spec: say so, the flags given still apply
         say(f"Couldn't read job {old_job[-4:]}'s settings ({strip_urls(str(error))}); "
@@ -1825,6 +1848,16 @@ def _s3_text(s3, bucket: str, key: str) -> str | None:
     return _s3_get(s3, bucket, key)[0]
 
 
+def _s3_first(s3, bucket: str, prefix: str, names: tuple[str, ...]) -> str | None:
+    """The first of the job's objects that exists. kr-remote puts the `*-live` copies at once, the mounted
+    files arrive about a minute later (or never on an old image), so the live name comes first."""
+    for name in names:
+        text = _s3_text(s3, bucket, prefix + name)
+        if text:
+            return text
+    return None
+
+
 def _s3_exists(s3, bucket: str, key: str) -> bool:
     """True when the object exists (a head request, no body). Any error but "missing" is raised."""
     try:
@@ -1992,7 +2025,7 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
         return _s3_text(s3, bucket, prefix + name)
 
     try:
-        spec = json.loads(get("spec.json") or "")
+        spec = json.loads(_s3_first(s3, bucket, prefix, ("spec-live", "spec.json")) or "")
     except ValueError:
         return None
     if not isinstance(spec, dict):

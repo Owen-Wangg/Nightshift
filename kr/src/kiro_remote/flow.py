@@ -38,8 +38,8 @@ from .config import ENGINES, KrError
 DEFAULT_MAX_JOBS = 8
 DEFAULT_FIX_ROUNDS = 2
 HARD_MAX_FIX_ROUNDS = 5
-POLL_SECONDS = 15.0  # longest wait between polls while more than FEW_JOBS jobs run
-POLL_FEW_SECONDS = 6.0  # longest wait while at most FEW_JOBS jobs run
+POLL_SECONDS = 4.0  # longest wait between polls while more than FEW_JOBS jobs run
+POLL_FEW_SECONDS = 2.0  # longest wait while at most FEW_JOBS jobs run
 FEW_JOBS = 4
 
 
@@ -1278,19 +1278,20 @@ def wait_for_batch(requests: Sequence[JobRequest], started: Mapping[str, Started
     polls = 0
     while waiting:
         items = list(waiting.items())
+        pass_error: KrError | None = None
         for (key, job_id), found in zip(items, parallel_map(lambda item: reader.read(item[1]), items)):
             if isinstance(found, KrError):
-                # One throttled or dropped S3 read must not abort a multi-hour flow; give up after repeats.
-                read_errors += 1
-                if read_errors >= MAX_READ_ERRORS:
-                    raise found
+                pass_error = pass_error or found  # counted once per poll pass, below
                 continue
             if isinstance(found, Exception):
                 raise found
-            read_errors = 0
             if found is not None:
                 results[key] = dataclasses.replace(found, job_id=job_id)
                 del waiting[key]
+        # One throttled or dropped S3 moment fails every read of a pass: that is one error, not one per job.
+        read_errors = read_errors + 1 if pass_error is not None else 0
+        if read_errors >= MAX_READ_ERRORS and pass_error is not None:
+            raise pass_error
         if not waiting:
             break
         if monotonic() >= deadline:
@@ -1366,8 +1367,13 @@ class _Pipeline:
         waiting = sum(1 for r in state.pending if r.kind in ("work", "fix")  # tests still to come in this batch
                       and r.key not in self.digested and r.key != request.key)
         if request.kind == "test":
-            if result.job_id is None and state.start_retries < MAX_START_RETRIES:
-                return None  # advance starts it again without a fix round
+            if result.job_id is None:
+                if state.start_retries >= MAX_START_RETRIES or not self._room(1 + waiting + TAIL_JOBS):
+                    return None  # advance decides (it stops or retries within its own limits)
+                # Start it again at once, without a fix round: the key advance would use for this retry, so the
+                # batch takes the job over; advance counts the retry (start_retries) once, as before.
+                return _test_request(dataclasses.replace(scratch, fix_rounds=rnd), request.task,
+                                     state.start_retries + 1)
             scratch = self.scratch = _apply_test(scratch, request, result)
             failing = bool(_issues(_task(scratch, request.task)))
         else:
@@ -1403,21 +1409,22 @@ class _Pipeline:
         done = []
         open_jobs = [(key, info) for key, (_, info) in list(self.jobs.items())
                      if key not in self.results and info.job_id is not None]
+        pass_error: KrError | None = None
         for (key, info), found in zip(open_jobs, parallel_map(lambda item: self.reader.read(item[1].job_id), open_jobs)):
             if isinstance(found, KrError):
-                # One throttled or dropped S3 read must not abort a multi-hour flow; give up after repeats.
-                self.read_errors += 1
-                if self.read_errors >= MAX_READ_ERRORS:
-                    raise found
+                pass_error = pass_error or found  # counted once per poll pass, below
                 continue
             if isinstance(found, Exception):
                 raise found
-            self.read_errors = 0
             if found is not None:
                 self.results[key] = dataclasses.replace(found, job_id=info.job_id)
                 done.append(key)
                 if self.on_finish:
                     self.on_finish(info.job_id)
+        if open_jobs:  # one throttled S3 moment fails every read of a pass: that is one error, not one per job
+            self.read_errors = self.read_errors + 1 if pass_error is not None else 0
+            if pass_error is not None and self.read_errors >= MAX_READ_ERRORS:
+                raise pass_error
         return done
 
     def run_batch(self, state: FlowState) -> dict[str, JobResult]:

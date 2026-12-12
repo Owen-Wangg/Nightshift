@@ -8,6 +8,7 @@ skipped; the script always exits 0. Every step logs "[warmup] <name> <seconds>s 
 
 import os
 import shutil
+import signal
 import subprocess  # nosec B404 - runs fixed local tools
 import sys
 import tempfile
@@ -221,7 +222,42 @@ def warm_chromium() -> bool:
                 read_file(os.path.join(dirpath, file_name))
             except OSError:
                 pass
-    return run([binary, "--headless", "--no-sandbox", "--disable-gpu", "--dump-dom", "about:blank"], strict=True)
+    return run_chromium(binary)
+
+
+def run_chromium(binary: str) -> bool:
+    """One headless run in its own session with a throwaway profile. The whole process group is killed after the
+    run (zygote, gpu and utility helpers outlive a killed parent) and the profile folder is removed."""
+    if remaining() <= 0:
+        return False
+    profile = tempfile.mkdtemp(prefix="kr-chromium-")
+    args = [binary, "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+            f"--user-data-dir={profile}", "--dump-dom", "about:blank"]
+    proc = None
+    try:
+        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,  # nosec B603
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            return proc.wait(timeout=max(0.1, min(STEP_SECONDS, remaining()))) == 0
+        except subprocess.TimeoutExpired:
+            return False
+    finally:
+        if proc is not None:
+            kill_group(proc)
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+def kill_group(proc) -> None:
+    """SIGKILL the process group the child leads (it called setsid), then reap the child."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def warm_node_tools() -> bool:

@@ -133,10 +133,9 @@ def test_chromium_reads_tree_then_runs_headless_on_about_blank(monkeypatch, tmp_
     (tree / "icudtl.dat").write_bytes(b"y")
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
     calls = []
-    monkeypatch.setattr(wu, "run", lambda args, **kw: calls.append((args, kw)) or True)
+    monkeypatch.setattr(wu, "run_chromium", lambda binary: calls.append(binary) or True)
     assert wu.warm_chromium() is True
-    assert calls[0][0][0] == str(tree / "chrome") and "--headless" in calls[0][0] and calls[0][0][-1] == "about:blank"
-    assert calls[0][1] == {"strict": True}
+    assert calls == [str(tree / "chrome")]  # args, session and profile: test_warmup_chromium.py
 
 
 def test_no_warmup_command_starts_after_the_deadline(monkeypatch, tmp_path):

@@ -219,7 +219,7 @@ def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | 
         return meta.get("result")
     meta["result_tries"] = tries = meta.get("result_tries", 0) + 1
     try:
-        data = json.loads(_s3_text(s3, bucket, prefix + RESULT_NAME) or "null")
+        data = json.loads(_s3_text(s3, bucket, prefix + "result-live") or _s3_text(s3, bucket, prefix + RESULT_NAME) or "null")
     except ValueError:
         data = None
     if isinstance(data, dict):
@@ -435,7 +435,7 @@ def parse_branch(text: str, slugs=None) -> str | None:
 def read_meta(s3, bucket: str, prefix: str) -> dict:
     """The parts of a job that never change once written: its spec and started_at."""
     try:
-        spec = json.loads(_s3_text(s3, bucket, prefix + "spec.json") or "{}")
+        spec = json.loads(_s3_text(s3, bucket, prefix + "spec-live") or _s3_text(s3, bucket, prefix + "spec.json") or "{}")
     except ValueError:
         spec = {}
     return {"spec": spec if isinstance(spec, dict) else {},

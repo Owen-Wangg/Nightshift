@@ -24,6 +24,7 @@ POLL_SECONDS = 3  # longest wait between checks; the first ones are shorter (pol
 FIRST_POLL_SECONDS = 0.5  # first two waits: 0.5, 0.5, 1, 2, then 3 s
 REPORT_TAIL_LINES = 20  # default for --tail
 TIMEOUT_EXIT = 124  # like timeout(1), so a script can tell "still running" from "failed"
+SETTLE_CAP_SECONDS = 60  # a missing or short output-final.log is retried until the exit code is this old
 MAX_READ_FAILURES = 5  # S3 reads that fail in a row before kr gives up
 
 
@@ -112,6 +113,7 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
     failures = 0
     polls = 0
     reported: set[str] = set()
+    first_seen: dict[str, float] = {}
     try:
         while True:
             try:
@@ -133,7 +135,7 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                     states[job_id] = state
                 failures = 0
                 if report:
-                    _report_new(ctx, s3, bucket, ids, states, reported, tail)
+                    _report_new(ctx, s3, bucket, ids, states, reported, tail, clock=clock, first_seen=first_seen)
             except (BotoCoreError, ClientError) as error:
                 hint = login_hint(error, getattr(ctx.cfg, "profile", None))
                 if hint and not isinstance(error, (BotoConnectionError, HTTPClientError, ReadTimeoutError)):
@@ -145,7 +147,8 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
                     raise KrError(f"Couldn't read job state from S3 {failures} times in a row "
                                   f"({strip_urls(str(error))}). The jobs keep running; try again.") from error
             finished = [is_done(states[j]) for j in ids]
-            if (any(finished) if any_job else all(finished)):
+            pending = report and any(is_done(states[j]) and j not in reported for j in ids)
+            if not pending and (any(finished) if any_job else all(finished)):
                 break
             if deadline is not None and clock() >= deadline:
                 _print(ids, states)
@@ -169,18 +172,39 @@ _AGENT_BRANCH = re.compile(r"\bagent/[A-Za-z0-9._/-]*[A-Za-z0-9_]")
 
 
 def log_branch(lines: list[str]) -> str:
-    """The branch the job pushed, read from its log: the last `git push` result line (`... -> branch`), else
-    the last `agent/...` name mentioned. "-" when none."""
-    for line in reversed(lines):
-        hit = _PUSH_TARGET.search(line)
-        if hit and "HEAD" not in hit.group(1) and ("[new branch]" in line or ".." in line or "[" in line
-                                                    or line.strip().startswith("*")):
-            return hit.group(1)
+    """The branch the job pushed, read from its log: the last `git push` result line (`... -> branch`) under a
+    `To <url>` header (`From <url>` fetch blocks are ignored), else the last `agent/...` name mentioned.
+    "-" when none."""
+    pushed = []
+    in_push = False
+    for line in lines:
+        if line.startswith("To "):
+            in_push = True
+        elif line.startswith("From "):
+            in_push = False
+        elif in_push:
+            hit = _PUSH_TARGET.search(line)
+            if hit and "HEAD" not in hit.group(1) and ("[new branch]" in line or ".." in line or "[" in line
+                                                        or line.strip().startswith("*")):
+                pushed.append(hit.group(1))
+    if pushed:
+        return pushed[-1]
     for line in reversed(lines):
         found = _AGENT_BRANCH.findall(line)
         if found:
             return found[-1]
     return "-"
+
+
+_ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def clean_log_lines(text: str) -> list[str]:
+    """The log's lines without terminal escape sequences or control characters (a job log is untrusted text);
+    split on "\n" only, so a form feed or U+2028 doesn't cut a line in two."""
+    text = _ANSI.sub("", text.replace("\r\n", "\n"))
+    return [_CONTROL.sub("", line) for line in text.split("\n")]
 
 
 def log_summary(lines: list[str]) -> str:
@@ -193,23 +217,40 @@ def log_summary(lines: list[str]) -> str:
     return next((x.strip()[:200] for x in lines if x.strip()), "-")
 
 
-def _report_new(ctx, s3, bucket: str, ids: list[str], states: dict[str, str], reported: set[str], tail: int) -> None:
-    """Print the report of every job that has just ended, once: id, exit code, branch, summary, log tail."""
-    from .commands import _final_log
+def _report_new(ctx, s3, bucket: str, ids: list[str], states: dict[str, str], reported: set[str], tail: int,
+                *, clock=time.time, first_seen: dict[str, float] | None = None) -> None:
+    """Print the report of every job that has just ended, once: id, exit code, branch, summary, log tail.
+    A finished job whose output-final.log is missing or shorter than the log-size says, and whose exit code is
+    under SETTLE_CAP_SECONDS old, stays unreported: the log is still syncing, the next poll asks again."""
+    from .commands import _final_log, _s3_get
 
+    first_seen = first_seen if first_seen is not None else {}
     for job_id in ids:
         state = states[job_id]
         if job_id in reported or not is_done(state):
             continue
-        reported.add(job_id)
-        code = state.split(":", 1)[1] if state.startswith("finished:") else "stopped"
+        finished = state.startswith("finished:")
+        prefix = job_prefix(ctx.cfg.developer, job_id)
+        code = state.split(":", 1)[1] if finished else "stopped"
         try:
-            found = _final_log(s3, bucket, job_prefix(ctx.cfg.developer, job_id))
+            found = _final_log(s3, bucket, prefix)
         except (BotoCoreError, ClientError) as error:
-            found, note = None, strip_urls(str(error))
+            found, note, failed = None, strip_urls(str(error)), True
         else:
-            note = "output-final.log not found"
-        lines = found[0].splitlines() if found else []
+            note, failed = "output-final.log not found", False
+        if finished and not failed and (found is None or found[1] is not None):
+            now = clock()
+            seen = first_seen.setdefault(job_id, now)
+            try:
+                modified = _s3_get(s3, bucket, prefix + "exit_code-live")[1] or _s3_get(s3, bucket, prefix + "exit_code")[1]
+            except (BotoCoreError, ClientError):
+                modified = None
+            if now - (modified or seen) < SETTLE_CAP_SECONDS and now - seen < SETTLE_CAP_SECONDS:
+                continue  # not reported yet: try again on the next poll
+        reported.add(job_id)
+        lines = clean_log_lines(found[0]) if found else []
+        if lines and not lines[-1]:
+            lines.pop()  # the text's final newline
         print(f"== {job_id}  exit {code}  branch {log_branch(lines)}")
         print(f"   summary: {log_summary(lines) if lines else '(' + note + ')'}")
         for line in lines[-tail:] if tail > 0 else []:

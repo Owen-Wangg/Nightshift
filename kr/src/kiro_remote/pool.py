@@ -161,13 +161,12 @@ def is_busy(ctx: Context, session_id: str, jobs=None) -> bool:
 def busy_sessions(ctx: Context, state: State, idle_timeout: int, now: float) -> frozenset[str]:
     """Ids of recorded sessions that look idle by kr's own clock but run a job without an exit code.
     Only those are looked up (one S3 read per job), so a listing of fresh sessions costs nothing."""
-    found = set()
-    for record in state.sessions:
-        if record.id in state.stopped or probably_alive(record, idle_timeout, now):
-            continue
-        if any(job.session == record.id for job in state.jobs) and is_busy(ctx, record.id, state.jobs):
-            found.add(record.id)
-    return frozenset(found)
+    ids = [r.id for r in state.sessions
+           if r.id not in state.stopped and not probably_alive(r, idle_timeout, now)
+           and any(job.session == r.id for job in state.jobs)]
+    # one round of S3 reads for all sessions together; an error counts as busy, like in is_busy
+    return frozenset(i for i, busy in zip(ids, parallel_map(lambda i: is_busy(ctx, i, state.jobs), ids))
+                     if busy is not False)
 
 
 @contextlib.contextmanager
@@ -302,11 +301,21 @@ def _spawn_topup(ctx: Context, count: int) -> None:
     argv += ["pool", "start", str(count)]
     kwargs: dict = {}
     if sys.platform == "win32":
-        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: DETACHED_PROCESS gives every git/aws child its own console window
+        kwargs["creationflags"] = 0x08000000 | 0x00000200
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     env={**os.environ, TOPUP_ENV: "1"}, **kwargs)
+    try:  # the child's output goes to a log: a broken profile or path is otherwise invisible
+        log = open(config_dir() / "pool-topup.log", "ab")  # noqa: SIM115 - handed to the child, closed below
+    except OSError:
+        log = None
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
+                         stderr=subprocess.STDOUT if log else subprocess.DEVNULL,
+                         env={**os.environ, TOPUP_ENV: "1"}, **kwargs)
+    finally:
+        if log:
+            log.close()
 
 
 def topup(ctx: Context) -> int:
@@ -332,8 +341,8 @@ def topup(ctx: Context) -> int:
             count = min(size - free - pending, MAX_POOL - len(members) - pending)
             if count <= 0:
                 return 0
+            _spawn_topup(ctx, count)  # the stamp counts a warm-up only when it really started
             atomic_write(stamp, json.dumps({"t": since, "n": pending + count}))
-        _spawn_topup(ctx, count)
         return count
     except Exception:  # noqa: BLE001 - a missing refill only costs a cold start later
         return 0

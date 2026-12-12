@@ -375,10 +375,13 @@ class SessionRegistry:
         """Keep a pooled session's claim alive while its start step (import, upload) runs."""
         return warm_pool.keep_claimed(session) if self.is_pooled(session) else contextlib.nullcontext()
 
-    def stop(self, session: str, healthy: bool = True) -> None:
+    def stop(self, session: str, healthy: bool = True, passed: bool | None = None) -> None:
         """Release or stop a session this run used. A pooled session whose shard passed or failed goes back to
         the pool, free to claim at once. Any other pooled session is dropped from the pool and stopped: it may
-        be dead or still run a job, and refreshing its idle time would make it look alive."""
+        be dead or still run a job, and refreshing its idle time would make it look alive.
+        A cold session goes to the pool only when its shard passed (passed defaults to healthy): a failed run
+        leaves its files behind and the next job would reuse them."""
+        passed = healthy if passed is None else passed
         with self.lock:
             if session in self.pooled:
                 self.pooled.discard(session)
@@ -393,7 +396,7 @@ class SessionRegistry:
                 unhealthy = False
             if not unhealthy and session not in self.live:
                 return
-            if not unhealthy and healthy and self.use_pool and not self.keep and self._to_pool(session):
+            if not unhealthy and passed and self.use_pool and not self.keep and self._to_pool(session):
                 self.live.discard(session)
                 return
             self.live.discard(session)
@@ -528,6 +531,11 @@ def _read_log(run: Run, job_id: str, session: str | None = None) -> str:
 
     s3, bucket = run.ctx.s3(), run.ctx.cfg.bucket
     key = c.job_prefix(run.ctx.cfg.developer, job_id) + "output.log"
+    with contextlib.suppress(Exception):  # output.log below is the fallback
+        # output-final.log is put before the exit code: when it holds the pytest summary, no polling is needed
+        final = c._final_log(s3, bucket, c.job_prefix(run.ctx.cfg.developer, job_id))
+        if final and parse_summary(final[0]):
+            return final[0]
     log, previous = "", None
     for _ in range(8):
         log = c._s3_text(s3, bucket, key) or ""
@@ -584,7 +592,7 @@ def run_shard(run: Run, result: ShardResult, command: str, durations: bool) -> S
             healthy = result.state in ("passed", "failed")
             if not healthy and result.state != "timeout" and run.sessions.is_pooled(result.session):
                 _cancel_job(run, result)  # a pooled session outlives this run: no stray job may stay on it
-            run.sessions.stop(result.session, healthy)
+            run.sessions.stop(result.session, healthy, result.state == "passed")
     return result
 
 

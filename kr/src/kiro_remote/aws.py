@@ -107,12 +107,47 @@ def parallel_map(fn, items: list, workers: int = POLL_WORKERS) -> list:
 
     pool = ThreadPoolExecutor(min(workers, len(items)))
     try:
-        results = list(pool.map(call, items))
+        futures = [pool.submit(call, item) for item in items]
+        wait_polling(futures)
+        results = [f.result() for f in futures]
     except BaseException:  # Ctrl+C: do not wait for reads that are still running, they end on their own
         pool.shutdown(wait=False, cancel_futures=True)
         raise
     pool.shutdown()
     return results
+
+
+INTERRUPT_POLL_SECONDS = 0.2
+
+
+def wait_polling(futures, poll: float = INTERRUPT_POLL_SECONDS) -> None:
+    """Block until every future is done, in short slices. A lock wait with no timeout cannot be interrupted by
+    Ctrl+C on Windows; a timed one can, on every OS."""
+    from concurrent.futures import wait
+
+    pending = set(futures)
+    while pending:
+        done, pending = wait(pending, timeout=poll)
+        for future in done:  # a Ctrl+C (or exit) that ended a worker is raised now, not after the other reads
+            error = future.exception()
+            if error is not None and not isinstance(error, Exception):
+                raise error
+
+
+def start_daemon(fn):
+    """Run fn() on a daemon thread; returns a Future. Unlike a pool thread it never holds up interpreter exit."""
+    from concurrent.futures import Future
+
+    future: Future = Future()
+
+    def body() -> None:
+        try:
+            future.set_result(fn())
+        except BaseException as error:  # noqa: BLE001 - handed to whoever reads the future
+            future.set_exception(error)
+
+    threading.Thread(target=body, daemon=True).start()
+    return future
 
 
 def read_exit_code(get, prefix: str) -> tuple[str, float | None]:

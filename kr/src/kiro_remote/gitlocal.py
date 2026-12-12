@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -137,7 +138,8 @@ def _find_toplevel(start: Path) -> Path | None:
     if any(os.environ.get(name) for name in _GIT_ENV_OVERRIDES):
         return None
     try:
-        here = start.resolve()
+        # win32: no resolve(); it turns subst drives, junctions and mapped drives into a spelling git does not use
+        here = Path(os.path.abspath(start)) if sys.platform == "win32" else start.resolve()
     except OSError:
         return None
     if ".git" in here.parts:
@@ -500,6 +502,42 @@ _DIFF_ARGS = ("diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff
               "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "HEAD")
 
 
+def _capped_git(root, args, limit: int, env) -> object:
+    """`git args` with stdout read in chunks. Past `limit` bytes only this git child is killed; the result has
+    returncode -1 and no stdout (the caller sends a bundle instead). An Exception is returned, not raised."""
+    try:
+        proc = subprocess.Popen(["git", *args], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    except Exception as error:  # noqa: BLE001
+        return error
+    errors: list[bytes] = []
+    reader = threading.Thread(target=lambda: errors.append(proc.stderr.read()), daemon=True)  # no pipe deadlock
+    reader.start()
+    chunks, size, over = [], 0, False
+    try:
+        while True:
+            chunk = proc.stdout.read(1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                over = True
+                proc.kill()
+                break
+            chunks.append(chunk)
+    except Exception as error:  # noqa: BLE001
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+        return error
+    code = proc.wait()
+    reader.join()
+    proc.stdout.close()
+    proc.stderr.close()
+    return subprocess.CompletedProcess(proc.args, -1 if over else code, b"" if over else b"".join(chunks),
+                                       b"".join(errors))
+
+
 @dataclass
 class Probe:
     """What the first round of git calls at the start of kr exec found."""
@@ -523,6 +561,9 @@ def probe(root: Path | str) -> Probe:
     def run(name: str, args: tuple[str, ...]) -> None:
         # No opportunistic index refresh for the diff: the user's index is never written by kr.
         extra = {"env": dict(os.environ, GIT_OPTIONAL_LOCKS="0")} if name == "diff" else {}
+        if name == "diff":
+            out[name] = _capped_git(root, args, MAX_PATCH_BYTES, extra["env"])
+            return
         try:
             out[name] = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False, **extra)
         except Exception as error:  # noqa: BLE001 - reported for status, ignored for the rest
@@ -582,6 +623,20 @@ class PatchSnapshot:
     skipped: list[str] = field(default_factory=list)
 
 
+def _needs_git_add(root: Path, wanted: list[tuple[str, str, bytes]]) -> bool:
+    """True when `git add` could change an untracked file's bytes, so only the bundle path ships what git would
+    commit. Only a text file holding a carriage return can change (CRLF to LF on add; a file with a NUL byte is
+    binary and left alone). core.autocrlf true or input is handled by the caller; otherwise .gitattributes decides,
+    so ask `git check-attr` (one process, only when such a file exists)."""
+    crlf_files = [rel for rel, mode, data in wanted if mode != "120000" and b"\r" in data and b"\0" not in data]
+    if not crlf_files:
+        return False
+    out = _git("check-attr", "-z", "text", "eol", "--", *crlf_files, cwd=root, check=False, strip=False)
+    fields = out.split("\0")
+    values = [fields[i + 2] for i in range(0, len(fields) - 2, 3)]
+    return len(values) < 2 * len(crlf_files) or any(value != "unspecified" for value in values)
+
+
 def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
                    max_untracked_total: int = MAX_UNTRACKED_TOTAL_BYTES) -> PatchSnapshot | None:
     """The uncommitted changes as a tar: patch.diff (`git diff --binary HEAD`), manifest.json and files/<n> for
@@ -613,7 +668,7 @@ def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
             rel.encode("utf-8")  # a name that is not UTF-8 cannot go through the JSON manifest
             info = full.lstat()
             if stat.S_ISLNK(info.st_mode):
-                mode, data = "120000", os.fsencode(os.readlink(full))
+                mode, data = "120000", os.fsencode(os.readlink(full).replace("\\", "/"))
             elif stat.S_ISREG(info.st_mode):
                 mode = "100755" if os.name != "nt" and info.st_mode & 0o111 else "100644"
                 data = full.read_bytes()
@@ -629,6 +684,8 @@ def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
                                                                     check=False).lower()
     if wanted and crlf in ("true", "input"):
         return None  # git add would rewrite their line endings; the bundle path does that
+    if _needs_git_add(root, wanted):
+        return None
     _warn_secret_paths(root, modified)
     bundle_dir = Path(tempfile.mkdtemp(prefix="kr-bundle-"))  # private (0700), like the bundle's
     atexit.register(shutil.rmtree, bundle_dir, True)

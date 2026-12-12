@@ -405,11 +405,24 @@ def _retry_call(call: Callable[[], Any], tries: int = 4) -> Any:
     raise AssertionError("unreachable")
 
 
+def poll_interval(elapsed: float) -> float:
+    """Seconds to sleep after `elapsed` seconds of waiting: fast at first, then 5 s, then 10 s."""
+    if elapsed < 30:
+        return 2
+    if elapsed < 60:
+        return 5
+    return 10
+
+
 def _wait(cf, stack: str, since: float, timeout: float = WAIT_TIMEOUT_SECONDS) -> None:
     seen: set[str] = set()
-    deadline = time.monotonic() + timeout
+    begun = time.monotonic()
+    deadline = begun + timeout
+    first = True
     while True:
-        time.sleep(10)
+        if not first:
+            time.sleep(poll_interval(time.monotonic() - begun))
+        first = False
         if time.monotonic() > deadline:
             raise KrError(f"Stopped waiting for stack {stack} after {int(timeout) // 60} minutes. The change keeps "
                           f"running in CloudFormation; check it with "
@@ -644,7 +657,7 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
         session.client("s3").upload_file(str(tmp), outputs["BucketName"], key)
     finally:
         tmp.unlink(missing_ok=True)
-    say(f"Uploaded {files} files. Building on CodeBuild (arm64), usually 2 to 3 minutes...")
+    say(f"Uploaded {files} files. Building on CodeBuild (arm64), usually 4 to 5 minutes...")
 
     if git_tag is None:
         say("Note: the image source isn't in a git repository, so the image gets no git tag.")
@@ -659,15 +672,16 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
         start["environmentVariablesOverride"] = [{"name": "GIT_IMAGE_TAG", "value": git_tag, "type": "PLAINTEXT"}]
     build_id = codebuild.start_build(**start)["build"]["id"]
     phase = ""
+    begun = time.monotonic()
     try:
         while True:
-            time.sleep(10)
             build = _poll_build(codebuild, build_id)
             if build["currentPhase"] != phase:
                 phase = build["currentPhase"]
                 say(f"  {phase}")
             if build["buildStatus"] != "IN_PROGRESS":
                 break
+            time.sleep(poll_interval(time.monotonic() - begun))
     except (KeyboardInterrupt, ClientError, BotoCoreError):
         say(f"\nStopped waiting. Build {build_id} keeps running on CodeBuild, and when it succeeds it "
             f"publishes the image itself. Follow it with `aws codebuild batch-get-builds --ids {build_id}`.")
@@ -1157,6 +1171,36 @@ def pinned_image_uri(latest: str, tag: str) -> str:
     return f"{latest.rpartition(':')[0]}:{tag}"
 
 
+RUNTIME_READY_POLLS = 30  # 30 polls x 2 s = the 60 s cap
+
+
+def _wait_runtime_image(session: boto3.Session, runtime_arn: str, image: str,
+                        sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Wait (up to about 60 s) until the runtime is READY on `image`; the stack can finish first.
+
+    Best effort: a runtime that can't be read is not a failure of the upgrade. Returns True when confirmed."""
+    try:
+        control = session.client("bedrock-agentcore-control")
+        runtime_id = runtime_arn.rsplit("/", 1)[-1]
+        for attempt in range(RUNTIME_READY_POLLS):
+            found = control.get_agent_runtime(agentRuntimeId=runtime_id)
+            status = found["status"]
+            uri = found["agentRuntimeArtifact"]["containerConfiguration"]["containerUri"]
+            if not isinstance(status, str) or not isinstance(uri, str):
+                return False
+            if status == "READY" and uri == image:
+                return True
+            if status.endswith("FAILED"):
+                break
+            if attempt < RUNTIME_READY_POLLS - 1:
+                sleep(2)
+    except Exception:  # noqa: BLE001 - best effort
+        return False
+    say("  The stack is updated but the runtime isn't READY on the new image yet. "
+        "Run `kr doctor` in a minute before your next job.")
+    return False
+
+
 def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None = None,
                 monthly_budget: float | None = None, budget_email: str | None = None,
                 image_tag: str | None = None, wait: bool = True) -> int:
@@ -1201,6 +1245,7 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
     if not getattr(result, "changed", True):
         say("Nothing to change: your runtime is already up to date.")
         return 0
+    _wait_runtime_image(session, cfg.runtime_arn, image)
     say("Done. New sessions use the new image; stop the current one with `kr stop` to switch now.")
     return 0
 

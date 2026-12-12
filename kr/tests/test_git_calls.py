@@ -68,6 +68,14 @@ def git_calls(monkeypatch):
         return real(args, *a, **kw)
 
     monkeypatch.setattr(subprocess, "run", counting)
+    capped = gitlocal._capped_git  # probe reads the diff through Popen (chunked, capped): count it as one git call
+
+    def counting_capped(root, args, *a, **kw):
+        with lock:
+            calls.append(["git", *args])
+        return capped(root, args, *a, **kw)
+
+    monkeypatch.setattr(gitlocal, "_capped_git", counting_capped)
     return calls
 
 
@@ -539,6 +547,14 @@ def test_probe_runs_status_pushed_diff_and_autocrlf_as_one_parallel_round(repo, 
         return real(args, *a, **kw)
 
     monkeypatch.setattr(subprocess, "run", gated)
+    capped = gitlocal._capped_git  # the diff is read through Popen in chunks
+
+    def gated_capped(root, args, *a, **kw):
+        started.append(["git", *args])
+        barrier.wait()
+        return capped(root, args, *a, **kw)
+
+    monkeypatch.setattr(gitlocal, "_capped_git", gated_capped)
     found = gitlocal.probe(repo)
     assert sorted(call[1] for call in started) == ["config", "diff", "for-each-ref", "status"], started
     assert found.pushed and found.diff and found.autocrlf == "" and not found.state.clean

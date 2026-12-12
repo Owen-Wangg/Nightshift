@@ -73,8 +73,8 @@ def test_batch_rejected_falls_back_to_one_push_per_branch(monkeypatch):
 
 
 def test_flow_poll_interval_by_job_count():
-    assert f.poll_seconds(0) == f.poll_seconds(4) == 6.0
-    assert f.poll_seconds(5) == f.poll_seconds(40) == 15.0
+    assert f.poll_seconds(0) == f.poll_seconds(4) == f.POLL_FEW_SECONDS == 2.0
+    assert f.poll_seconds(5) == f.poll_seconds(40) == f.POLL_SECONDS == 4.0
 
 
 def _wait(n, poll):
@@ -95,7 +95,7 @@ def _wait(n, poll):
 
 
 def test_wait_for_batch_uses_adaptive_cap():
-    assert max(_wait(3, None)) == 6.0 and max(_wait(6, None)) == 15.0
+    assert max(_wait(3, None)) == 2.0 and max(_wait(6, None)) == 4.0
     assert max(_wait(6, 10)) == 10  # an explicit poll still wins
 
 

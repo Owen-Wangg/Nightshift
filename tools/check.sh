@@ -4,11 +4,10 @@
 # Steps whose inputs did not change are skipped (and listed). Changed paths come
 # from git diff against the merge base with upstream/main (then origin/main).
 # --all, CI=true or KR_CHECK_ALL=1 runs every step in full; so does no merge base.
-# Order: the fast lint steps run first (in parallel), then the pytest runs (and the
-# guard test), so lint failures show up early and the pytest runs get the cores.
+# Every step starts at once and the results print in step order (lint first).
 # A docs-only diff (every changed path under docs/ or *.md) skips pytest-default.
-# Tuning: KR_CHECK_NDEFAULT / KR_CHECK_N310 set the pytest -n values (default: the
-# cores split about 5:3 so the two pytest runs do not oversubscribe).
+# Tuning: KR_CHECK_NDEFAULT / KR_CHECK_N310 set the pytest -n values and KR_GUARD_TEST_JOBS
+# the guard workers (default: the cores split 3 / 3 / 2 of 8 so the runs do not oversubscribe).
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 2
@@ -79,20 +78,29 @@ add_step ruff-kr
 add_step ruff-kiro
 if changed '^kiro/(run\.sh|git-credential-tokenvault|guard/hooks/run-guard\.sh|guard/test-guard\.sh)$'; then add_step shellcheck; else skip_step shellcheck "none of the checked shell scripts changed"; fi
 
-# Split the cores between the two pytest runs (about 5:3), unless overridden.
-# A pytest run that is alone gets every core.
-HAVE_DEFAULT=0; HAVE_310=0
+# Split the cores by measured cpu cost: the default run, the 3.10 run and the guard test cost about
+# 150, 150 and 105 cpu-s, so with all three running the workers are 3 / 3 / 2 on 8 cores and they
+# finish together. A pytest run that is alone gets every core.
+HAVE_DEFAULT=0; HAVE_310=0; HAVE_GUARD=0
 case " ${STEPS[*]} " in *" pytest-default "*) HAVE_DEFAULT=1 ;; esac
 case " ${STEPS[*]} " in *" pytest-py310 "*) HAVE_310=1 ;; esac
+case " ${STEPS[*]} " in *" test-guard "*) HAVE_GUARD=1 ;; esac
+GUARD_DEF=$CORES
 N310_DEF=$CORES
-if [ "$HAVE_310" -eq 1 ] && [ "$HAVE_DEFAULT" -eq 1 ]; then N310_DEF=$(( CORES * 3 / 8 )); fi
+if [ "$HAVE_GUARD" -eq 1 ] && [ $(( HAVE_DEFAULT + HAVE_310 )) -gt 0 ]; then GUARD_DEF=$(( CORES / 4 )); fi
+[ "$GUARD_DEF" -lt 1 ] && GUARD_DEF=1
+if [ "$HAVE_310" -eq 1 ] && [ "$HAVE_DEFAULT" -eq 1 ]; then N310_DEF=$(( CORES * 3 / 8 ));
+elif [ "$HAVE_310" -eq 1 ] && [ "$HAVE_GUARD" -eq 1 ]; then N310_DEF=$(( CORES - GUARD_DEF )); fi
 [ "$N310_DEF" -lt 1 ] && N310_DEF=1
 if [ "${#PY310_FILES[@]}" -gt 0 ] && [ "$N310_DEF" -gt "${#PY310_FILES[@]}" ]; then N310_DEF="${#PY310_FILES[@]}"; fi
-ND_DEF=$(( CORES - N310_DEF )); [ "$HAVE_310" -eq 0 ] && ND_DEF=$CORES
+ND_DEF=$CORES
+if [ "$HAVE_310" -eq 1 ]; then ND_DEF=$(( CORES - N310_DEF )); if [ "$HAVE_GUARD" -eq 1 ]; then ND_DEF=$(( ND_DEF - GUARD_DEF )); fi
+elif [ "$HAVE_GUARD" -eq 1 ]; then ND_DEF=$(( CORES - GUARD_DEF )); fi
 [ "$ND_DEF" -lt 1 ] && ND_DEF=1
 NDEFAULT="${KR_CHECK_NDEFAULT:-$ND_DEF}"
 N310="${KR_CHECK_N310:-$N310_DEF}"
 [ "$N310" -lt 1 ] && N310=1
+GUARD_JOBS="${KR_GUARD_TEST_JOBS:-$GUARD_DEF}"
 
 cmd_pytest-default() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER uv run --frozen pytest -q -n "$NDEFAULT"); }
 # Own virtualenv so the two pytest runs do not rebuild each other's environment.
@@ -101,7 +109,7 @@ cmd_ruff-kr() { (cd kr && uv run --frozen ruff check .); }
 cmd_ruff-kiro() { (cd kr && uv run --frozen ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py); }
 cmd_cfn-lint() { uv run --frozen --project ci cfn-lint kr/src/kiro_remote/templates/*.yaml; }
 cmd_bandit() { uv run --frozen --project ci bandit -q -r kr/src kiro kiro/kr-remote -ll; }
-cmd_test-guard() { bash kiro/guard/test-guard.sh; }
+cmd_test-guard() { KR_GUARD_TEST_JOBS="$GUARD_JOBS" bash kiro/guard/test-guard.sh; }
 cmd_shellcheck() { uvx --from shellcheck-py shellcheck kiro/run.sh kiro/git-credential-tokenvault kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh; }
 
 run_step() {
@@ -114,14 +122,12 @@ run_step() {
 
 total_start=$(date +%s)
 for sk in ${SKIPPED[@]+"${SKIPPED[@]}"}; do printf 'skipped %s\n' "$sk"; done
-# Phase 1: fast lint steps. Phase 2: pytest runs and the guard test.
-for phase in lint slow; do
-  for s in "${STEPS[@]}"; do
-    case "$s" in pytest-*|test-guard) [ "$phase" = slow ] || continue ;; *) [ "$phase" = lint ] || continue ;; esac
-    run_step "$s" &
-  done
-  wait
+# One phase: lint, both pytest runs and the guard test start together (lint is short and light, so
+# starting it first only left cores idle). Results print in step order afterwards.
+for s in "${STEPS[@]}"; do
+  run_step "$s" &
 done
+wait
 
 failed=0
 for s in "${STEPS[@]}"; do

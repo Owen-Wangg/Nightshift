@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import shlex
 import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from .aws import job_prefix, login_hint, make_session
@@ -19,8 +21,10 @@ _failures = 0  # only for _report calls made without a result; run_doctor counts
 class _Result:
     """The problems found by one doctor run, so two runs never share a count."""
 
-    def __init__(self) -> None:
+    def __init__(self, buffered: bool = False) -> None:
         self.failures = 0
+        # buffered: lines are kept (level, what, fix) instead of printed, so checks can run in threads
+        self.lines: list[tuple[str, str, str | None]] | None = [] if buffered else None
 
 
 def _report(level: str, what: str, fix: str | None = None, result: _Result | None = None) -> None:
@@ -30,6 +34,9 @@ def _report(level: str, what: str, fix: str | None = None, result: _Result | Non
             result.failures += 1
         else:
             _failures += 1
+    if result is not None and result.lines is not None:
+        result.lines.append((level, what, fix))
+        return
     print(f"[{level:<4}] {what}", flush=True)
     if fix:
         print(f"         fix: {fix}", flush=True)
@@ -58,7 +65,7 @@ def _check_stack(session, stack: str, runtime_image: str | None, result: _Result
         if "does not exist" in str(error):
             _report("FAIL", f"Stack {stack} not found", "Run `kr onboard` to create it.", result)
         else:
-            _report("warn", f"Couldn't read stack {stack}: {error}")
+            _report("warn", f"Couldn't read stack {stack}: {error}", None, result)
         return {}
     values = {p["ParameterKey"]: p.get("ParameterValue", "") for p in found.get("Parameters", [])}
     status = found["StackStatus"]
@@ -67,10 +74,10 @@ def _check_stack(session, stack: str, runtime_image: str | None, result: _Result
     label = f"Stack {stack}: {status} (runtime on {runtime_image or 'unknown'}, stack parameter {target or 'unknown'})"
     if status.endswith("_IN_PROGRESS"):
         _report("warn", label, "An update is still running, for example after `kr upgrade --no-wait`. "
-                               "Wait, then run `kr doctor` again.")
+                               "Wait, then run `kr doctor` again.", result)
     elif status == "UPDATE_ROLLBACK_COMPLETE":
         _report("warn", label, "The last update failed and was rolled back. Read the stack events in "
-                               "CloudFormation, then run `kr upgrade` again.")
+                               "CloudFormation, then run `kr upgrade` again.", result)
     elif status in ("ROLLBACK_COMPLETE", "CREATE_FAILED", "DELETE_COMPLETE"):
         _report("FAIL", label, "The first deploy failed and nothing is running. Read the stack events in "
                                "CloudFormation, then run `kr onboard` again (`kr upgrade` can't fix this).", result)
@@ -78,17 +85,144 @@ def _check_stack(session, stack: str, runtime_image: str | None, result: _Result
         _report("FAIL", label, "Read the stack events in CloudFormation. Run `kr upgrade`, or `kr onboard` "
                                "again if it keeps failing.", result)
     elif runtime_image and target and runtime_image != target:
-        _report("warn", label, "The runtime isn't on the stack's image. Wait a minute, or run `kr upgrade`.")
+        _report("warn", label, "The runtime isn't on the stack's image. Wait a minute, or run `kr upgrade`.", result)
     else:
-        _report("ok", label)
+        _report("ok", label, None, result)
     try:
         budget_off = float(values.get("MonthlyBudgetUsd", "0") or 0) == 0
     except ValueError:
         budget_off = False
     if budget_off and "MonthlyBudgetUsd" in values:
         _report("info", "No monthly budget alert is set (MonthlyBudgetUsd is 0)",
-                "Run `kr upgrade --monthly-budget <USD> --budget-email you@example.com`.")
+                "Run `kr upgrade --monthly-budget <USD> --budget-email you@example.com`.", result)
     return values
+
+
+class _LockedSession:
+    """boto3 sessions aren't thread safe when creating clients; clients are. Create them one at a time."""
+
+    def __init__(self, session) -> None:
+        self._session = session
+        self._lock = threading.Lock()
+        self._clients: dict[str, object] = {}
+
+    def client(self, name: str, *args, **kwargs):
+        with self._lock:
+            if args or kwargs:
+                return self._session.client(name, *args, **kwargs)
+            if name not in self._clients:
+                self._clients[name] = self._session.client(name)
+            return self._clients[name]
+
+    def __getattr__(self, name: str):
+        return getattr(self._session, name)
+
+
+def _run_checks(session, cfg: Config, profile: str | None, result: _Result) -> dict[str, str]:
+    """The AWS checks after login, run in a thread pool; their lines print in the fixed order
+    runtime, stack, image, upload, read, logs. Returns the stack's parameters."""
+    shared = _LockedSession(session)
+    images: dict[str, str] = {}
+    images_lock = threading.Lock()
+
+    def describe(uri: str) -> str:  # one ECR call per image per run
+        with images_lock:
+            if uri in images:
+                return images[uri]
+        text = describe_image(shared, uri)
+        with images_lock:
+            images[uri] = text
+        return text
+
+    def buffered(fn):
+        out = _Result(buffered=True)
+        value = None
+        try:
+            value = fn(out, lambda level, what, fix=None: _report(level, what, fix, out))
+        except Exception as error:  # a bug in one check must not hide the others
+            out.lines.append(("FAIL", f"Internal error in a doctor check: {error!r}", None))
+            out.failures += 1
+        return out, value
+
+    def published_image():
+        try:
+            return shared.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"], None
+        except Exception as error:
+            return None, error
+
+    def runtime_stack_image(out, report):
+        runtime_image = None
+        try:
+            control = shared.client("bedrock-agentcore-control")
+            runtime = control.get_agent_runtime(agentRuntimeId=cfg.runtime_arn.rsplit("/", 1)[-1])
+            runtime_image = runtime["agentRuntimeArtifact"]["containerConfiguration"]["containerUri"]
+            sizing = runtime.get("resourceConfigurations") or [{}]
+            status = runtime["status"]
+            label = (f"Runtime {runtime['agentRuntimeName']}: {status}, "
+                     f"{sizing[0].get('minimumMemoryInMiB', 'default')} MiB")
+            if status == "READY":
+                report("ok", label)
+            elif status in ("CREATING", "UPDATING"):  # a change is under way, usually after kr upgrade
+                report("warn", label, "Still changing. Wait a minute or two and run `kr doctor` again.")
+            else:
+                report("FAIL", label, "Run `kr upgrade`, or `kr onboard` again if it keeps failing.")
+        except Exception as error:
+            report("FAIL", "Runtime", login_hint(error, profile) or f"{error}. Run `kr onboard` again.")
+
+        params = _check_stack(shared, cfg.stack, runtime_image, out)
+
+        try:
+            latest, error = ssm_future.result()
+            if error is not None:
+                raise error
+            _report_image(report, runtime_image, latest, describe)
+        except Exception as error:
+            report("warn", f"Couldn't check for a newer image: {error}")
+        return params
+
+    def upload(out, report):
+        try:
+            s3 = shared.client("s3")
+            key = f"exchange/{cfg.developer}/doctor-{int(time.time())}"
+            s3.put_object(Bucket=cfg.bucket, Key=key, Body=b"ok")
+            s3.delete_object(Bucket=cfg.bucket, Key=key)
+            report("ok", f"Upload access to s3://{cfg.bucket}/exchange/{cfg.developer}/")
+        except Exception as error:
+            report("FAIL", "Upload access for kr exec",
+                   f"{error}. Your AWS role needs s3:PutObject and s3:DeleteObject on that prefix.")
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        ssm_future = pool.submit(published_image)
+        futures = [pool.submit(buffered, runtime_stack_image), pool.submit(buffered, upload),
+                   pool.submit(buffered, lambda out, report: _check_results_read(shared, cfg, report)),
+                   pool.submit(buffered, lambda out, report: _check_log_retention(shared, cfg.runtime_arn, out))]
+        outcomes = [f.result() for f in futures]
+    for out, _ in outcomes:
+        for level, what, fix in out.lines:
+            _report(level, what, fix, result)
+    return outcomes[0][1] or {}
+
+
+def _report_image(report, runtime_image: str | None, latest: str, describe) -> None:
+    if runtime_image and runtime_image != latest:
+        mine, published = build_number(runtime_image), build_number(latest)
+        shown = f"Image: {describe(runtime_image)}"
+        if mine is not None and published is not None and runtime_image.rpartition(":")[0] != latest.rpartition(":")[0]:
+            # Build numbers of different repositories can't be compared.
+            report("info", f"{shown}; pinned (published image: {describe(latest)})",
+                   "`kr upgrade` moves it to the published image.")
+        elif mine is not None and published is not None and published > mine:
+            report("warn", f"{shown}; newer one available ({describe(latest)})", "kr upgrade")
+        elif mine is not None and published is not None and published < mine:
+            report("info", f"{shown}; ahead of the published image ({describe(latest)})",
+                   "Nothing to do. `kr upgrade` refuses to move back unless you pass --image.")
+        elif mine is None or published is None:
+            report("info", f"{shown}; pinned (published image: {describe(latest)})",
+                   "`kr upgrade` moves it to the published image.")
+        else:
+            report("ok", f"{shown} (latest)")
+    elif runtime_image:
+        report("ok", f"Image: {describe(runtime_image)} (latest)")
 
 
 def run_doctor(quick: bool, profile: str | None = None, region: str | None = None) -> int:
@@ -117,61 +251,7 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     report("ok" if shutil.which("git") else "FAIL", "git installed", None if shutil.which("git") else
             "Install git (needed for kr exec and to detect your repository).")
 
-    runtime_image = None
-    try:
-        control = session.client("bedrock-agentcore-control")
-        runtime = control.get_agent_runtime(agentRuntimeId=cfg.runtime_arn.rsplit("/", 1)[-1])
-        runtime_image = runtime["agentRuntimeArtifact"]["containerConfiguration"]["containerUri"]
-        sizing = runtime.get("resourceConfigurations") or [{}]
-        status = runtime["status"]
-        label = f"Runtime {runtime['agentRuntimeName']}: {status}, {sizing[0].get('minimumMemoryInMiB', 'default')} MiB"
-        if status == "READY":
-            report("ok", label)
-        elif status in ("CREATING", "UPDATING"):  # a change is under way, usually after kr upgrade
-            report("warn", label, "Still changing. Wait a minute or two and run `kr doctor` again.")
-        else:
-            report("FAIL", label, "Run `kr upgrade`, or `kr onboard` again if it keeps failing.")
-    except Exception as error:
-        report("FAIL", "Runtime", login_hint(error, profile) or f"{error}. Run `kr onboard` again.")
-
-    stack_params = _check_stack(session, cfg.stack, runtime_image, result)
-
-    try:
-        latest = session.client("ssm").get_parameter(Name=image_parameter(cfg.prefix))["Parameter"]["Value"]
-        if runtime_image and runtime_image != latest:
-            mine, published = build_number(runtime_image), build_number(latest)
-            shown = f"Image: {describe_image(session, runtime_image)}"
-            if mine is not None and published is not None and runtime_image.rpartition(":")[0] != latest.rpartition(":")[0]:
-                # Build numbers of different repositories can't be compared.
-                report("info", f"{shown}; pinned (published image: {describe_image(session, latest)})",
-                        "`kr upgrade` moves it to the published image.")
-            elif mine is not None and published is not None and published > mine:
-                report("warn", f"{shown}; newer one available ({describe_image(session, latest)})", "kr upgrade")
-            elif mine is not None and published is not None and published < mine:
-                report("info", f"{shown}; ahead of the published image ({describe_image(session, latest)})",
-                        "Nothing to do. `kr upgrade` refuses to move back unless you pass --image.")
-            elif mine is None or published is None:
-                report("info", f"{shown}; pinned (published image: {describe_image(session, latest)})",
-                        "`kr upgrade` moves it to the published image.")
-            else:
-                report("ok", f"{shown} (latest)")
-        elif runtime_image:
-            report("ok", f"Image: {describe_image(session, runtime_image)} (latest)")
-    except Exception as error:
-        report("warn", f"Couldn't check for a newer image: {error}")
-
-    try:
-        s3 = session.client("s3")
-        key = f"exchange/{cfg.developer}/doctor-{int(time.time())}"
-        s3.put_object(Bucket=cfg.bucket, Key=key, Body=b"ok")
-        s3.delete_object(Bucket=cfg.bucket, Key=key)
-        report("ok", f"Upload access to s3://{cfg.bucket}/exchange/{cfg.developer}/")
-    except Exception as error:
-        report("FAIL", "Upload access for kr exec",
-                f"{error}. Your AWS role needs s3:PutObject and s3:DeleteObject on that prefix.")
-    _check_results_read(session, cfg, report)
-
-    _check_log_retention(session, cfg.runtime_arn)
+    stack_params = _run_checks(session, cfg, profile, result)
     _check_malformed_sessions(report)
 
     if quick:
@@ -325,17 +405,17 @@ def _check_malformed_sessions(report) -> None:
                "; ".join(f"kr stop --session {shlex.quote(session_id)}" for session_id in bad))
 
 
-def _check_log_retention(session, runtime_arn: str) -> None:
+def _check_log_retention(session, runtime_arn: str, result: _Result | None = None) -> None:
     group = runtime_log_group(runtime_arn)
     try:
         logs = session.client("logs")
         found = [g for g in logs.describe_log_groups(logGroupNamePrefix=group)["logGroups"]
                  if g["logGroupName"] == group]
     except Exception as error:
-        _report("info", f"Couldn't look at the runtime log group: {error}")
+        _report("info", f"Couldn't look at the runtime log group: {error}", None, result)
         return
     if found and not found[0].get("retentionInDays"):
-        _report("warn", "Runtime logs are kept forever (and billed)", "kr upgrade sets 30-day retention")
+        _report("warn", "Runtime logs are kept forever (and billed)", "kr upgrade sets 30-day retention", result)
 
 
 def _summary(result: _Result, quick: bool = False) -> int:

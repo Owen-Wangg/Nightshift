@@ -37,10 +37,35 @@ def browser_guard_message(paths, env) -> str:
     )
 
 
+# Files whose tests only run kiro/guard/hooks/run-guard.sh in a subprocess (it uses /usr/bin/python3 under
+# `env -i`, never the test interpreter), so the 3.10 run would repeat the default run exactly. The launcher
+# and fuzz files stay: they run guard.py with sys.executable or in-process.
+INTERPRETER_INDEPENDENT_FILES = ("test_guard_hook.py", "test_guard_improvements.py")
+
+
+def skip_on_old_python(path: str, version_info=None) -> bool:
+    """True for a guard-wrapper test file that adds nothing on Python older than 3.11."""
+    import sys
+
+    version = tuple(version_info if version_info is not None else sys.version_info[:2])
+    return version < (3, 11) and path.replace("\\", "/").rsplit("/", 1)[-1] in INTERPRETER_INDEPENDENT_FILES
+
+
+@pytest.fixture(autouse=True)
+def _isolated_config_dir(monkeypatch, tmp_path_factory):
+    """Point KR_CONFIG_DIR at a temp dir: tests used to write the real ~/.kiro-remote/pool.json (fake
+    sessions in a warm pool, flaky test_shard failures). Tests that set it themselves run later and win."""
+    monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path_factory.mktemp("kr-config")))
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
     import os
 
+    skip = pytest.mark.skip(reason="run-guard.sh runs /usr/bin/python3, not this interpreter; the default run covers it")
+    for item in items:
+        if skip_on_old_python(str(item.path)):
+            item.add_marker(skip)
     message = browser_guard_message([str(i.path) for i in items], os.environ)
     if message:
         raise pytest.UsageError(message)

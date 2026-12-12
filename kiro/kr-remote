@@ -1265,6 +1265,15 @@ def _note_github_fetch(remotes: dict, origin_fetched: bool) -> None:
         str(url).startswith("https://github.com/") for url in remotes.values())
 
 
+EXEC_SLOTS = 8  # shared exec workspaces per repository: one lock each, so concurrent jobs all keep warm caches
+
+
+def exec_slot_name(base: str, number: int) -> str:
+    """Folder of exec slot `number`: slot 0 keeps the old name (its caches stay warm after an upgrade). The `~` cannot
+    be in a repository name, so slot 1 of `o/r` never collides with the workspace of a repository `o/r-1`."""
+    return base if number == 0 else f"{base}~{number}"
+
+
 def prepare(job_id: str, spec: dict, log):
     """Set up the job's workspace. Returns (workdir, lock); keep the lock open until the job ends."""
     mode = spec["mode"]
@@ -1344,17 +1353,24 @@ def prepare(job_id: str, spec: dict, log):
     # between runs; fall back to a fresh one when another exec job holds it.
     cache = cache_path(repo["slug"])
     commit = git("rev-parse", f"refs/kr/jobs/{job_id}", cwd=cache).stdout.strip()
-    shared = WORK_ROOT / ("exec-" + repo["slug"].replace("/", "__"))
+    base = "exec-" + repo["slug"].replace("/", "__")
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
-    lock = open(str(shared) + ".lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        workdir = shared
-    except BlockingIOError:
-        lock.close()
-        lock = None
+    workdir, lock = None, None
+    for number in range(EXEC_SLOTS):
+        candidate = WORK_ROOT / exec_slot_name(base, number)
+        handle = open(str(candidate) + ".lock", "w")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            continue
+        workdir, lock = candidate, handle
+        if number:
+            log(f"another kr exec is using the shared workspace; using warm workspace {candidate.name}")
+        break
+    if workdir is None:
         workdir = WORK_ROOT / job_id
-        log("another kr exec is using the shared workspace; using a fresh one (dependencies are not cached)")
+        log(f"all {EXEC_SLOTS} shared workspaces are in use; using a fresh one (dependencies are not cached)")
     try:
         if not (workdir / ".git").exists():
             raise FileNotFoundError(".git")
@@ -2138,6 +2154,33 @@ def heartbeat(path: Path, stop: threading.Event, log=None) -> None:
                     pass
 
 
+MARKER_MAX_AGE_SECONDS = 24 * 3600  # a marker older than this is a crashed job's leftover, not a running job
+
+
+def running_jobs(marker_dir: Optional[Path] = None, now: Optional[float] = None) -> int:
+    """How many jobs run on this VM (at least 1: the caller): their markers, minus ones too old to be real."""
+    marker_dir = MARKER_DIR if marker_dir is None else marker_dir
+    now = time.time() if now is None else now
+    count = 0
+    try:
+        for entry in marker_dir.iterdir():
+            try:
+                if now - entry.stat().st_mtime < MARKER_MAX_AGE_SECONDS:
+                    count += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return max(1, count)
+
+
+def xdist_workers(cpus: Optional[int] = None, jobs: Optional[int] = None) -> int:
+    """pytest-xdist workers for `-n auto` in one job: the cpus shared by the jobs on the VM, at least 2."""
+    cpus = (os.cpu_count() or 1) if cpus is None else cpus
+    jobs = running_jobs() if jobs is None else jobs
+    return max(2, -(-cpus // max(1, jobs)))
+
+
 def heartbeat_live_key(job_id: str) -> str:
     """Where the live heartbeat goes: next to the job folder the mount syncs, under a name the mount never writes."""
     developer = os.environ.get("KR_DEVELOPER", "")
@@ -2193,6 +2236,50 @@ def put_output_final_live(job_id: str, log=None) -> bool:
         return False
 
 
+def live_key(job_id: str, name: str) -> str:
+    """The S3 key of a live object `name` in the job's folder, beside heartbeat-live."""
+    return heartbeat_live_key(job_id).rsplit("/", 1)[0] + "/" + name
+
+
+def put_live_file(job_id: str, name: str, data: bytes, what: str, log=None) -> bool:
+    """Put `data` (scrubbed) to S3 as the live object `name` of the job, so readers need not wait about a minute
+    for the mount to export the file. Best effort: never raises. Skipped quietly without KR_BUCKET."""
+    if not os.environ.get("KR_BUCKET"):
+        return False
+    try:
+        s3_client().put_object(Bucket=os.environ["KR_BUCKET"], Key=live_key(job_id, name), Body=scrub_bytes(data))
+        return True
+    except BaseException as error:  # noqa: BLE001 - nothing here may keep the job from running or finishing
+        if isinstance(error, (KeyboardInterrupt, SystemExit, Terminated)):
+            raise
+        if log is not None:
+            try:
+                log(f"live {what} put failed ({error!r})")
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def put_start_live(job_id: str, d: Path, log=None) -> None:
+    """At job start: put spec.json as spec-live and started_at as started_at-live, so `kr status` and `kr wait
+    --all-running` see the job at once. Best effort, never raises. Run on a thread: an S3 call must not delay the job."""
+    for name, source in ((SPEC_LIVE_FILE, "spec.json"), (STARTED_LIVE_FILE, "started_at")):
+        try:
+            data = (d / source).read_bytes()
+        except OSError:
+            continue
+        put_live_file(job_id, name, data, name, log)
+
+
+def put_result_live(job_id: str, d: Path, log=None) -> bool:
+    """Put the final result.json as result-live, after its last phase update and before exit_code-live."""
+    try:
+        data = (d / RESULT_FILE).read_bytes()
+    except OSError:
+        return False
+    return put_live_file(job_id, RESULT_LIVE_FILE, data, "result", log)
+
+
 def put_exit_code_live(job_id: str, code: int, log=None) -> bool:
     """Put the exit code to S3 as exit_code-live, so readers need not wait for the mount to export exit_code
     (about a minute). Also covers a job whose shared exit_code write failed. Best effort: a failed put is
@@ -2215,6 +2302,9 @@ def put_exit_code_live(job_id: str, code: int, log=None) -> bool:
         return False
 
 
+SPEC_LIVE_FILE = "spec-live"  # in the job's S3 folder: spec.json, put at job start (the mount exports it ~1 min late)
+STARTED_LIVE_FILE = "started_at-live"  # likewise started_at
+RESULT_LIVE_FILE = "result-live"  # likewise the final result.json
 ENGINE_UNAVAILABLE_FILE = "engine-unavailable-live"  # in the job's S3 folder: the JSON of result.json's engine_unavailable
 ENGINE_UNAVAILABLE_TAIL_BYTES = 6000  # the end of output.log that classify_engine_unavailable reads
 # Exit codes that are never an engine problem: 5 commits not pushed, 6 guard stop, 124 timeout; 128+ signals (cancel).
@@ -3111,6 +3201,7 @@ def cmd_run(job_id: str) -> int:
                     log(message)
 
         threading.Thread(target=heartbeat_live, args=(job_id, stop, live_log), daemon=True).start()
+        threading.Thread(target=put_start_live, args=(job_id, d, live_log), daemon=True).start()
 
         try:
             # The first statement of the try that ends in the exit_code write: a SIGTERM or SIGHUP from here on
@@ -3147,6 +3238,8 @@ def cmd_run(job_id: str) -> int:
                     log(f"folder {subdir!r} isn't in the workspace; running at its root")
             env = dict(os.environ, KIRO_WORKDIR=str(start_dir), KR_JOB_ID=job_id)  # the marker sweep_job_processes looks for
             env.pop("KR_GITHUB_FETCH_OK", None)
+            if "PYTEST_XDIST_AUTO_NUM_WORKERS" not in env:  # `-n auto` would use every cpu in each of the jobs sharing the VM
+                env["PYTEST_XDIST_AUTO_NUM_WORKERS"] = str(xdist_workers())
             if GITHUB_FETCH_OK and spec["mode"] == "run":
                 env["KR_GITHUB_FETCH_OK"] = "1"  # run.sh need not wait for its GitHub check
             env["KR_PHASE_FILE"] = str(d / PHASE_FILE)  # run.sh appends `name epoch_ms` lines (an older run.sh ignores it)
@@ -3325,9 +3418,11 @@ def cmd_run(job_id: str) -> int:
                 write_exit_code(d, job_id, code, log)
                 # The log is complete: later problems go to stderr so its last line stays the exit code.
                 put_output_final_live(job_id, late_log)
-                put_exit_code_live(job_id, code, late_log)
                 phase_mark("final_puts")
                 finish_phases(d, late_log)
+                # result.json is final: readers that see the exit code find the result beside it.
+                put_result_live(job_id, d, late_log)
+                put_exit_code_live(job_id, code, late_log)
             finally:
                 if lock is not None:
                     lock.close()
@@ -3567,80 +3662,117 @@ def claude_doctor_report() -> dict:
     return out
 
 
-def cmd_doctor() -> int:
-    """Health of this runtime. Reports whether keys work, never the keys themselves."""
+def doctor_version(cmd: List[str]) -> str:
+    """First line of `cmd`'s output; an error text instead of raising, so one broken tool never fails the report."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False).stdout.strip().splitlines()[0]
+    except Exception as error:  # report, don't fail the whole check
+        return f"error: {error}"
+
+
+def doctor_kiro_key(workload) -> dict:
+    """The Kiro key check: {"kiro_key": bool} plus kiro_key_error. `workload()` gives (client, token) or raises."""
+    try:
+        client, token = workload()
+        key = client.get_resource_api_key(
+            workloadIdentityToken=token,
+            resourceCredentialProviderName=os.environ.get("AGENTCORE_CREDENTIAL_PROVIDER", "kiro-api-key"))["apiKey"]
+        return {"kiro_key": bool(key)}
+    except Exception as error:
+        return {"kiro_key": False, "kiro_key_error": type(error).__name__}  # the message may carry request details
+
+
+def doctor_github(workload) -> dict:
+    """The GitHub check, straight from Token Vault like the Kiro key (the credential helper answers only for the job
+    repositories, and the doctor has no job): github_token, github_login, github_token_expires or github_token_error."""
     import urllib.error
     import urllib.request
 
-    load_runtime_env()
-    report = {"ok": True}
-
-    def version(cmd: List[str]) -> str:
-        try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False).stdout.strip().splitlines()[0]
-        except Exception as error:  # report, don't fail the whole check
-            return f"error: {error}"
-
-    report["kiro_cli"] = version(["kiro-cli", "--version"])
-    report["node"] = version(["node", "--version"])
-    report["cpus"] = os.cpu_count()
-    try:
-        mem_kb = int(next(line for line in Path("/proc/meminfo").read_text().splitlines()
-                          if line.startswith("MemTotal")).split()[1])
-        report["memory_gb"] = round(mem_kb / 1048576)
-    except (OSError, StopIteration, ValueError):
-        report["memory_gb"] = None
-    report["storage_mounted"] = os.path.ismount("/mnt/s3files")
-    report["developer"] = os.environ.get("KR_DEVELOPER")
-
-    report.update(claude_doctor_report())
-
-    try:
-        import boto3
-
-        client = boto3.client("bedrock-agentcore", region_name=os.environ.get("AWS_REGION"))
-        workload = client.get_workload_access_token(
-            workloadName=os.environ.get("AGENTCORE_WORKLOAD_NAME", "kiro-coding-agent"))["workloadAccessToken"]
-        key = client.get_resource_api_key(
-            workloadIdentityToken=workload,
-            resourceCredentialProviderName=os.environ.get("AGENTCORE_CREDENTIAL_PROVIDER", "kiro-api-key"))["apiKey"]
-        report["kiro_key"] = bool(key)
-    except Exception as error:
-        report["kiro_key"] = False
-        report["kiro_key_error"] = type(error).__name__  # the message may carry request details
-
-    # The runner fetches the GitHub token straight from Token Vault, like the Kiro key above. The credential
-    # helper is not used: it answers only for the job repositories (useHttpPath), and the doctor has no job.
+    out: dict = {}
     token, github_error = "", ""
     try:
-        import boto3
-        from botocore.config import Config
-
-        client = boto3.client("bedrock-agentcore", region_name=os.environ.get("AWS_REGION"),
-                              config=Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2}))
-        workload = client.get_workload_access_token(
-            workloadName=os.environ.get("AGENTCORE_WORKLOAD_NAME", "kiro-coding-agent"))["workloadAccessToken"]
+        client, access = workload()
         token = client.get_resource_api_key(
-            workloadIdentityToken=workload,
+            workloadIdentityToken=access,
             resourceCredentialProviderName=os.environ.get("AGENTCORE_GITHUB_CREDENTIAL", "github-pat"))["apiKey"]
         token = (token or "").strip()
     except Exception as error:
         github_error = f"Token Vault lookup failed: {type(error).__name__}"  # the message may carry request details
-    report["github_token"] = bool(token)
+    out["github_token"] = bool(token)
     if not token:
-        report["github_token_error"] = github_error or "no GitHub token stored"
-    else:
-        request = urllib.request.Request("https://api.github.com/user", headers={
-            "Authorization": f"Bearer {token}", "User-Agent": "kr-doctor", "Accept": "application/vnd.github+json"})
+        out["github_token_error"] = github_error or "no GitHub token stored"
+        return out
+    request = urllib.request.Request("https://api.github.com/user", headers={
+        "Authorization": f"Bearer {token}", "User-Agent": "kr-doctor", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:  # nosec B310 - fixed https://api.github.com URL
+            out["github_login"] = json.load(response).get("login")
+            out["github_token_expires"] = response.headers.get("github-authentication-token-expiration")
+    except urllib.error.HTTPError as error:
+        out["github_token_error"] = f"GitHub rejected the token (HTTP {error.code})"
+    except Exception as error:
+        out["github_token_error"] = f"couldn't reach GitHub: {error}"
+    return out
+
+
+def cmd_doctor() -> int:
+    """Health of this runtime. Reports whether keys work, never the keys themselves.
+
+    The checks are independent and each catches its own errors, so they run in a thread pool: the report takes
+    as long as the slowest one, not the sum. The Token Vault workload token is fetched once and shared."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    load_runtime_env()
+    report = {"ok": True}
+
+    token_lock = threading.Lock()
+    shared: dict = {}
+
+    def workload():
+        """(client, workload access token): one Token Vault client and one token for both vault checks. A failure
+        is kept too, so the second check does not repeat the slow failing call."""
+        from botocore.config import Config
+        import boto3
+
+        with token_lock:
+            if "error" in shared:
+                raise shared["error"]
+            if "value" not in shared:
+                try:
+                    client = boto3.client("bedrock-agentcore", region_name=os.environ.get("AWS_REGION"),
+                                          config=Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2}))
+                    token = client.get_workload_access_token(
+                        workloadName=os.environ.get("AGENTCORE_WORKLOAD_NAME", "kiro-coding-agent"))["workloadAccessToken"]
+                    shared["value"] = (client, token)
+                except Exception as error:
+                    shared["error"] = error
+                    raise
+            return shared["value"]
+
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="doctor") as pool:
+        kiro_cli = pool.submit(doctor_version, ["kiro-cli", "--version"])
+        node = pool.submit(doctor_version, ["node", "--version"])
+        claude = pool.submit(claude_doctor_report)
+        kiro_key = pool.submit(doctor_kiro_key, workload)
+        github = pool.submit(doctor_github, workload)
+        # Local reads while the slow checks run.
+        cpus = os.cpu_count()
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:  # nosec B310 - fixed https://api.github.com URL
-                report["github_login"] = json.load(response).get("login")
-                report["github_token_expires"] = response.headers.get("github-authentication-token-expiration")
-        except urllib.error.HTTPError as error:
-            report["github_token_error"] = f"GitHub rejected the token (HTTP {error.code})"
-        except Exception as error:
-            report["github_token_error"] = f"couldn't reach GitHub: {error}"
-    del token
+            mem_kb = int(next(line for line in Path("/proc/meminfo").read_text().splitlines()
+                              if line.startswith("MemTotal")).split()[1])
+            memory_gb = round(mem_kb / 1048576)
+        except (OSError, StopIteration, ValueError):
+            memory_gb = None
+        mounted = os.path.ismount("/mnt/s3files")
+        report["kiro_cli"] = kiro_cli.result()
+        report["node"] = node.result()
+        report["cpus"] = cpus
+        report["memory_gb"] = memory_gb
+        report["storage_mounted"] = mounted
+        report["developer"] = os.environ.get("KR_DEVELOPER")
+        report.update(claude.result())
+        report.update(kiro_key.result())
+        report.update(github.result())
     print(json.dumps(report))
     return 0
 
