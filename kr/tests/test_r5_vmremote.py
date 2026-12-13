@@ -13,6 +13,20 @@ import tarfile
 from pathlib import Path
 
 import pytest
+from conftest import unique_job_id
+
+# Unique per process: kr-remote sweeps processes by KR_JOB_ID, so a fixed id could kill another run's job.
+JOB_1 = unique_job_id()
+JOB_2 = unique_job_id()
+JOB_3 = unique_job_id()
+JOB_4 = unique_job_id()
+JOB_5 = unique_job_id()
+JOB_6 = unique_job_id()
+JOB_7 = unique_job_id()
+JOB_8 = unique_job_id()
+JOB_9 = unique_job_id()
+JOB_10 = unique_job_id()
+
 
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="kr-remote runs on the Linux VM")
 pytestmark = linux_only
@@ -114,7 +128,7 @@ GOOD_PATCH = (b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @
 
 
 def test_a_plain_patch_still_imports(rem, monkeypatch, tmp_path, repo):
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050001-a1a1a1",
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_1,
                   lambda p: _tar(p, [("patch.diff", GOOD_PATCH), _manifest([{"path": "n.txt", "mode": "100644"}]),
                                      ("files/0", b"new\n")]))
     assert result["ok"] is True, result
@@ -128,19 +142,19 @@ def test_a_member_bigger_than_the_cap_is_refused_before_it_is_read(rem, monkeypa
         info.size = 4 * 1024 ** 3  # a header only: nothing follows, so a read would fail with a different text
         path.write_bytes(info.tobuf(tarfile.GNU_FORMAT))
 
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050002-a1a1a2", build)
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_2, build)
     assert result["reason"] == "invalid-patch" and "too big" in result["detail"]
 
 
 def test_members_together_over_the_cap_are_refused(rem, monkeypatch, tmp_path, repo):
     monkeypatch.setattr(rem, "PATCH_MAX_BYTES", 10)
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050003-a1a1a3",
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_3,
                   lambda p: _tar(p, [("patch.diff", b"x" * 6), _manifest([]), ("files/0", b"y" * 6)]))
     assert result["reason"] == "invalid-patch" and "too big" in result["detail"]
 
 
 def test_a_deeply_nested_manifest_is_invalid_patch_not_a_crash(rem, monkeypatch, tmp_path, repo):
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050004-a1a1a4",
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_4,
                   lambda p: _tar(p, [("manifest.json", b"[" * 100000)]))
     assert result["ok"] is False and result["reason"] == "invalid-patch"
 
@@ -150,7 +164,7 @@ def test_a_memory_error_is_invalid_patch(rem, monkeypatch, tmp_path, repo):
         raise MemoryError
 
     monkeypatch.setattr(rem.json, "loads", boom)
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050005-a1a1a5",
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_5,
                   lambda p: _tar(p, [_manifest([])]))
     assert result["reason"] == "invalid-patch"
 
@@ -159,7 +173,7 @@ def test_a_memory_error_is_invalid_patch(rem, monkeypatch, tmp_path, repo):
 def test_a_duplicate_member_is_refused(rem, monkeypatch, tmp_path, repo, name):
     members = [("patch.diff", b""), _manifest([])]
     members.append((name, b"" if name == "patch.diff" else b"[]"))
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050006-a1a1a6", lambda p: _tar(p, members))
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_6, lambda p: _tar(p, members))
     assert result["reason"] == "invalid-patch" and "duplicate" in result["detail"]
 
 
@@ -173,7 +187,7 @@ def _gitlink_patch(repo_dir: Path) -> bytes:
 def test_a_gitlink_patch_is_refused_by_its_header(rem, monkeypatch, tmp_path, repo):
     patch = _gitlink_patch(repo[0])
     assert b"160000" in patch
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050007-a1a1a7",
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_7,
                   lambda p: _tar(p, [("patch.diff", patch), _manifest([])]))
     assert result["reason"] == "invalid-patch" and "160000" in result["detail"]
 
@@ -182,7 +196,7 @@ def test_a_gitlink_patch_is_refused_by_the_git_summary_too(rem, monkeypatch, tmp
     """The header scan is the first layer; with it off, `git apply --summary` still catches the mode."""
     monkeypatch.setattr(rem, "GITLINK_HEADER", __import__("re").compile(rb"(?!)"))
     patch = _gitlink_patch(repo[0])
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050008-a1a1a8",
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_8,
                   lambda p: _tar(p, [("patch.diff", patch), _manifest([])]))
     assert result["reason"] == "invalid-patch" and "160000" in result["detail"]
 
@@ -191,7 +205,7 @@ def test_a_gitlink_patch_is_refused_by_the_git_summary_too(rem, monkeypatch, tmp
 def test_a_patch_touching_git_or_gitmodules_names_is_refused(rem, monkeypatch, tmp_path, repo, path):
     patch = (f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex {ZERO}..{'1' * 40}\n"
              f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n").encode()
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050009-a1a1a9",
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_9,
                   lambda p: _tar(p, [("patch.diff", patch), _manifest([])]))
     assert result["reason"] == "invalid-patch" and "not allowed" in result["detail"]
 
@@ -204,7 +218,7 @@ def test_a_renamed_path_in_the_numstat_is_checked_too(rem):
 
 @pytest.mark.parametrize("path", [".gitmodules", ".GIT/x", "a/.Git"])
 def test_a_manifest_path_with_git_name_variants_is_refused(rem, monkeypatch, tmp_path, repo, path):
-    result = _run(rem, monkeypatch, tmp_path, repo, "j20261212-050010-a1a1b0",
+    result = _run(rem, monkeypatch, tmp_path, repo, JOB_10,
                   lambda p: _tar(p, [("patch.diff", b""), _manifest([{"path": path, "mode": "100644"}]),
                                      ("files/0", b"x")]))
     assert result["reason"] == "invalid-patch" and "bad manifest entry" in result["detail"]
