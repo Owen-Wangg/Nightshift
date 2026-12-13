@@ -40,6 +40,7 @@
   function pick(chars, p) {
     let best = null;
     (chars || []).forEach(c => {
+      if (c.box) { if (p.x >= c.box.x && p.x <= c.box.x + c.box.w && p.y >= c.box.y - 1 && p.y <= c.box.y + c.box.h + 1) best = c; return; }   // a box on the DONE shelf
       if (p.x >= c.x - 10 && p.x <= c.x + 10 && p.y >= c.y - 28 && p.y <= c.y + 22 && (!best || c.y > best.y)) best = c;
     });
     return best;

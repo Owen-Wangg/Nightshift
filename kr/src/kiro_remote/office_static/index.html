@@ -29,7 +29,7 @@
     padding: 4px; background: #231c29; border: 1px solid #5a4a6b; box-shadow: 0 4px 12px #000a; }
   #menu button { text-align: left; border-radius: 0; background: transparent; border-color: transparent; }
   #menu button:hover, #menu button:focus-visible { background: #55426a; }
-  #legend { position: fixed; right: 12px; top: 40px; z-index: 30; width: min(440px, 92vw); padding: 10px 12px; background: #231c29;
+  #legend { position: fixed; right: 12px; top: 40px; z-index: 30; width: min(460px, 92vw); max-height: calc(100vh - 70px); overflow-y: auto; padding: 10px 12px; background: #231c29;
     border: 1px solid #5a4a6b; box-shadow: 0 4px 12px #000a; }
   #legend[hidden] { display: none; }
   #bLegendClose { float: right; margin: 0 0 4px 8px; padding: 0 7px; }
@@ -108,7 +108,7 @@
   .tl-track { position: relative; flex: 1; height: 14px; background: #1f1826; }
   .tl-bar { position: absolute; top: 2px; bottom: 2px; min-width: 3px; background: #3d8bd9; }
   .tl-bar.k-blocked { background: #e8a43a; } .tl-bar.k-done { background: #1fbf4a; } .tl-bar.k-failed { background: #d94141; } .tl-bar.k-stale { background: #8a909a; }
-  #emptyMsg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 3; pointer-events: none; text-align: center;
+  #emptyMsg { position: absolute; left: 50%; bottom: 7%; transform: translateX(-50%); z-index: 3; pointer-events: none; text-align: center;
     background: #14101acc; color: #f2ead8; padding: 10px 16px; border: 1px solid #5a4a6b; max-width: 80%; }
   body.api-stale #attn, body.api-stale #counts { opacity: 0.55; filter: grayscale(0.6); }
   main.stale #world, main.stale #timeline { opacity: 0.55; filter: grayscale(0.6); }
@@ -173,8 +173,9 @@
 <div id="legend" role="region" aria-label="How to read the office" hidden>
   <button id="bLegendClose" type="button" aria-label="Close the legend" title="Close (Esc)">&times;</button>
   <ul>
-    <li><b>Room = role.</b> Each room is one role: ceo, board, dev, qa, research, ops.</li>
-    <li><b>Colour = state.</b> <span class="sw run"></span>running <span class="sw blk"></span>blocked <span class="sw ok"></span>done <span class="sw bad"></span>failed <span class="sw stl"></span>stale</li>
+    <li><b>Where a job stands is its state.</b> <span class="sw run"></span>Running: a desk in the room of its role (plate letter: C ceo, B board, D dev, Q qa, R research, O ops); desks exist only for running jobs. <span class="sw ok"></span>Done: a box on the DONE shelf with its run time; a blue chain means a branch or pull request; the sign counts (DONE 9, +N more).</li>
+    <li><span class="sw bad"></span><b>Failed</b>: at the red HELP DESK with why (error, timeout, not pushed, cancelled). <span class="sw blk"></span><b>Blocked</b>: in line at the amber GUARD desk. Both show N waiting. <span class="sw stl"></span><b>Stale</b>: asleep (zZ) at a night desk under the STALE sign: probably stopped.</li>
+    <li><b>Red number on a room sign</b>: jobs of that role that need a look. <b>QA screen</b>: pass and fail of the newest job with tests. <b>Ops racks</b>: one lights per AgentCore session that is up. A job that changes state walks to its new place; nobody else moves, and nobody moves while a job panel is open.</li>
     <li><b>Click a person</b> (or a row of the strip) to open the job: why, branch, log and commands.</li>
     <li><b>Keys:</b> j/k next or previous job, / search, t timeline, r refresh, Esc close.</li>
   </ul>

@@ -122,24 +122,45 @@ function fmtDur(s) {
   return h ? h + 'h ' + m + 'm' : (m ? m + 'm ' + x + 's' : x + 's');
 }
 
-/* ------------------------------------------------------------ slots */
-const SLOTS = [];
-function addSlot(pool, x, y, w, desk) { SLOTS.push({ pool, x, y, w, desk: desk !== false, occ: null }); }
+/* ------------------------------------------------------------ places
+   Where a job stands says what state it is in:
+     running   a desk in its role room (desks are generated: one only exists while a running job sits at it)
+     done      a labelled box on the DONE shelf on the back wall (id, run time, a link mark when it has a branch or PR)
+     failed    the red HELP DESK corner, waiting with its short reason
+     blocked   in line at the GUARD desk, amber glow
+     stale     asleep at a dim NIGHT DESK with a STALE sign
+   A job that changes state walks to its new place (it jumps there under reduced motion) and takes the first free spot there.
+   Nobody else moves, and nobody moves while a job panel is open (the move waits until the panel closes). */
+const SLOTS = [];   // every spot of every place; a desk is only drawn while a job sits at it
+function addSlot(pool, x, y, w, desk, h) { SLOTS.push({ pool, x, y, w, h: h || 0, desk: desk !== false, occ: null }); }
 addSlot('ceo', 88, 118, 70);
 for (let i = 0; i < 7; i++) addSlot('board', 214 + i * 38, 106, 38);
-// Desk rows are 45 px apart. A desk overlay (label, status icon, interns) sits side by side in the band
+const DESK_ROWS = [222, 267, 312], DESK_OVERLAY = { top: 9, bottom: 32 };
+// Desk rows are 45 px apart. A desk overlay (plate, status icon, interns) sits side by side in the band
 // DESK_OVERLAY.top..bottom below the slot's y, so it must stay shorter than that pitch.
-const DESK_ROWS = [222, 267, 312, 357], DESK_OVERLAY = { top: 10, bottom: 32 };
-DESK_ROWS.slice(0, 3).forEach(y => [58, 160, 262, 364, 466].forEach(x => addSlot('dev', x, y, 40)));
-[58, 160, 262, 364, 466].forEach(x => addSlot('hot', x, DESK_ROWS[3], 36));
+DESK_ROWS.forEach(y => [58, 160, 262, 364].forEach(x => addSlot('dev', x, y, 40)));
+DESK_ROWS.slice(0, 2).forEach(y => [456, 508].forEach(x => addSlot('research', x, y, 44)));
 [546, 628, 710].forEach(x => addSlot('qa', x, 122, 54));
-addSlot('research', 650, 248, 46); addSlot('research', 744, 248, 46);
-addSlot('ops', 650, 362, 48); addSlot('ops', 744, 362, 48);
-for (let i = 0; i < 9; i++) addSlot('lobby', 548 + (i % 3) * 14, 282 + Math.floor(i / 3) * 24, 0, false);
+[614, 666, 718, 770].forEach(x => addSlot('ops', x, 356, 48));
+const NIGHT_Y = 352;
+[109, 211, 313, 415].forEach(x => addSlot('stale', x, NIGHT_Y, 36));   // between the columns of the dev desks: nobody stands behind a plate
+[230, 258, 286].forEach(y => [610, 676, 742].forEach(x => addSlot('help', x, y, 0, false)));   // the id and the reason stand to the right of each head
+[334, 357, 380].forEach(y => [486, 540].forEach(x => addSlot('guard', x, y, 0, false)));   // two columns: the ids stand to the right of each head
+const SHELF = { x0: 44, pitch: 32, per: 23, tiers: [3, 21], bw: 30, bh: 17 };   // two tiers of boxes on the back wall
+SHELF.tiers.forEach(ty => { for (let i = 0; i < SHELF.per; i++) addSlot('shelf', SHELF.x0 + i * SHELF.pitch + SHELF.bw / 2, ty + SHELF.bh / 2, SHELF.bw, false, SHELF.bh); });
 const DOOR = { x: 560, y: 388 };
-const LOBBY_SLOTS = SLOTS.filter(s => s.pool === 'lobby'), LOBBY_LABEL_X = 560, LOBBY_LABEL_TOP = 286, LOBBY_LABEL_PITCH = 10;
-function claimSlot(role) {
-  for (const pool of [role, 'hot', 'lobby']) {
+const ROOMS = {   // the zones of the floor: [x, y, w, h]; a room with nobody in it is dimmed
+  ceo: [0, 40, 170, 140], board: [172, 40, 308, 140], qa: [480, 40, 320, 140], dev: [0, 182, 430, 156],
+  research: [432, 182, 98, 108], stale: [0, 338, 468, 52], help: [590, 180, 210, 116], ops: [590, 296, 210, 94], guard: [470, 292, 116, 98],
+};
+const PLACE_POOL = { shelf: 'shelf', help: 'help', guard: 'guard', stale: 'stale' };
+function placeOf(j) {
+  const k = stateKey(j);
+  return k === 'done' ? 'shelf' : k === 'failed' ? 'help' : k === 'blocked' ? 'guard' : k === 'stale' ? 'stale' : 'desk';
+}
+function claimSlot(place, role) {   // the first free spot in order (jobs are claimed in start order, so the layout is the same after a reload)
+  const pools = place === 'desk' ? [role, 'dev', 'research', 'ops', 'qa', 'board'] : [PLACE_POOL[place]];
+  for (const pool of pools) {
     const s = SLOTS.find(s => s.pool === pool && !s.occ);
     if (s) return s;
   }
@@ -153,35 +174,65 @@ let developer = '-', lastOk = 0, apiError = null, firstSync = true;
 let jobTotal = 0, jobLimit = 0, jobsStale = false;   // jobs on the server, the limit asked for (0 = the server's), and a failed poll with old data
 let selected = null;
 const jobsById = new Map();   // every job from the last poll, with or without a character
+let overflow = {};            // place -> how many jobs found no free spot there (the places show "+N")
+const WALK_PX_S = 90, WALK_MAX_S = 1.4;   // a walk is short: at most about a second and a half, however far the new place is
 
+function setTarget(c, slot) {   // walk to the spot (a shelf box: walk to the wall below it, the box appears on arrival)
+  c.slot = slot; slot.occ = c.id; c.boxed = false;
+  c.tx = slot.x; c.ty = slot.y;
+  if (slot.h) { c.tx = slot.x; c.ty = 46; }
+  if (REDUCED) settle(c);
+}
+function settle(c) {   // arrived (or instant move): a box sits on its shelf, everyone else stands at the spot
+  c.x = c.tx; c.y = c.ty; c.walking = false;
+  if (c.slot && c.slot.h) { c.boxed = true; c.x = c.slot.x; c.y = c.slot.y; }
+}
 function sync(jobs) {
   jobsById.clear(); jobs.forEach(j => jobsById.set(j.id, j));
   const seen = new Set(jobs.map(j => j.id));
   left.forEach(id => { if (!seen.has(id)) left.delete(id); });   // only the ids still listed need remembering
   const now = performance.now();
-  jobs.slice().sort((a, b) => (a.id < b.id ? -1 : 1)).forEach(job => {
+  chars.forEach(c => {
+    const job = jobsById.get(c.id);
+    if (job) { c.job = job; if (job.state === 'finished' && !c.fin) c.fin = now; }
+  });
+  chars.forEach(c => { if (!seen.has(c.id)) leave(c); });
+  reconcile();
+  firstSync = false;
+}
+/* Puts every job at the place of its state. A job that changed state walks to the first free spot of its new place, a job
+   with no character yet takes one; nobody else moves. While a panel is open nobody moves at all (jobs that arrive may still walk in). */
+function reconcile() {
+  const list = Array.from(jobsById.values()).sort((a, b) => (a.id < b.id ? -1 : 1));
+  list.forEach(job => {
+    const pl = placeOf(job), role = normRole(job.role);
     let c = chars.get(job.id);
     if (!c) {
       if (left.has(job.id)) return;
-      const slot = claimSlot(normRole(job.role));
+      const slot = claimSlot(pl, role);
       if (!slot) return;
-      slot.occ = job.id;
-      const L = look(job.id);
-      c = { id: job.id, job, L, slot, x: firstSync || REDUCED ? slot.x : DOOR.x, y: firstSync || REDUCED ? slot.y : DOOR.y,
-            tx: slot.x, ty: slot.y, walking: false, leaving: false, fin: 0, ph: (L.h % 628) / 100 };
+      const L = look(job.id), fromDoor = !firstSync && !REDUCED && (pl === 'desk' || pl === 'guard');
+      c = { id: job.id, job, L, slot: null, place: pl, x: fromDoor ? DOOR.x : slot.x, y: fromDoor ? DOOR.y : slot.y, tx: 0, ty: 0,
+            walking: false, leaving: false, boxed: false, fin: job.state === 'finished' ? performance.now() : 0, ph: (L.h % 628) / 100 };
       chars.set(job.id, c);
-    } else {
-      c.job = job;
-      if (c.leaving && job.state !== 'finished') {   // the job came back (a partial listing): bring it back to a desk
-        const slot = claimSlot(normRole(job.role));
-        if (slot) { slot.occ = job.id; c.slot = slot; c.leaving = false; c.tx = slot.x; c.ty = slot.y; }
+      setTarget(c, slot);
+      if (!fromDoor) settle(c);
+    } else if (c.leaving) {
+      if (job.state !== 'finished') {   // the job came back (a partial listing): bring it back to a spot
+        const slot = claimSlot(pl, role);
+        if (slot) { c.leaving = false; c.place = pl; setTarget(c, slot); }
       }
+    } else if (c.place !== pl && !selected) {   // the state changed: walk to the new place (not while a panel is open)
+      const slot = claimSlot(pl, role);
+      if (c.slot) c.slot.occ = null;
+      c.slot = null;
+      if (slot) { c.place = pl; c.fin = job.state === 'finished' ? (c.fin || performance.now()) : 0; setTarget(c, slot); }
+      else chars.delete(c.id);
     }
-    if (job.state === 'finished' && !c.fin) c.fin = now;
   });
-  chars.forEach(c => { if (!seen.has(c.id)) leave(c); });
-  firstSync = false;
-  order = jobs.map(j => j.id).filter(id => chars.has(id));
+  overflow = {};
+  jobsById.forEach(j => { if (!chars.has(j.id) && !left.has(j.id)) { const pl = placeOf(j); overflow[pl] = (overflow[pl] || 0) + 1; } });
+  order = list.map(j => j.id).filter(id => chars.has(id));
 }
 let order = [];
 function leave(c) {
@@ -189,27 +240,36 @@ function leave(c) {
   c.leaving = true;
   if (c.slot) { c.slot.occ = null; c.slot = null; }
   c.tx = DOOR.x; c.ty = DOOR.y + 6;
-  if (REDUCED) { chars.delete(c.id); left.add(c.id); }
+  if (REDUCED || c.boxed) { chars.delete(c.id); left.add(c.id); }   // a box is just taken off the shelf
 }
 function updateChars(dt) {
   const now = performance.now();
   chars.forEach(c => {
     if (!c.leaving && c.fin && now - c.fin > TTL * 1000) leave(c);
+    if (c.boxed) return;
     const dx = c.tx - c.x, dy = c.ty - c.y, d = Math.hypot(dx, dy);
     if (d > 1) {
-      const st = Math.min(d, 55 * dt);
+      const st = Math.min(d, Math.max(WALK_PX_S, d / WALK_MAX_S) * dt);
       c.x += dx / d * st; c.y += dy / d * st; c.walking = true;
-    } else { c.x = c.tx; c.y = c.ty; c.walking = false; if (c.leaving) { chars.delete(c.id); left.add(c.id); } }
+    } else { settle(c); if (c.leaving) { chars.delete(c.id); left.add(c.id); } }
   });
 }
 
 /* ------------------------------------------------------------ background */
 const bg = document.createElement('canvas');
+const PLANTS = [[176, 172], [8, 172], [474, 172], [584, 176], [466, 346], [794, 384]];   // the gardener waters these when there is no job
+const SIGNS = [];   // the room signs painted on the background: { room, str, x, y, size, align, rect } (rect: where the plate is)
+function roomSign(room, str, x, y, size, align) {   // a room sign; the plate is kept for the "needs a look" badge, the lit sign of an empty room and the label list
+  const w = (setFont(g, size), Math.ceil(g.measureText(str).width) + 4), h = Math.ceil(size) + 3, x0 = align === 'left' ? x - 2 : x - w / 2;
+  SIGNS.push({ room, str, x, y, size, align, rect: { x: x0, y: y - h / 2, w, h } });
+  sign(str, x, y, size, align);
+}
 function paintBackground() {
   const b = bg.getContext('2d');
   g = b; gray = false;
   b.setTransform(SC, 0, 0, SC, 0, 0);
   b.clearRect(0, 0, OW, H);
+  SIGNS.length = 0;
   const rc = (x, y, w, h, c) => R(x, y, w, h, c);
   // wooden floor
   for (let y = 40; y < H; y += 8) {
@@ -220,10 +280,11 @@ function paintBackground() {
       rc(x + 6 + v * 7, y + 3, 9, 1, '#00000010');
     }
   }
-  // top wall: a low back wall; a plain strip of wall
+  // the back wall is the DONE shelf: two planks; the boxes of finished jobs are drawn on them (drawShelf)
   rc(0, 0, OW, 40, '#5b4a68');
-  for (let x = 0; x < OW; x += 16) rc(x, 0, 1, 34, '#00000014');
-  rc(0, 34, OW, 6, '#3a2c46'); rc(0, 33, OW, 1, '#7a6a8a');
+  for (let x = 0; x < OW; x += 16) rc(x, 0, 1, 40, '#00000014');
+  SHELF.tiers.forEach(ty => { rc(40, ty + SHELF.bh, SHELF.per * SHELF.pitch + 6, 2, '#6b4a30'); rc(40, ty + SHELF.bh, SHELF.per * SHELF.pitch + 6, 1, '#8a6240'); });
+  rc(0, 37, OW, 3, '#3a2c46'); rc(0, 36, OW, 1, '#7a6a8a');
   // CEO office carpet
   rc(0, 40, 170, 140, '#7a2f3b'); for (let x = 0; x < 170; x += 4) rc(x, 40, 2, 140, '#00000012');
   rc(24, 76, 128, 96, '#9a4150'); rc(27, 79, 122, 90, '#8a3646');
@@ -236,20 +297,36 @@ function paintBackground() {
   rc(480, 40, 320, 140, '#c4e3d6');
   for (let y = 40; y < 180; y += 8) for (let x = 480 + ((y / 8) % 2) * 8; x < 800; x += 16) rc(x, y, 8, 8, '#b2d6c7');
   // dev floor mats
-  DESK_ROWS.forEach(y => [58, 160, 262, 364, 466].forEach(x => rc(x - 46, y - 14, 92, 36, '#00000012')));
   rc(0, 182, 530, 3, '#00000020');
-  // library carpet
-  rc(590, 180, 210, 106, '#2f5a45'); for (let y = 180; y < 286; y += 4) rc(590, y, 210, 1, '#00000014');
+  // help desk carpet (the red corner)
+  rc(590, 180, 210, 116, '#5a2028'); for (let y = 180; y < 296; y += 4) rc(590, y, 210, 1, '#00000018');
+  rc(596, 204, 198, 86, '#6a2832'); for (let x = 596; x < 794; x += 52) rc(x, 204, 1, 86, '#00000020');
+  for (let x = 590; x < 800; x += 14) { rc(x, 180, 7, 3, '#e8c22a'); rc(x + 7, 180, 7, 3, '#222'); }   // hazard stripe
+  rc(596, 184, 104, 15, '#4b2e1a'); rc(596, 184, 104, 3, '#7a4a2c'); rc(600, 188, 22, 8, '#111'); rc(602, 189, 18, 6, '#2a0f12');   // the counter
+  // research nook: a reading room (light floor, a rug and a bookcase), never a dark hole
+  rc(432, 184, 98, 106, '#5f8f6f'); for (let y = 184; y < 290; y += 4) rc(432, y, 98, 1, '#00000012');
+  rc(440, 200, 82, 84, '#6aa07f'); rc(443, 203, 76, 78, '#79b08c');
+  rc(434, 184, 94, 10, '#4b2e1a'); rc(435, 185, 92, 8, '#2e1b0f');
+  for (let k = 0; k < 22; k++) rc(436 + k * 4.2, 186 + (k % 3 === 0 ? 0 : 1), 3.2, k % 3 === 0 ? 7 : 6, hsl(hashStr('rb' + k) % 360, 50, 48));
+  // night desks: the dim row at the foot of the dev floor
+  rc(0, 338, 468, 52, '#343a52'); for (let y = 338; y < 386; y += 8) rc(0, y, 468, 1, '#00000030');
+  rc(0, 338, 468, 2, '#1c2034');
+  b.fillStyle = '#e8d98a'; b.beginPath(); b.arc(448, 352, 6, 0, Math.PI * 2); b.fill(); b.fillStyle = '#343a52'; b.beginPath(); b.arc(451, 350, 5.2, 0, Math.PI * 2); b.fill();   // a moon
+  rc(8, 343, 76, 22, '#1c2034'); rc(9, 344, 74, 20, '#4a5072');   // the STALE sign
   // ops floor
-  rc(590, 286, 210, 104, '#3c434d'); for (let y = 286; y < H; y += 8) rc(590, y, 210, 1, '#2d333b'); for (let x = 590; x < 800; x += 8) rc(x, 286, 1, 104, '#2d333b');
-  // lobby rug and door
-  rc(536, 270, 50, 120, '#6a4a34'); rc(539, 273, 44, 114, '#7a5640');
+  rc(590, 296, 210, 94, '#3c434d'); for (let y = 296; y < H; y += 8) rc(590, y, 210, 1, '#2d333b'); for (let x = 590; x < 800; x += 8) rc(x, 296, 1, 94, '#2d333b');
+  // the guard post: a rug with an amber hazard stripe, the guard desk and the queue
+  rc(470, 292, 116, 98, '#5a4030'); rc(473, 296, 110, 91, '#6e4e38');
+  for (let x = 470; x < 586; x += 12) { rc(x, 292, 6, 4, '#e8a43a'); rc(x + 6, 292, 6, 4, '#2a2230'); }
+  rc(472, 296, 112, 14, '#3a2c46'); rc(472, 296, 112, 2, '#6a5a7a'); rc(472, 308, 112, 2, '#241a2e');
+  rc(476, 298, 10, 8, '#111'); rc(477, 299, 8, 6, '#2a2a10');
+  // lobby door
   rc(536, 386, 48, 4, '#2a2230'); rc(540, 388, 40, 2, '#5a3a2a');
   // dividers (low walls with gaps)
   rc(168, 40, 4, 90, '#3a2c46'); rc(168, 160, 4, 20, '#3a2c46');
   rc(478, 40, 4, 60, '#3a2c46'); rc(478, 132, 4, 48, '#3a2c46');
-  rc(586, 180, 4, 70, '#3a2c46'); rc(586, 282, 4, 108, '#3a2c46');
-  rc(590, 282, 80, 4, '#3a2c46'); rc(700, 282, 100, 4, '#3a2c46');
+  rc(586, 180, 4, 90, '#3a2c46'); rc(586, 296, 4, 94, '#3a2c46');
+  rc(590, 296, 80, 4, '#3a2c46'); rc(700, 296, 100, 4, '#3a2c46');
   rc(0, 0, 4, H, '#4a3b57'); rc(OW - 4, 0, 4, H, '#4a3b57'); rc(0, H - 4, 536, 4, '#4a3b57'); rc(584, H - 4, OW - 584, 4, '#4a3b57');
   // CEO bookshelf + window
   rc(8, 46, 44, 24, '#4b2e1a'); for (let i = 0; i < 2; i++) { rc(10, 48 + i * 11, 40, 9, '#2e1b0f'); for (let k = 0; k < 9; k++) rc(11 + k * 4.4, 49 + i * 11, 3, 7, hsl(hashStr('bk' + i + k) % 360, 55, 50)); }
@@ -260,31 +337,25 @@ function paintBackground() {
   // coffee machine in QA
   rc(486, 46, 30, 22, '#6b4a30'); rc(488, 44, 26, 16, '#2b2f36'); rc(492, 48, 8, 6, '#7ec8e3'); rc(504, 49, 6, 3, '#e74c3c');
   rc(493, 60, 6, 6, '#fff'); rc(494, 61, 4, 3, '#6b3b1a');
-  // QA lab back wall: the pull request corkboard (m-boards.js) hangs at x 536..714, y 44..90
+  // QA lab back wall: the pull request corkboard (m-boards.js) hangs at x 536..714, y 44..90; the test screen is at x 720..794 (drawQaScreen)
   // plants
-  const plants = [[176, 172], [8, 172], [474, 172], [792, 172], [584, 176], [584, 350], [530, 376], [794, 384], [160, 376]];
-  plants.forEach(p => {
+  PLANTS.forEach(p => {
     rc(p[0] - 4, p[1] - 3, 8, 7, '#a0522d'); rc(p[0] - 5, p[1] - 4, 10, 2, '#b8693a');
     rc(p[0] - 5, p[1] - 12, 4, 9, '#2e8b3a'); rc(p[0] + 1, p[1] - 12, 4, 9, '#3aa04a'); rc(p[0] - 2, p[1] - 15, 4, 10, '#46b857');
   });
-  // library shelves
-  rc(598, 184, 196, 24, '#4b2e1a');
-  for (let sh = 0; sh < 2; sh++) { rc(600, 186 + sh * 11, 192, 9, '#2e1b0f'); for (let k = 0; k < 40; k++) { const hh = 5 + (hashStr('s' + sh + k) % 4); rc(601 + k * 4.75, 195 + sh * 11 - hh, 3.6, hh, hsl(hashStr('b' + sh + k) % 360, 50, 48)); } }
-  // server racks
-  for (let i = 0; i < 7; i++) {
-    const x = 604 + i * 27;
-    rc(x, 290, 22, 36, '#1d2127'); rc(x + 1, 291, 20, 34, '#2b3139');
-    for (let u = 0; u < 6; u++) { rc(x + 2, 293 + u * 5.2, 18, 4, '#3a424d'); rc(x + 3, 294 + u * 5.2, 2, 2, '#444'); }
-  }
+  // server racks, all dark: one rack lights per running AgentCore session (drawRacks)
+  for (let i = 0; i < 7; i++) { const x = 604 + i * 27; rc(x, 302, 22, 28, '#1d2127'); rc(x + 1, 303, 20, 26, '#2b3139'); for (let u = 0; u < 5; u++) rc(x + 2, 304 + u * 5, 18, 4, '#3a424d'); }
   // room signs
-  sign('CEO CORNER OFFICE', 88, 78, 6);
-  sign('BOARDROOM', 178, 51, 5.5, 'left');
-  sign('QA LAB', 762, 78, 6);
-  sign('DEV OPEN SPACE', 160, 191, 6);
-  sign('HOT DESKS', 28, 341, 5);
-  sign('RESEARCH LIBRARY', 596, 214, 5, 'left');
-  sign('OPS', 695, 333, 6);
-  sign('LOBBY', 561, 276, 5);
+  roomSign('ceo', 'CEO CORNER OFFICE', 88, 78, 6);
+  roomSign('board', 'BOARDROOM', 178, 51, 6, 'left');
+  roomSign('qa', 'QA LAB', 762, 104, 6);
+  roomSign('dev', 'DEV OPEN SPACE', 160, 191, 6);
+  roomSign('research', 'RESEARCH', 469, 191, 6);
+  roomSign('help', 'HELP DESK (FAILED)', 746, 191, 6);
+  roomSign('guard', 'GUARD (BLOCKED)', 514, 303, 6);
+  roomSign('ops', 'OPS + SESSION RACKS', 696, 299, 6);
+  SIGNS.push({ room: 'stale', str: 'STALE', rect: { x: 8, y: 343, w: 76, h: 22 }, fixed: true });
+  T('STALE', 46, 350.5, '#f2ead8', 8); T('probably stopped', 46, 359, '#d4d8ee', 6);
   b.setTransform(1, 0, 0, 1, 0, 0);
   g = ctx;
 }
@@ -327,8 +398,8 @@ function drawDesk(s, c, t) {
   } else {
     R(x0, y - 3, w, 14, '#d9b27a'); R(x0, y - 3, w, 3, '#ecca94'); R(x0, y + 8, w, 3, '#a98750');
     const on = act === 'tool' && !REDUCED && Math.floor(t * 5) % 2;
-    R(x + 7, y - 11, 11, 9, '#222'); R(x + 8, y - 10, 9, 7, c ? (on ? '#9ef' : '#5bd') : '#223');
-    if (c) R(x + 9, y - 8 + (on ? 1 : 0), 5, 1, '#fff');
+    R(x + 7, y - 11, 11, 9, '#222'); R(x + 8, y - 10, 9, 7, c && c.job.state === 'stale' ? '#1a1d24' : c ? (on ? '#9ef' : '#5bd') : '#223');
+    if (c && c.job.state !== 'stale') R(x + 9, y - 8 + (on ? 1 : 0), 5, 1, '#fff');
     R(x - 9, y + 2, 14, 3, '#e8e8e8'); R(x - 8, y + 3, 12, 1, '#999');
     if (s.pool === 'hot') R(x - 6, y - 1, 5, 3, '#fff');
   }
@@ -349,6 +420,7 @@ function drawPerson(c, t, seated) {
   const blinkP = (t * 0.7 + c.ph) % 4;
   const blink = !REDUCED && blinkP > 3.85;
   const dy = !REDUCED && Math.sin(t * 2.2 + c.ph) > 0.2 ? 1 : 0;       // breathing
+  const slump = c.job.state === 'stale';
   const stretch = act === 'done' && !REDUCED && ((t + c.ph) % 7) < 1.6;
   const walk = c.walking && !REDUCED ? Math.floor(t * 8) % 2 : 0;
   const base = hsl(L.hue, 50, L.l);
@@ -375,19 +447,20 @@ function drawPerson(c, t, seated) {
   else if (role === 'qa') { R(x - 2, y - 12 + dy, 4, 9, hsl(L.hue, 45, 60)); R(x + 3, y - 9 + dy, 2, 2, '#9ad'); }
   else if (role === 'research') { R(x - 2, y - 12 + dy, 4, 9, '#f0e8d8'); for (let i = 0; i < 3; i++) R(x - 1, y - 10 + i * 3 + dy, 1, 1, '#6a5a3a'); }
   else if (role === 'ops') { R(x - 5, y - 12 + dy, 2, 9, '#ff8a1c'); R(x + 3, y - 12 + dy, 2, 9, '#ff8a1c'); R(x - 5, y - 8 + dy, 10, 1, '#e8e8a0'); }
-  // head
-  R(x - 4, y - 20 + dy, 8, 8, L.skin);
+  // head (a stale job is slumped: the head hangs lower and a little to the side, the eyes are shut)
+  const hx = slump ? 2 : 0, hy = dy + (slump ? 3 : 0);
+  R(x - 4 + hx, y - 20 + hy, 8, 8, L.skin);
   const hairOn = role !== 'ops';
-  if (hairOn) { R(x - 4, y - 21 + dy, 8, 3, L.hair); R(x - 5, y - 20 + dy, 1, 5, L.hair); R(x + 4, y - 20 + dy, 1, 5, L.hair); }
+  if (hairOn) { R(x - 4 + hx, y - 21 + hy, 8, 3, L.hair); R(x - 5 + hx, y - 20 + hy, 1, 5, L.hair); R(x + 4 + hx, y - 20 + hy, 1, 5, L.hair); }
   // eyes
-  if (blink) { R(x - 3, y - 16 + dy, 2, 1, '#222'); R(x + 1, y - 16 + dy, 2, 1, '#222'); }
-  else { R(x - 3, y - 17 + dy, 2, 2, '#111'); R(x + 1, y - 17 + dy, 2, 2, '#111'); }
-  R(x - 1, y - 13 + dy, 2, 1, '#a0524a');
+  if (blink || slump) { R(x - 3 + hx, y - 16 + hy, 2, 1, '#222'); R(x + 1 + hx, y - 16 + hy, 2, 1, '#222'); }
+  else { R(x - 3 + hx, y - 17 + hy, 2, 2, '#111'); R(x + 1 + hx, y - 17 + hy, 2, 2, '#111'); }
+  R(x - 1 + hx, y - 13 + hy, 2, 1, '#a0524a');
   // role head gear
-  if (role === 'dev') { R(x - 5, y - 23 + dy, 10, 2, '#222'); R(x - 6, y - 19 + dy, 2, 5, hsl(L.hue2, 70, 55)); R(x + 4, y - 19 + dy, 2, 5, hsl(L.hue2, 70, 55)); }
-  if (role === 'research') { R(x - 4, y - 18 + dy, 3, 3, '#222'); R(x + 1, y - 18 + dy, 3, 3, '#222'); R(x - 3, y - 17 + dy, 1, 1, '#cfe8ff'); R(x + 2, y - 17 + dy, 1, 1, '#cfe8ff'); R(x - 1, y - 17 + dy, 2, 1, '#222'); }
-  if (role === 'ops') { R(x - 5, y - 24 + dy, 10, 5, '#ffcc1a'); R(x - 6, y - 20 + dy, 12, 1, '#e0a800'); R(x - 1, y - 25 + dy, 2, 2, '#ffe066'); }
-  if (role === 'ceo') { R(x - 4, y - 21 + dy, 8, 2, L.hair); }
+  if (role === 'dev') { R(x - 5 + hx, y - 23 + hy, 10, 2, '#222'); R(x - 6 + hx, y - 19 + hy, 2, 5, hsl(L.hue2, 70, 55)); R(x + 4 + hx, y - 19 + hy, 2, 5, hsl(L.hue2, 70, 55)); }
+  if (role === 'research') { R(x - 4 + hx, y - 18 + hy, 3, 3, '#222'); R(x + 1 + hx, y - 18 + hy, 3, 3, '#222'); R(x - 3 + hx, y - 17 + hy, 1, 1, '#cfe8ff'); R(x + 2 + hx, y - 17 + hy, 1, 1, '#cfe8ff'); R(x - 1 + hx, y - 17 + hy, 2, 1, '#222'); }
+  if (role === 'ops') { R(x - 5 + hx, y - 24 + hy, 10, 5, '#ffcc1a'); R(x - 6 + hx, y - 20 + hy, 12, 1, '#e0a800'); R(x - 1 + hx, y - 25 + hy, 2, 2, '#ffe066'); }
+  if (role === 'ceo') { R(x - 4 + hx, y - 21 + hy, 8, 2, L.hair); }
   // held items
   if (role === 'qa') {
     R(x - 11, y - 10 + dy, 5, 7, '#9a6a3a'); R(x - 10, y - 9 + dy, 3, 5, '#fff'); R(x - 10, y - 8 + dy, 3, 1, '#9ad');
@@ -405,39 +478,59 @@ function drawIntern(x, y, col, t, ph) {
   R(x - 4, y - 8 + b, 1, 3, col); R(x + 3, y - 8 + b, 1, 3, col);
 }
 
-function drawIndicators(c, t, dx, atTop) {   // dx and atTop move the icons beside a desk label
+function drawIndicators(c, t, dx, atTop) {   // dx and atTop move the icons beside a desk plate
   const job = c.job, act = job.activity, x = Math.round(c.x) + (dx || 0), y = Math.round(c.y);
   const top = atTop === undefined ? y - 30 : atTop;
   if (act === 'thinking' && job.state !== 'finished') {
     R(x + 5, top - 4, 17, 8, '#fff'); R(x + 3, top + 4, 2, 2, '#fff');
     const n = REDUCED ? 3 : (Math.floor(t * 2.5) % 4);
     for (let i = 0; i < 3; i++) R(x + 8 + i * 5, top - 1 + (i === n - 1 && !REDUCED ? -1 : 0), 2, 2, i < n ? '#444' : '#ccc');
-  } else if (act === 'blocked') {
+    LABELS.push({ x: x + 2, y: top - 5, w: 21, h: 12, kind: 'icon' });
+  } else if (act === 'blocked') {   // a running job that was blocked while a panel froze the office: it walks to the guard later
     const p = !REDUCED && Math.floor(t * 3) % 2;
     T('!', x - 9, top + (p ? -1 : 0), '#e02020', 11);
-    // tiny stop sign
     const cx = x + 13, cy = top + 1;
     ctx.fillStyle = '#d62020'; ctx.beginPath();
     for (let i = 0; i < 8; i++) { const a = Math.PI / 8 + i * Math.PI / 4; ctx.lineTo(cx + Math.cos(a) * 6, cy + Math.sin(a) * 6); }
     ctx.closePath(); ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 0.6; ctx.stroke();
     R(cx - 3, cy - 1, 6, 2, '#fff');
+    LABELS.push({ x: x - 14, y: top - 8, w: 34, h: 16, kind: 'icon' });
   } else if (act === 'done') {
     ctx.strokeStyle = '#1fbf4a'; ctx.lineWidth = 2; ctx.lineCap = 'square'; ctx.beginPath();
     ctx.moveTo(x + 6, top + 2); ctx.lineTo(x + 9, top + 5); ctx.lineTo(x + 15, top - 3); ctx.stroke();
+    LABELS.push({ x: x + 4, y: top - 5, w: 13, h: 12, kind: 'icon' });
   } else if (act === 'failed') {
     const cl = '#8a909a';
     R(x - 8, top - 4, 16, 6, cl); R(x - 5, top - 7, 9, 4, cl); R(x + 2, top - 6, 7, 4, '#9aa0aa');
     for (let i = 0; i < 4; i++) { const f = REDUCED ? i * 2 : (t * 14 + i * 5) % 9; R(x - 6 + i * 4, top + 3 + f, 1, 3, '#6aa8e0'); }
+    LABELS.push({ x: x - 8, y: top - 7, w: 17, h: 22, kind: 'icon' });
   }
-  if (job.state === 'stale') T('zZ', x + 12, top + 2, '#e8c85a', 7);
 }
 
+const ROLE_LETTER = { ceo: 'C', board: 'B', dev: 'D', qa: 'Q', research: 'R', ops: 'O' };
+const BADGE_COL = '#6d6684';   // the role badge is neutral on purpose: a state colour on it (a blue D on a failed job) would read as a state
+function drawBox(c, t) {   // a finished job: a cardboard box on the DONE shelf: role badge, id, run time and a link mark when it has a branch or PR
+  const sl = c.slot, x = sl.x - sl.w / 2, y = sl.y - sl.h / 2, job = c.job, lk = job.links && (job.links.pr || job.links.compare);
+  const dim = filterActive() && !jobMatches(job);
+  ctx.save(); ctx.globalAlpha = dim ? 0.25 : 1;
+  R(x, y, sl.w, sl.h, '#b98a52'); R(x, y, sl.w, 2, '#d9ab70'); R(x + sl.w / 2 - 1, y, 2, 2, '#e8d3a8');
+  R(x + 1, y + 2, sl.w - 2, sl.h - 3, '#f6eccd'); R(x, y + sl.h - 1, sl.w, 1, '#7a5a34');
+  R(x + 2, y + 3, 7, 7, BADGE_COL); T(ROLE_LETTER[normRole(job.role)], x + 5.5, y + 6.9, '#fff', 6);
+  T(String(job.short).slice(0, 4), x + 10 + (sl.w - 11) / 2, y + 6.4, '#2a2014', 8);
+  T(fmtDur(job.elapsed), x + sl.w / 2, y + 13.2, '#2d5a3d', 6);
+  if (lk) {   // a chain on the lid: this job has a branch or a pull request
+    R(x + sl.w - 14, y - 1, 13, 5, '#2a6fc9');
+    R(x + sl.w - 12, y, 5, 3, '#fff'); R(x + sl.w - 11, y + 1, 3, 1, '#2a6fc9'); R(x + sl.w - 8, y, 5, 3, '#fff'); R(x + sl.w - 7, y + 1, 3, 1, '#2a6fc9'); R(x + sl.w - 8, y + 1, 2, 1, '#fff');
+  }
+  if (selected === c.id) { ctx.strokeStyle = '#ffd58a'; ctx.lineWidth = 1; ctx.strokeRect(x - 1.5, y - 1.5, sl.w + 3, sl.h + 3); }
+  ctx.restore();
+}
 function drawChar(c, t) {
+  if (c.boxed) { drawBox(c, t); return; }
   const seated = !!(c.slot && c.slot.desk && !c.walking);
-  const fin = c.job.state === 'finished';
   if (seated) drawChair(c.slot.x, c.slot.y);
   ctx.save();
-  gray = fin || c.job.state === 'stale';
+  gray = c.job.state === 'stale';
   ctx.globalAlpha = (gray ? 0.85 : 1) * (filterActive() && !jobMatches(c.job) ? 0.25 : 1);   // characters the filter hides fade out
   drawPerson(c, t, seated);
   gray = false;
@@ -445,52 +538,67 @@ function drawChar(c, t) {
   c.drawnSeated = seated;
 }
 
-const labelWidths = new Map();   // label text -> width of its box
-function drawOverlay(c, t) {
-  const x = Math.round(c.x), y = Math.round(c.y);
-  const charBase = c.slot && c.slot.desk ? c.slot.y + 13 : y + 8;
-  // Lobby characters stand 14 px apart but a label is ~28 px wide, so their labels would cover each other:
-  // stack them in one column instead (a 10 px pitch, one line each).
-  const lobby = !!(c.slot && c.slot.pool === 'lobby' && !c.walking);
-  const base = lobby ? LOBBY_LABEL_TOP + LOBBY_SLOTS.indexOf(c.slot) * LOBBY_LABEL_PITCH : charBase;
-  const label = c.job.short;  // an inferred role is named in the hover card and the panel, not on the desk
-  let w = labelWidths.get(label);   // the width only depends on the text
+const labelWidths = new Map();   // font size + label text -> width of its box
+function labelW(label, size) {
+  const key = size + label;
+  let w = labelWidths.get(key);   // the width only depends on the text
   if (w === undefined) {
     if (labelWidths.size >= 500) labelWidths.clear();
-    setFont(ctx, 7);
-    w = Math.ceil(ctx.measureText(label).width) + 6; labelWidths.set(label, w);
+    setFont(ctx, size);
+    w = Math.ceil(ctx.measureText(label).width) + 6; labelWidths.set(key, w);
   }
-  const lx = lobby ? LOBBY_LABEL_X : x;
-  R(lx - w / 2, base, w, 10, selected === c.id ? '#ffd58a' : '#1b1620e6');   // 7 px type: readable when the 800 px world is scaled to the stage
-  R(lx - w / 2, base, 2, 10, ROLE_COL[normRole(c.job.role)]);
-  T(label, lx + 1, base + 5.3, selected === c.id ? '#1b1620' : '#f2ead8', 7);
-  const sideBySide = !!(c.slot && c.slot.desk && (c.slot.pool === 'dev' || c.slot.pool === 'hot'));
-  if (sideBySide) drawIndicators(c, t, Math.ceil(w / 2) + 4, base + 5);   // right of the label
-  else drawIndicators(c, t);
+  return w;
+}
+function reasonWord(j) { const c = j.exit_code; return (c === null || c === undefined ? 'failed' : (exitShort(c) || 'exit ' + c)).slice(0, 12); }
+const LABELS = [];   // the plates, icons and interns drawn in this frame: [{ x, y, w, h, kind }] (api.labels(): a bubble must not cover any of them)
+const PLATE_H = 11;
+function drawPlate(x, y, job, sel) {   // a plate: the neutral role badge, then the id in 8 px bold type; x, y = its top left corner
+  const idw = labelW(job.short, 8) - 6, w = 13 + idw;
+  R(x, y, w, PLATE_H, sel ? '#ffd58a' : '#17121cf0'); R(x, y, w, 1, '#ffffff22');
+  R(x + 1, y + 1, 9, PLATE_H - 2, BADGE_COL); T(ROLE_LETTER[normRole(job.role)], x + 5.5, y + 5.9, '#fff', 6.5);
+  T(job.short, x + 11.5 + idw / 2, y + 5.9, sel ? '#1b1620' : '#f2ead8', 8);
+  const r = { x, y, w, h: PLATE_H, kind: 'plate' };
+  LABELS.push(r);
+  return r;
+}
+function drawOverlay(c, t) {
+  if (c.boxed) return;
+  const x = Math.round(c.x), y = Math.round(c.y), sel = selected === c.id, place = c.place, job = c.job;
+  const onDesk = !!(c.slot && c.slot.desk), charBase = onDesk ? c.slot.y + 12 : y + 8;
+  const w = 13 + labelW(job.short, 8) - 6;
+  if (!c.walking && (place === 'help' || place === 'guard')) {   // the id (and why it failed) stand to the right of the head, never on another character
+    const px = x + 9, py = y - 20;
+    const r = drawPlate(px, py, job, sel);
+    if (place === 'help') {
+      const why = reasonWord(job), w2 = Math.max(r.w, labelW(why, 6) - 2);
+      R(px, py + PLATE_H, w2, 9, sel ? '#ffd58a' : '#3a1218ee'); R(px, py + PLATE_H, 2, 9, '#e74c3c');
+      T(why, px + 4, py + PLATE_H + 4.7, sel ? '#5a1a1a' : '#ffb0a6', 6, 'left');
+      LABELS.push({ x: px, y: py + PLATE_H, w: w2, h: 9, kind: 'plate' });
+    }
+    if (sel) { ctx.strokeStyle = '#ffd58a'; ctx.lineWidth = 1; ctx.strokeRect(x - 10.5, y - 29.5, 21, 36); }
+    return;
+  }
+  drawPlate(x - w / 2, charBase, job, sel);
+  const sideBySide = !!(onDesk && (c.slot.pool === 'dev' || c.slot.pool === 'stale'));
+  if (onDesk && !c.walking) { if (sideBySide) drawIndicators(c, t, Math.ceil(w / 2) + 4, charBase + 5); else drawIndicators(c, t, c.slot.pool === 'research' ? -27 : 0); }   // right of the plate (the research desks are 52 px apart and their sign is above: the icon goes left of the head)
+  if (job.state === 'stale' && !c.walking) {   // asleep: probably stopped
+    const z = !REDUCED && Math.floor(t * 1.2) % 2 ? -1 : 0;
+    T('zZ', x + 10, y - 22 + z, '#f0d878', 8, 'left');
+    LABELS.push({ x: x + 8, y: y - 28, w: 16, h: 12, kind: 'icon' });
+  }
   // interns
-  const n = c.job.subagents | 0;
-  if (n > 0 && !c.leaving) {
+  const n = job.subagents | 0;
+  if (n > 0 && !c.leaving && onDesk) {
     const shown = Math.min(n, 3), iy = charBase + (sideBySide ? 14 : 20);
-    const ox = sideBySide ? x - Math.ceil(w / 2) - 36 : x - 9;   // left of the label at a desk
+    const ox = sideBySide ? x - Math.ceil(w / 2) - 36 : x - 9;   // left of the plate at a desk
     for (let i = 0; i < shown; i++) drawIntern(ox + i * 9, iy, hsl((c.L.hue2 + i * 70) % 360, 55, 50), t, i * 1.7 + c.ph);
     if (n > 3) T('+' + (n - 3), ox + 3 * 9 + 2, iy - 5, '#fff', 6);
+    LABELS.push({ x: ox - 4, y: iy - 16, w: shown * 9 + 3 + (n > 3 ? 10 : 0), h: 17, kind: 'interns' });
   }
-  if (selected === c.id) { ctx.strokeStyle = '#ffd58a'; ctx.lineWidth = 1; ctx.strokeRect(x - 10.5, y - 29.5, 21, 40); }
+  if (sel) { ctx.strokeStyle = '#ffd58a'; ctx.lineWidth = 1; ctx.strokeRect(x - 10.5, y - 29.5, 21, 40); }
 }
 
 let bgReady = false;
-const VACANT = {
-  ceo: { x: 88, y: 156, lines: ['CEO: vacant', '(kr run --role ceo)'] },
-  board: { x: 338, y: 146, lines: ['Board: vacant', '(kr run --role board)'] },
-};
-function drawVacantSign(role) {
-  if (SLOTS.some(s => s.pool === role && s.occ)) return;
-  const v = VACANT[role], w = 74, h = 17;
-  R(v.x - w / 2 + 1, v.y - h / 2 + 1, w, h, '#0004');
-  R(v.x - w / 2, v.y - h / 2, w, h, '#f3ead2'); R(v.x - w / 2, v.y - h / 2, w, 1.5, '#8a6f4a'); R(v.x - w / 2, v.y + h / 2 - 1.5, w, 1.5, '#8a6f4a');
-  R(v.x - 1, v.y + h / 2, 2, 5, '#5a3a22');
-  T(v.lines[0], v.x, v.y - 3.6, '#7a2020', 5.5); T(v.lines[1], v.x, v.y + 3.6, '#4a3b57', 4.6);
-}
 const drawItems = [], itemPool = [];
 function render(t) {
   if (!bgReady) { paintBackground(); bgReady = true; }
@@ -499,6 +607,8 @@ function render(t) {
   ctx.drawImage(bg, 0, 0);
   ctx.setTransform(SC, 0, 0, SC, 0, 0);
   g = ctx;
+  LABELS.length = 0;
+  drawProps(t);
   runLayer('drawBehind', t);   // modules: after the background and furniture
   const items = drawItems; items.length = 0;   // one array and its objects are reused by every frame
   let n = 0;
@@ -506,21 +616,15 @@ function render(t) {
     const i = itemPool[n] || (itemPool[n] = {});
     n++; i.y = y; i.kind = kind; i.s = s; i.c = c; items.push(i);
   };
-  SLOTS.forEach(s => {
-    if (!s.desk) return;
-    add(s.y - 3, 0, s, null);
-    add(s.y + 2, 1, s, s.occ && chars.get(s.occ));
-  });
-  chars.forEach(c => add((c.slot && c.slot.desk && !c.walking) ? c.slot.y - 1 : c.y, 2, null, c));
+  SLOTS.forEach(s => { if (s.desk && s.occ) add(s.y + 2, 1, s, chars.get(s.occ)); });   // a desk exists only while a job sits at it
+  chars.forEach(c => add(c.boxed ? 0 : (c.slot && c.slot.desk && !c.walking) ? c.slot.y - 1 : c.y, 2, null, c));
   sceneItems.forEach(r => { if (r.mod.state === 'ok') add(typeof r.item.y === 'function' ? Number(guardY(r)) : r.item.y, 3, r, null); });
   items.sort((a, b) => a.y - b.y);
   items.forEach(i => {
-    if (i.kind === 0) { if (!i.s.occ) drawChair(i.s.x, i.s.y); }
-    else if (i.kind === 1) { drawDesk(i.s, i.c, t); if (i.c && i.c.drawnSeated) drawHands(i.c, t); }
+    if (i.kind === 1) { if (i.s.pool === 'stale') { ctx.save(); ctx.globalAlpha = 0.6; drawDesk(i.s, i.c, t); ctx.restore(); } else drawDesk(i.s, i.c, t); if (i.c && i.c.drawnSeated) drawHands(i.c, t); }
     else if (i.kind === 3) drawSceneItem(i.s, t);
     else drawChar(i.c, t);
   });
-  drawVacantSign('ceo'); drawVacantSign('board');
   // glass wall of the boardroom in front of the table
   R(172, 176, 308, 3, '#9fd8ee66'); R(172, 40, 2, 139, '#9fd8ee88'); R(478, 40, 2, 139, '#9fd8ee88');
   ctx.save(); ctx.globalAlpha = 0.12; ctx.fillStyle = '#9fd8ee'; ctx.fillRect(172, 40, 308, 138);
@@ -528,9 +632,155 @@ function render(t) {
   ctx.beginPath(); ctx.moveTo(190, 178); ctx.lineTo(210, 178); ctx.lineTo(260, 40); ctx.lineTo(240, 40); ctx.fill();
   ctx.beginPath(); ctx.moveTo(280, 178); ctx.lineTo(290, 178); ctx.lineTo(330, 40); ctx.lineTo(320, 40); ctx.fill();
   ctx.restore();
+  drawLights(t);
   chars.forEach(c => drawOverlay(c, t));
+  drawPlates();
+  drawSignBadges();
   runLayer('drawFront', t);   // modules: after the characters and their overlays
+  drawNight(t);
   drawRegionFocus();
+}
+function placeCount(place, pool) { return SLOTS.filter(s => s.pool === pool && s.occ).length + (overflow[place] || 0); }
+function sessionsUp() { return sessionInfo && Array.isArray(sessionInfo.sessions) ? sessionInfo.sessions.filter(s => s && s.probably_alive).length : 0; }
+function noJobs() { return !!lastOk && !jobsById.size; }
+function drawRacks(t) {   // one rack lights per running AgentCore session (/api/session); the others stay dark
+  const up = sessionsUp();
+  for (let i = 0; i < 7 && i < up; i++) {
+    const x = 604 + i * 27;
+    R(x + 1, 303, 20, 26, '#34404c');
+    for (let u = 0; u < 5; u++) {
+      const blink = !REDUCED && Math.floor(t * 3 + u * 1.7 + i) % 3 === 0;
+      R(x + 3, 305 + u * 5, 3, 2, blink ? '#e8a43a' : '#3ddc84'); R(x + 8, 305 + u * 5, 11, 2, '#3d8bd988');
+    }
+    R(x + 3, 330, 16, 1, '#3ddc8488');
+  }
+  if (up > 7) T('+' + (up - 7), 796, 300, '#ffd58a', 6, 'right');
+}
+function drawQaScreen() {   // the wall screen of the QA lab: pass and fail counts of the newest job that has test counts
+  let best = null;
+  jobsById.forEach(j => { if (j.tests && (!best || j.id > best.id)) best = j; });
+  const x = 722, y = 44, w = 72, h = 46, cx = x + w / 2;
+  R(x - 1, y - 1, w + 2, h + 2, '#15191d'); R(x, y, w, h, '#0b1712'); R(x, y, w, 9, '#12301f');
+  T('LATEST TESTS', cx, y + 4.8, '#7fe0a8', 6);
+  if (!best) { T('no test', cx, y + 24, '#7d9f8c', 6.5); T('runs yet', cx, y + 33, '#7d9f8c', 6.5); return; }
+  const p = Number(best.tests.passed) || 0, f = Number(best.tests.failed) || 0;
+  T(String(p), x + w * 0.27, y + 19, '#4cd97b', 10); T(String(f), x + w * 0.74, y + 19, f ? '#ff5a4a' : '#5f8570', 10);
+  T('pass', x + w * 0.27, y + 28, '#7fe0a8', 6); T('fail', x + w * 0.74, y + 28, f ? '#ff8a80' : '#5f8570', 6);
+  const bw = w - 8, pw = Math.round(bw * p / Math.max(1, p + f));
+  R(x + 4, y + 33, bw, 3, f ? '#a8342b' : '#1f5c3a'); R(x + 4, y + 33, pw, 3, '#4cd97b');
+  T(best.short, cx, y + 41, '#9ab5a6', 6);
+}
+const FIXED_RECTS = [{ x: 1, y: 2, w: 42, h: 30, kind: 'sign' }, { x: 721, y: 43, w: 74, h: 48, kind: 'screen' }, { x: 596, y: 184, w: 104, h: 15, kind: 'sign' }, { x: 472, y: 296, w: 112, h: 14, kind: 'sign' }];
+function drawProps(t) {   // props that carry data: the shelf header, the QA screen, the session racks, the help desk and guard counters, the lamp
+  const nDone = placeCount('shelf', 'shelf'), nHelp = placeCount('help', 'help'), nGuard = placeCount('guard', 'guard');
+  R(2, 3, 40, 28, '#2c2236'); R(3, 4, 38, 26, '#1f4d34');
+  T('DONE ' + nDone, 22, 11.5, '#baf5cf', 8);
+  if (overflow.shelf) T('+' + overflow.shelf + ' more', 22, 23.5, '#ffd58a', 6.5); else T('shelf', 22, 23.5, '#7fcf9f', 6);
+  drawQaScreen();
+  drawRacks(t);
+  const pulse = REDUCED || Math.floor(t * 2) % 2;
+  R(688, 180, 6, 5, nHelp ? (pulse ? '#ff5a4a' : '#a02a24') : '#4a3036'); if (nHelp) { R(686, 177, 10, 2, '#ff5a4a55'); }
+  R(476, 298, 10, 8, nGuard ? (pulse ? '#ffb040' : '#a06a20') : '#2a2a10');
+  T(nHelp ? nHelp + ' waiting' + (overflow.help ? ' (' + overflow.help + ' hidden)' : '') : 'no tickets', 648, 192, nHelp ? '#ff9d92' : '#a08890', 6.5);
+  T(nGuard ? nGuard + ' waiting' : 'no one', 566, 303.5, nGuard ? '#ffc870' : '#a09080', 6.5);
+  if (noJobs()) drawLamp(t);
+}
+const LAMP = { x: 236, y: 290 };
+function drawLamp(t) {   // the one lamp that stays on when there is no job
+  const { x, y } = LAMP;
+  R(x - 5, y, 10, 2, '#3a2c46'); R(x - 1, y - 24, 2, 24, '#5a4a68'); R(x - 7, y - 32, 14, 9, '#ffd58a'); R(x - 7, y - 32, 14, 2, '#fff1c0'); R(x - 4, y - 23, 8, 1, '#c89a50');
+}
+function drawLights(t) {   // a room nobody works in is dimmed; the help desk glows red and the guard post amber while someone waits there
+  const used = {};
+  SLOTS.forEach(s => { if (s.occ) used[s.pool] = (used[s.pool] || 0) + 1; });
+  const empty = noJobs();
+  const fill = (z, col) => { ctx.fillStyle = col; ctx.fillRect(z[0], z[1], z[2], z[3]); };
+  if (!empty) {
+    ['ceo', 'board', 'qa', 'dev', 'ops'].forEach(r => { if (!used[r]) fill(ROOMS[r], 'rgba(16,10,34,0.32)'); });
+    if (!used.research) fill(ROOMS.research, 'rgba(16,10,34,0.2)');
+    if (!used.stale) fill(ROOMS.stale, 'rgba(14,18,48,0.3)');
+  }
+  const pulse = REDUCED ? 0.5 : 0.5 + 0.5 * Math.sin(t * 3.2);
+  [['help', used.help, '255,50,50'], ['guard', used.guard, '255,170,40']].forEach(([r, n, rgb]) => {
+    const z = ROOMS[r];
+    if (n) {
+      const gl = ctx.createLinearGradient(0, z[1], 0, z[1] + z[3]);
+      gl.addColorStop(0, 'rgba(' + rgb + ',' + (0.22 + 0.08 * pulse) + ')'); gl.addColorStop(1, 'rgba(' + rgb + ',' + (0.08 + 0.05 * pulse) + ')');   // a tint, not a wall of colour: the border and the counter carry the alarm
+      ctx.fillStyle = gl; ctx.fillRect(z[0], z[1], z[2], z[3]);
+      ctx.strokeStyle = 'rgba(' + rgb + ',' + (0.55 + 0.35 * pulse) + ')'; ctx.lineWidth = 1.5; ctx.strokeRect(z[0] + 1.5, z[1] + 1.5, z[2] - 3, z[3] - 3);
+    } else if (!empty) fill(z, 'rgba(16,10,34,0.32)');
+  });
+  // the sign of a dim room stays lit, softly
+  SIGNS.forEach(s => {
+    if (s.fixed || empty || used[s.room]) return;
+    ctx.save(); ctx.globalAlpha = 0.9; sign(s.str, s.x, s.y, s.size, s.align); ctx.restore();
+  });
+}
+function drawNight(t) {   // no job at all: after everything else (the wall boards too) the lights go off, only the lamp stays on; the signs stay lit
+  if (!noJobs()) return;
+  const gl = ctx.createRadialGradient(LAMP.x, LAMP.y - 24, 14, LAMP.x, LAMP.y - 24, 190);
+  gl.addColorStop(0, 'rgba(8,6,24,0)'); gl.addColorStop(0.35, 'rgba(8,6,24,0.45)'); gl.addColorStop(1, 'rgba(8,6,24,0.78)');
+  ctx.fillStyle = gl; ctx.fillRect(0, 0, OW, H);
+  SIGNS.forEach(s => {
+    if (s.fixed) return;
+    ctx.save(); ctx.globalAlpha = 0.9; sign(s.str, s.x, s.y, s.size, s.align); ctx.restore();
+  });
+  drawGardener(t);
+}
+/* ---- no job at all: one character waters the plants, the cat sleeps by the lamp */
+const GARDENER = { id: 'gardener', L: look('gardener'), job: { role: 'research', activity: 'idle', state: 'running' }, ph: 1.3, x: 0, y: 0, walking: false };
+const GARDEN_SPEED = 70, GARDEN_WATER_S = 4.5;
+function gardenerAt(t) {   // the position, whether he walks and which way the can points; a loop over the plants, a pause at each
+  const spots = PLANTS.map(p => [p[0] + (p[0] < 400 ? 15 : -15), p[1] + 3]);
+  const legs = spots.map((s, i) => { const a = spots[(i + spots.length - 1) % spots.length]; return Math.hypot(s[0] - a[0], s[1] - a[1]) / GARDEN_SPEED; });
+  const cycle = legs.reduce((a, b) => a + b, 0) + spots.length * GARDEN_WATER_S;
+  let k = t % cycle;
+  for (let i = 0; i < spots.length; i++) {
+    const a = spots[(i + spots.length - 1) % spots.length], b = spots[i], dir = PLANTS[i][0] < 400 ? -1 : 1;
+    if (k < legs[i]) { const f = k / legs[i]; return { x: a[0] + (b[0] - a[0]) * f, y: a[1] + (b[1] - a[1]) * f, walk: true, dir }; }
+    k -= legs[i];
+    if (k < GARDEN_WATER_S) return { x: b[0], y: b[1], walk: false, dir };
+    k -= GARDEN_WATER_S;
+  }
+  return { x: spots[0][0], y: spots[0][1], walk: false, dir: -1 };
+}
+function drawGardener(t) {
+  const s = gardenerAt(REDUCED ? 0 : t), x = Math.round(s.x), y = Math.round(s.y), dir = s.dir;
+  const gl = ctx.createRadialGradient(x, y - 10, 3, x, y - 10, 46); gl.addColorStop(0, 'rgba(255,214,130,0.34)'); gl.addColorStop(1, 'rgba(255,214,130,0)');
+  ctx.fillStyle = gl; ctx.fillRect(x - 46, y - 56, 92, 92);
+  GARDENER.x = x; GARDENER.y = y; GARDENER.walking = s.walk;
+  drawPerson(GARDENER, t, false);
+  const cy = y - 9;
+  R(x + dir * 7, cy, 7, 5, '#6c7a89'); R(x + dir * 7, cy, 7, 1, '#9fb0bf');   // the watering can
+  if (!s.walk) {
+    R(x + dir * 14, cy - 1, 4, 2, '#6c7a89');
+    for (let i = 0; i < 3; i++) { const f = REDUCED ? i / 3 : (t * 2.2 + i / 3) % 1; R(x + dir * (18 + i * 1.5), cy + f * 13, 1, 2, '#6ab8f0'); }
+  }
+}
+function needLook(room) {   // jobs of this role that need a look: failed, blocked or stale (they wait at the help desk, the guard or a night desk)
+  let n = 0;
+  jobsById.forEach(j => { const k = stateKey(j); if ((k === 'failed' || k === 'blocked' || k === 'stale') && normRole(j.role) === room) n++; });
+  return n;
+}
+function drawSignBadges() {   // a small red count on a room sign: jobs of that role that need a look
+  SIGNS.forEach(s => {
+    if (s.fixed || s.room === 'help' || s.room === 'guard') return;
+    const n = needLook(s.room);
+    if (!n) return;
+    const r = s.rect, bx = r.x + r.w, by = r.y - 6;
+    R(bx - 1, by - 1, 11, 11, '#2a0f12'); R(bx, by, 9, 9, '#d94141'); R(bx, by, 9, 1, '#ff8a80');
+    T(n > 9 ? '9+' : String(n), bx + 4.5, by + 4.8, '#fff', n > 9 ? 5.5 : 7);
+  });
+}
+function drawPlates() {   // "+N": jobs that found no spot in a full place
+  if (overflow.stale) plate(452, 380, '+' + overflow.stale + ' stale', '#7a8190');
+  if (overflow.guard) plate(528, 383, '+' + overflow.guard + ' more waiting', '#e8a43a');
+  if (overflow.desk) plate(300, 192, '+' + overflow.desk + ' running, no free desk', '#3d8bd9');
+}
+function plate(x, y, text, col) {
+  const w = labelW(text, 6) + 2;
+  R(x - w / 2, y, w, 9, '#1b1620ee'); R(x - w / 2, y, w, 1, col); T(text, x, y + 5, '#f2ead8', 6);
+  LABELS.push({ x: x - w / 2, y, w, h: 9, kind: 'plate' });
 }
 function guardY(r) { let y = 0; guard(r.mod, 'the y of a scene item', () => { y = r.item.y(); }); return isFinite(y) ? y : 0; }
 
@@ -773,6 +1023,7 @@ function closePanel() {
   if (!selected && !logFor) return;
   const panel = $('panel'), inside = panel.contains(document.activeElement);
   selected = null; pendingJob = null; logFor = null; logGen++; clearTimeout(logTimer); panel.classList.remove('open'); renderBoards(); layout(); renderTimeline(); writeHash();
+  reconcile();   // the jobs that changed state while the panel was open walk to their new place now
   if (inside) {   // focus must not fall back to <body>
     let back = typeof opener === 'string' ? Array.from(document.querySelectorAll('[data-focus-key]')).find(el => el.dataset.focusKey === opener) : opener;
     if (!back || !back.isConnected) back = cv;
@@ -1307,7 +1558,9 @@ function toLogical(ev) {
 function hit(p) {
   let best = null;
   chars.forEach(c => {
-    if (p.x >= c.x - 10 && p.x <= c.x + 10 && p.y >= c.y - 28 && p.y <= c.y + 22) { if (!best || c.y > best.y) best = c; }
+    if (c.boxed) { if (p.x >= c.x - c.slot.w / 2 && p.x <= c.x + c.slot.w / 2 && p.y >= c.y - c.slot.h / 2 - 1 && p.y <= c.y + c.slot.h / 2 + 1) best = c; return; }
+    const right = !c.walking && (c.place === 'help' || c.place === 'guard') ? 56 : 17;   // the plate counts: at the help desk and the guard it stands right of the head
+    if (!c.boxed && p.x >= c.x - (right === 56 ? 10 : 17) && p.x <= c.x + right && p.y >= c.y - 28 && p.y <= c.y + 22) { if (!best || c.y > best.y) best = c; }
   });
   return best;
 }
@@ -1783,8 +2036,12 @@ function makeApi(mod) {
     refresh() { forceFresh = true; pollJobs(); },
     openJob(id) { if (jobsById.has(id)) select(id); },
     flag: name => hashFlags.get(String(name)) || '',
-    characters: () => Array.from(chars.values()).map(c => ({ id: c.id, x: c.x, y: c.y })),   // read-only: where each character stands now (for m-hover)
-    desks: () => SLOTS.filter(s => s.desk).map(s => ({ pool: s.pool, x: s.x, y: s.y, w: s.w, job: s.occ || null })),   // read-only: the desks and the job id at each
+    // read-only: where each character stands now (for m-hover). place: desk | stale | help | guard | shelf; box: the rectangle of a box on the shelf
+    characters: () => Array.from(chars.values()).map(c => ({ id: c.id, x: c.x, y: c.y, place: c.place, home: c.slot && !c.slot.h ? { x: c.slot.x, y: c.slot.y } : null, seated: !!(c.slot && c.slot.desk && !c.walking && !c.leaving), walking: !!c.walking, waiting: c.place !== placeOf(c.job),
+      box: c.boxed ? { x: c.slot.x - c.slot.w / 2, y: c.slot.y - c.slot.h / 2, w: c.slot.w, h: c.slot.h } : null })),
+    desks: () => SLOTS.filter(s => s.desk && s.occ).map(s => ({ pool: s.pool, x: s.x, y: s.y, w: s.w, job: s.occ })),   // read-only: the desks in use (a desk exists only while a running job sits at it) and the job id at each
+    places: () => Object.keys(ROOMS).map(k => ({ name: k, x: ROOMS[k][0], y: ROOMS[k][1], w: ROOMS[k][2], h: ROOMS[k][3], jobs: SLOTS.filter(s => s.pool === k && s.occ).length })),   // read-only: the zones of the floor (the old `rooms` name is not part of the module API)
+    labels: () => LABELS.concat(FIXED_RECTS, SIGNS.map(s => s.rect)).map(r => ({ x: r.x, y: r.y, w: r.w, h: r.h, kind: r.kind || 'sign' })),   // read-only: the rectangles of plates, icons, interns and signs now on screen (a bubble keeps clear of them)
     debug: topic => DEBUG_TOPICS.has(String(topic).toLowerCase()),
     rect: (x, y, w, h, c) => R(x, y, w, h, c),   // a rectangle snapped to device pixels, like the office draws its own
     text: (str, x, y, c, size, align) => T(String(str), x, y, c, size, align),

@@ -18,11 +18,12 @@ global.document = { hidden: false, location: {} }; global.location = { search: '
 global.performance = { now: () => 1000 };
 eval(require('fs').readFileSync(0, 'utf8'));
 const mod = seen[0], handlers = {}, drawn = [];
-const api = { prefs: { get: (k, d) => d, set() {} }, demo: { active: false }, jobs: () => [], openJob() {}, reduced: () => false,
+let cur = [];   // the jobs of the last tick: every one of them sits at a desk
+const api = { prefs: { get: (k, d) => d, set() {} }, demo: { active: false }, jobs: () => [], characters: () => cur.map(j => ({ id: j.id, home: { x: 100, y: 100 }, seated: true })), openJob() {}, reduced: () => false,
   on: (n, f) => { (handlers[n] = handlers[n] || []).push(f); }, regions: { add: () => ({ update() {}, remove() {} }) },
   theme: new Proxy({}, { get: (_, k) => '#' + String(k) }), rect: (x, y, w, h, c) => drawn.push([x, y, w, h, c]), text() {} };
 mod.init(api);
-const tick = jobs => { handlers.tick.forEach(f => f({ jobs })); };
+const tick = jobs => { cur = jobs; handlers.tick.forEach(f => f({ jobs })); };
 const job = (id, extra) => Object.assign({ id, role: 'dev', state: 'running', exit_code: null, activity: 'tool', tests: null, elapsed: 100, beat_age: 5, resume_of: null }, extra || {});
 const draw = () => { drawn.length = 0; mod.drawFront({}, 0, api); return drawn.filter(r => r[0] < 786); };   // the switch lamp (x 788) is not a mood
 

@@ -117,14 +117,16 @@ def test_the_strip_of_the_stub_page_shows_its_one_failed_job(browser, base):
     assert browser.js("Array.from(document.querySelectorAll('#attn .arow .st')).map(n => n.textContent)") == ["failed"]
 
 
-def test_the_legend_has_four_lines_and_closes_on_escape(browser, base):
+def test_the_legend_has_five_lines_and_closes_on_escape(browser, base):
     open_page(browser, f"{base}/?token=tok&demo=1")
     assert browser.js("document.getElementById('legend').hidden") is True
     browser.js("(() => { document.getElementById('bHelp').click(); return 1; })()")
     assert browser.js("document.getElementById('legend').hidden") is False
-    assert browser.js("document.querySelectorAll('#legend li').length") == 4
+    assert browser.js("document.querySelectorAll('#legend li').length") == 5
     keys = browser.js("document.querySelector('#legend li:last-child').textContent")
     assert "j/k" in keys and "1-9" not in keys
+    legend = browser.js("document.getElementById('legend').textContent")
+    assert "DONE shelf" in legend and "HELP DESK" in legend and "GUARD" in legend and "STALE" in legend and "Ops racks" in legend and "vacant" not in legend
     keep_shot(browser, "legend.png")
     browser.js("(() => { document.getElementById('bLegendClose').focus(); return 1; })()")  # focus inside the legend goes back to ? on Escape
     browser.run("press", "Escape")

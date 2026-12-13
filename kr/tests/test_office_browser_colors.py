@@ -68,7 +68,7 @@ def test_room_labels_have_a_plate_with_wcag_contrast(browser, base):
     plate, ink = signs["signPlate"], signs["signInk"]
     assert contrast(rgb(plate), rgb(ink)) >= 4.5
     # the labels in the picture: the plate colour must surround the text, and the text colour must be inside it
-    boxes = {"DEV OPEN SPACE": (160, 191), "HOT DESKS": (28, 341), "BOARDROOM": (200, 51), "QA LAB": (762, 78), "CEO CORNER OFFICE": (88, 78)}
+    boxes = {"DEV OPEN SPACE": (160, 191), "RESEARCH": (469, 191), "BOARDROOM": (200, 51), "QA LAB": (762, 104), "CEO CORNER OFFICE": (88, 78)}
     for name, (x, y) in boxes.items():
         found = browser.js("(() => { const c = document.getElementById('cv'), s = c.width / 800;"
                            f" const d = c.getContext('2d').getImageData(Math.floor(({x} - 36) * s), Math.floor(({y} - 4) * s), Math.floor(72 * s), Math.floor(8 * s)).data;"

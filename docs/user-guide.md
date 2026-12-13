@@ -147,10 +147,28 @@ kr office --limit 60           # the newest 60 jobs instead of 30
 
 - **Header.** `kr office`, the developer, one button per state (`running`, `blocked`, `failed`, `done`, `stale`), `updated Ns ago`, the health chip, `?` and **More**. A state button filters to that state; click it again to clear.
 - **Attention strip.** Shown only while a job is failed or blocked: one line per job with the reason, failed first, at most 5, then `+N more`. Click a line to open the job.
-- **`?`** opens a four line legend: room = role, colour = state, click a person to open the job, and the keys.
+- **`?`** opens a five line legend of the places (below), the red numbers, the QA screen and the ops racks, then what a click does and the keys.
 - **More** holds `Show timeline view` (or `Show office view`), `Notify me when a job ends`, `High contrast` and, when there are older jobs, `Load older jobs`.
 
 ![kr office in demo mode](media/office-demo.png)
+
+### Where a job stands is its state
+
+You read the office by place, not by colour. The role rooms stay, but there is no empty furniture: a desk exists only while a job runs at it.
+
+| State | Where you find it |
+| --- | --- |
+| running | at a desk in the room of its role. The plate has an 8 px id and one neutral letter for the role: C ceo, B board, D dev, Q qa, R research, O ops |
+| done | a box on the **DONE shelf** on the back wall, with the id and the run time. A blue chain on the box means the job has a branch or a pull request. The sign counts the boxes (`DONE 9`) and says `+N more` when the shelf is full |
+| failed | the red **HELP DESK**, with why in words (`error`, `timeout`, `not pushed`, `cancelled`) and `N waiting` |
+| blocked | the amber **GUARD** desk, in line, and `N waiting` |
+| stale | asleep (`zZ`) at a grey night desk under the **STALE** sign: probably stopped |
+
+- A job that changes state walks to its new place; nobody else moves, and nobody moves while a job panel is open. With reduced motion the move is instant.
+- A room with nobody in it is dimmed and its sign stays lit. A small red number on a sign counts the jobs of that role that need a look.
+- The QA lab screen shows the pass and fail counts of the newest job with test counts. The ops racks light one rack per AgentCore session that is probably up, and stay dark otherwise.
+- With no job at all the lights are off except a lamp, a cat sleeps and one character waters the plants.
+- Try it without jobs: open the page with `?demo=1&n=30` (any number from 0).
 
 ### Job panel
 

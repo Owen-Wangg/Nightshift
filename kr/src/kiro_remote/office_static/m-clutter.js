@@ -57,24 +57,32 @@
       }
       // One scene item per desk, sorted just after the desk and the hands of the job seated there.
       const seat = new Map();   // desk key -> job id, refreshed with the poll
-      const readSeats = () => api.desks().forEach(d => seat.set(d.x + ',' + d.y, d.job));
+      // The office has a desk only while a running job sits at it, so the scene items are added the first time a spot is used.
+      const known = new Set();
+      const readSeats = () => {
+        seat.clear();
+        api.desks().forEach(d => {
+          const key = d.x + ',' + d.y;
+          seat.set(key, d.job);
+          if (known.has(key)) return;
+          known.add(key);
+          api.scene.add({ y: d.y + 2.2, draw(ctx, t) {
+            if (on && !document.hidden && seat.get(key)) drawDeskClutter(ctx, t, { x: d.x, y: d.y, w: d.w, job: seat.get(key) });
+          } });
+        });
+      };
       readSeats();
       api.on('tick', readSeats);
-      api.desks().forEach(d => {
-        const key = d.x + ',' + d.y;
-        api.scene.add({ y: d.y + 2.2, draw(ctx, t) {
-          if (on && !document.hidden && seat.get(key)) drawDeskClutter(ctx, t, { x: d.x, y: d.y, w: d.w, job: seat.get(key) });
-        } });
-      });
 
       // ---- props: two plants and a cat that sleeps near the busiest desk (it never walks)
-      const AISLE_X = [109, 211, 313, 415, 517], AISLE_Y = [248, 293, 338, 382], PLANTS = [[12, 206], [790, 206]];
-      let bed = [AISLE_X[4], AISLE_Y[1]];
+      const AISLE_X = [109, 211, 313, 415], AISLE_Y = [248, 293], PLANTS = [[12, 206], [790, 206]];
+      const LAMP_BED = [262, 296];   // with no job at all the cat sleeps in the light of the lamp
+      let bed = LAMP_BED;
       function readBed() {
         const run = new Map(api.jobs().filter(j => j.state === 'running').map(j => [j.id, Number(j.tools) || 0]));
         let best = null;
         api.desks().forEach(d => { if (d.job && run.has(d.job) && (!best || run.get(d.job) > best.n)) best = { d, n: run.get(d.job) }; });
-        if (!best) { bed = [AISLE_X[4], AISLE_Y[1]]; return; }
+        if (!best) { bed = LAMP_BED; return; }
         let bx = bed[0], by = bed[1], bd = 1e12;   // the nearest aisle crossing to the desk
         AISLE_X.forEach(x => AISLE_Y.forEach(y => { const dd = (x - best.d.x - 51) ** 2 + (y - best.d.y - 26) ** 2; if (dd < bd) { bd = dd; bx = x; by = y; } }));
         bed = [bx, by];

@@ -19,7 +19,35 @@ const J = (n, h, role, mode, repo, summary, state, exit, activity, tools, subs, 
     batch: x.batch || null, blocked_last: x.block || null, subagent_names: x.names || [], error_line: x.err || null,
     tests: x.tests || null, model: x.model || null, base: null, resume_of: x.resume || null };
 };
-const DEMO_JOBS = (function () {
+/* ?demo=1&n=N: N generated jobs with a realistic mix of states (about 40 % running, 30 % done, 10 % failed, 10 % blocked, 10 % stale) so the layout can be judged at any size */
+const N_PARAM = new URLSearchParams(location.search).get('n');
+const DEMO_N = N_PARAM !== null && /^\d{1,3}$/.test(N_PARAM) ? Number(N_PARAM) : null;
+const GEN_STATES = ['run', 'done', 'run', 'done', 'fail', 'run', 'block', 'done', 'run', 'stale'];
+const GEN_ROLES = ['dev', 'dev', 'qa', 'dev', 'board', 'dev', 'research', 'dev', 'ops', 'dev', 'ceo', 'dev', 'dev', 'qa'];
+const GEN_TASKS = ['Fix the flaky checkout test', 'Add pagination to the orders API', 'Migrate the settings page to new forms', 'Rotate the staging credentials',
+  'Update the README quick start', 'Port the invoice export to the PDF library', 'Add a CloudWatch alarm for queue depth', 'Remove the unused feature flags',
+  'Review the lint config change', 'Investigate why checkout latency doubled', 'Bump the lint config', 'Run the full test suite'];
+const GEN_ACT = ['tool', 'thinking', 'tool', 'subagent', 'tool'];
+function genJobs(n) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const st = GEN_STATES[(i * 3) % 10], role = GEN_ROLES[(i * 5 + 3) % GEN_ROLES.length] , sec = 80000 + i * 97;
+    const hh = String(Math.floor(sec / 3600) % 24).padStart(2, '0'), mm = String(Math.floor(sec % 3600 / 60)).padStart(2, '0'), ss = String(sec % 60).padStart(2, '0');
+    const h = ((i + 1) * 2654435761 >>> 0).toString(16).slice(0, 4).padStart(4, '0');
+    const repo = ['acme/shop', 'acme/web', 'acme/infra'][i % 3], task = GEN_TASKS[i % GEN_TASKS.length];
+    const ex = { id: 'j20261203-' + hh + mm + ss + '-' + h, inferred: i % 3 === 1 };
+    let j;
+    if (st === 'done') { Object.assign(ex, { branch: 'agent/demo-' + i, pr: i % 2 ? 40 + i : 0, compare: i % 4 !== 3 ? 1 : 0, tests: i % 5 === 3 ? null : { passed: 120 + i * 7, failed: i % 7 === 4 ? 2 : 0 } }); j = J(i, h, role, 'run', repo, task, 'finished', 0, 'done', 6 + i % 9, 0, 0, 14, ex); }
+    else if (st === 'fail') { ex.err = 'error: the task failed'; j = J(i, h, role, 'run', repo, task, 'finished', [1, 5, 143, 124][i % 4], 'failed', 9, 0, 0, 16, ex); }
+    else if (st === 'block') { ex.block = 'git push to main is not allowed'; j = J(i, h, role, 'run', repo, task, 'running', null, 'blocked', 7, 0, 2, 22, ex); }
+    else if (st === 'stale') { j = J(i, h, role, 'run', repo, task, 'stale', null, 'tool', 4, 0, 0, 12, ex); j.beat_age = 5400; }
+    else { const act = GEN_ACT[i % GEN_ACT.length]; j = J(i, h, role, 'run', repo, task, 'running', null, act, 8 + i % 20, act === 'subagent' ? 2 : 0, 0, 20 + i, ex); }
+    j.started_at = '2026-12-03T' + hh + ':' + mm + ':' + ss + 'Z';
+    out.push(j);
+  }
+  return out;
+}
+const DEMO_JOBS = DEMO_N !== null ? genJobs(DEMO_N) : (function () {
   return [
     J(1, '7fcd', 'dev', 'run', 'acme/shop', 'Fix the flaky checkout test and open a branch', 'running', null, 'tool', 14, 1, 0, 30, { branch: 'agent/fix-checkout-test', batch: 'fan 4a1b2c' }),
     J(2, 'a3e1', 'dev', 'run', 'acme/shop', 'Add pagination to the orders API', 'running', null, 'subagent', 22, 3, 0, 40, { branch: 'agent/orders-pagination', compare: 1, batch: 'fan 4a1b2c', names: ['explore the pagination helpers', 'write the tests'], model: 'claude-sonnet-4-5' }),
@@ -52,9 +80,9 @@ const DEMO_JOBS = (function () {
 /* moods (module events): tests that pass (a smile), repeated failures (a frown) and a job near its time limit (a drop on the temple) */
 (function () {
   const by = h => DEMO_JOBS.find(j => j.short === h);
-  by('ff66').tests = { passed: 118, failed: 0 };
-  by('d4f2').tests = { passed: 12, failed: 3 };
-  by('55b7').elapsed = 25400;
+  if (by('ff66')) by('ff66').tests = { passed: 118, failed: 0 };
+  if (by('d4f2')) by('d4f2').tests = { passed: 12, failed: 3 };
+  if (by('55b7')) by('55b7').elapsed = 25400;
 })();
 /* ------------------------------------------------------------ extra fixtures, on request (api.demo.want(name) from a module, or krDemo.want(name))
    The plain ?demo=1 page keeps its 21 jobs. A module that needs more asks for a fixture:
@@ -102,8 +130,11 @@ function step() {
   STEPS[stepAt++]();
   return true;
 }
+/* ?demo=1&sessions=N: N AgentCore sessions that are probably still up (the ops racks light one rack each) */
+const SESS_PARAM = new URLSearchParams(location.search).get('sessions');
+const DEMO_SESSIONS = SESS_PARAM !== null && /^\d{1,2}$/.test(SESS_PARAM) ? Array.from({ length: Number(SESS_PARAM) }, (_, i) => ({ id: ('d' + i).padEnd(40, 'c'), probably_alive: true, idle_seconds: 30 + i * 40, current: i === 0 })) : [];
 function liveSessions() {
-  const base = wanted.has('session') ? SESSIONS.concat(addedSessions) : [];
+  const base = (wanted.has('session') ? SESSIONS.concat(addedSessions) : []).concat(DEMO_SESSIONS);
   return base.map(x => Object.assign({}, x));
 }
 const FAKE_MSGS = ['Reading the task and the repository layout.', '[tool] Read src/app/orders.py', 'The handler loads every row. I will add a limit.',

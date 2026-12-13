@@ -214,8 +214,10 @@ The `api` object (one per module):
 | `prefs.get(key, fallback)`, `prefs.set(key, value)`, `prefs.remove(key)` | A boolean, a number or a string of at most 200 characters in `localStorage` under `kr-office-pref-KEY`. Never store job data, tokens or prompts. A blocked storage fails silently and the value lasts for the page. |
 | `theme` | Named colour tokens (`ink`, `accent`, `good`, `bad`, `warn`, `blocked`, `stale`, `paper`, `roles.dev`, ...). Use them instead of hard-coded colours. |
 | `world` | `{ w: 800, h: 390 }`: the whole world is the office (its first 40 px are the back wall). Draw only inside it. |
-| `characters()` | Read-only list of `{id, x, y}`: where each character stands now (used by `m-hover.js`). |
-| `desks()` | Read-only list of the office desks: `{pool, x, y, w, job}`, `job` being the id of the job seated there or null. |
+| `characters()` | Read-only list of `{id, x, y, place, home, seated, walking, waiting, box}`: where each character stands now (used by `m-hover.js`). `place` is `desk`, `stale`, `help`, `guard` or `shelf`; `home` the spot it stands at or walks to; `box` the rectangle of a box on the DONE shelf; `waiting` is true while a job's state changed but the office holds it at its old spot (a job panel is open). |
+| `places()` | Read-only list of the zones of the floor `{name, x, y, w, h, jobs}`. |
+| `labels()` | Read-only list of the rectangles `{x, y, w, h, kind}` of the plates, status icons, interns and signs drawn in the last frame: a module that draws text must keep clear of them (`m-bubble.js` does). |
+| `desks()` | Read-only list of the office desks in use: `{pool, x, y, w, job}`. A desk exists only while a running job sits at it, so a module that expects fixed desks gets none while no job runs. |
 | `flag(name)`, `debug(topic)` | A value of the address hash, and whether `#debug=` names the topic. |
 | `rect(x, y, w, h, color)`, `text(str, x, y, color, size, align)` | The office's own pixel-snapped drawing helpers. |
 | `demo` | In `?demo=1` only (`demo.active`): `demo.want('jobs' \| 'session')` asks `demo.js` for extra fixtures (finished, failed, blocked, stale and resumed jobs, a batch, a session), `demo.step()` applies the next scripted change (a job finishes, fails, is blocked, goes stale, is resumed, a batch starts, a session ends and another starts). The changes show at the next poll; `refresh()` reads at once. The plain `?demo=1` page keeps its 21 jobs. |

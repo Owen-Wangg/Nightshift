@@ -14,60 +14,39 @@
   const NAME = 'events', MAX_FX = 8, MAX_MARKS = 24, LATE_FROM = 60, STALE_AT = 90;
   const JOB_TIMEOUT = 27000, NEAR_TIMEOUT = 0.9;   // seconds: the developer.yaml default of KR_JOB_TIMEOUT (kr-remote itself defaults to 8 h)
   const DUR = { bad: 8000, block: 6000, wave: 3000 };
-  const ROLES = ['ceo', 'board', 'dev', 'qa', 'research', 'ops'];
-  const SLOTS = [];
-  const addSlot = (pool, x, y) => SLOTS.push({ pool, x, y });
-  addSlot('ceo', 88, 118);
-  for (let i = 0; i < 7; i++) addSlot('board', 214 + i * 38, 106);
-  [222, 267, 312].forEach(y => [58, 160, 262, 364, 466].forEach(x => addSlot('dev', x, y)));
-  [58, 160, 262, 364, 466].forEach(x => addSlot('hot', x, 357));
-  [546, 628, 710].forEach(x => addSlot('qa', x, 122));
-  addSlot('research', 650, 248); addSlot('research', 744, 248);
-  addSlot('ops', 650, 362); addSlot('ops', 744, 362);
   const fx = [];
-  for (let i = 0; i < MAX_FX; i++) fx.push({ live: false, kind: '', id: '', x: 0, y: 0, t0: 0, dur: 0, reg: null });
+  for (let i = 0; i < MAX_FX; i++) fx.push({ live: false, kind: '', id: '', x: 0, y: 0, left: false, t0: 0, dur: 0, reg: null });
   let late = [], sleepy = [], happy = [], grumpy = [], hurried = [], ensureSwitch = () => {}, lamp = false;
-  const role = r => (r === 'judge' ? 'board' : (ROLES.indexOf(r) >= 0 ? r : 'dev'));
 
   krOffice.register({
     name: NAME,
     init(api) {
       const on = () => api.prefs.get(NAME, true) !== false;
-      let ttl = 600;
-      if (api.demo.active) { const m = /[?&]ttl=(\d+)/.exec(location.search); if (m && Number(m[1]) > 0) ttl = Number(m[1]); }
-
-      /* desk mirror */
-      const seatOf = new Map(), occ = new Array(SLOTS.length).fill(null), fin = new Map(), gone = new Set();
-      function release(id) { const i = seatOf.get(id); if (i !== undefined) { occ[i] = null; seatOf.delete(id); } }
-      function syncSeats(jobs) {
-        const now = Date.now(), ids = new Set(jobs.map(j => j.id));
-        gone.forEach(id => { if (!ids.has(id)) gone.delete(id); });
-        seatOf.forEach((i, id) => { if (!ids.has(id)) { release(id); fin.delete(id); } });
-        jobs.slice().sort((a, b) => (a.id < b.id ? -1 : 1)).forEach(j => {
-          if (!seatOf.has(j.id) && !gone.has(j.id)) {
-            for (const pool of [role(j.role), 'hot']) {
-              const i = SLOTS.findIndex((s, k) => s.pool === pool && !occ[k]);
-              if (i >= 0) { occ[i] = j.id; seatOf.set(j.id, i); break; }
-            }
-          }
-          if (j.state === 'finished' && !fin.has(j.id)) fin.set(j.id, now);
+      /* where a job is: the office keeps its characters, so this reads them (a desk exists only while a running job sits at it) */
+      let seats = new Map(), homes = new Map();
+      function syncSeats() {
+        seats = new Map(); homes = new Map();
+        api.characters().forEach(c => {
+          if (!c.home) return;
+          homes.set(c.id, { x: c.home.x, y: c.home.y, place: c.place });
+          if (c.seated) seats.set(c.id, { x: c.home.x, y: c.home.y });
         });
-        fin.forEach((t0, id) => { if (now - t0 > ttl * 1000 && seatOf.has(id)) { release(id); gone.add(id); } });
       }
-      const seat = id => { const i = seatOf.get(id); return i === undefined ? null : SLOTS[i]; };
+      const seat = id => seats.get(id) || null;   // a character sitting at a desk: moods are drawn there
+      const spot = id => homes.get(id) || null;   // the place the character stands at or walks to (not a box on the shelf): effects are drawn there
 
       /* timed effects: a fixed pool, no allocation while drawing */
       const LABEL = { bad: 'failed', block: 'was blocked by the guard', wave: 'was resumed' };
       function start(kind, job, initial) {
         if (initial || !on() || document.hidden || !job) return;
-        syncSeats(api.jobs());
-        const s = seat(job.id);
+        syncSeats();
+        const s = spot(job.id);
         if (!s) return;
         ensureSwitch();
         let f = fx.find(x => x.live && x.id === job.id && x.kind === kind) || fx.find(x => !x.live);
         if (!f) return;   // capped: a burst of events shows the first ones only
         if (f.live) endFx(f);
-        f.live = true; f.kind = kind; f.id = job.id; f.x = s.x; f.y = s.y; f.t0 = performance.now(); f.dur = DUR[kind];
+        f.live = true; f.kind = kind; f.id = job.id; f.x = s.x; f.y = s.y; f.left = s.place === 'help' || s.place === 'guard'; f.t0 = performance.now(); f.dur = DUR[kind];   // at the help desk and the guard the plate stands right of the head: the effects go to the left
         f.reg = api.regions.add({ id: 'fx-' + fx.indexOf(f), x: s.x - 18, y: s.y - 30, w: 36, h: 44, z: 5, cursor: 'pointer',
           label: 'Job ' + String(job.short || job.id).slice(0, 12) + ' ' + LABEL[kind] + ': open it', onClick() { api.openJob(job.id); } });
       }
@@ -86,7 +65,7 @@
         return fails.get(j.id).n;
       }
       api.on('tick', e => {
-        syncSeats(e.jobs);
+        syncSeats();
         const l = [], z = [], h = [], g = [], w = [], ids = new Set();
         e.jobs.forEach(j => {
           ids.add(j.id);
@@ -151,13 +130,13 @@
     api.text(str, x, y - 4.5, th.paperInk, 5);
   }
   function drawFail(api, f, age, red) {
-    const th = api.theme, x = f.x + 22, y = f.y - 9, lit = red || Math.floor(age * 4) % 2 === 0;
+    const th = api.theme, x = f.x + (f.left ? -22 : 22), y = f.y - 9, lit = red || Math.floor(age * 4) % 2 === 0;
     api.rect(x - 3, y + 3, 7, 2, th.metal);
     api.rect(x - 2, y - 1, 5, 4, lit ? th.bad : th.wallDark); api.rect(x - 1, y - 2, 3, 1, lit ? th.bad : th.wallDark);
     if (lit) { api.rect(x - 1, y - 1, 1, 1, th.paper); api.rect(x - 6, y, 2, 1, th.bad); api.rect(x + 5, y, 2, 1, th.bad); api.rect(x, y - 5, 1, 2, th.bad); }
-    if (red) { api.rect(f.x + 30, f.y - 6, 4, 4, th.paper); api.rect(f.x + 31, f.y - 5, 2, 2, th.floorDark); api.rect(f.x + 34, f.y - 5, 1, 2, th.paper); return; }
+    if (red) { const cx0 = f.left ? f.x - 36 : f.x + 30; api.rect(cx0, f.y - 6, 4, 4, th.paper); api.rect(cx0 + 1, f.y - 5, 2, 2, th.floorDark); api.rect(cx0 + 4, f.y - 5, 1, 2, th.paper); return; }
     // the coworker walks over from the nearer side, holds the cup out, then walks off again
-    const dir = f.x > 600 ? -1 : 1, from = f.x + 24 - dir * 64, to = f.x + 24 + dir * 14, away = age > 6.4;
+    const dir = f.left ? 1 : (f.x > 600 ? -1 : 1), base = f.left ? f.x - 24 : f.x + 24, from = base - dir * 64, to = base + dir * 14, away = age > 6.4;
     let cx;
     if (age < 3) cx = from + (to - from) * (age / 3); else if (!away) cx = to; else cx = to + (from - to) * Math.min(1, (age - 6.4) / 1.6);
     const moving = age < 3 || away, step = moving ? Math.floor(age * 8) % 2 : 0, fy = f.y + 4;

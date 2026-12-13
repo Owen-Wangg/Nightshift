@@ -39,10 +39,11 @@ def test_page_sends_token_header():
     assert "X-Kr-Token" in page_text()
 
 
-def test_page_has_boards_and_vacant_signs():
+def test_page_has_boards_and_no_vacant_signs():
     text = page_text()
-    for needle in ("vacant", "kr run --role ceo", "kr run --role board", "role_source", "inferred", "links", "branch"):
+    for needle in ("role_source", "inferred", "links", "branch"):
         assert needle in text
+    assert "drawVacantSign" not in text and "CEO: vacant" not in text  # an empty room is dimmed with its sign lit, never marked vacant
 
 
 def test_page_validates_github_links_by_parsing():
@@ -103,14 +104,14 @@ def test_desk_overlay_fits_inside_the_row_pitch():
     top, bottom = int(band.group(1)), int(band.group(2))
     pitch = min(b - a for a, b in itertools.pairwise(rows))
     assert pitch >= 45 and bottom - top < pitch  # the next row's overlay band starts below this one's end
-    # label starts at slot y + 13 and is 10 high (7 px type, readable once scaled); icons sit beside it, centred on it
-    assert top <= 13 - 3 and 13 + 10 + 3 <= bottom
-    assert "const sideBySide" in text and "drawIndicators(c, t, Math.ceil(w / 2) + 4, base + 5)" in text
+    # the plate starts at slot y + 12 and is 11 high (8 px bold type, readable once scaled); icons sit beside it, centred on it
+    assert top <= 12 - 3 and 12 + 11 + 3 <= bottom
+    assert "const sideBySide" in text and "drawIndicators(c, t, Math.ceil(w / 2) + 4, charBase + 5)" in text
     # horizontally: icons (up to 22 px) right of the label, interns (3 x 9 px plus "+N") left of it
-    xs = [int(n) for n in re.search(r"DESK_ROWS\.slice\(0, 3\)\.forEach\(y => \[([\d, ]+)\]", text).group(1).split(",")]
+    xs = [int(n) for n in re.search(r"DESK_ROWS\.forEach\(y => \[([\d, ]+)\]\.forEach\(x => addSlot\('dev'", text).group(1).split(",")]
     gap = min(b - a for a, b in itertools.pairwise(xs))
-    half = (0.6 * 7 * len("9 abcd") + 6) / 2  # widest label: index and 4-digit short id
-    right = half + int(re.search(r"Math\.ceil\(w / 2\) \+ (\d+), base \+ 5", text).group(1)) + 22
+    half = (13 + 0.6 * 8 * len("abcd")) / 2  # widest plate: the badge and a 4 digit short id in 8 px bold type
+    right = half + int(re.search(r"Math\.ceil\(w / 2\) \+ (\d+), charBase \+ 5", text).group(1)) + 22
     left = half + int(re.search(r"x - Math\.ceil\(w / 2\) - (\d+) : x - 9", text).group(1)) + 4
     assert right + left < gap
 
@@ -145,7 +146,7 @@ def test_page_handles_vanished_jobs_overlapping_polls_and_failed_copy():
     text = page_text()
     assert "if (selected && !jobsById.has(selected)) closePanel();" in text
     assert "if (jobsBusy) return;" in text and "AbortSignal.timeout(" in text
-    assert "if (c.leaving && job.state !== 'finished')" in text
+    assert "else if (c.leaving) {" in text and "if (job.state !== 'finished') {   // the job came back (a partial listing)" in text
     assert "ok = document.execCommand('copy');" in text and "if (!selected && !logFor) return;" in text
 
 
@@ -388,9 +389,9 @@ def test_page_polls_slowly_when_idle_and_uses_etags():
 
 def test_canvas_reuses_its_draw_list_and_caches_text_measuring():
     text = page_text()
-    # measureText appears twice: the desk labels (cached in labelWidths) and sign() (room signs, once per background paint)
-    assert "labelWidths" in text and "ctx.measureText" in text and text.count("measureText") == 2
-    assert "items.length = 0" in text and "Array.from(chars.values())" not in text.split("function render")[1].split("drawVacantSign")[0]
+    # measureText appears three times: the plates (cached in labelWidths), sign() and roomSign() (room signs, once per background paint)
+    assert "labelWidths" in text and "ctx.measureText" in text and text.count("measureText") == 3
+    assert "items.length = 0" in text and "Array.from(chars.values())" not in text.split("function render")[1].split("drawLights(t);")[0]
     assert "if (fontCtx === target && fontSet === f) return;" in text
     assert "grayCache.size >= 2000" in text and "left.forEach(id => { if (!seen.has(id)) left.delete(id); })" in text
 
