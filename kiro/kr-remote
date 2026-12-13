@@ -27,6 +27,7 @@ Runs on the system Python 3.9 through /opt/kr (a virtual environment with boto3)
 
 import argparse
 import base64
+import contextlib
 import errno
 import fnmatch
 import fcntl
@@ -545,10 +546,57 @@ def default_branch(cache: Path, remote: str) -> str:
     return match.group(1) if match else "main"
 
 
+WORKTREE_LOCK_TIMEOUT_SECONDS = 120  # how long a worktree add/prune/remove waits for the bare repo's lock
+WORKTREE_RACE_ERRORS = ("could not open", "gitdir", "already exists", "unable to read", "index.lock")
+
+
+@contextlib.contextmanager
+def worktree_lock(cache: Path, timeout: float = WORKTREE_LOCK_TIMEOUT_SECONDS):
+    """Hold an exclusive flock on a lock file next to the bare repo (so it is never inside the repo git rewrites),
+    so jobs that start in the same second don't race on git's worktrees/ folder. Waits up to `timeout`
+    seconds, then raises JobError."""
+    lock_path = cache.parent / f".{cache.name}.worktree.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(lock_path), "a") as handle:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise JobError(f"timed out after {int(timeout)}s waiting for another job's git worktree "
+                                   "change on the same repository")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def add_worktree(cache: Path, path: Path, commit: str) -> None:
-    git("worktree", "prune", cwd=cache, check=False)
+    """git worktree add under the repo's lock; one retry (after a prune) when git hits the start race."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    git("worktree", "add", "--detach", "--force", str(path), commit, cwd=cache)
+    with worktree_lock(cache):
+        git("worktree", "prune", cwd=cache, check=False)
+        result = git("worktree", "add", "--detach", "--force", str(path), commit, cwd=cache, check=False)
+        if result.returncode != 0 and any(e in (result.stderr or "").lower() for e in WORKTREE_RACE_ERRORS):
+            time.sleep(random.uniform(0.2, 1.0))
+            git("worktree", "prune", cwd=cache, check=False)
+            result = git("worktree", "add", "--detach", "--force", str(path), commit, cwd=cache, check=False)
+        if result.returncode != 0:
+            raise JobError(f"git worktree failed: {result.stderr.strip() or result.stdout.strip()}")
+
+
+def remove_worktree(cache: Path, path: Path) -> None:
+    """git worktree remove, the folder, and prune, all under the repo's lock. Never raises."""
+    try:
+        with worktree_lock(cache):
+            git("worktree", "remove", "--force", str(path), cwd=cache, check=False)
+            shutil.rmtree(str(path), ignore_errors=True)
+            git("worktree", "prune", cwd=cache, check=False)
+    except JobError:
+        shutil.rmtree(str(path), ignore_errors=True)  # lock never came: the next add's prune clears the record
 
 
 _S3_CLIENTS: dict = {}
@@ -889,9 +937,7 @@ def remove_job_workspace(folder: Path, job_id: str) -> None:
     own = workdir.name == job_id or not workdir.name.startswith("exec-")  # a resume job's folder names its parent's worktree
     if own and workdir.is_dir() and workdir.parent == WORK_ROOT \
             and not workdir_in_use_by_other_job(workdir, job_id):
-        git("worktree", "remove", "--force", str(workdir), cwd=cache, check=False)
-        shutil.rmtree(str(workdir), ignore_errors=True)
-        git("worktree", "prune", cwd=cache, check=False)
+        remove_worktree(cache, workdir)
     git("update-ref", "-d", f"refs/kr/jobs/{job_id}", cwd=cache, check=False)
 
 
@@ -1031,10 +1077,7 @@ def _remove_worktree(workdir: Path, folder: Path) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return  # a resume holds it
-        cache = cache_path(slug)
-        git("worktree", "remove", "--force", str(workdir), cwd=cache, check=False)
-        shutil.rmtree(str(workdir), ignore_errors=True)
-        git("worktree", "prune", cwd=cache, check=False)
+        remove_worktree(cache_path(slug), workdir)
 
 
 HOUSEKEEPING_MARKER = WORK_ROOT / ".kr-housekeeping"
@@ -2423,7 +2466,8 @@ ENGINE_UNAVAILABLE = (
      r"|credits? (?:have been |are |is )?(?:used up|exhausted|depleted)",
      "Kiro credits or monthly limit used up"),
     ("kiro", "kiro-throttle",
-     r"ClientThrottleError|ThrottlingError|too many requests|model (?:is )?overloaded|rate limit (?:exceeded|reached)",
+     r"ClientThrottleError|ThrottlingError|too many requests|model (?:is )?overloaded"
+     r"|rate limit (?:exceeded|reached)|\b429\b",
      "Kiro is throttling requests"),
     ("kiro", "kiro-auth",
      r"\bnot logged in\b|invalid (?:or expired )?(?:kiro )?api key|api key[^\n]{0,40}(?:invalid|expired|revoked|rejected)"
@@ -2433,7 +2477,8 @@ ENGINE_UNAVAILABLE = (
      r"ServiceQuotaExceeded",
      "Bedrock service quota exceeded"),
     ("claude", "bedrock-throttle",
-     r"ThrottlingException|too many requests|API Error: 429|\"api_error_status\": ?429",
+     r"ThrottlingException|too many requests|rate[ _]limit(?:ed| exceeded| reached|_error)|API Error: 429"
+     r"|\"api_error_status\": ?429",
      "Bedrock is throttling requests"),
     ("claude", "bedrock-overloaded",
      r"API Error: (?:503|529)|overloaded_error|\boverloaded\b|ServiceUnavailableException",
@@ -2565,16 +2610,17 @@ def job_engine_unavailable(job_id: str, engine: str, code: int, since: int = 0) 
 
 # ------------------------------------------------------------------ throttle retries
 THROTTLE_REASONS = ("kiro-throttle", "bedrock-throttle")
-THROTTLE_RETRIES_DEFAULT = 2
-THROTTLE_BACKOFF_SECONDS = (30, 90)  # the base wait before retry 1 and 2 (later ones reuse the last)
-THROTTLE_JITTER_SECONDS = 10  # up to this much is added to each wait
+THROTTLE_RETRIES_DEFAULT = 3
+THROTTLE_BASE_SECONDS = 20  # the wait before retry n is a random time up to min(cap, base * 2**(n-1)): full jitter
+THROTTLE_CAP_SECONDS = 180
+THROTTLE_MIN_WAIT_SECONDS = 5  # full jitter can draw near zero; waiting less than this would not help
 THROTTLE_MIN_LEFT_SECONDS = 60  # a retry needs at least this much of the job timeout left after its wait
 THROTTLE_NOTE = ("The engine was throttling requests and your last attempt stopped early. "
                  "Continue where you stopped; do not start over.")
 
 
 def throttle_retries() -> int:
-    """KR_THROTTLE_RETRIES: how many times a throttled job is retried (0 disables); default 2."""
+    """KR_THROTTLE_RETRIES: how many times a throttled job is retried (0 disables); default 3."""
     try:
         return max(0, min(10, int(os.environ.get("KR_THROTTLE_RETRIES", ""))))
     except ValueError:
@@ -2585,13 +2631,25 @@ def throttle_retry_delay(unavailable: Optional[dict], retries_done: int, max_ret
                          jitter=None) -> Optional[int]:
     """Seconds to wait before the next retry of a throttled job, or None when it must not be retried: another
     reason (credits, auth, quota, denied) or a normal failure, no retries left, or too little of the job timeout
-    left. The wait is 30 s then 90 s plus jitter, never longer than the time left allows."""
+    left. Exponential backoff with full jitter: jitter(top) draws from 0..top, where top is 20 s, 40 s, 80 s ...
+    capped at 3 min. The wait never exceeds the time the job limit leaves."""
     if not unavailable or unavailable.get("reason") not in THROTTLE_REASONS or retries_done >= max_retries:
         return None
-    base = THROTTLE_BACKOFF_SECONDS[min(retries_done, len(THROTTLE_BACKOFF_SECONDS) - 1)]
-    extra = jitter(THROTTLE_JITTER_SECONDS) if jitter else random.uniform(0, THROTTLE_JITTER_SECONDS)
-    delay = int(min(base + extra, time_left - THROTTLE_MIN_LEFT_SECONDS))
+    top = min(THROTTLE_CAP_SECONDS, THROTTLE_BASE_SECONDS * 2 ** retries_done)
+    drawn = jitter(top) if jitter else random.uniform(0, top)
+    delay = int(min(max(drawn, THROTTLE_MIN_WAIT_SECONDS), time_left - THROTTLE_MIN_LEFT_SECONDS))
     return delay if delay >= 0 else None
+
+
+def workspace_snapshot(workdir: Path) -> Optional[tuple]:
+    """(HEAD, status, hash of the diff against HEAD) of the worktree, or None when git can't say. Two equal
+    snapshots mean an attempt made no commits and changed no file, so running the engine again is safe."""
+    head = git_read("rev-parse", "HEAD", cwd=workdir)
+    status = git_read("status", "--porcelain", "--untracked-files=all", cwd=workdir)
+    diff = git_read("diff", "HEAD", cwd=workdir)
+    if any(r.returncode != 0 for r in (head, status, diff)):
+        return None
+    return head.stdout.strip(), status.stdout, zlib.crc32(diff.stdout.encode("utf-8", "replace"))
 
 
 def engine_unavailable_key(job_id: str) -> str:
@@ -2690,6 +2748,40 @@ def heartbeat_live(job_id: str, stop: threading.Event, log=None, interval: float
                 except Exception:  # noqa: BLE001 - best effort
                     pass
             return
+
+
+TIME_LIMIT_LIVE_FILE = "time-limit-live"  # in the job's S3 folder: {"ends_at": unix time, "warned": minutes left at the last warning}
+TIME_LIMIT_WARN_MINUTES = (30, 10)  # warn this long before the job's time limit
+
+
+def time_limit_text(minutes: int, ends_at: float) -> str:
+    when = time.strftime("%H:%M UTC", time.gmtime(ends_at))
+    return (f"warning: this job's time limit is in {minutes} minutes (at {when}). At the limit the job is "
+            "stopped (exit 124) and its uncommitted work is saved to a safety branch; commit and push before then")
+
+
+def time_limit_watch(job_id: str, ends_at: float, stop: threading.Event, log=None,
+                     marks=TIME_LIMIT_WARN_MINUTES, clock=time.time) -> None:
+    """Put the job's end time to S3 as time-limit-live at once, then log a warning line and update that object
+    30 and 10 minutes before the job's time limit (ends_at, unix time). A mark that has already passed when the
+    job starts is skipped. Best effort: nothing here ever reaches the job. Runs until stop is set."""
+    def put(warned: Optional[int]) -> None:
+        put_live_file(job_id, TIME_LIMIT_LIVE_FILE, json.dumps({"ends_at": int(ends_at), "warned": warned}).encode(),
+                      "time limit", log)
+
+    put(None)
+    for minutes in sorted(marks, reverse=True):
+        wait = ends_at - minutes * 60 - clock()
+        if wait < -5:
+            continue
+        if stop.wait(max(0.0, wait)):
+            return
+        try:
+            if log is not None:
+                log(time_limit_text(minutes, ends_at))
+        except Exception:  # noqa: BLE001
+            pass
+        put(minutes)
 
 
 def _foreign_id(ident: int) -> bool:
@@ -3400,8 +3492,11 @@ def cmd_run(job_id: str) -> int:
             phase_mark("engine_start")
             job_timeout = capped_job_timeout(log)
             max_retries = throttle_retries() if spec["mode"] in ("run", "resume") else 0
+            threading.Thread(target=time_limit_watch, args=(job_id, time.time() + job_timeout, stop, live_log),
+                             daemon=True).start()
             while True:
                 attempt_log_start = os.fstat(out.fileno()).st_size
+                attempt_snapshot = workspace_snapshot(workdir) if start_commit and max_retries else None
                 try:
                     code = exit_code_of(run_job_process(
                         cmd, job_timeout - (time.monotonic() - job_started) if engine_retries else job_timeout,
@@ -3424,6 +3519,12 @@ def cmd_run(job_id: str) -> int:
                                              job_timeout - (time.monotonic() - job_started))
                 if delay is None:
                     break
+                if start_commit:
+                    after = workspace_snapshot(workdir)
+                    if after is None or after != attempt_snapshot:
+                        log("engine throttled, but the attempt already changed the workspace (commits or files); "
+                            "not retrying, so nothing is run on top of half-done work")
+                        break
                 engine_retries += 1
                 log(f"engine throttled, retry {engine_retries} of {max_retries} in {delay} s")
                 time.sleep(delay)  # a kr cancel (SIGTERM) raises Terminated here and ends the job

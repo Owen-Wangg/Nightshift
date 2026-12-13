@@ -2,7 +2,22 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
+
+# Tests must never write to the developer's real job bucket. An AgentCore microVM always sets KR_BUCKET, and
+# kiro/kr-remote then puts its *-live files (heartbeat, result, exit code) to S3 through the API, so tests that
+# ran there with fake job ids (pt2, job-r10a, ...) showed up in kr status and kr office. It is removed for the
+# whole session, not per test: a heartbeat thread can outlive its test and put again after monkeypatch has put
+# the variable back. A test that needs a bucket sets KR_BUCKET itself, with a stub client. CI has no KR_BUCKET.
+os.environ.pop("KR_BUCKET", None)
+
+
+@pytest.fixture(autouse=True)
+def no_real_bucket(monkeypatch):
+    """Also drop a KR_BUCKET that an earlier test or helper set and did not undo."""
+    monkeypatch.delenv("KR_BUCKET", raising=False)
 
 
 @pytest.fixture(autouse=True)

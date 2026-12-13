@@ -102,14 +102,17 @@ const EXIT_SHORT = { 1: 'error', 2: 'not run', 3: 'no key', 4: 'setup', 5: 'not 
 const EXIT_LONG = { 0: 'finished', 1: 'the agent or the command returned an error', 2: 'kr-remote could not run it (see the log)', 3: 'no API key for the engine (for kiro, run kr keys)',
   4: 'workspace gone, guard agent missing or GitHub token problem', 5: 'commits were not pushed to your fork', 6: 'the guard did not start',
   124: 'the time limit was reached', 130: 'interrupted', 137: 'killed', 143: 'cancelled or stopped (SIGTERM)' };
-function exitShort(code) { return code === null || code === undefined ? '' : (EXIT_SHORT[code] || (code > 128 && code < 160 ? 'signal ' + (code - 128) : '')); }
-function exitLong(code) { return code === null || code === undefined ? '' : (EXIT_LONG[code] || (code > 128 && code < 160 ? 'got signal ' + (code - 128) : 'the agent or command exited with ' + code)); }
+// An exec job's exit code is its command's own code: only the time limit, cancel and signal codes come from kr-remote.
+const EXEC_KR_CODES = new Set([124, 130, 137, 143]);
+const krMeaning = (code, mode) => mode !== 'exec' || EXEC_KR_CODES.has(code);
+function exitShort(code, mode) { return code === null || code === undefined ? '' : !krMeaning(code, mode) ? 'exit ' + code : (EXIT_SHORT[code] || (code > 128 && code < 160 ? 'signal ' + (code - 128) : '')); }
+function exitLong(code, mode) { return code === null || code === undefined ? '' : !krMeaning(code, mode) ? (code === 0 ? 'finished' : 'the command exited with ' + code) : (EXIT_LONG[code] || (code > 128 && code < 160 ? 'got signal ' + (code - 128) : 'the agent or command exited with ' + code)); }
 // What to do next for a failed job (docs/troubleshooting.md, "Job exit codes"). Plain text, no links.
 const EXIT_NEXT = { 1: 'read the end of the log (kr logs); the agent or the command failed', 2: 'the error: line in kr logs says why kr-remote could not run it',
   3: 'run kr keys, then kr doctor', 4: 'kr logs tells the cause: a gone workspace (start a new kr run), a missing kr-guard agent (kr admin build-image, kr upgrade) or the GitHub token (kr keys, kr doctor)',
   5: 'the work is not on your fork: kr resume this job and ask the agent to push, or kr fetch it; see the saved work row', 6: 'run.sh refused to start the guard: see the [guard] ERROR line in kr logs; kr admin build-image, kr upgrade',
   124: 'the time limit was reached: split the task, or kr resume and continue' };
-function exitNext(code) { return code === null || code === undefined || code === 0 ? '' : (EXIT_NEXT[code] || (code > 128 && code < 160 ? 'the job got signal ' + (code - 128) + '; kr logs shows the end of the log' : '')); }
+function exitNext(code, mode) { return code === null || code === undefined || code === 0 ? '' : !krMeaning(code, mode) ? 'read the end of the log (kr logs); the command failed' : (EXIT_NEXT[code] || (code > 128 && code < 160 ? 'the job got signal ' + (code - 128) + '; kr logs shows the end of the log' : '')); }
 function stateKey(j) {   // running, blocked, done, failed or stale: what the filter and the notifications use
   if (j.state === 'finished') return j.exit_code === 0 ? 'done' : 'failed';
   if (j.state === 'stale') return 'stale';
@@ -549,7 +552,7 @@ function labelW(label, size) {
   }
   return w;
 }
-function reasonWord(j) { const c = j.exit_code; return (c === null || c === undefined ? 'failed' : (exitShort(c) || 'exit ' + c)).slice(0, 12); }
+function reasonWord(j) { const c = j.exit_code; return (c === null || c === undefined ? 'failed' : (exitShort(c, j.mode) || 'exit ' + c)).slice(0, 12); }
 const LABELS = [];   // the plates, icons and interns drawn in this frame: [{ x, y, w, h, kind }] (api.labels(): a bubble must not cover any of them)
 const PLATE_H = 11;
 function drawPlate(x, y, job, sel) {   // a plate: the neutral role badge, then the id in 8 px bold type; x, y = its top left corner
@@ -924,7 +927,7 @@ function resultText(r) {
 }
 function stateLine(j) {   // [what is wrong, in one line; what to do] for the state box at the top of the panel
   const k = stateKey(j);
-  if (k === 'failed') return [reasonOf(j), exitNext(j.exit_code)];
+  if (k === 'failed') return [reasonOf(j), exitNext(j.exit_code, j.mode)];
   if (k === 'blocked') {
     const g = j.result && j.result.counts && j.result.counts.guard && j.result.counts.guard.length ? j.result.counts.guard[j.result.counts.guard.length - 1] : null;
     return [reasonOf(j), g && g.hint ? String(g.hint) : 'the guard refused a command: the kr-guard BLOCKED line in the log says which'];
@@ -966,7 +969,7 @@ function fillPanel() {
   row(dl, 'mode', String(j.mode)); row(dl, 'repo', j.repo || '-');
   if (j.engine) row(dl, 'engine', String(j.engine) + (j.engine_unavailable ? ' (unavailable: ' + (j.engine_unavailable.message || j.engine_unavailable.reason) + ')' : ''));
   row(dl, 'state', String(j.state) + ' (' + String(j.activity) + ')');
-  row(dl, 'exit code', j.exit_code === null || j.exit_code === undefined ? '-' : String(j.exit_code) + (exitLong(j.exit_code) ? ' (' + exitLong(j.exit_code) + ')' : ''));
+  row(dl, 'exit code', j.exit_code === null || j.exit_code === undefined ? '-' : String(j.exit_code) + (exitLong(j.exit_code, j.mode) ? ' (' + exitLong(j.exit_code, j.mode) + ')' : ''));
   row(dl, 'started', String(j.started_at || '-'));
   beatDd = j.state === 'finished' ? null : row(dl, 'heartbeat', '');
   if (j.batch) row(dl, 'batch', String(j.batch));
@@ -1146,7 +1149,7 @@ function fallbackCopy(text, done) {
 function summaryText(j) {   // Markdown for a PR or a chat: the 120 character summary only, never the full prompt
   const role = normRole(j.role), k = stateKey(j), lines = [];
   lines.push('**' + role + ' ' + shortOf(j) + '**: ' + String(j.summary || '').slice(0, 120));
-  lines.push('- state: ' + k + (j.exit_code === null || j.exit_code === undefined ? '' : ', exit code ' + j.exit_code + (exitLong(j.exit_code) ? ' (' + exitLong(j.exit_code) + ')' : '')));
+  lines.push('- state: ' + k + (j.exit_code === null || j.exit_code === undefined ? '' : ', exit code ' + j.exit_code + (exitLong(j.exit_code, j.mode) ? ' (' + exitLong(j.exit_code, j.mode) + ')' : '')));
   lines.push('- ' + (j.state === 'finished' ? 'ran for: ' : 'running for: ') + elapsedText(j, 0));
   if (j.repo) lines.push('- repo: ' + j.repo);
   if (j.branch) lines.push('- branch: ' + j.branch);
@@ -1185,7 +1188,7 @@ function safeGithubUrl(u) {
 function pinState(j) {
   const b = bucket(j);
   if (b === 'done') return ['done', 's-done'];
-  if (b === 'fail') return ['failed' + (j.exit_code === null || j.exit_code === undefined ? '' : ' (' + j.exit_code + (exitShort(j.exit_code) ? ' ' + exitShort(j.exit_code) : '') + ')'), 's-fail'];
+  if (b === 'fail') return ['failed' + (j.exit_code === null || j.exit_code === undefined ? '' : ' (' + j.exit_code + (exitShort(j.exit_code, j.mode) ? ' ' + exitShort(j.exit_code, j.mode) : '') + ')'), 's-fail'];
   if (b === 'block') return ['blocked', 's-block'];
   return [j.state === 'stale' ? 'stale' : 'running', 's-prog'];
 }
@@ -1421,7 +1424,7 @@ function notifyChanges(list) {   // compares each job's state with the last poll
       if (k === was || (k !== 'done' && k !== 'failed' && k !== 'blocked')) return;
       if (was === undefined && k !== 'failed') return;   // a job that first shows up already done is not news
       try {
-        const why = k === 'failed' ? exitShort(j.exit_code) : '';
+        const why = k === 'failed' ? exitShort(j.exit_code, j.mode) : '';
         new Notification('kr job ' + shortOf(j) + ' ' + k, { body: normRole(j.role) + (why ? ', ' + why : ''), tag: 'kr-' + j.id });
       } catch (e) { /* a blocked or unsupported notification is not worth an error */ }
     });
@@ -1460,8 +1463,8 @@ const attnMax = () => NARROW.matches ? 3 : 5;
 function reasonOf(j) {   // one line: why a failed, blocked or stale job needs a look
   const k = stateKey(j);
   if (k === 'failed') {
-    const code = j.exit_code, r = j.result && j.result.reason ? String(j.result.reason) : '';
-    return (exitLong(code) ? 'exit ' + code + ': ' + exitLong(code) : (code === null || code === undefined ? 'failed' : 'exit ' + code)) + (r ? ' - ' + r : '');
+    const code = j.exit_code, r = j.mode !== 'exec' && j.result && j.result.reason ? String(j.result.reason) : '';   // an exec job has no branch, so the no-branch reason only adds noise
+    return (exitLong(code, j.mode) ? 'exit ' + code + ': ' + exitLong(code, j.mode) : (code === null || code === undefined ? 'failed' : 'exit ' + code)) + (r ? ' - ' + r : '');
   }
   if (k === 'blocked') return j.blocked_last ? 'blocked by the guard: ' + String(j.blocked_last) : 'blocked by the guard';
   if (k === 'stale') return 'no heartbeat lately, probably stopped';

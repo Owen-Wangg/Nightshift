@@ -38,21 +38,23 @@ def simulate(mod, outcomes, retries=2, timeout=8 * 3600, jitter=NO_JITTER):
 
 @linux_only
 @pytest.mark.parametrize("verdict", [THROTTLE, BEDROCK])
-def test_throttle_is_retried_twice_with_30_then_90_seconds(kr_remote, verdict):
-    done, slept, logs = simulate(kr_remote, [verdict, verdict, verdict])
-    assert (done, slept) == (2, [30, 90])
-    assert logs == ["engine throttled, retry 1 of 2 in 30 s", "engine throttled, retry 2 of 2 in 90 s"]
+def test_throttle_is_retried_three_times_with_exponential_backoff(kr_remote, verdict):
+    done, slept, logs = simulate(kr_remote, [verdict] * 4, retries=3, jitter=FULL_JITTER)
+    assert (done, slept) == (3, [20, 40, 80])
+    assert logs[1] == "engine throttled, retry 2 of 3 in 40 s"
 
 
 @linux_only
-def test_jitter_is_added_to_the_wait(kr_remote):
-    assert simulate(kr_remote, [THROTTLE] * 3, jitter=FULL_JITTER)[1] == [40, 100]
+def test_backoff_is_capped_and_full_jitter_can_be_short(kr_remote):
+    assert simulate(kr_remote, [THROTTLE] * 6, retries=5, jitter=FULL_JITTER)[1] == [20, 40, 80, 160, 180]
+    assert simulate(kr_remote, [THROTTLE] * 2, retries=3, jitter=NO_JITTER)[1] == [5, 5]  # never under the minimum
 
 
 @linux_only
 def test_default_jitter_stays_within_bounds(kr_remote):
     for _ in range(50):
-        assert 30 <= kr_remote.throttle_retry_delay(THROTTLE, 0, 2, 10_000) <= 40
+        assert 5 <= kr_remote.throttle_retry_delay(THROTTLE, 0, 3, 10_000) <= 20
+        assert 5 <= kr_remote.throttle_retry_delay(THROTTLE, 5, 9, 10_000) <= 180
 
 
 @linux_only
@@ -85,14 +87,14 @@ def test_zero_retries_disables(kr_remote):
 
 @linux_only
 def test_the_wait_is_capped_by_the_time_left(kr_remote):
-    assert kr_remote.throttle_retry_delay(THROTTLE, 1, 2, 100) == 40  # 100 s left, 60 s kept for the attempt
+    assert kr_remote.throttle_retry_delay(THROTTLE, 1, 2, 100, FULL_JITTER) == 40  # 100 s left, 60 s kept
     assert kr_remote.throttle_retry_delay(THROTTLE, 0, 2, 59) is None  # no room for another attempt
-    done, slept, _ = simulate(kr_remote, [THROTTLE] * 3, timeout=120)
-    assert done == 2 and slept == [30, 10]
+    done, slept, _ = simulate(kr_remote, [THROTTLE] * 3, timeout=120, jitter=FULL_JITTER)
+    assert done == 2 and slept == [20, 20]  # 20 s, then 40 s cut to 20 s: 80 s left minus the 60 s kept for the attempt
 
 
 @linux_only
-@pytest.mark.parametrize("value,expected", [(None, 2), ("", 2), ("x", 2), ("0", 0), ("1", 1), ("5", 5), ("-3", 0), ("99", 10)])
+@pytest.mark.parametrize("value,expected", [(None, 3), ("", 3), ("x", 3), ("0", 0), ("1", 1), ("5", 5), ("-3", 0), ("99", 10)])
 def test_env_sets_the_retry_count(kr_remote, monkeypatch, value, expected):
     if value is None:
         monkeypatch.delenv("KR_THROTTLE_RETRIES", raising=False)
@@ -137,7 +139,7 @@ def _drive(mod, tmp_path, monkeypatch, spec, outputs, stack=None):
 
     monkeypatch.setattr(mod, "run_job_process", runner)
     monkeypatch.setattr(mod, "prepare", lambda *a: (tmp_path, None))
-    monkeypatch.setattr(mod, "git_read", lambda *a, **k: types.SimpleNamespace(stdout="abc"))
+    monkeypatch.setattr(mod, "git_read", lambda *a, **k: types.SimpleNamespace(stdout="abc", returncode=0))
     monkeypatch.setattr(mod, "unpushed_work", lambda *a, **k: [])
     monkeypatch.setattr(mod, "save_results", lambda *a, **k: None)
     monkeypatch.setattr(mod, "throttle_retry_delay", lambda *a, **k: 0 if a[1] < 1 else None)
