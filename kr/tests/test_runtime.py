@@ -20,10 +20,16 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[2] / "kiro" / "kr-remote"
 
 
+
+def _windows_fcntl():
+    """A stand-in for fcntl on Windows, where kr-remote never runs: flock is a no-op (the worktree lock)."""
+    return types.SimpleNamespace(LOCK_SH=1, LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=lambda handle, mode: None)
+
+
 @pytest.fixture
 def kr_remote(tmp_path, monkeypatch):
     # The runtime is Linux-only (fcntl); stub it so the module imports on a Windows laptop.
-    monkeypatch.setitem(sys.modules, "fcntl", sys.modules.get("fcntl") or types.ModuleType("fcntl"))
+    monkeypatch.setitem(sys.modules, "fcntl", sys.modules.get("fcntl") or _windows_fcntl())
     monkeypatch.setenv("KR_JOBS_DIR", str(tmp_path / "jobs"))
     monkeypatch.setenv("KR_WORK_ROOT", str(tmp_path / "work"))
     loader = importlib.machinery.SourceFileLoader("kr_remote_under_test", str(SCRIPT))
@@ -1132,7 +1138,10 @@ def test_sigterm_stops_the_job_group_and_records_143(kr_remote, tmp_path, monkey
     monkeypatch.setattr(kr_remote, "KILL_GRACE_SECONDS", 1)
     pidfile = tmp_path / "pid"
     spec = {"mode": "exec", "command": f"sleep 300 & echo $! > {pidfile}; wait", "repo": {"slug": "a/b"}}
-    job = tmp_path / "jobs" / "job-term"
+    # A unique id: the end-of-job sweep kills every process on the VM whose environment holds KR_JOB_ID=<id>, so
+    # two suites run at once (tools/check.sh runs Python 3.12 and 3.10 together) must not share it.
+    job_id = f"job-term-{os.getpid()}"
+    job = tmp_path / "jobs" / job_id
     job.mkdir()
     (job / "spec.json").write_text(json.dumps(spec))
     monkeypatch.setattr(kr_remote, "prepare", lambda *a: (tmp_path, None))
@@ -1145,7 +1154,7 @@ def test_sigterm_stops_the_job_group_and_records_143(kr_remote, tmp_path, monkey
 
         timer = threading.Thread(target=send)
         timer.start()
-        kr_remote.cmd_run("job-term")
+        kr_remote.cmd_run(job_id)
         timer.join()
     finally:
         for number, handler in saved.items():
@@ -1498,7 +1507,7 @@ def test_session_age_is_none_or_not_negative_from_proc(tmp_path, monkeypatch):
     import importlib.machinery
     import importlib.util
 
-    monkeypatch.setitem(sys.modules, "fcntl", sys.modules.get("fcntl") or types.ModuleType("fcntl"))
+    monkeypatch.setitem(sys.modules, "fcntl", sys.modules.get("fcntl") or _windows_fcntl())
     loader = importlib.machinery.SourceFileLoader("kr_remote_age", str(SCRIPT))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
