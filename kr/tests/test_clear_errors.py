@@ -12,7 +12,7 @@ from botocore.exceptions import (
     UnauthorizedSSOTokenError,
 )
 
-from kiro_remote import aws, doctor, provisioning
+from nightshift import aws, doctor, provisioning
 
 
 def test_offline_budget_is_short():
@@ -32,7 +32,7 @@ def test_network_errors_say_aws_unreachable(error):
 
 def test_offline_fails_fast_with_one_line(monkeypatch, capsys):
     """A dead endpoint (reserved TEST-NET address, refused fast) fails within 15 s with no traceback."""
-    from kiro_remote import cli
+    from nightshift import cli
 
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "x")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "y")

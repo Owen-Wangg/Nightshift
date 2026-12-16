@@ -1018,7 +1018,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def static_dir():
     """The office_static folder (a Traversable; tests point this at a copy)."""
-    return resources.files("kiro_remote").joinpath("office_static")
+    return resources.files("nightshift").joinpath("office_static")
 
 
 def module_files() -> list[str]:

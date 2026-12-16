@@ -8,8 +8,8 @@ import test_commands as tc
 from botocore.exceptions import ParamValidationError
 from test_commands import use_remote
 
-from kiro_remote import cli, commands, config
-from kiro_remote.config import State
+from nightshift import cli, commands, config
+from nightshift.config import State
 
 ctx = tc.ctx  # fixture shared with test_commands.py
 
@@ -55,7 +55,7 @@ def test_json_error_paths_never_print_non_json(monkeypatch, capsys):
     def boom(*args, **kwargs):
         raise RuntimeError("late failure")
 
-    monkeypatch.setattr("kiro_remote.commands.Context", boom)
+    monkeypatch.setattr("nightshift.commands.Context", boom)
     monkeypatch.delenv("KR_DEBUG", raising=False)
     assert cli.main(["sessions", "--json"]) == 2
     out = capsys.readouterr()

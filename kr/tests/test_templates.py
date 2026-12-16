@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-TEMPLATES = Path(__file__).resolve().parents[1] / "src" / "kiro_remote" / "templates"
+TEMPLATES = Path(__file__).resolve().parents[1] / "src" / "nightshift" / "templates"
 
 
 class _Loader(yaml.SafeLoader):

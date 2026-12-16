@@ -5,8 +5,8 @@ import json
 import botocore.exceptions as be
 import pytest
 
-from kiro_remote import aws, cli
-from kiro_remote.config import Config, KrError, State
+from nightshift import aws, cli
+from nightshift.config import Config, KrError, State
 
 
 @pytest.fixture

@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 from botocore.exceptions import EndpointConnectionError
 
-from kiro_remote import cli, wait
-from kiro_remote.config import KrError
+from nightshift import cli, wait
+from nightshift.config import KrError
 
 J1, J2 = "20260101T000000Z-aaaa11", "20260101T000001Z-bbbb22"
 
@@ -115,7 +115,7 @@ def test_stale_job_is_stale_and_dead_one_is_stopped():
 
 
 def test_stale_beyond_270_s_keeps_waiting_until_fan_dead_limit():
-    from kiro_remote.commands import FAN_DEAD_SECONDS
+    from nightshift.commands import FAN_DEAD_SECONDS
 
     clock = Clock()
     prefix = f"agents/users/ann/jobs/{J1}/"
@@ -210,13 +210,13 @@ def test_needs_a_job_or_all_running():
 
 
 def test_all_running_with_none_running(monkeypatch, capsys):
-    from kiro_remote import commands
+    from nightshift import commands
     monkeypatch.setattr(commands, "_jobs_from_s3", lambda ctx, limit=20: [{"id": J1, "state": "finished:0"}])
     assert run(ctx_for(FakeS3({})), [], all_running=True) == 0
 
 
 def test_all_running_waits_for_running(monkeypatch):
-    from kiro_remote import commands
+    from nightshift import commands
     monkeypatch.setattr(commands, "_jobs_from_s3", lambda ctx, limit=20: [{"id": J1, "state": "running"}])
     s3 = FakeS3({key(J1, "exit_code-live"): "0"})
     assert run(ctx_for(s3), [], all_running=True) == 0
@@ -228,14 +228,14 @@ def test_parser_accepts_wait():
 
 
 def test_poll_delay_starts_short_and_backs_off_to_the_cap():
-    from kiro_remote.aws import poll_delay
+    from nightshift.aws import poll_delay
 
     assert [poll_delay(n, 12) for n in range(6)] == [3.0, 3.0, 6.0, 12, 12, 12]
     assert poll_delay(0, 1) == 1
 
 
 def test_parallel_map_keeps_order_and_returns_errors():
-    from kiro_remote.aws import parallel_map
+    from nightshift.aws import parallel_map
 
     def fn(x):
         if x == 2:
@@ -251,7 +251,7 @@ def test_parallel_map_keeps_order_and_returns_errors():
 def test_parallel_map_does_not_wait_for_running_reads_on_ctrl_c():
     import threading
 
-    from kiro_remote.aws import parallel_map
+    from nightshift.aws import parallel_map
 
     # No real signal and no wall clock (both flaky under a loaded test run): the first read raises
     # KeyboardInterrupt, the others block until `release`. The unfixed code (a `with` pool) waits in

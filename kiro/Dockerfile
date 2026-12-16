@@ -114,7 +114,7 @@ RUN uv python install 3.12 3.10 && uv cache clean \
     && rm -rf "$site"/pip "$site"/pip-*.dist-info "$(dirname "$py310")"/pip "$(dirname "$py310")"/pip3*
 # Warm uv's cache with kr's locked dependencies (dev group included: pytest, pytest-xdist, ruff) for both
 # Python versions, so `uv sync` / `uv run` in a fresh clone links packages from the cache instead of
-# downloading them. The sync also installs an empty stand-in for the kiro_remote package, so uv builds it
+# downloading them. The sync also installs an empty stand-in for the nightshift package, so uv builds it
 # once per Python version and caches kr's build-system.requires (hatchling and its editable-install
 # requirements); without them `uv sync --offline` in a fresh clone fails resolving the build backend.
 # UV_CACHE_DIR is set in the runtime environment below, so the agent user finds it.
@@ -128,7 +128,7 @@ COPY --chown=agent:agent pip-constraints.txt kr-lock/pyproject.tom[l] kr-lock/uv
 RUN set -eu; \
     cd /tmp/kr-lock; \
     if [ -s pyproject.toml ] && [ -s uv.lock ]; then \
-      mkdir -p src/kiro_remote; touch src/kiro_remote/__init__.py; \
+      mkdir -p src/nightshift; touch src/nightshift/__init__.py; \
       pids=""; \
       for py in 3.12 3.10; do UV_PROJECT_ENVIRONMENT="/tmp/kr-venv-$py" uv sync --locked --python "$py" & pids="$pids $!"; done; \
       for pid in $pids; do wait "$pid"; done; \

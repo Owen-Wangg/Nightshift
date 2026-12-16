@@ -17,8 +17,8 @@ from unittest.mock import MagicMock
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 
-from kiro_remote import commands as c
-from kiro_remote.config import Config, JobRecord, KrError, State
+from nightshift import commands as c
+from nightshift.config import Config, JobRecord, KrError, State
 
 JOB = "j20260101-000000-abcd"
 
@@ -1044,7 +1044,7 @@ def test_fetch_turns_s3_and_archive_errors_into_kr_errors(ctx, tmp_path):
 
 
 def test_a_config_missing_required_settings_is_a_user_error_not_a_traceback(tmp_path, monkeypatch):
-    from kiro_remote.config import Config, KrError
+    from nightshift.config import Config, KrError
 
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     (tmp_path / "config.json").write_text('{"region": "ca-central-1"}')
@@ -1053,7 +1053,7 @@ def test_a_config_missing_required_settings_is_a_user_error_not_a_traceback(tmp_
 
 
 def test_state_with_null_or_odd_fields_loads_instead_of_crashing(tmp_path, monkeypatch):
-    from kiro_remote.config import State
+    from nightshift.config import State
 
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     (tmp_path / "state.json").write_text('{"session": "s", "session_used": "x", "jobs": null, "stopped": null}')
@@ -1319,7 +1319,7 @@ def test_resume_stores_the_role(ctx, monkeypatch):
 
 
 def test_cli_passes_role_to_run_resume_and_fan(monkeypatch):
-    from kiro_remote import cli
+    from nightshift import cli
 
     seen = {}
 

@@ -8,8 +8,8 @@ import time
 
 import pytest
 
-from kiro_remote import config, sessions
-from kiro_remote.config import (
+from nightshift import config, sessions
+from nightshift.config import (
     MAX_JOBS,
     MAX_SESSIONS,
     MAX_STOPPED,

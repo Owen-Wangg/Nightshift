@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import config
+from nightshift import config
 
 
 @pytest.fixture(autouse=True)

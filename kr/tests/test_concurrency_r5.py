@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import remote as remote_mod
+from nightshift import remote as remote_mod
 
 SCRIPT = Path(__file__).resolve().parents[2] / "kiro" / "kr-remote"
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")

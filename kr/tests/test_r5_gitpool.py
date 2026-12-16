@@ -5,7 +5,7 @@ import threading
 import types
 from pathlib import Path
 
-from kiro_remote import gitlocal, pool
+from nightshift import gitlocal, pool
 
 
 def _target(monkeypatch, link: str) -> str | None:

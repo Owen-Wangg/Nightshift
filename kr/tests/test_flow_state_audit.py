@@ -6,7 +6,7 @@ import dataclasses
 
 from test_flow import good, manifest, run_to
 
-from kiro_remote import flow as f
+from nightshift import flow as f
 
 
 def test_unchecked_ownership_is_not_forgotten_when_another_task_forces_a_fix_round():

@@ -6,8 +6,8 @@ import botocore.exceptions as be
 import pytest
 from test_doctor import Stub, env, run  # noqa: F401 - env is a fixture
 
-from kiro_remote import doctor, remote
-from kiro_remote.config import KrError, State
+from nightshift import doctor, remote
+from nightshift.config import KrError, State
 
 
 class Boto:
@@ -144,7 +144,7 @@ def test_doctor_final_hint_refuses_unreadable_state(env, monkeypatch, capsys):  
         def tool_session(self):
             yield FakeRemote()
 
-    from kiro_remote import commands
+    from nightshift import commands
     monkeypatch.setattr(commands, "Context", Ctx)
     assert doctor.run_doctor(False) == 0
     out = capsys.readouterr()

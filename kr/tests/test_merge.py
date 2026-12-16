@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import merge as m
-from kiro_remote import merge_remote as mr
-from kiro_remote.config import KrError
+from nightshift import merge as m
+from nightshift import merge_remote as mr
+from nightshift.config import KrError
 
 posix_only = pytest.mark.skipif(
     not sys.platform.startswith("linux") or shutil.which("bash") is None or shutil.which("git") is None,
@@ -473,7 +473,7 @@ def test_the_shipped_command_runs_end_to_end(fork):
 
 
 def _flow_manifest():
-    from kiro_remote import flow as f
+    from nightshift import flow as f
 
     return f.validate_manifest({"name": "demo", "goal": "g", "tasks": [
         {"id": "a", "branch": "agent/a", "files": ["src/a/"], "prompt": "do a"},
@@ -482,7 +482,7 @@ def _flow_manifest():
 
 
 def test_flow_integrate_is_the_merge_script_by_default():
-    from kiro_remote import flow as f
+    from nightshift import flow as f
 
     request = f.integrate_request(_flow_manifest(), "https://github.com/jane/r.git", "ab12cd34ab12cd34")
     assert request.kind == "integrate" and request.prompt is None and request.base is None
@@ -492,7 +492,7 @@ def test_flow_integrate_is_the_merge_script_by_default():
 
 
 def test_flow_integrate_falls_back_to_the_agent_job_only_with_resolve():
-    from kiro_remote import flow as f
+    from nightshift import flow as f
 
     request = f.integrate_request(_flow_manifest(), "origin", "ab12cd34ab12cd34", resolve=True)
     assert request.command is None and "KR_INTEGRATE_CONFLICT_ab12cd34ab12cd34" in request.prompt
@@ -503,7 +503,7 @@ def test_flow_integrate_falls_back_to_the_agent_job_only_with_resolve():
 @posix_only
 def test_flow_integrate_contract_markers_come_from_the_script(fork):
     """The script prints exactly what flow.advance reads: DONE with the nonce, or CONFLICT with branch names."""
-    from kiro_remote import flow as f
+    from nightshift import flow as f
 
     fork.branch("agent/a", {"a.txt": b"a\n"})
     fork.branch("agent/b", {"src/app.py": b"B\nline2\nline3\n"})
@@ -521,7 +521,7 @@ def test_flow_integrate_contract_markers_come_from_the_script(fork):
 
 
 def test_flow_stops_as_integrate_failed_on_the_script_conflict_line():
-    from kiro_remote import flow as f
+    from nightshift import flow as f
 
     state = f.new_state(_flow_manifest(), 30, nonce="n1")
     state = f.advance(state, {r.key: f.JobResult("w", 0, "") for r in state.pending})
@@ -538,8 +538,8 @@ def test_flow_stops_as_integrate_failed_on_the_script_conflict_line():
 def test_cli_routes_merge_and_flow_resolve():
     from unittest.mock import patch
 
-    from kiro_remote import cli, flow
-    from kiro_remote import commands as c
+    from nightshift import cli, flow
+    from nightshift import commands as c
 
     with patch.object(c, "Context", autospec=True) as ctx, patch.object(m, "cmd_merge", autospec=True, return_value=7) as h:
         assert cli.main(["merge", "agent/a*", "agent/b", "--base", "dev", "--into", "integration/x", "--test", "make t",
@@ -558,8 +558,8 @@ class _Remote:
 
 
 def _fake_job(monkeypatch, log, state="7", resolve_calls=None):
-    from kiro_remote import commands as c
-    from kiro_remote.gitlocal import RepoSpec
+    from nightshift import commands as c
+    from nightshift.gitlocal import RepoSpec
 
     ctx = type("Ctx", (), {})()
     ctx.state = type("S", (), {"touch_session": lambda self, s: None, "save": lambda self: None})()
@@ -571,7 +571,7 @@ def _fake_job(monkeypatch, log, state="7", resolve_calls=None):
     monkeypatch.setattr(c, "_import_changes", lambda *a, **k: None)
     monkeypatch.setattr(c, "_clean_commit", lambda root, history, find: (None, find()))
     monkeypatch.setattr(c, "_start_recorded", lambda ctx, remote, job, mode, repo, summary, spec: started.update(spec=spec, summary=summary))
-    monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda: Path("."))
+    monkeypatch.setattr("nightshift.gitlocal.repo_root", lambda: Path("."))
 
     def follow(remote, job_id, reader=None):
         import sys as _sys
@@ -675,7 +675,7 @@ def test_test_command_that_commits_is_not_pushed(fork):
 
 def test_cmd_merge_reads_a_result_streamed_during_the_import(monkeypatch, capsys):
     """exec-run prints the whole job output while _import_changes runs (one shell); the result must still count."""
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     ctx, _ = _fake_job(monkeypatch, "")
 

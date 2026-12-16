@@ -6,8 +6,8 @@ import pytest
 import test_commands as tc
 from test_commands import FakeRemote, add_job, use_remote
 
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift.config import KrError
 
 ctx = tc.ctx
 exec_setup = tc.exec_setup

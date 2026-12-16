@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift.config import KrError
 
 # ---------------------------------------------------------------- fetch paths
 

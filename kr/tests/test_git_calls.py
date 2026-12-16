@@ -19,8 +19,8 @@ from test_commands import ctx, use_remote  # noqa: F401  (fixtures and helpers)
 from test_durable_results import load_kr_remote  # noqa: F401  (fixture kr_remote)
 from test_exec_one_shell import IMPORT_OK, START_OK, OneShellRemote, stream
 
-from kiro_remote import commands as c
-from kiro_remote import gitlocal
+from nightshift import commands as c
+from nightshift import gitlocal
 
 # Unique per process: kr-remote sweeps processes by KR_JOB_ID, so a fixed id could kill another run's job.
 JOB_1 = unique_job_id()
@@ -456,7 +456,7 @@ def test_repo_root_works_from_a_subfolder_without_git(repo, git_calls, monkeypat
 
 
 def test_repo_root_outside_a_repository_still_asks_git_and_keeps_the_message(tmp_path, monkeypatch):
-    from kiro_remote.config import KrError
+    from nightshift.config import KrError
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
@@ -540,7 +540,7 @@ def test_runtime_refuses_anything_but_a_full_commit_id(kr_remote, bad):
 def test_probe_runs_status_pushed_diff_and_autocrlf_as_one_parallel_round(repo, monkeypatch):
     """All four reads are in flight together: each waits at a barrier that only opens when all four have started
     (a serial probe would time the barrier out)."""
-    from kiro_remote import gitlocal
+    from nightshift import gitlocal
     make_dirty_plain(repo)
     barrier = threading.Barrier(4, timeout=30)
     started: list[list[str]] = []

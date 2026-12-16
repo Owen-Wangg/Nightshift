@@ -13,7 +13,7 @@ from botocore.exceptions import EndpointConnectionError
 from test_r4_wait import CountingS3, report
 from test_wait import J1, J2, Clock, ctx_for, key
 
-from kiro_remote import aws, wait
+from nightshift import aws, wait
 
 
 def test_finished_job_on_an_old_image_reports_the_output_log_tail(capsys):

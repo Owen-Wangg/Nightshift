@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import sys
 
-from kiro_remote import cli
+from nightshift import cli
 
 
 def test_main_reconfigures_stdin_too(monkeypatch):
@@ -113,13 +113,13 @@ def test_max_usd_must_be_a_positive_number(capsys):
 
 def test_max_usd_reaches_run_resume_and_fan(monkeypatch):
     seen = {}
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     class Ctx:
         state = type("S", (), {"jobs": []})()
 
     monkeypatch.setattr(c, "Context", lambda *a: Ctx())
-    monkeypatch.setattr("kiro_remote.extras.warn_local_changes", lambda repo: None)
+    monkeypatch.setattr("nightshift.extras.warn_local_changes", lambda repo: None)
     for name in ("cmd_run", "cmd_fan", "cmd_resume"):
         monkeypatch.setattr(c, name, lambda *a, _n=name, **kw: seen.setdefault(_n, kw) and 0)
     cli.main(["run", "x", "--max-usd", "2.5"])

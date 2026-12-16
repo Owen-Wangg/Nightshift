@@ -1,6 +1,6 @@
 # Contributing
 
-kr runs coding agents (Claude Code on Amazon Bedrock by default, or Kiro) on Amazon Bedrock AgentCore. This repository has two parts: `kr/` (the command-line client, Python 3.10+, managed with uv) and `kiro/` (the agent image: Dockerfile, shell scripts and a Python 3.9 job runner). Docs are in `docs/`.
+ns runs coding agents (Claude Code on Amazon Bedrock by default, or Kiro) on Amazon Bedrock AgentCore. This repository has two parts: `kr/` (the command-line client, Python 3.10+, managed with uv) and `kiro/` (the agent image: Dockerfile, shell scripts and a Python 3.9 job runner). Docs are in `docs/`.
 
 ## Set up
 
@@ -9,7 +9,7 @@ cd kr
 uv sync --frozen
 ```
 
-You do not need Docker, Node.js or CDK to work on `kr`. The agent image is built on CodeBuild by `kr admin build-image`.
+You do not need Docker, Node.js or CDK to work on `ns`. The agent image is built on CodeBuild by `ns admin build-image`.
 
 ## Check your change
 
@@ -18,12 +18,12 @@ Run these from `kr/` before every commit. `ruff`, `pytest-cov` and `pytest-xdist
 ```bash
 uv sync --frozen
 uv run ruff check .
-uv run pytest -q --cov=kiro_remote --cov-report=term-missing:skip-covered
+uv run pytest -q --cov=nightshift --cov-report=term-missing:skip-covered
 ```
 
 The coverage floor (`fail_under` in `kr/pyproject.toml`) applies to that last command. Tests run in parallel by default (`addopts = "-n auto"` in `kr/pyproject.toml`, about 40 to 75 s on 8 cores, the higher figure with coverage, instead of 200 s). Use `-n0` for one process, for example with a debugger or `-s`, and `-n 4` to set the worker count. Tests must not share temp paths, fixed ports or global state: use `tmp_path`, port 0 and `monkeypatch`.
 
-The run ends with some skipped tests. The Chromium tests (`KR_BROWSER_TESTS=1`) and the Node based office tests skip unless you enable them; CI enables them in the image. You need them only when you change `kr/src/kiro_remote/office_static/` (see the [Modification Guide](docs/modification-guide.md)). A docs-only change needs `uv run pytest -n0 tests/test_docs.py`. If `KR_BUCKET` is set in your shell, run the tests with `env -u KR_BUCKET`.
+The run ends with some skipped tests. The Chromium tests (`KR_BROWSER_TESTS=1`) and the Node based office tests skip unless you enable them; CI enables them in the image. You need them only when you change `kr/src/nightshift/office_static/` (see the [Modification Guide](docs/modification-guide.md)). A docs-only change needs `uv run pytest -n0 tests/test_docs.py`. If `KR_BUCKET` is set in your shell, run the tests with `env -u KR_BUCKET`.
 
 To run every check below in parallel (about 70 s on an 8-core AgentCore microVM instead of about 290 s one after another; approximate), run `bash tools/check.sh` from the repository root. It runs pytest on the project's default Python and on 3.10 (the 3.10 run uses its own virtualenv `kr/.venv-py310`), ruff, cfn-lint, Bandit, `test-guard.sh` and ShellCheck, prints one line per step with its seconds and pass or fail, shows the tail of each failed step (full output in the temporary directory it prints) and exits non-zero if any step failed. By default, when two or more of the default pytest run, the 3.10 pytest run and the guard test run, each gets about `CORES * 5 / 8` workers (5 / 5 / 5 on 8 cores, since they spend much of their time waiting on subprocesses), and a lone one gets all cores; set `KR_CHECK_NDEFAULT`, `KR_CHECK_N310` and `KR_GUARD_TEST_JOBS` to change the worker counts, and `KR_CHECK_ALL=1` (or `--all`, or `CI=true`) to run every step in full. The default and 3.10 pytest runs take about equally long and are the longest steps. A diff in which every changed path is under `docs/` or ends in `.md` skips the default pytest step (the skip is listed in the output), even though some tests read `README.md`, `docs/*.md` and `kiro/steering/*.md`. When you change those files, run the matching tests yourself (for example `uv run pytest -n0 tests/test_docs*.py`) or use `--all`.
 
@@ -48,7 +48,7 @@ The Windows and macOS test jobs run only in the upstream repository (the one nam
 - `kiro/kr-remote` runs in the microVM on the system Python 3.9, so keep it compatible.
 - Pin versions and commit lock files. See [Dependency Management](docs/dependency-management.md).
 - Never put keys or tokens in code, tests, logs or docs.
-- Keep kr engine-neutral. Do not add an organization's files, names or rules as a default. A team's own standards belong in the team steering bundle (see the [Modification Guide](docs/modification-guide.md#team-steering-bundle)).
+- Keep ns engine-neutral. Do not add an organization's files, names or rules as a default. A team's own standards belong in the team steering bundle (see the [Modification Guide](docs/modification-guide.md#team-steering-bundle)).
 - Keep the CloudFormation templates least-privilege, and explain any new IAM permission in your pull request.
 
 ## Docs
@@ -57,8 +57,8 @@ The Windows and macOS test jobs run only in the upstream repository (the one nam
 
 - relative markdown links in the README and `docs/` must resolve;
 - every path in the README `Directories` tree must exist;
-- every `kr` command in `kr --help` must appear in `docs/user-guide.md`, and every `kr` command used there must exist;
-- every `kr <command> --flag` written in the docs must exist in `kr/src/kiro_remote/cli.py`, and no doc may run `kr stop` with a bare session ID (it takes `--session`);
+- every `ns` command in `ns --help` must appear in `docs/user-guide.md`, and every `ns` command used there must exist;
+- every `ns <command> --flag` written in the docs must exist in `kr/src/nightshift/cli.py`, and no doc may run `ns stop` with a bare session ID (it takes `--session`);
 - every `ARG ..._VERSION` in `kiro/Dockerfile` must appear in the pinned versions table of `docs/dependency-management.md` with the same value.
 
 When you add or change a command, a template parameter or a file, update the matching guide and add a changelog fragment `docs/changes/<slug>.md` (format in [docs/changes/README.md](docs/changes/README.md)). Do not edit [docs/changelog.md](docs/changelog.md) by hand; `python tools/build_changelog.py` assembles the fragments. Do not state in a guide something the code does not do. The [Security Guide](docs/security-guide.md) separates "Implemented" from "Recommended" on purpose.

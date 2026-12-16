@@ -10,9 +10,9 @@ from pathlib import Path
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import commands as c
-from kiro_remote import pool
-from kiro_remote.config import JobRecord, KrError, State
+from nightshift import commands as c
+from nightshift import pool
+from nightshift.config import JobRecord, KrError, State
 
 SID = "kr-dev-" + "a" * 32
 SID2 = "kr-dev-" + "b" * 32

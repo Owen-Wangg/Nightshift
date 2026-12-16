@@ -10,17 +10,17 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote.commands import ExitFilter, exit_status
-from kiro_remote.config import JobRecord, KrError, State
-from kiro_remote.gitlocal import github_remote_urls, parse_github, repo_spec, snapshot_bundle
-from kiro_remote.provisioning import Names, sanitize_name
-from kiro_remote.remote import OutputFilter, begin_marker, heredoc, rc_marker, split_script
+from nightshift.commands import ExitFilter, exit_status
+from nightshift.config import JobRecord, KrError, State
+from nightshift.gitlocal import github_remote_urls, parse_github, repo_spec, snapshot_bundle
+from nightshift.provisioning import Names, sanitize_name
+from nightshift.remote import OutputFilter, begin_marker, heredoc, rc_marker, split_script
 
 # ------------------------------------------------------------------ remote shell output
 
 
 def test_aws_clients_fail_fast_on_a_bad_network():
-    from kiro_remote.aws import make_session
+    from nightshift.aws import make_session
 
     client = make_session(None, "ca-central-1").client("s3")
     assert client.meta.config.connect_timeout == 5
@@ -31,7 +31,7 @@ def test_aws_clients_fail_fast_on_a_bad_network():
 def test_network_errors_get_a_plain_hint():
     import botocore.exceptions as be
 
-    from kiro_remote.aws import login_hint
+    from nightshift.aws import login_hint
 
     hint = login_hint(be.ConnectTimeoutError(endpoint_url="https://example"), None)
     assert hint and "internet connection" in hint
@@ -44,7 +44,7 @@ def test_network_errors_get_a_plain_hint():
 def test_silent_shell_times_out_with_a_clear_error(monkeypatch):
     import asyncio
 
-    from kiro_remote import remote
+    from nightshift import remote
 
     monkeypatch.setattr(remote, "SHELL_TIMEOUT", 0.05)
     with pytest.raises(KrError, match="within 0.05 seconds"):
@@ -267,7 +267,7 @@ def test_split_script_stays_under_the_frame_limit_on_line_boundaries():
 
 
 def test_oversized_input_gets_a_clear_error():
-    from kiro_remote.remote import Remote
+    from nightshift.remote import Remote
 
     remote = Remote.__new__(Remote)
     with pytest.raises(KrError, match="limit is"):
@@ -275,7 +275,7 @@ def test_oversized_input_gets_a_clear_error():
 
 
 def test_run_script_sends_commands_as_files_the_shell_cannot_misread(monkeypatch):
-    from kiro_remote import remote as r
+    from nightshift import remote as r
 
     sent = []
 
@@ -383,7 +383,7 @@ def test_state_survives_corrupt_and_odd_files(state_dir):
 
 
 def test_corrupt_config_is_a_clear_error(state_dir):
-    from kiro_remote.config import Config
+    from nightshift.config import Config
 
     (state_dir / "config.json").write_text("")
     with pytest.raises(KrError, match="corrupt"):
@@ -432,7 +432,7 @@ def test_parallel_snapshots_use_distinct_names(tmp_path):
 
 
 def test_non_ascii_repo_path(tmp_path):
-    from kiro_remote.gitlocal import repo_root
+    from nightshift.gitlocal import repo_root
 
     repo = tmp_path / "プロジェクト-é"
     repo.mkdir()
@@ -445,7 +445,7 @@ def test_non_ascii_repo_path(tmp_path):
 
 
 def test_repo_root_errors_are_accurate(tmp_path, monkeypatch):
-    from kiro_remote import gitlocal
+    from nightshift import gitlocal
 
     with pytest.raises(KrError, match="isn't a git repository") as info:
         gitlocal.repo_root(tmp_path)
@@ -458,7 +458,7 @@ def test_repo_root_errors_are_accurate(tmp_path, monkeypatch):
 
 
 def test_resume_accepts_options_between_positionals(monkeypatch):
-    from kiro_remote import cli, commands
+    from nightshift import cli, commands
 
     calls = []
     monkeypatch.setattr(commands, "Context", lambda *a: object())
@@ -469,7 +469,7 @@ def test_resume_accepts_options_between_positionals(monkeypatch):
 
 
 def test_fan_passes_its_options_to_cmd_fan(monkeypatch):
-    from kiro_remote import cli, commands
+    from nightshift import cli, commands
 
     calls = []
     monkeypatch.setattr(commands, "Context", lambda *a: object())
@@ -480,7 +480,7 @@ def test_fan_passes_its_options_to_cmd_fan(monkeypatch):
 
 
 def test_empty_prompts_are_rejected():
-    from kiro_remote.commands import cmd_resume, cmd_run
+    from nightshift.commands import cmd_resume, cmd_run
 
     with pytest.raises(KrError, match="empty"):
         cmd_run(None, "  \n", None, None, None, False, False)
@@ -498,7 +498,7 @@ def _frame(position, data: bytes) -> str:
 
 
 def test_framed_reader_prints_verified_blocks_and_reads_the_end(capsys):
-    from kiro_remote.commands import FramedReader
+    from nightshift.commands import FramedReader
 
     reader = FramedReader()
     text = "héllo wörld\n".encode()
@@ -510,7 +510,7 @@ def test_framed_reader_prints_verified_blocks_and_reads_the_end(capsys):
 
 
 def test_framed_reader_reassembles_multibyte_characters_split_across_blocks(capsys):
-    from kiro_remote.commands import FramedReader
+    from nightshift.commands import FramedReader
 
     data = "日本語\n".encode()
     reader = FramedReader()
@@ -525,7 +525,7 @@ def test_framed_reader_reassembles_multibyte_characters_split_across_blocks(caps
     "__KR_END__ 99 0\n",                                      # ended before the bytes arrived
 ])
 def test_framed_reader_rejects_gaps_and_damage(bad, capsys):
-    from kiro_remote.commands import Desync, FramedReader
+    from nightshift.commands import Desync, FramedReader
 
     with pytest.raises(Desync):
         FramedReader().feed(bad)
@@ -559,7 +559,7 @@ class _FakeRemote:
 
 
 def test_follow_recovers_from_drops_and_lost_blocks_without_gaps_or_repeats(capsys):
-    from kiro_remote.commands import follow
+    from nightshift.commands import follow
 
     log = ("".join(f"line {i}\n" for i in range(30)) + "__KR_EXIT__ 9\n").encode()
     remote = _FakeRemote(log, ["drop", "lose-a-block", "drop", None])
@@ -569,7 +569,7 @@ def test_follow_recovers_from_drops_and_lost_blocks_without_gaps_or_repeats(caps
 
 
 def test_follow_falls_back_for_runtimes_without_framed_logs(monkeypatch, capsys):
-    from kiro_remote import commands
+    from nightshift import commands
 
     class OldRuntime:
         def run(self, command, on_text=None, **_):
@@ -583,7 +583,7 @@ def test_follow_falls_back_for_runtimes_without_framed_logs(monkeypatch, capsys)
     assert capsys.readouterr().out == "old output\n\n"  # the old stream adds a blank line before its marker
 
 def test_exec_sends_the_folder_you_are_in(tmp_path, monkeypatch):
-    from kiro_remote.commands import _subdir
+    from nightshift.commands import _subdir
 
     (tmp_path / "web" / "src").mkdir(parents=True)
     monkeypatch.chdir(tmp_path / "web" / "src")
@@ -596,7 +596,7 @@ def test_exec_sends_the_folder_you_are_in(tmp_path, monkeypatch):
 def test_waking_a_session_retries_when_another_command_is_waking_it(monkeypatch):
     from botocore.exceptions import ClientError
 
-    from kiro_remote import remote as r
+    from nightshift import remote as r
 
     busy = ClientError({"Error": {"Code": "RetryableConflictException", "Message": "Session operation in progress"}},
                        "InvokeAgentRuntime")
@@ -620,7 +620,7 @@ def test_waking_a_session_retries_when_another_command_is_waking_it(monkeypatch)
 def test_waking_does_not_retry_other_errors_and_gives_up_eventually(monkeypatch):
     from botocore.exceptions import ClientError
 
-    from kiro_remote import remote as r
+    from nightshift import remote as r
 
     def failing(code):
         class FakeClient:
@@ -637,7 +637,7 @@ def test_waking_does_not_retry_other_errors_and_gives_up_eventually(monkeypatch)
         r.Remote(failing("RetryableConflictException"), "arn:x", "sess").wake()
 
 def test_framed_reader_shows_a_character_cut_off_at_the_end_of_the_output(capsys):
-    from kiro_remote.commands import FramedReader
+    from nightshift.commands import FramedReader
 
     data = b"ab" + "é".encode()[:1]
     reader = FramedReader()
@@ -646,7 +646,7 @@ def test_framed_reader_shows_a_character_cut_off_at_the_end_of_the_output(capsys
 
 
 def test_protect_tests_flag_reaches_run_resume_and_fan(monkeypatch):
-    from kiro_remote import cli, commands
+    from nightshift import cli, commands
 
     calls = {}
     monkeypatch.setattr(commands, "Context", lambda *a: object())
@@ -663,7 +663,7 @@ def test_protect_tests_flag_reaches_run_resume_and_fan(monkeypatch):
 
 
 def test_protect_tests_takes_no_value():
-    from kiro_remote import cli
+    from nightshift import cli
 
     with pytest.raises(SystemExit):
         cli.main(["run", "x", "--protect-tests=maybe"])
@@ -680,7 +680,7 @@ def test_parse_github_rejects_dot_only_names(text):
 
 
 def test_state_load_retries_a_permission_error_and_keeps_the_file(tmp_path, monkeypatch):
-    from kiro_remote import config
+    from nightshift import config
 
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     (tmp_path / "state.json").write_text('{"session": "s", "jobs": []}', encoding="utf-8")
@@ -699,7 +699,7 @@ def test_state_load_retries_a_permission_error_and_keeps_the_file(tmp_path, monk
 
 
 def test_state_load_does_not_move_the_file_aside_on_a_persistent_permission_error(tmp_path, monkeypatch):
-    from kiro_remote import config
+    from nightshift import config
 
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     (tmp_path / "state.json").write_text('{"session": "s", "jobs": []}', encoding="utf-8")
@@ -714,7 +714,7 @@ def test_state_load_does_not_move_the_file_aside_on_a_persistent_permission_erro
 
 
 def test_file_lock_writes_a_token_and_leaves_a_lock_that_another_process_took_over(tmp_path):
-    from kiro_remote.config import file_lock
+    from nightshift.config import file_lock
 
     lock = tmp_path / "x.lock"
     with file_lock(lock):
@@ -727,7 +727,7 @@ def test_file_lock_breaks_a_stale_lock_but_not_one_whose_token_changed(tmp_path,
     import os
     import time
 
-    from kiro_remote import config
+    from nightshift import config
 
     lock = tmp_path / "x.lock"
     lock.write_text("dead")
@@ -755,7 +755,7 @@ def test_file_lock_breaks_a_stale_lock_but_not_one_whose_token_changed(tmp_path,
 
 
 def test_discard_job_removes_it_from_the_saved_state(tmp_path, monkeypatch):
-    from kiro_remote.config import JobRecord, State
+    from nightshift.config import JobRecord, State
 
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     state = State()
@@ -769,7 +769,7 @@ def test_discard_job_removes_it_from_the_saved_state(tmp_path, monkeypatch):
 def test_login_hint_covers_rejected_credentials():
     import botocore.exceptions as be
 
-    from kiro_remote.aws import login_hint
+    from nightshift.aws import login_hint
 
     rejected = be.ClientError({"Error": {"Code": "UnrecognizedClientException", "Message": "bad"}}, "Op")
     assert "rejected your credentials" in login_hint(rejected, "p")
@@ -780,7 +780,7 @@ def test_login_hint_covers_rejected_credentials():
 def test_login_hint_recognises_bad_access_keys_from_s3(code):
     from botocore.exceptions import ClientError
 
-    from kiro_remote.aws import login_hint
+    from nightshift.aws import login_hint
 
     hint = login_hint(ClientError({"Error": {"Code": code, "Message": "m"}}, "GetObject"), "dev")
     assert hint and "rejected your credentials" in hint

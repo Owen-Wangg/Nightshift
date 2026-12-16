@@ -297,7 +297,7 @@ def _spawn_topup(ctx: Context, count: int) -> None:
     """Start `kr pool start count` detached, so the sessions warm while the claimed job runs."""
     # --profile and --region are options of each subcommand, so they go after `pool start N` (seen live: before
     # the subcommand the child failed with `invalid choice: 'dev'` and the pool was never refilled).
-    argv = [sys.executable, "-m", "kiro_remote.cli", "pool", "start", str(count)]
+    argv = [sys.executable, "-m", "nightshift.cli", "pool", "start", str(count)]
     for flag in ("profile", "region"):
         value = getattr(ctx.cfg, flag, None)
         if isinstance(value, str) and value:

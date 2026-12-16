@@ -3,8 +3,8 @@ import time
 
 import pytest
 
-from kiro_remote import config
-from kiro_remote.config import Config, KrError, State, file_lock, valid_session_id
+from nightshift import config
+from nightshift.config import Config, KrError, State, file_lock, valid_session_id
 
 
 def _cfg(**over):
@@ -154,7 +154,7 @@ def test_dir_probe_never_uses_mkstemp(tmp_path, monkeypatch):
     so the probe must make a single attempt (this hung the Windows CI job)."""
     import tempfile
 
-    from kiro_remote import config as config_module
+    from nightshift import config as config_module
 
     def no_mkstemp(*a, **k):
         raise AssertionError("mkstemp used")

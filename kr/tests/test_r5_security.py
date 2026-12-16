@@ -114,7 +114,7 @@ def test_patterns_reject_trailing_newline(rem):
 
 
 def test_ticket_expires_and_is_single_use():
-    from kiro_remote import office
+    from nightshift import office
 
     clock = [0.0]
     server = office.make_server(object(), "bucket", "dev")
@@ -136,7 +136,7 @@ def test_ticket_expires_and_is_single_use():
     "github_pat_" + "A1" * 30,
 ])
 def test_content_scan_catches_more_formats(tmp_path, text):
-    from kiro_remote import gitlocal
+    from nightshift import gitlocal
 
     (tmp_path / "notes.md").write_text(text)
     assert gitlocal._should_skip(tmp_path, "notes.md", 1024 * 1024)

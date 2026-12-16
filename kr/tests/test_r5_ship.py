@@ -8,8 +8,8 @@ import sys
 
 import pytest
 
-from kiro_remote import ship
-from kiro_remote.config import KrError
+from nightshift import ship
+from nightshift.config import KrError
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="the fake server uses a shell hook")
 

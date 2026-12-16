@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import shlex
 import shutil
 import threading
@@ -271,6 +272,17 @@ def _start_runtime_probe(profile: str | None, region: str | None):
     return join
 
 
+def settings_folder_line() -> str:
+    """Which settings folder is in use and, when it is the legacy one, how to migrate."""
+    from .config import legacy_config_dir
+
+    folder = config_dir()
+    line = f"Settings folder: {folder}"
+    if not os.environ.get("KR_CONFIG_DIR") and folder == legacy_config_dir():
+        line += " (legacy). To move to ~/.nightshift run `kr migrate` (dry run), then `kr migrate --apply`"
+    return line
+
+
 def run_doctor(quick: bool, profile: str | None = None, region: str | None = None) -> int:
     """profile and region (kr doctor --profile/--region) override the saved ones."""
     result = _Result()
@@ -285,6 +297,7 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
         return 1
     profile, region = profile or cfg.profile, region or cfg.region
     report("ok", f"Settings: {config_dir() / 'config.json'} (developer {cfg.developer}, {region})")
+    report("info", settings_folder_line())
 
     session = make_session(profile, region)
     try:

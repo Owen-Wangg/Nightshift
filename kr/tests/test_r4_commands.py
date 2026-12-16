@@ -11,8 +11,8 @@ from test_commands import BASE, JOB, FakeRemote, FakeS3, add_job, s3_job, use_re
 from test_cost_controls import Clock
 from test_exec_one_shell import IMPORT_OK, START_OK, OneShellRemote, block, setup, stream  # noqa: F401
 
-from kiro_remote import commands as c
-from kiro_remote.config import KrError, SessionRecord
+from nightshift import commands as c
+from nightshift.config import KrError, SessionRecord
 
 ctx = tc.ctx  # fixture
 

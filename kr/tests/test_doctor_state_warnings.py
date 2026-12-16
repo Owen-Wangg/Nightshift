@@ -6,7 +6,7 @@ import io
 
 from test_doctor import env, run  # noqa: F401
 
-from kiro_remote.config import State
+from nightshift.config import State
 
 
 def _track(*ids):

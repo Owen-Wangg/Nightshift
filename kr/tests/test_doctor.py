@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from kiro_remote import doctor
-from kiro_remote.config import Config, State
+from nightshift import doctor
+from nightshift.config import Config, State
 
 RUNTIME_ARN = "arn:aws:bedrock-agentcore:ca-central-1:123456789012:runtime/kr_runtime-abc123"
 IMAGE_OLD = "123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-4"
@@ -261,7 +261,7 @@ class FakeRemote:
 @pytest.fixture
 def remote(env, monkeypatch):
     """Replace commands.Context so the runtime session returns a configurable report."""
-    from kiro_remote import commands
+    from nightshift import commands
 
     box = {"report": {}, "remote": None, "error": None}
 

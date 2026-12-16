@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from kiro_remote import commands, doctor, gitlocal, pool
+from nightshift import commands, doctor, gitlocal, pool
 
 
 def test_leaves_pool_hold():

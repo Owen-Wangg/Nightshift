@@ -20,14 +20,14 @@ def run(body: str) -> subprocess.CompletedProcess:
 
 
 def test_importing_cli_does_not_load_boto3():
-    done = run("import kiro_remote.cli, kiro_remote.aws, kiro_remote.remote, kiro_remote.provisioning")
+    done = run("import nightshift.cli, nightshift.aws, nightshift.remote, nightshift.provisioning")
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "LOADED:"
 
 
 def test_help_does_not_load_boto3():
     done = run("""
-from kiro_remote.cli import main
+from nightshift.cli import main
 try:
     main(["--help"])
 except SystemExit as stop:
@@ -39,7 +39,7 @@ except SystemExit as stop:
 
 def test_client_config_is_built_lazily_and_once():
     done = run("""
-import kiro_remote.aws as aws
+import nightshift.aws as aws
 assert "botocore" not in sys.modules
 assert aws.CLIENT_CONFIG is aws.client_config()
 assert aws.CLIENT_CONFIG.connect_timeout == 5
@@ -48,7 +48,7 @@ assert aws.CLIENT_CONFIG.connect_timeout == 5
 
 
 def test_http_client_is_reused():
-    from kiro_remote import remote
+    from nightshift import remote
 
     made = []
 
@@ -64,14 +64,14 @@ def test_http_client_is_reused():
 
 
 def test_no_background_thread_imports_the_shell_sdk():
-    from kiro_remote import remote
+    from nightshift import remote
 
     assert not hasattr(remote, "prefetch_shell")  # a racing import of boto3 broke a shell test
 
 
 RACE = """
 import threading
-from kiro_remote import aws, remote
+from nightshift import aws, remote
 errors = []
 def first(i):
     try:

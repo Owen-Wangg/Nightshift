@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote import doctor, gitlocal
+from nightshift import commands as c
+from nightshift import doctor, gitlocal
 
 PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
@@ -41,7 +41,7 @@ def test_pytest_turns_leaked_resources_and_our_deprecations_into_errors():
 
     config = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]
     assert "error::ResourceWarning" in config["filterwarnings"]
-    assert "error::DeprecationWarning:kiro_remote" in config["filterwarnings"]
+    assert "error::DeprecationWarning:nightshift" in config["filterwarnings"]
 
 
 def test_unfinished_jobs_uses_the_same_exit_code_read_as_the_rest_of_commands(monkeypatch):

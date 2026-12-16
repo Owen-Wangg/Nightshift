@@ -1,7 +1,7 @@
 [project]
-name = "kiro-remote"
+name = "nightshift"
 version = "0.1.0"
-description = "kr: run Kiro tasks and ordinary commands on Amazon Bedrock AgentCore instead of your laptop"
+description = "Nightshift (ns, night, kr): run coding agents and ordinary commands on Amazon Bedrock AgentCore instead of your laptop"
 requires-python = ">=3.10"
 dependencies = [
     "boto3>=1.42",
@@ -12,7 +12,9 @@ dependencies = [
 ]
 
 [project.scripts]
-kr = "kiro_remote.cli:main"
+kr = "nightshift.cli:main"
+ns = "nightshift.cli:main"
+night = "nightshift.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "pyyaml>=6", "pytest-cov==7.1.0", "pytest-xdist>=3.6", "ruff==0.17.6"]
@@ -22,7 +24,7 @@ requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/kiro_remote"]
+packages = ["src/nightshift"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -32,7 +34,7 @@ addopts = "-n auto --dist worksteal"
 filterwarnings = [
     "error::ResourceWarning",
     "error::pytest.PytestUnraisableExceptionWarning",
-    "error::DeprecationWarning:kiro_remote",
+    "error::DeprecationWarning:nightshift",
 ]
 
 [tool.ruff]
@@ -41,7 +43,7 @@ target-version = "py310"
 
 [tool.ruff.lint.per-file-ignores]
 # doctor must report any failure as a check result instead of crashing.
-"src/kiro_remote/doctor.py" = ["BLE001"]
+"src/nightshift/doctor.py" = ["BLE001"]
 
 [tool.coverage.report]
 # Floor, not a goal. Raise it as tests are added.

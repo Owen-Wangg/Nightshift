@@ -8,9 +8,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote import flow as f
-from kiro_remote.config import Config, KrError
+from nightshift import commands as c
+from nightshift import flow as f
+from nightshift.config import Config, KrError
 
 REPO = types.SimpleNamespace(slug="o/r", to_json=lambda: {"slug": "o/r", "upstream": "u", "fork": "f"})
 EXEC_REPO = {"slug": "o/r", "upstream": "u", "remotes": {}}

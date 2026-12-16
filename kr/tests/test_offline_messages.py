@@ -12,8 +12,8 @@ from botocore.exceptions import (
     TokenRetrievalError,
 )
 
-from kiro_remote import aws
-from kiro_remote import remote as r
+from nightshift import aws
+from nightshift import remote as r
 
 
 def _wake_with(monkeypatch, error, retry_seconds=150):

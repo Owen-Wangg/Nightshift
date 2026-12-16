@@ -94,7 +94,7 @@ def clean_tree_fast_path_off(monkeypatch):
     """kr exec's clean-tree shortcut (commit id, no bundle) reads the real git state of the directory the test
     runs in, so switch it off; tests/test_git_calls.py puts the real function back. Also forget the per-process
     git caches between tests."""
-    from kiro_remote import commands, gitlocal
+    from nightshift import commands, gitlocal
 
     gitlocal.clear_caches()
     monkeypatch.setattr(commands, "_clean_commit", lambda root, history, find_repo: (None, find_repo()))
@@ -141,7 +141,7 @@ def _reset_module_state():
     same worker: pool holds (each keeps a heartbeat thread), the older-image fallback sets of kr exec, the
     git probe cache and the doctor failure count. aws._sdk_loaded is kept on purpose: it only records that
     boto3 is imported, and resetting it would make the suite slower."""
-    from kiro_remote import commands, doctor, gitlocal, pool
+    from nightshift import commands, doctor, gitlocal, pool
 
     def reset():
         pool.release_hold()

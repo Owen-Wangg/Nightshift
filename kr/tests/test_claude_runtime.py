@@ -429,7 +429,7 @@ def test_run_sh_claude_prompt_after_double_dash_and_repo_notes(tmp_path):
     result = run("--engine", "claude", "chat", "--help", "me")
     assert result.returncode == 0, result.stderr
     assert "-- --help me" in result.stdout
-    assert "USE-TABS-HERE" in result.stdout and "<repository-notes>" in result.stdout
+    assert "USE-TABS-HERE" in result.stdout and '<repository-notes file="CLAUDE.md">' in result.stdout
 
 
 @posix_only

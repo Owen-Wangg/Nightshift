@@ -10,7 +10,7 @@ def _doc(name: str) -> str:
 
 
 def _template_parameters() -> list[str]:
-    text = (ROOT / "kr" / "src" / "kiro_remote" / "templates" / "developer.yaml").read_text(encoding="utf-8")
+    text = (ROOT / "kr" / "src" / "nightshift" / "templates" / "developer.yaml").read_text(encoding="utf-8")
     block = text.split("\nParameters:\n", 1)[1]
     block = re.split(r"^\S", block, maxsplit=1, flags=re.MULTILINE)[0]
     return re.findall(r"^  ([A-Za-z]+):\s*$", block, re.MULTILINE)
@@ -52,4 +52,4 @@ def test_security_guide_documents_the_hourly_alarm_and_budget_gap() -> None:
 
 def test_troubleshooting_documents_kr_debug() -> None:
     assert "KR_DEBUG" in _doc("troubleshooting.md")
-    assert "KR_DEBUG" in (ROOT / "kr" / "src" / "kiro_remote" / "cli.py").read_text(encoding="utf-8")
+    assert "KR_DEBUG" in (ROOT / "kr" / "src" / "nightshift" / "cli.py").read_text(encoding="utf-8")

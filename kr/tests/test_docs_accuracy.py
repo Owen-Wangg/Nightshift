@@ -26,7 +26,7 @@ def test_changelog_job_timeout_is_not_stale():
 
 
 def test_job_timeout_docs_match_template():
-    template = (ROOT / "kr" / "src" / "kiro_remote" / "templates" / "developer.yaml").read_text(encoding="utf-8")
+    template = (ROOT / "kr" / "src" / "nightshift" / "templates" / "developer.yaml").read_text(encoding="utf-8")
     assert "Default: 27000" in template
     for name in ("user-guide", "security-guide", "troubleshooting", "deployment-guide"):
         text = (ROOT / "docs" / f"{name}.md").read_text(encoding="utf-8")
@@ -35,7 +35,7 @@ def test_job_timeout_docs_match_template():
 
 
 def test_deployment_guide_update_stack_lists_every_parameter():
-    template = (ROOT / "kr" / "src" / "kiro_remote" / "templates" / "developer.yaml").read_text(encoding="utf-8")
+    template = (ROOT / "kr" / "src" / "nightshift" / "templates" / "developer.yaml").read_text(encoding="utf-8")
     params = template.split("Parameters:", 1)[1].split("\nConditions:", 1)[0]
     names = [ln.strip()[:-1] for ln in params.splitlines() if ln.startswith("  ") and not ln.startswith("   ") and ln.strip().endswith(":")]
     guide = (ROOT / "docs" / "deployment-guide.md").read_text(encoding="utf-8")

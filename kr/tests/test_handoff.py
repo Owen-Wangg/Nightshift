@@ -24,8 +24,8 @@ from test_commands import (
 from test_wait import J1, ctx_for, key, run
 from test_wait import FakeS3 as WaitS3
 
-from kiro_remote import cli, config
-from kiro_remote import commands as c
+from nightshift import cli, config
+from nightshift import commands as c
 
 
 @pytest.fixture

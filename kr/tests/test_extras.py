@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from kiro_remote import cli, extras
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
+from nightshift import cli, extras
+from nightshift import commands as c
+from nightshift.config import KrError
 
 
 def fake_ctx(session="sess-abcdef123456", jobs=()):
@@ -111,7 +111,7 @@ def _cancel_ctx(monkeypatch, out, ended=False):
             return False
 
     ctx.tool_session = lambda preferred=None: Tool()
-    from kiro_remote import sessions
+    from nightshift import sessions
 
     monkeypatch.setattr(sessions, "session_ended", lambda *a: ended)
     return ctx, remote

@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from kiro_remote import cli, extras
-from kiro_remote.config import KrError
+from nightshift import cli, extras
+from nightshift.config import KrError
 
 
 def _script():

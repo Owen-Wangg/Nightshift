@@ -14,10 +14,10 @@ from unittest.mock import MagicMock
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import commands as c
-from kiro_remote import flow as f
-from kiro_remote.cli import main
-from kiro_remote.config import Config, KrError
+from nightshift import commands as c
+from nightshift import flow as f
+from nightshift.cli import main
+from nightshift.config import Config, KrError
 
 MANIFEST_YAML = """\
 # a flow
@@ -1026,7 +1026,7 @@ def prepare_command(ctx, monkeypatch, script=None, reused=False, slug="o/r"):
     monkeypatch.setattr(c, "resolve_repo", lambda ctx_, repo: types.SimpleNamespace(
         slug="o/r", to_json=dict, fork="https://github.com/jane/r.git", upstream="https://github.com/o/r.git"))
     monkeypatch.setattr(c, "_exec_repo", lambda ctx_, root: {"slug": slug})
-    monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda *a, **k: Path("."))
+    monkeypatch.setattr("nightshift.gitlocal.repo_root", lambda *a, **k: Path("."))
     monkeypatch.setattr(ctx, "work_session", lambda new=False: remote)
     monkeypatch.setattr(ctx.state, "session_is_fresh", lambda timeout: reused)
     monkeypatch.setattr(f, "RuntimeStarter", lambda *a, **k: starter)
@@ -1249,7 +1249,7 @@ def test_the_engine_flag_replaces_the_manifest_engine_but_not_a_task_engine(ctx,
 
 
 def test_flow_flags_reach_cmd_flow(monkeypatch):
-    from kiro_remote import cli
+    from nightshift import cli
 
     got = {}
     monkeypatch.setattr(f, "cmd_flow", lambda *a, **k: got.update(k) or 0)

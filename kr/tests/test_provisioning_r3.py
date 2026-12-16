@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import doctor, provisioning
-from kiro_remote.config import Config, KrError
+from nightshift import doctor, provisioning
+from nightshift.config import Config, KrError
 
 RUNTIME_ARN = "arn:aws:bedrock-agentcore:ca-central-1:123456789012:runtime/kr_runtime-abc123"
 IMAGE = "123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-5"

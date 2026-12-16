@@ -7,10 +7,10 @@ from unittest.mock import patch
 import pytest
 from botocore.exceptions import BotoCoreError, ClientError
 
-from kiro_remote import cli, doctor, flow, sessions
-from kiro_remote import commands as c
-from kiro_remote import provisioning as p
-from kiro_remote.config import KrError
+from nightshift import cli, doctor, flow, sessions
+from nightshift import commands as c
+from nightshift import provisioning as p
+from nightshift.config import KrError
 
 # (argv, module, handler name, expected call args)
 ROUTES = [
@@ -87,11 +87,11 @@ def test_every_subcommand_has_a_route():
     assert names == routed
 
 
-EXTRAS_ROUTED = {"whoami", "cancel", "completion", "merge", "shard", "pool", "ship", "wait", "engine"}  # engine: test_engine_client.py; merge: test_merge.py; shard: test_shard.py; pool: test_pool.py; ship: test_ship.py; wait: test_wait.py
+EXTRAS_ROUTED = {"whoami", "cancel", "completion", "merge", "shard", "pool", "ship", "wait", "engine", "migrate"}  # engine: test_engine_client.py; merge: test_merge.py; shard: test_shard.py; pool: test_pool.py; ship: test_ship.py; wait: test_wait.py; migrate: test_config_migrate.py
 
 
 def test_extras_commands_are_routed(capsys):
-    from kiro_remote import extras
+    from nightshift import extras
     with patch.object(c, "Context", autospec=True) as context:
         with patch.object(extras, "cmd_whoami", autospec=True, return_value=4) as whoami:
             assert cli.main(["whoami"]) == 4

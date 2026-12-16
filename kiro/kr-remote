@@ -1549,7 +1549,7 @@ def git_safe(*args: str, cwd: Path, env: Optional[dict] = None, timeout: int = 6
 
 
 SAFETY_MAX_FILE_BYTES = 5 * 1024 * 1024  # an untracked file bigger than this is not put on the safety branch
-# The name and token lists below mirror the kr exec snapshot filter in kr/src/kiro_remote/gitlocal.py.
+# The name and token lists below mirror the kr exec snapshot filter in kr/src/nightshift/gitlocal.py.
 # kr/tests/test_secret_filter_drift.py fails when they differ.
 SAFETY_SKIP_NAMES = (
     ".env", ".env.*", "*.env", ".envrc", ".pgpass", ".boto", ".s3cfg",
@@ -1828,6 +1828,38 @@ def diff_summary(workdir: Path, start_commit: str) -> Optional[dict]:
 COUNT_MAX_BYTES = 64 * 1024 * 1024  # output.log bytes read for the counts in result.json; more is left out ("truncated")
 COUNT_GUARD_KINDS = 10  # distinct guard messages kept in the counts
 COUNT_LINE_BYTES = 65536  # a longer line is read in pieces and only its first piece is looked at
+
+
+_USAGE_RESULT_RE = re.compile(r"^\[claude\] result: (.*)$")
+_USAGE_FIELD_RE = re.compile(r"(?:^|, )([0-9]+(?:\.[0-9]+)?(?:e-?[0-9]+)?) (turns|ms|usd)(?=,|$)")
+
+
+def job_usage(path: Path, engine: str) -> dict:
+    """What a job cost, for result.json: {"cost_usd", "cost_source", "turns", "duration_ms"}. For claude it sums the
+    numbers of every `[claude] result:` line in the log (a throttle retry writes one per attempt). Each field is None
+    when no result line carried it, and cost_source is "unknown" then (also for Kiro); never 0 for unknown.
+    Streams at most COUNT_MAX_BYTES. Never raises."""
+    totals: dict = {}
+    if engine == "claude":
+        read = 0
+        try:
+            with open(path, "rb") as f:
+                for raw in iter(lambda: f.readline(COUNT_LINE_BYTES), b""):
+                    read += len(raw)
+                    if read > COUNT_MAX_BYTES:
+                        break
+                    m = _USAGE_RESULT_RE.match(raw.decode("utf-8", "replace").rstrip())
+                    if m:
+                        for value, label in _USAGE_FIELD_RE.findall(m.group(1)):
+                            totals[label] = totals.get(label, 0) + float(value)
+        except (OSError, ValueError):
+            totals = {}
+    cost = totals.get("usd")
+    turns, ms = totals.get("turns"), totals.get("ms")
+    return {"cost_usd": round(cost, 6) if cost is not None else None,
+            "cost_source": "reported" if cost is not None else "unknown",
+            "turns": int(turns) if turns is not None else None,
+            "duration_ms": int(ms) if ms is not None else None}
 
 
 def log_counts(path: Path) -> Optional[dict]:
@@ -3249,6 +3281,9 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
     if isinstance(spec.get("handoff_from"), dict):
         record["handoff_from"] = {k: v for k, v in spec["handoff_from"].items() if k != "task"}
     record.update(began_at=int(began), ended_at=int(time.time()))  # kr office shows how long the job ran
+    record["engine"] = spec_engine(spec)
+    record["model"] = spec.get("model") if isinstance(spec.get("model"), str) and spec.get("model") else None
+    record["usage"] = job_usage(d / "output.log", record["engine"])
     counts = log_counts(d / "output.log")  # whole-log counters; kr office falls back to its log tail without them
     if counts:
         record["counts"] = counts

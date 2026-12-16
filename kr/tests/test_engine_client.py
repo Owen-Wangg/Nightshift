@@ -9,9 +9,9 @@ from unittest.mock import MagicMock
 import pytest
 from test_commands import JOB, FakeRemote, FakeS3, add_job, fan_file, s3_job, use_remote, use_s3
 
-from kiro_remote import cli, config
-from kiro_remote import commands as c
-from kiro_remote.config import JobRecord, KrError, State
+from nightshift import cli, config
+from nightshift import commands as c
+from nightshift.config import JobRecord, KrError, State
 
 
 @pytest.fixture

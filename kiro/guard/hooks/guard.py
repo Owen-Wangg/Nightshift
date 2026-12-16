@@ -158,9 +158,11 @@ ENV_SPAWN_RE = re.compile(r"[\"'\[,\s/](?:env|printenv|export|set)[\"'\s\]]")
 # Everything else there (settings, hooks, agents, skills, commands, plugins) is configuration.
 CLAUDE_RUNTIME_DIRS = {"projects", "sessions", "todos", "shell-snapshots", "statsig", "ide", "logs", "cache",
                        "debug", "file-history", "plans", "tasks", "session-env", "telemetry", "paste-cache"}
-CLAUDE_CONFIG_FILES = {".mcp.json", "CLAUDE.md", "CLAUDE.local.md"}  # read by Claude Code from any directory
+# Notes and MCP config read from any directory (CLAUDE.md by Claude Code, AGENTS.md by both engines) and
+# injected into later jobs as project notes, so a job must not plant instructions there.
+CLAUDE_CONFIG_FILES = {".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md"}
 SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|(?<![\w])\.claude(?:/(?!projects\b|sessions\b)|(?![\w.-]))"
-                       r"|\.claude\.json\b|/etc/claude-code\b|\.mcp\.json\b|\bCLAUDE(?:\.local)?\.md\b|/opt/kr\b|(?<![\w.~-])/app\b"
+                       r"|\.claude\.json\b|/etc/claude-code\b|\.mcp\.json\b|\b(?:CLAUDE(?:\.local)?|AGENTS(?:\.override)?)\.md\b|/opt/kr\b|(?<![\w.~-])/app\b"
                        r"|\.gitconfig|\.git/(?:config|hooks)\b|\.config/git\b")
 # An interpreter one-liner that names a kr path is blocked only when it can write, delete, run
 # something or build the path at run time.

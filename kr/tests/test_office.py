@@ -14,7 +14,7 @@ from importlib import resources
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import cli, office
+from nightshift import cli, office
 
 DEV = "jane-doe"
 BUCKET = "bkt"
@@ -424,7 +424,7 @@ def test_only_get_is_allowed(server):
 
 
 def test_the_page_ships_inside_the_package():
-    page = resources.files("kiro_remote").joinpath("office_static", "index.html")
+    page = resources.files("nightshift").joinpath("office_static", "index.html")
     assert page.is_file() and "<html" in page.read_text(encoding="utf-8")
 
 
@@ -460,7 +460,7 @@ def test_run_office_prints_the_url_opens_the_browser_and_stops_on_ctrl_c(s3, mon
 
 def test_cli_office_passes_port_and_browser_flag(monkeypatch):
     seen = {}
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     class FakeCtx:
         def __init__(self, *a):
@@ -475,7 +475,7 @@ def test_cli_office_passes_port_and_browser_flag(monkeypatch):
 
 
 def test_cli_roles_match_the_commands_module():
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     assert cli.ROLE_CHOICES == c.ROLE_CHOICES
 
@@ -1257,8 +1257,8 @@ def test_session_endpoint_is_empty_without_a_source_or_when_the_source_fails(s3,
 def test_cmd_office_gives_the_server_a_reader_of_the_local_session_record(monkeypatch):
     import time as _time
 
-    from kiro_remote import commands as c
-    from kiro_remote.config import SessionRecord, State
+    from nightshift import commands as c
+    from nightshift.config import SessionRecord, State
 
     now = _time.time()
     state = State(session="sess-" + "a" * 40, sessions=[SessionRecord("sess-" + "a" * 40, now - 900, now - 700)])
@@ -1796,13 +1796,13 @@ def test_index_puts_the_script_nonce_on_the_style_tag(server):
     _, headers, body = call(server, "/?token=tok")
     nonce = re.search(r"style-src 'nonce-([\w-]+)'", headers["Content-Security-Policy"]).group(1)
     assert f'<style nonce="{nonce}">' in body.decode()
-    raw = resources.files("kiro_remote").joinpath("office_static/index.html").read_text(encoding="utf-8")
+    raw = resources.files("nightshift").joinpath("office_static/index.html").read_text(encoding="utf-8")
     assert "style=" not in raw
 
 
 def test_local_repo_slugs_come_from_the_remotes_of_the_current_repository(monkeypatch):
-    from kiro_remote import commands as c
-    from kiro_remote import gitlocal
+    from nightshift import commands as c
+    from nightshift import gitlocal
     monkeypatch.setattr(gitlocal, "repo_root", lambda: "root")
     monkeypatch.setattr(gitlocal, "github_remote_urls",
                         lambda root: ["https://github.com/Me/Repo.git", "https://github.com/Up/Repo.git"])
@@ -1815,6 +1815,6 @@ def test_local_repo_slugs_come_from_the_remotes_of_the_current_repository(monkey
 
 
 def test_the_page_marks_links_to_other_repositories_as_unverified():
-    js = resources.files("kiro_remote").joinpath("office_static/office.js").read_text(encoding="utf-8")
+    js = resources.files("nightshift").joinpath("office_static/office.js").read_text(encoding="utf-8")
     assert "trusted_repos" in js and "unverified link to" in js and "'Open ' + lk.repo" in js
 

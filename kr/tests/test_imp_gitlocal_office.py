@@ -10,7 +10,7 @@ import subprocess
 import pytest
 from test_office import call, s3, server  # noqa: F401 (fixtures)
 
-from kiro_remote import gitlocal, office
+from nightshift import gitlocal, office
 
 
 def git(*args, cwd):

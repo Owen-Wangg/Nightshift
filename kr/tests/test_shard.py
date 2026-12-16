@@ -7,10 +7,10 @@ import threading
 
 import pytest
 
-from kiro_remote import cli, shard
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
-from kiro_remote.shard import ShardResult
+from nightshift import cli, shard
+from nightshift import commands as c
+from nightshift.config import KrError
+from nightshift.shard import ShardResult
 
 
 def make_tests(base, names):
@@ -216,7 +216,7 @@ class FakeCtx:
 def world(tmp_path, monkeypatch):
     make_tests(tmp_path, ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"])
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda: tmp_path)
+    monkeypatch.setattr("nightshift.gitlocal.repo_root", lambda: tmp_path)
     monkeypatch.setattr(shard, "POLL_SECONDS", 0.0)
     w = type("World", (), {})()
     w.ctx, w.started, w.fail_starts, w.logs, w.codes = FakeCtx(), [], [], {}, {}
@@ -398,7 +398,7 @@ def test_cli_requires_jobs_and_a_command(monkeypatch, capsys):
 
 
 def test_read_log_prefers_the_live_session_over_a_stale_s3_copy(monkeypatch):
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     calls = []
 
@@ -421,7 +421,7 @@ def test_read_log_prefers_the_live_session_over_a_stale_s3_copy(monkeypatch):
 
 
 def test_read_log_falls_back_to_s3_when_the_session_fails(monkeypatch):
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     class Ctx:
         def remote(self, session):
@@ -513,7 +513,7 @@ def test_registry_passes_the_repo_slug_to_claim(world, monkeypatch):
 
 
 def test_handoff_hints_only_for_failed_jobs_whose_engine_stopped_them(monkeypatch, capsys):
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     record = {"reason": "bedrock-throttle", "engine": "claude", "message": "Bedrock is throttling requests"}
     monkeypatch.setattr(c, "engine_unavailable", lambda ctx, job_id: record if job_id.endswith("aaaa") else None)

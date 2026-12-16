@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import office
+from nightshift import office
 
-STATIC = Path(__file__).resolve().parents[1] / "src" / "kiro_remote" / "office_static"
+STATIC = Path(__file__).resolve().parents[1] / "src" / "nightshift" / "office_static"
 PAGE = STATIC / "index.html"
 
 
@@ -135,7 +135,7 @@ def test_boards_restore_keyboard_focus_after_a_rebuild():
 
 
 def test_csp_stays_strict_and_text_is_never_html():
-    from kiro_remote import office
+    from nightshift import office
     assert "default-src 'none'" in office.CSP and "connect-src 'self'" in office.CSP
     assert "unsafe-eval" not in office.CSP and "script-src {script}" in office.CSP and "script-src 'unsafe-inline'" not in office.CSP
     text = page_text()

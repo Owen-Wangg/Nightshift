@@ -8,7 +8,7 @@ import pytest
 from botocore.exceptions import ClientError
 from test_flow import FakeS3Jobs, FakeStarter, ctx, manifest, manifest_file, prepare_command, run_to  # noqa: F401
 
-from kiro_remote import flow as f
+from nightshift import flow as f
 
 NONCE = "0123456789abcdef"
 
@@ -45,7 +45,7 @@ class FakeS3:
 
 
 def test_s3_reader_marks_crashed_and_unreadable_jobs_dead():
-    from kiro_remote.aws import job_prefix
+    from nightshift.aws import job_prefix
 
     prefix = job_prefix("dev", "job1")
     stale = f.S3Reader(FakeS3({prefix + "heartbeat": "100"}), "b", "dev", now=lambda: 100 + f.DEAD_SECONDS + 60)

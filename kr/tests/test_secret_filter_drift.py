@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from test_durable_results import load_kr_remote
 
-from kiro_remote import gitlocal
+from nightshift import gitlocal
 
 KIRO = Path(__file__).resolve().parents[2] / "kiro"
 HELPER = KIRO / "git-credential-tokenvault"

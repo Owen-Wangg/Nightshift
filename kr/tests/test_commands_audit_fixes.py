@@ -13,8 +13,8 @@ from botocore.exceptions import EndpointConnectionError
 from test_commands import BASE, JOB, FakeRemote, FakeS3, fan_file, use_remote, use_s3
 from test_cost_controls import Clock, finish
 
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift.config import KrError
 
 ctx = tc.ctx
 

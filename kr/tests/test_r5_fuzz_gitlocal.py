@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import gitlocal
-from kiro_remote.commands import _normalize_fetch_path
-from kiro_remote.config import KrError
+from nightshift import gitlocal
+from nightshift.commands import _normalize_fetch_path
+from nightshift.config import KrError
 
 
 def git(*args, cwd):

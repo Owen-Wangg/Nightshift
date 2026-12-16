@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from kiro_remote import gitlocal
+from nightshift import gitlocal
 
 # Built at runtime so secret scanners do not flag this file.
 KEY = b"AKIA" + b"ABCDEFGHIJKLMNOP"

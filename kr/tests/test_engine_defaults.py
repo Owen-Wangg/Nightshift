@@ -8,9 +8,9 @@ import pytest
 from test_doctor import env, healthy_report, remote, run  # noqa: F401  (fixtures)
 from test_provisioning import onboarding, saved_config, session_with  # noqa: F401  (fixtures and helpers)
 
-from kiro_remote import config
-from kiro_remote import provisioning as p
-from kiro_remote.config import Config, KrError
+from nightshift import config
+from nightshift import provisioning as p
+from nightshift.config import Config, KrError
 
 REAL_PROMPT_KEYS = p._prompt_keys
 

@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from kiro_remote import commands, pool, wait
+from nightshift import commands, pool, wait
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -31,7 +31,7 @@ def test_fan_stop_when_done_poll_and_default_timeout():
 
 
 def test_logs_row_names_the_final_log():
-    row = next(line for line in USER.splitlines() if line.startswith("| `kr logs [job]`"))
+    row = next(line for line in USER.splitlines() if line.startswith("| `ns logs [job]`"))
     assert "output-final.log" in row and "re-reads it every 0.5 seconds" in row
 
 
@@ -43,11 +43,11 @@ def test_pool_rules_match_code():
 
 
 def test_build_project_size_matches_template():
-    template = _read("kr", "src", "kiro_remote", "templates", "base.yaml")
+    template = _read("kr", "src", "nightshift", "templates", "base.yaml")
     assert "ComputeType: BUILD_GENERAL1_LARGE" in template
     assert "LOCAL_DOCKER_LAYER_CACHE" in template
     assert "BUILD_GENERAL1_LARGE" in DEPLOY and "BUILD_GENERAL1_SMALL" not in DEPLOY
-    assert "kr admin deploy-base" in DEPLOY.split("BUILD_GENERAL1_LARGE", 1)[1][:600]
+    assert "ns admin deploy-base" in DEPLOY.split("BUILD_GENERAL1_LARGE", 1)[1][:600]
 
 
 def test_contributing_split_matches_check_script():
@@ -60,14 +60,14 @@ def test_contributing_split_matches_check_script():
 
 
 def test_venv_lock_wait_documented_with_code_default():
-    code = _read("kr", "src", "kiro_remote", "merge_remote.py")
+    code = _read("kr", "src", "nightshift", "merge_remote.py")
     assert 'os.environ.get("KR_VENV_LOCK_WAIT", "120")' in code
     merge = _read("docs", "merge.md")
     assert "KR_VENV_LOCK_WAIT" in merge and "(default 120)" in merge
 
 
 def test_ship_note_matches_the_atomic_push():
-    code = _read("kr", "src", "kiro_remote", "ship.py")
+    code = _read("kr", "src", "nightshift", "ship.py")
     assert '"--atomic"' in code
     merge = _read("docs", "merge.md")
     assert "`git push --atomic`: if the fork refuses `main`" in merge and "**not** `--atomic`" not in merge
@@ -83,4 +83,4 @@ def test_flow_and_merge_new_behaviour_is_documented():
 
 def test_readme_mentions_wait_and_pool_topup():
     readme = _read("README.md")
-    assert "kr wait" in readme and "--report" in readme and "KR_POOL_TOPUP=0" in readme
+    assert "ns wait" in readme and "--report" in readme and "KR_POOL_TOPUP=0" in readme

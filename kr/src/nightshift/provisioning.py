@@ -228,7 +228,7 @@ def default_developer_name(session: boto3.Session) -> str:
 
 
 def _template(name: str) -> str:
-    return resources.files("kiro_remote").joinpath("templates", name).read_text(encoding="utf-8")
+    return resources.files("nightshift").joinpath("templates", name).read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------------ CloudFormation

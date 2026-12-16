@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from kiro_remote import merge_remote as mr
+from nightshift import merge_remote as mr
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="the merge job runs on the Linux VM")
 

@@ -211,7 +211,7 @@ def alive(pid):
 
 
 def cancel(lv, jid):
-    from kiro_remote.extras import cancel_script
+    from nightshift.extras import cancel_script
 
     return subprocess.run(["bash", "-c", cancel_script(jid, str(lv.jobs))], capture_output=True, text=True, check=False).stdout
 

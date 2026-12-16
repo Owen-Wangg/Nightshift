@@ -38,8 +38,23 @@ def pool_topup_enabled() -> bool:
     return os.environ.get("KR_POOL_TOPUP", "").strip().lower() not in ("0", "false", "no", "off")
 
 
+def new_config_dir() -> Path:
+    return Path.home() / ".nightshift"
+
+
+def legacy_config_dir() -> Path:
+    return Path.home() / ".kiro-remote"
+
+
 def config_dir() -> Path:
-    return Path(os.environ.get("KR_CONFIG_DIR") or Path.home() / ".kiro-remote")
+    """KR_CONFIG_DIR, else ~/.nightshift if present, else the legacy ~/.kiro-remote if present, else ~/.nightshift."""
+    override = os.environ.get("KR_CONFIG_DIR")
+    if override:
+        return Path(override)
+    new, old = new_config_dir(), legacy_config_dir()
+    if not new.exists() and old.exists():
+        return old
+    return new
 
 
 IDLE_TIMEOUT_RANGE = (60, 28800)  # seconds; the same bounds as the developer template
@@ -252,6 +267,30 @@ def atomic_write(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())  # a crash after the replace must not leave an empty file
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:  # Windows: another process has the target open
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
+    """Like atomic_write for raw bytes; mode (permission bits) is set before the file appears under its name."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         for attempt in range(5):
             try:
                 os.replace(tmp, path)

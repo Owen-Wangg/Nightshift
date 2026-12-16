@@ -6,7 +6,7 @@ import itertools
 import re
 from importlib import resources
 
-PAGE = resources.files("kiro_remote").joinpath("office_static", "office.js").read_text(encoding="utf-8")
+PAGE = resources.files("nightshift").joinpath("office_static", "office.js").read_text(encoding="utf-8")
 
 
 def numbers(pattern: str) -> list[int]:

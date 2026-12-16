@@ -12,10 +12,10 @@ from pathlib import Path
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import commands as c
-from kiro_remote import flow as f
-from kiro_remote import remote as r
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift import flow as f
+from nightshift import remote as r
+from nightshift.config import KrError
 
 MANIFEST = {"name": "demo", "goal": "g", "tasks": [
     {"id": "a", "branch": "agent/a", "files": ["src/a/"], "prompt": "do a"}],
@@ -73,7 +73,7 @@ def test_flow_opens_no_session_when_the_s3_client_cannot_be_made(tmp_path, monke
     monkeypatch.setattr(c, "resolve_repo", lambda ctx, repo: types.SimpleNamespace(
         slug="o/r", fork=None, upstream="https://github.com/o/r.git"))
     monkeypatch.setattr(c, "_exec_repo", lambda ctx, root: {"slug": "o/r"})
-    monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda *a, **k: Path("."))
+    monkeypatch.setattr("nightshift.gitlocal.repo_root", lambda *a, **k: Path("."))
     monkeypatch.setattr(f, "existing_branches", lambda manifest, url: [])
     with pytest.raises(KrError, match="no credentials"):
         f.cmd_flow(None, None, str(path), "o/r", 20, False)

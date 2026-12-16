@@ -8,8 +8,8 @@ import pytest
 import test_provisioning as tp
 from botocore.exceptions import ClientError
 
-from kiro_remote import provisioning as p
-from kiro_remote.config import KrError
+from nightshift import provisioning as p
+from nightshift.config import KrError
 
 onboarding = tp.onboarding  # fixture, reused
 

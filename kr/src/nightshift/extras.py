@@ -173,7 +173,7 @@ def completion_script(shell: str, commands: dict[str, list[str]], values: dict[s
         "  esac\n"
         "  COMPREPLY=($(compgen -W \"$opts\" -- \"$cur\"))\n"
         "}\n"
-        "complete -F _kr_complete kr\n"
+        "complete -F _kr_complete kr ns night\n"
     )
     if shell == "zsh":
         # bashcompinit's `complete` needs compdef, which exists only after compinit has run.
@@ -214,3 +214,62 @@ def warn_local_changes(repo_arg: str | None) -> None:
     message = local_changes_warning()
     if message:
         say(message)
+
+
+_MIGRATED_NOTE = "MIGRATED"
+
+
+def _skip_in_migration(name: str) -> bool:
+    """Lock files, quarantined .bad files, leftovers of atomic writes and our own note are never copied."""
+    return name == _MIGRATED_NOTE or ".lock" in name or ".bad" in name or name.endswith(".tmp")
+
+
+def cmd_migrate(apply: bool) -> int:
+    """Copy ~/.kiro-remote to ~/.nightshift. Dry run unless apply; never deletes or changes the old files."""
+    import os
+
+    from .config import atomic_write, atomic_write_bytes, legacy_config_dir, new_config_dir
+
+    old, new = legacy_config_dir(), new_config_dir()
+    if not old.is_dir():
+        say(f"Nothing to migrate: {old} does not exist.")
+        return 0
+    files = sorted(p for p in old.rglob("*") if p.is_file() and not p.is_symlink() and not _skip_in_migration(p.name))
+    todo: list = []  # (source, target) pairs that still need copying
+    same: list = []
+    differ: list = []
+    for src in files:
+        target = new / src.relative_to(old)
+        if target.is_file():
+            (same if target.read_bytes() == src.read_bytes() else differ).append(target)
+        else:
+            todo.append((src, target))
+    conflict = new / "config.json"
+    if conflict in differ:
+        raise KrError(f"{conflict} already exists and differs from {old / 'config.json'}. Nothing was copied. "
+                      "Compare the two files, keep the one you want in ~/.nightshift (or remove the other by hand), "
+                      "then run `kr migrate` again.")
+    for src, target in todo:
+        say(f"{'copy' if apply else 'would copy'}: {src} -> {target}")
+    for target in differ:
+        say(f"keep (already in {new} and different, not overwritten): {target}")
+    note = old / _MIGRATED_NOTE
+    if apply:
+        for src, target in todo:
+            atomic_write_bytes(target, src.read_bytes(), os.stat(src).st_mode & 0o777)
+        if not note.exists():
+            atomic_write(note, f"Settings were copied to {new} by `kr migrate`. This folder is no longer used once "
+                               f"{new} exists, and kr never deletes it; you may remove it yourself.\n")
+            todo_note = True
+        else:
+            todo_note = False
+        if not todo and not todo_note:
+            say(f"Already migrated: {new} has every file from {old}. Nothing changed.")
+        else:
+            say(f"Copied {len(todo)} file(s) to {new}. {old} was left untouched except for a {_MIGRATED_NOTE} note.")
+    elif not todo and note.exists():
+        say(f"Already migrated: {new} has every file from {old}. Nothing to change.")
+    else:
+        say(f"Dry run: {len(todo)} file(s) would be copied. Run `kr migrate --apply` to copy them.")
+    say("No AWS calls were made: stack names, the bucket and the runtime are unchanged.")
+    return 0

@@ -103,11 +103,21 @@ setup:
   kr onboard                         set up your own runtime (once per developer)
   kr doctor                          check everything and say what to fix
   kr whoami                          show the profile, region, stack and session kr will use
+  kr migrate [--apply]               copy settings from ~/.kiro-remote to ~/.nightshift (dry run by default)
   kr keys | kr upgrade | kr offboard
   kr engine [kiro|claude]            show or save the default agent engine (--engine on run, fan, resume overrides)
   kr completion bash                 tab completion: kr completion bash >> ~/.bashrc  (zsh works too)
   kr admin deploy-base | kr admin build-image   (once per account, by a lead)
 """
+
+
+_COMMAND_NAMES = ("ns", "night", "kr")  # the console scripts in pyproject.toml; all start the same program
+
+
+def _prog() -> str:
+    """The name this program was started as (ns, night or kr), so usage and --version show what you typed."""
+    name = os.path.splitext(re.split(r"[\\/]", sys.argv[0] or "")[-1])[0].lower()  # both separators, on any OS
+    return name if name in _COMMAND_NAMES else "kr"
 
 
 class _KrParser(argparse.ArgumentParser):
@@ -128,10 +138,10 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--profile", help="AWS profile (default: the one saved by kr onboard; $AWS_PROFILE overrides both)")
     common.add_argument("--region", help="AWS Region (default: the one saved by kr onboard)")
 
-    parser = _KrParser(prog="kr", description="Run AI agent tasks (Claude Code or Kiro) and ordinary commands on Amazon "
+    parser = _KrParser(prog=_prog(), description="Run AI agent tasks (Claude Code or Kiro) and ordinary commands on Amazon "
                                      "Bedrock AgentCore instead of your laptop.", epilog=EXAMPLES,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--version", action="version", version=f"kr {__version__}")
+    parser.add_argument("--version", action="version", version=f"{parser.prog} {__version__}")
     sub = parser.add_subparsers(dest="command", required=True, metavar="<command>")
 
     p = sub.add_parser("run", parents=[common], help="Give the agent a task in a fresh copy of the repository")
@@ -168,7 +178,7 @@ def _parser() -> argparse.ArgumentParser:
                    help="With --report: log lines to print per job (default: 20)")
     p.add_argument("--timeout", type=_minutes, metavar="MINUTES",
                    help="With --stop-when-done: stop waiting after this long and leave the session running "
-                   "(default: 480, a little over the 7 h 30 min job limit)")
+                   "(default: 450, the 7 h 30 min default job limit)")
     p.add_argument("--allow-overlap", action="store_true",
                    help="Start even when lines declare overlapping [files: ...] (default: refuse)")
     p.add_argument("--max-usd", type=_positive_usd, metavar="N",
@@ -279,6 +289,9 @@ def _parser() -> argparse.ArgumentParser:
                    "(without it: show the current default and where it comes from)")
 
     sub.add_parser("whoami", parents=[common], help="Show the profile, region, stack and session kr uses")
+
+    p = sub.add_parser("migrate", help="Copy settings from ~/.kiro-remote to ~/.nightshift (dry run unless --apply)")
+    p.add_argument("--apply", action="store_true", help="Copy the files; without it only print what would be copied")
 
     p = sub.add_parser("completion", help="Print a shell completion script (bash or zsh)")
     p.add_argument("shell", choices=["bash", "zsh"])
@@ -493,6 +506,10 @@ def _dispatch_rest(args: argparse.Namespace) -> int:
                         **{k: v for k, v in (("engine", args.engine), ("model", args.model),
                                              ("protect_tests", args.protect_tests)) if v})
 
+    if args.command == "migrate":
+        from .extras import cmd_migrate
+
+        return cmd_migrate(args.apply)
     if args.command == "completion":
         from .extras import completion_script
 

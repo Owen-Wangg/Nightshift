@@ -10,8 +10,8 @@ import types
 
 import pytest
 
-from kiro_remote import console
-from kiro_remote.config import KrError
+from nightshift import console
+from nightshift.config import KrError
 
 # ------------------------------------------------------------------ raw_console
 

@@ -7,8 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from kiro_remote import provisioning as p
-from kiro_remote.config import Config, KrError
+from nightshift import provisioning as p
+from nightshift.config import Config, KrError
 
 
 @pytest.fixture

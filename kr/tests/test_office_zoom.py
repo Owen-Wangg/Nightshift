@@ -10,7 +10,7 @@ from importlib import resources
 
 import pytest
 
-PAGE = resources.files("kiro_remote").joinpath("office_static", "office.js").read_text(encoding="utf-8")
+PAGE = resources.files("nightshift").joinpath("office_static", "office.js").read_text(encoding="utf-8")
 
 
 def quality_fn() -> str:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from kiro_remote import gitlocal
+from nightshift import gitlocal
 
 
 def _aws_key() -> bytes:

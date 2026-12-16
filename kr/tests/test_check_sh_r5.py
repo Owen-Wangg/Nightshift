@@ -39,14 +39,14 @@ def repo(tmp_path):
         pytest.skip("git is needed")
     root = tmp_path / "repo"
     (root / "tools").mkdir(parents=True)
-    (root / "kr" / "src" / "kiro_remote").mkdir(parents=True)
+    (root / "kr" / "src" / "nightshift").mkdir(parents=True)
     (root / "docs" / "changes").mkdir(parents=True)
     (root / "kiro" / "steering").mkdir(parents=True)
     (root / "kiro" / "guard").mkdir(parents=True)
     (root / "kiro" / "guard" / "test-guard.sh").write_text(
         'echo "guard-jobs ${KR_GUARD_TEST_JOBS}" >>"$FAKE_LOG"\n', encoding="utf-8", newline="\n")
     shutil.copy(SCRIPT, root / "tools" / "check.sh")
-    (root / "kr" / "src" / "kiro_remote" / "m.py").write_text("X = 1\n", encoding="utf-8", newline="\n")
+    (root / "kr" / "src" / "nightshift" / "m.py").write_text("X = 1\n", encoding="utf-8", newline="\n")
     (root / "kiro" / "steering" / "agent.md").write_text("a\n", encoding="utf-8", newline="\n")
     (root / "docs" / "changes" / "x.md").write_text("### x\n", encoding="utf-8", newline="\n")
     bin_dir = tmp_path / "bin"
@@ -96,7 +96,7 @@ def test_other_markdown_keeps_pytest_default(repo, path):
 
 
 def test_src_change_runs_the_py310_import_step(repo):
-    (repo.root / "kr" / "src" / "kiro_remote" / "m.py").write_text("import tomllib\n", encoding="utf-8", newline="\n")
+    (repo.root / "kr" / "src" / "nightshift" / "m.py").write_text("import tomllib\n", encoding="utf-8", newline="\n")
     r, calls = run_check(repo)
     assert "py310-import" in r.stdout and "pass" in r.stdout
     assert any("--python 3.10 python -c" in c and "walk_packages" in c for c in calls)
@@ -111,7 +111,7 @@ def test_no_py310_import_step_without_src_change(repo):
 
 
 def test_lint_failure_exits_before_any_test_step_starts(repo):
-    (repo.root / "kr" / "src" / "kiro_remote" / "m.py").write_text("import os\n", encoding="utf-8", newline="\n")
+    (repo.root / "kr" / "src" / "nightshift" / "m.py").write_text("import os\n", encoding="utf-8", newline="\n")
     r, calls = run_check(repo, fail="ruff check .")
     assert r.returncode == 1, r.stdout
     assert "ruff-kr" in r.stdout and "FAIL" in r.stdout and "test steps not started" in r.stdout

@@ -13,9 +13,9 @@ import pytest
 import test_cost_controls as tcc
 from test_commands import BASE, FakeRemote, add_job, fan_file
 
-from kiro_remote import commands as c
-from kiro_remote import flow
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift import flow
+from nightshift.config import KrError
 
 ctx = tcc.tc.ctx  # fixtures shared with test_commands.py
 

@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from kiro_remote.config import State
+from nightshift.config import State
 
 
 def _write(tmp_path, monkeypatch, payload):

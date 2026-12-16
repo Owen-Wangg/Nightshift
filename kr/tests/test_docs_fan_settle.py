@@ -2,7 +2,7 @@
 import re
 from pathlib import Path
 
-from kiro_remote import commands
+from nightshift import commands
 
 ROOT = Path(__file__).resolve().parents[2]
 

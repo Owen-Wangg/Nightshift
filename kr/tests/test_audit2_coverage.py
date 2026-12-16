@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import BotoCoreError, ClientError
 
-from kiro_remote import cli
-from kiro_remote.config import (
+from nightshift import cli
+from nightshift.config import (
     MAX_JOBS,
     MAX_SESSIONS,
     MAX_STOPPED,
@@ -16,7 +16,7 @@ from kiro_remote.config import (
     SessionRecord,
     State,
 )
-from kiro_remote.sessions import session_ended
+from nightshift.sessions import session_ended
 
 
 @pytest.fixture(autouse=True)

@@ -12,10 +12,10 @@ import test_commands as tc
 from test_commands import FakeRemote, FakeS3, add_job, s3_job, use_remote, use_s3
 from test_merge_fast import RESULT, _setup
 
-from kiro_remote import commands as c
-from kiro_remote import doctor
-from kiro_remote import merge as m
-from kiro_remote.config import SessionRecord
+from nightshift import commands as c
+from nightshift import doctor
+from nightshift import merge as m
+from nightshift.config import SessionRecord
 
 ctx = tc.ctx  # fixture
 
@@ -172,7 +172,7 @@ def test_a_job_confirmed_absent_from_s3_is_not_asked_about_twice(ctx, monkeypatc
 def _wake_with(monkeypatch, code, outcomes=2):
     from botocore.exceptions import ClientError
 
-    from kiro_remote import remote as r
+    from nightshift import remote as r
 
     err = ClientError({"Error": {"Code": code, "Message": "x"}}, "InvokeAgentRuntime")
     queue = [err] * outcomes + [{"response": types.SimpleNamespace(read=lambda: b"{}")}]
@@ -219,7 +219,7 @@ def test_exec_starts_the_wake_before_the_git_probe_is_joined(monkeypatch):
     monkeypatch.setattr(c, "_clean_commit", clean)
     monkeypatch.setattr(c, "_exec_repo", lambda ctx_, root: {"slug": "o/r", "upstream": None, "remotes": []})
     monkeypatch.setattr(c, "_BackgroundWake", lambda r: order.append("wake") or "waker")
-    monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr("nightshift.gitlocal.repo_root", lambda: __import__("pathlib").Path("."))
 
     class Stop(Exception):
         pass

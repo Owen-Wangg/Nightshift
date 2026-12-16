@@ -9,7 +9,7 @@
 # .md or docs/ file (steering, user guide, flag table) is read by tests, so it keeps the run.
 # Lint (ruff-kr, ruff-kiro) runs first; a lint failure prints and exits before the test steps start.
 # --all and CI=true start every step at once. When kr/src changed but no 3.10 pytest run is due, a quick
-# py310-import step imports every kiro_remote module on Python 3.10 (catches tomllib, 3.11-only APIs).
+# py310-import step imports every nightshift module on Python 3.10 (catches tomllib, 3.11-only APIs).
 # Tuning: KR_CHECK_NDEFAULT / KR_CHECK_N310 set the pytest -n values and KR_GUARD_TEST_JOBS
 # the guard workers (default: cores * 5 / 8 each when two or more of them run, all cores for a lone one).
 set -u
@@ -78,7 +78,7 @@ fi
 
 if changed '^(kr/src/|kiro/|ci/)'; then add_step bandit; else skip_step bandit "no file under kr/src, kiro or ci changed"; fi
 if changed '^(kiro/guard/|kiro/run\.sh$)'; then add_step test-guard; else skip_step test-guard "no file under kiro/guard changed"; fi
-if changed '^(kr/src/kiro_remote/templates/|ci/)'; then add_step cfn-lint; else skip_step cfn-lint "no CloudFormation template changed"; fi
+if changed '^(kr/src/nightshift/templates/|ci/)'; then add_step cfn-lint; else skip_step cfn-lint "no CloudFormation template changed"; fi
 LINT_STEPS=(ruff-kr ruff-kiro)
 add_step ruff-kr
 add_step ruff-kiro
@@ -107,11 +107,11 @@ GUARD_JOBS="${KR_GUARD_TEST_JOBS:-$GUARD_DEF}"
 cmd_pytest-default() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER uv run --frozen pytest -q -n "$NDEFAULT"); }
 # Own virtualenv so the two pytest runs do not rebuild each other's environment.
 cmd_pytest-py310() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 pytest -q -n "$N310" ${PY310_FILES[@]+"${PY310_FILES[@]}"}); }
-# Import every kiro_remote module on Python 3.10 (own virtualenv): a 3.11-only import or API fails here.
-cmd_py310-import() { (cd kr && UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 python -c 'import importlib, pkgutil, kiro_remote; [importlib.import_module(m.name) for m in pkgutil.walk_packages(kiro_remote.__path__, "kiro_remote.")]'); }
+# Import every nightshift module on Python 3.10 (own virtualenv): a 3.11-only import or API fails here.
+cmd_py310-import() { (cd kr && UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 python -c 'import importlib, pkgutil, nightshift; [importlib.import_module(m.name) for m in pkgutil.walk_packages(nightshift.__path__, "nightshift.")]'); }
 cmd_ruff-kr() { (cd kr && uv run --frozen ruff check .); }
 cmd_ruff-kiro() { (cd kr && uv run --frozen ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py); }
-cmd_cfn-lint() { uv run --frozen --project ci cfn-lint kr/src/kiro_remote/templates/*.yaml; }
+cmd_cfn-lint() { uv run --frozen --project ci cfn-lint kr/src/nightshift/templates/*.yaml; }
 cmd_bandit() { uv run --frozen --project ci bandit -q -r kr/src kiro kiro/kr-remote -ll; }
 cmd_test-guard() { KR_GUARD_TEST_JOBS="$GUARD_JOBS" bash kiro/guard/test-guard.sh; }
 cmd_shellcheck() { uvx --from shellcheck-py shellcheck kiro/run.sh kiro/git-credential-tokenvault kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh; }

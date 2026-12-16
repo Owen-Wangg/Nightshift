@@ -7,9 +7,9 @@ import threading
 import time
 from types import SimpleNamespace
 
-from kiro_remote import commands as c
-from kiro_remote import extras, output, sessions
-from kiro_remote.config import SessionRecord, State
+from nightshift import commands as c
+from nightshift import extras, output, sessions
+from nightshift.config import SessionRecord, State
 
 
 def _ctx(jobs):

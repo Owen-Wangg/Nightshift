@@ -9,8 +9,8 @@ import pytest
 import test_commands
 from test_commands import JOB, FakeS3, add_job, no_session, use_s3
 
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift.config import KrError
 
 ctx = test_commands.ctx  # the fixture of test_commands
 

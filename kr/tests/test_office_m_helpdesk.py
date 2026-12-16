@@ -15,9 +15,9 @@ from botocore.exceptions import SSOTokenLoadError
 from office_mod_helper import check_module_is_served_and_registers
 from test_office import BUCKET, DEV, J2, StubS3, finished_job
 
-from kiro_remote import office
+from nightshift import office
 
-SOURCE = resources.files("kiro_remote").joinpath("office_static", "m-helpdesk.js").read_text(encoding="utf-8")
+SOURCE = resources.files("nightshift").joinpath("office_static", "m-helpdesk.js").read_text(encoding="utf-8")
 
 
 def serve(s3, **kw):
