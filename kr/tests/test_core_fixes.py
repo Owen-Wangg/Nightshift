@@ -9,9 +9,9 @@ from unittest.mock import MagicMock
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import cli, config
-from kiro_remote import provisioning as p
-from kiro_remote.config import Config, KrError, State
+from nightshift import cli, config
+from nightshift import provisioning as p
+from nightshift.config import Config, KrError, State
 
 GOOD = {"profile": None, "region": "ca-central-1", "prefix": "kr", "developer": "alice", "github_user": "alice",
         "bucket": "b", "runtime_arn": "arn", "stack": "kr-alice", "idle_timeout": 3600}
@@ -52,7 +52,7 @@ def test_main_reports_aws_errors_without_a_traceback(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_dispatch", boom)
     monkeypatch.delenv("KR_DEBUG", raising=False)
     assert cli.main(["status"]) == 2
-    assert "kr: NoSuchBucket" in capsys.readouterr().err
+    assert "ns: NoSuchBucket" in capsys.readouterr().err
     monkeypatch.setenv("KR_DEBUG", "1")
     with pytest.raises(ClientError):
         cli.main(["status"])

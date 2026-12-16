@@ -20,7 +20,7 @@ EXPECTED = [
     "--python 3.10",
     "ruff check .",
     "--config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py",
-    "--project ci cfn-lint kr/src/kiro_remote/templates/*.yaml",
+    "--project ci cfn-lint kr/src/nightshift/templates/*.yaml",
     "--project ci bandit -q -r kr/src kiro kiro/kr-remote -ll",
     "bash kiro/guard/test-guard.sh",
     (

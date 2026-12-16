@@ -13,9 +13,9 @@ from importlib import resources
 import pytest
 from test_office import BUCKET, DEV, StubS3
 
-from kiro_remote import office
+from nightshift import office
 
-STATIC = resources.files("kiro_remote").joinpath("office_static")
+STATIC = resources.files("nightshift").joinpath("office_static")
 
 
 def check_module_is_served_and_registers(name: str) -> None:

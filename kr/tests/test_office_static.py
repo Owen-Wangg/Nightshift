@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import office
+from nightshift import office
 
-STATIC = Path(__file__).resolve().parents[1] / "src" / "kiro_remote" / "office_static"
+STATIC = Path(__file__).resolve().parents[1] / "src" / "nightshift" / "office_static"
 PAGE = STATIC / "index.html"
 
 
@@ -135,7 +135,7 @@ def test_boards_restore_keyboard_focus_after_a_rebuild():
 
 
 def test_csp_stays_strict_and_text_is_never_html():
-    from kiro_remote import office
+    from nightshift import office
     assert "default-src 'none'" in office.CSP and "connect-src 'self'" in office.CSP
     assert "unsafe-eval" not in office.CSP and "script-src {script}" in office.CSP and "script-src 'unsafe-inline'" not in office.CSP
     text = page_text()
@@ -168,7 +168,7 @@ def test_page_manages_focus_and_labels_and_keeps_copy_status_separate():
 def test_page_skips_unchanged_board_rebuilds_and_marks_demo():
     text = page_text()
     assert "if (key === boardsKey) return;" in text and "cntBtns[k]" in text
-    assert "kr office (DEMO data)" in text
+    assert "Nightshift office (DEMO data)" in text
 
 
 def test_page_has_no_inline_script_and_loads_the_demo_only_on_request():
@@ -248,8 +248,8 @@ def test_an_exec_job_exit_code_is_the_command_code_not_a_kr_meaning():
     done = subprocess.run([node, "-e", block + probe], check=False, capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
     out = json.loads(done.stdout)
-    assert out["three"][:3] == ["exit 3", "the command exited with 3", "read the end of the log (kr logs); the command failed"]
-    assert out["three"][3:] == ["no key", "no API key for the engine (for kiro, run kr keys)"]  # a kr run job keeps the kr meaning
+    assert out["three"][:3] == ["exit 3", "the command exited with 3", "read the end of the log (ns logs); the command failed"]
+    assert out["three"][3:] == ["no key", "no API key for the engine (for kiro, run ns keys)"]  # a kr run job keeps the kr meaning
     assert out["cancel"][0] == "cancelled" and out["cancel"][1].startswith("cancelled")
     assert out["zero"] == "finished"
 
@@ -258,7 +258,7 @@ def test_panel_shows_clocks_result_and_copy_buttons_for_cancel_and_resume():
     text = page_text()
     for needle in ("elapsedDd = document.createElement('span')", "beatDd = j.state === 'finished' ? null : row(dl, 'heartbeat', '')", "function tickPanel()",
                    "'saved work: ' + saved", "' (from result.json)'", "row(dl, 'batch', String(j.batch))",
-                   "copy('kr cancel ' + shortOf(j))", "copy('kr resume ' + shortOf(j)",
+                   "copy('ns cancel ' + shortOf(j))", "copy('ns resume ' + shortOf(j)",
                    "$('bCancel').hidden = !live", "$('bAttach').hidden = !live", "$('bLogs').hidden = live",
                    "$('bResume').hidden = live || j.mode === 'exec'", "branch: none (nothing was pushed)"):
         assert needle in text, needle
@@ -376,8 +376,8 @@ def test_old_data_after_a_failed_poll_is_marked():
 
 def test_empty_states_say_what_to_do():
     text = page_text()
-    for needle in ("'No jobs for developer ' + developer + ' yet. Start one with kr run.'", 'id="emptyMsg"', 'id="bClear"',
-                   "$('bClear').hidden = !filterActive();", "'No jobs yet. Start one with kr run.'"):
+    for needle in ("'No jobs for developer ' + developer + ' yet. Three steps to the first one:'", 'id="emptyMsg"', 'id="bClear"',
+                   "$('bClear').hidden = !filterActive();", "'No jobs yet. Run ns doctor, then ns run \"your task\".'"):
         assert needle in text, needle
 
 
@@ -427,8 +427,8 @@ def js_run():
 
 def test_api_shapes_errors_from_the_server_message_or_the_status(js_run):
     api = js_run["api"]
-    assert api["forbidden"]["error"] == "x" * 300  # the server's message, cut to 300 characters
-    assert api["short"]["error"] == "Your AWS login has expired."
+    assert api["forbidden"]["error"].startswith("This link is not valid any more. Run `ns office` again")  # a 403 is the dead link, whatever the body says
+    assert api["short"]["error"].startswith("This link is not valid any more")  # also a 403
     assert api["html502"]["error"] == "HTTP 502 for /api/jobs/<id>/log"  # a body that is not JSON: status and path, id and query removed
     assert api["emptyError"]["error"] == "HTTP 500 for /api/jobs"
     assert api["ok"] == {"ok": {"a": 1}}

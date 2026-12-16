@@ -10,7 +10,7 @@ import subprocess
 import pytest
 from test_office import call, s3, server  # noqa: F401 (fixtures)
 
-from kiro_remote import gitlocal, office
+from nightshift import gitlocal, office
 
 
 def git(*args, cwd):
@@ -157,14 +157,15 @@ def test_the_ticket_cookie_opens_the_page_but_is_no_api_credential(server):  # n
     conn.close()
 
 
-def test_run_office_hides_token_when_asked(s3, monkeypatch, capsys):  # noqa: F811
+def test_run_office_shows_token_when_asked(s3, monkeypatch, capsys):  # noqa: F811
     opened = []
     monkeypatch.setattr(office.webbrowser, "open", opened.append)
-    monkeypatch.setenv(office.HIDE_TOKEN_ENV, "1")
+    monkeypatch.setattr(office, "_can_open_browser", lambda: True)
+    monkeypatch.setenv(office.SHOW_TOKEN_ENV, "1")
     monkeypatch.setattr(office.OfficeServer, "serve_forever", lambda self, *a, **k: (_ for _ in ()).throw(KeyboardInterrupt))
     office.run_office(s3, "bucket", "dev", 0, True)
     url = capsys.readouterr().out.strip()
-    assert "/open/" in url and "token" not in url and opened == [url]
+    assert "/?token=" in url and opened == [url]
 
 
 def test_thread_cap_drops_when_full(server, monkeypatch):  # noqa: F811

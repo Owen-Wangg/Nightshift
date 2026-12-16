@@ -2,7 +2,7 @@
 import re
 from pathlib import Path
 
-from kiro_remote import doctor, provisioning
+from nightshift import doctor, provisioning
 
 TEMPLATE = Path(doctor.__file__).parent / "templates" / "developer.yaml"
 TEXT = TEMPLATE.read_text()

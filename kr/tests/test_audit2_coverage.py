@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import BotoCoreError, ClientError
 
-from kiro_remote import cli
-from kiro_remote.config import (
+from nightshift import cli
+from nightshift.config import (
     MAX_JOBS,
     MAX_SESSIONS,
     MAX_STOPPED,
@@ -16,7 +16,7 @@ from kiro_remote.config import (
     SessionRecord,
     State,
 )
-from kiro_remote.sessions import session_ended
+from nightshift.sessions import session_ended
 
 
 @pytest.fixture(autouse=True)
@@ -43,7 +43,7 @@ def test_main_keyboard_interrupt_exits_130(monkeypatch, capsys):
 def test_main_kr_error_exits_2(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_dispatch", raising(KrError("boom")))
     assert cli.main(["sessions"]) == 2
-    assert "kr: boom" in capsys.readouterr().err
+    assert "ns: boom" in capsys.readouterr().err
 
 
 def test_main_reports_unknown_exceptions_in_one_line(monkeypatch, capsys):
@@ -64,7 +64,7 @@ def test_main_aws_client_error_is_one_line_unless_debug(monkeypatch, capsys):
     error = ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "GetObject")
     monkeypatch.setattr(cli, "_dispatch", raising(error))
     assert cli.main(["sessions"]) == 2
-    assert "kr: AccessDenied:" in capsys.readouterr().err
+    assert "ns: AccessDenied:" in capsys.readouterr().err
     monkeypatch.setenv("KR_DEBUG", "1")
     with pytest.raises(ClientError):
         cli.main(["sessions"])
@@ -76,7 +76,7 @@ def test_main_botocore_error_is_one_line_unless_debug(monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "_dispatch", raising(Odd()))
     assert cli.main(["sessions"]) == 2
-    assert "kr: AWS error: odd failure" in capsys.readouterr().err
+    assert "ns: AWS error: odd failure" in capsys.readouterr().err
     monkeypatch.setenv("KR_DEBUG", "1")
     with pytest.raises(Odd):
         cli.main(["sessions"])

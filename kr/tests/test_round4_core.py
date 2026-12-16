@@ -11,9 +11,9 @@ from botocore.exceptions import ClientError, NoCredentialsError
 from test_doctor import RUNTIME_ARN, FakeSession, Stub, good_clients
 from test_provisioning import REAL_WAIT, WaitingCloudFormation, session_with
 
-from kiro_remote import doctor
-from kiro_remote import provisioning as p
-from kiro_remote.config import Config, KrError
+from nightshift import doctor
+from nightshift import provisioning as p
+from nightshift.config import Config, KrError
 
 
 @pytest.fixture

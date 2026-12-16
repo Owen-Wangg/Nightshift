@@ -9,10 +9,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from kiro_remote import aws
-from kiro_remote import commands as c
-from kiro_remote import flow as f
-from kiro_remote.config import Config, KrError
+from nightshift import aws
+from nightshift import commands as c
+from nightshift import flow as f
+from nightshift.config import Config, KrError
 
 
 def test_quick_poll_sequence_starts_at_one_second_and_stops_at_the_cap():
@@ -159,7 +159,7 @@ def test_the_state_is_unwrapped_after_the_start(ctx, monkeypatch):
 
 
 def test_shard_starts_the_wake_before_the_snapshot_and_joins_before_the_start(monkeypatch):
-    from kiro_remote import shard
+    from nightshift import shard
 
     order = []
 

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote.aws import read_beat
+from nightshift.aws import read_beat
 
 SCRIPT = Path(__file__).resolve().parents[2] / "kiro" / "kr-remote"
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
@@ -92,7 +92,7 @@ def test_read_beat_prefers_live_and_falls_back():
 
 
 def test_status_uses_live_heartbeat():
-    from kiro_remote import commands
+    from nightshift import commands
 
     now = int(time.time())
     store = {"p/heartbeat-live": str(now), "p/heartbeat": str(now - 5000)}
@@ -308,7 +308,7 @@ def test_exit_code_live_is_put_after_the_mount_write_and_never_by_the_heartbeat(
 
 
 def test_read_exit_code_prefers_live_and_falls_back():
-    from kiro_remote.aws import read_exit_code
+    from nightshift.aws import read_exit_code
 
     store = {"p/exit_code-live": ("143\n", 5.0), "p/exit_code": ("0", 9.0)}
 

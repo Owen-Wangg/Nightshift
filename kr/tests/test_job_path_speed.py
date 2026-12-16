@@ -291,7 +291,7 @@ def test_final_puts_share_one_s3_client(kr_remote, monkeypatch, tmp_path):
 
     class FakeBoto3:
         @staticmethod
-        def client(name, region_name=None):
+        def client(name, region_name=None, config=None):
             made.append((name, region_name))
             return Client()
 

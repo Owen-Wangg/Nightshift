@@ -7,10 +7,10 @@ import types
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote import pool, sessions
-from kiro_remote.config import JobRecord, KrError, State
-from kiro_remote.shard import SessionRegistry
+from nightshift import commands as c
+from nightshift import pool, sessions
+from nightshift.config import JobRecord, KrError, State
+from nightshift.shard import SessionRegistry
 
 SID = "kr-dev-" + "a" * 32
 SID2 = "kr-dev-" + "b" * 32
@@ -142,7 +142,7 @@ def test_pool_stop_stops_members_and_status(capsys):
 
 
 def test_cli_pool_parses():
-    from kiro_remote.cli import _parser
+    from nightshift.cli import _parser
 
     args = _parser().parse_args(["pool", "start", "3"])
     assert (args.action, args.count) == ("start", 3)
@@ -233,14 +233,14 @@ def test_registry_keeps_the_record_when_the_stop_fails(monkeypatch, capsys):
     registry.stop(SID, healthy=False)
     assert pool.pool_ids() == set()
     assert [r.id for r in State.load().sessions] == [SID]
-    assert f"kr stop --session {SID}" in capsys.readouterr().err
+    assert f"ns stop --session {SID}" in capsys.readouterr().err
 
 
 def start_ctx(monkeypatch, tmp_path, warm):
     ctx = Ctx()
     ctx.cfg.idle_timeout = 3600
     ctx.s3 = lambda: None
-    monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda: tmp_path)
+    monkeypatch.setattr("nightshift.gitlocal.repo_root", lambda: tmp_path)
     monkeypatch.setattr(c, "_exec_repo", lambda _c, _r: {"slug": "o/mine"})
     monkeypatch.setattr(pool, "_warm", warm)
     ids = iter([SID, SID2])
@@ -263,7 +263,7 @@ def test_pool_start_failed_stop_keeps_the_record(monkeypatch, tmp_path, capsys):
     ctx.remote = remote
     assert pool.cmd_pool_start(ctx, 2) == 1
     out = capsys.readouterr().err
-    assert f"kr stop --session {SID}" in out
+    assert f"ns stop --session {SID}" in out
     assert [r.id for r in State.load().sessions] == [SID, SID2]
     assert pool.pool_ids() == {SID2}
     assert pool._read()[1] == {SID2: "o/mine"}

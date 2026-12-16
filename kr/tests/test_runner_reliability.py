@@ -13,7 +13,7 @@ import pytest
 import test_runtime
 from test_throttle_retry import _drive
 
-from kiro_remote import commands as c
+from nightshift import commands as c
 
 kr_remote = test_runtime.kr_remote
 

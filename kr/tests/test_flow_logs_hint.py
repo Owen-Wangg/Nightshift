@@ -8,8 +8,8 @@ from unittest.mock import MagicMock
 import pytest
 from botocore.exceptions import ClientError, SSOTokenLoadError
 
-from kiro_remote import commands as c
-from kiro_remote.config import Config, JobRecord, KrError
+from nightshift import commands as c
+from nightshift.config import Config, JobRecord, KrError
 
 JOB = "20260101-000000-abcd"
 

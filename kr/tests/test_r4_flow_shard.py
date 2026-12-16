@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import commands as c
-from kiro_remote import doctor, flow, shard
+from nightshift import commands as c
+from nightshift import doctor, flow, shard
 
 JOB = "j20261208-000000-abcdef"
 PREFIX = "dev/jobs/" + JOB + "/"
@@ -107,7 +107,7 @@ def _doctor_clean():
 
 @pytest.fixture
 def fake_doctor(monkeypatch):
-    from kiro_remote.config import Config, State
+    from nightshift.config import Config, State
 
     log = []
     cfg = SimpleNamespace(profile=None, region="r", developer="dev", github_user="alice", idle_timeout=60,
@@ -134,7 +134,7 @@ def test_runtime_check_starts_before_the_aws_checks_finish(fake_doctor, monkeypa
         return {}
 
     monkeypatch.setattr(doctor, "_run_checks", checks)
-    from kiro_remote import commands
+    from nightshift import commands
 
     class Ctx:
         def __init__(self, profile=None, region=None):
@@ -165,7 +165,7 @@ def test_runtime_check_is_not_started_on_failed_login_or_quick(fake_doctor, monk
     sts = SimpleNamespace(get_caller_identity=sts_call)
     monkeypatch.setattr(doctor, "make_session", lambda p, r: SimpleNamespace(client=lambda n: sts))
     monkeypatch.setattr(doctor, "_run_checks", lambda *a: {})
-    from kiro_remote import commands
+    from nightshift import commands
 
     class Ctx:
         def __init__(self, *a, **k):
@@ -179,7 +179,7 @@ def test_runtime_error_is_a_fail_line(fake_doctor, monkeypatch, capsys):
     sts = SimpleNamespace(get_caller_identity=lambda: {"Arn": "arn:x"})
     monkeypatch.setattr(doctor, "make_session", lambda p, r: SimpleNamespace(client=lambda n: sts))
     monkeypatch.setattr(doctor, "_run_checks", lambda *a: {})
-    from kiro_remote import commands
+    from nightshift import commands
 
     class Ctx:
         def __init__(self, *a, **k):

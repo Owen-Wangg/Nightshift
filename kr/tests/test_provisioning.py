@@ -11,8 +11,8 @@ from unittest.mock import MagicMock
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import provisioning as p
-from kiro_remote.config import Config, KrError
+from nightshift import provisioning as p
+from nightshift.config import Config, KrError
 
 TEMPLATES = Path(p.__file__).parent / "templates"
 REAL_STACK_OUTPUTS, REAL_WAIT = p.stack_outputs, p._wait
@@ -113,6 +113,7 @@ def test_deploy_base_keeps_the_network_settings_it_was_created_with(monkeypatch)
     sts = MagicMock()
     sts.get_caller_identity.return_value = {"Account": "123456789012"}
     monkeypatch.setattr(p, "make_session", lambda *a: session_with(sts=sts))
+    monkeypatch.setattr(p, "activate_cost_tags", lambda session: True)
     p.admin_deploy_base(None, None, "kr")
     assert seen["params"] == {"Prefix": "kr", "VpcCidr": None, "LogRetentionDays": None}
 
@@ -316,7 +317,7 @@ def test_aws_access_is_off_by_default_and_only_adds_view_only_access():
 
 
 def test_onboard_and_upgrade_accept_aws_access():
-    from kiro_remote.cli import _parser
+    from nightshift.cli import _parser
 
     parser = _parser()
     assert parser.parse_args(["onboard"]).aws_access == "none"
@@ -620,7 +621,7 @@ def test_store_keys_tolerates_an_existing_identity_but_not_other_validation_erro
 def test_prompt_keys_reads_the_environment_without_asking(monkeypatch, capsys):
     monkeypatch.setenv("KR_KIRO_API_KEY", "kiro")
     monkeypatch.setenv("KR_GITHUB_TOKEN", "gh")
-    monkeypatch.setattr(p, "check_github_token", lambda token: ("Jane", "2030-01-01"))
+    monkeypatch.setattr(p, "check_github_token", lambda token, retry="": ("Jane", "2030-01-01"))
     assert p._prompt_keys("someone-else") == ("kiro", "gh", "Jane", "2030-01-01")
     err = capsys.readouterr().err
     assert "expires 2030-01-01" in err and "configured as GitHub user someone-else" in err
@@ -631,7 +632,7 @@ def test_prompt_keys_asks_when_the_environment_is_empty(monkeypatch):
     monkeypatch.delenv("KR_GITHUB_TOKEN", raising=False)
     answers = iter(["kiro", "gh"])
     monkeypatch.setattr(p.getpass, "getpass", lambda prompt: next(answers))
-    monkeypatch.setattr(p, "check_github_token", lambda token: ("jane", None))
+    monkeypatch.setattr(p, "check_github_token", lambda token, retry="": ("jane", None))
     assert p._prompt_keys("jane") == ("kiro", "gh", "jane", None)
 
 
@@ -701,6 +702,7 @@ def onboarding(monkeypatch, tmp_path):
     monkeypatch.setattr(p, "stack_outputs", lambda *a: {"BucketName": "bkt"})
     monkeypatch.setattr(p, "_prompt_keys", lambda hint, **kw: ("kiro", "gh", "jane", None))
     monkeypatch.setattr(p, "store_keys", lambda *a: done["stored"].append(a[2:4]))
+    monkeypatch.setattr(p, "check_key_providers", lambda *a: None)
     monkeypatch.setattr(p, "_git_config", lambda key: None)
     monkeypatch.setattr(p, "ensure_log_retention", lambda *a: done.__setitem__("retention", done["retention"] + 1))
     monkeypatch.setattr(p, "deploy_stack", lambda session, stack, template, params, tags, **kw:
@@ -729,7 +731,7 @@ def test_onboard_uses_the_local_git_identity_and_an_explicit_name(onboarding, mo
 
 
 def test_onboard_runs_the_health_check_and_sets_retention_again(onboarding, monkeypatch):
-    from kiro_remote import doctor
+    from nightshift import doctor
 
     ran = []
     monkeypatch.setattr(doctor, "run_doctor", lambda quick: ran.append(quick))
@@ -745,7 +747,7 @@ def test_onboard_needs_a_region(onboarding):
 
 def test_onboard_needs_a_published_image_and_stores_nothing_without_one(onboarding):
     onboarding["ssm"].get_parameter.side_effect = onboarding["ssm"].exceptions.ParameterNotFound()
-    with pytest.raises(KrError, match="kr admin build-image"):
+    with pytest.raises(KrError, match="ns admin build-image"):
         p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
     assert onboarding["stored"] == [] and onboarding["deploys"] == []
 
@@ -806,7 +808,7 @@ def test_upgrade_can_change_aws_access_and_prefers_command_line_profile(monkeypa
 
 def test_upgrade_needs_a_configured_machine(monkeypatch, tmp_path):
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "none"))
-    with pytest.raises(KrError, match="kr onboard"):
+    with pytest.raises(KrError, match="ns onboard"):
         p.cmd_upgrade(None, None)
 
 
@@ -839,7 +841,7 @@ def test_upgrade_no_wait_starts_the_update_and_says_how_to_check(monkeypatch, tm
     assert p.cmd_upgrade(None, None, wait=False) == 0
     assert call(cf, "update_stack")["Parameters"][0]["ParameterValue"] == "img:build-5"
     err = capsys.readouterr().err
-    assert "kr-dev-jane-doe" in err and "img:build-5" in err and "kr doctor" in err
+    assert "kr-dev-jane-doe" in err and "img:build-5" in err and "ns doctor" in err
     assert "aws cloudformation describe-stacks --stack-name kr-dev-jane-doe" in err
 
 
@@ -851,14 +853,14 @@ def test_upgrade_waits_by_default(monkeypatch, tmp_path):
 
 
 def test_no_wait_flag_reaches_cmd_upgrade(monkeypatch):
-    from kiro_remote import cli
+    from nightshift import cli
 
     got = {}
     monkeypatch.setattr(p, "cmd_upgrade", lambda *a: got.update(args=a) or 0)
     assert cli.main(["upgrade", "--no-wait"]) == 0
-    assert got["args"][-1] is False
+    assert got["args"][6] is False
     cli.main(["upgrade"])
-    assert got["args"][-1] is True
+    assert got["args"][6] is True
 
 
 def test_interrupting_the_wait_says_the_update_keeps_running(monkeypatch, capsys):
@@ -965,7 +967,7 @@ def test_cost_guardrails_are_off_by_default_and_need_budget_and_email():
 
 
 def test_cost_guardrail_params():
-    from kiro_remote.provisioning import cost_guardrail_params
+    from nightshift.provisioning import cost_guardrail_params
 
     assert cost_guardrail_params(None, None) == {}  # keep the stack's values
     assert cost_guardrail_params(50, "a@example.com") == {"MonthlyBudgetUsd": "50", "BudgetAlertEmail": "a@example.com"}
@@ -981,7 +983,7 @@ def test_cost_guardrail_params():
 
 
 def test_switching_guardrails_on_fits_the_alarms_to_memory():
-    from kiro_remote.provisioning import alarm_thresholds, cost_guardrail_params
+    from nightshift.provisioning import alarm_thresholds, cost_guardrail_params
 
     assert alarm_thresholds(8192) == {"ActivityAlarmHourlyGbHours": "12", "ActivityAlarmGbHours": "128"}
     assert alarm_thresholds("4096") == {"ActivityAlarmHourlyGbHours": "6", "ActivityAlarmGbHours": "64"}
@@ -1002,15 +1004,15 @@ def test_switching_guardrails_on_fits_the_alarms_to_memory():
 @pytest.mark.parametrize("budget,email", [(50, None), (None, "a@example.com"), (0, "a@example.com"),
                                           (-1, "a@example.com"), (2_000_000, "a@example.com"), (50, "not-an-email")])
 def test_cost_guardrail_params_reject_incomplete_or_bad_input(budget, email):
-    from kiro_remote.config import KrError
-    from kiro_remote.provisioning import cost_guardrail_params
+    from nightshift.config import KrError
+    from nightshift.provisioning import cost_guardrail_params
 
     with pytest.raises(KrError):
         cost_guardrail_params(budget, email)
 
 
 def test_onboard_and_upgrade_accept_cost_guardrail_flags():
-    from kiro_remote.cli import _parser
+    from nightshift.cli import _parser
 
     parser = _parser()
     args = parser.parse_args(["onboard"])
@@ -1024,7 +1026,7 @@ def test_onboard_and_upgrade_accept_cost_guardrail_flags():
 
 
 def test_upgrade_passes_guardrail_values_to_the_stack(monkeypatch):
-    from kiro_remote import provisioning as p
+    from nightshift import provisioning as p
 
     seen = {}
     monkeypatch.setattr(p.Config, "load", lambda: p.Config(profile=None, region="ca-central-1", prefix="kr",
@@ -1060,21 +1062,21 @@ def _git_repo(path, dirty=False):
 
 
 def test_git_image_tag_is_the_short_commit_sha(tmp_path):
-    from kiro_remote.provisioning import git_image_tag
+    from nightshift.provisioning import git_image_tag
 
     sha = _git_repo(tmp_path)
     assert git_image_tag(tmp_path) == f"git-{sha[:12]}"
 
 
 def test_git_image_tag_marks_uncommitted_changes(tmp_path):
-    from kiro_remote.provisioning import git_image_tag
+    from nightshift.provisioning import git_image_tag
 
     sha = _git_repo(tmp_path, dirty=True)
     assert git_image_tag(tmp_path) == f"git-{sha[:12]}-dirty"
 
 
 def test_git_image_tag_is_none_outside_a_repository(tmp_path):
-    from kiro_remote.provisioning import git_image_tag
+    from nightshift.provisioning import git_image_tag
 
     assert git_image_tag(tmp_path) is None
 
@@ -1100,7 +1102,7 @@ class _FakeSession:
 
 
 def test_describe_image_shows_the_git_tag_of_a_build():
-    from kiro_remote.provisioning import describe_image
+    from nightshift.provisioning import describe_image
 
     ecr = _FakeEcr(["latest", "build-7", "git-1a2b3c4d5e6f"])
     uri = "123456789012.dkr.ecr.ca-central-1.amazonaws.com/kr-agent:build-7"
@@ -1109,7 +1111,7 @@ def test_describe_image_shows_the_git_tag_of_a_build():
 
 
 def test_describe_image_falls_back_to_the_build_tag():
-    from kiro_remote.provisioning import describe_image
+    from nightshift.provisioning import describe_image
 
     uri = "123456789012.dkr.ecr.ca-central-1.amazonaws.com/kr-agent:build-7"
     assert describe_image(_FakeSession(_FakeEcr(["build-7"])), uri) == "build-7"  # built before git tags
@@ -1117,7 +1119,7 @@ def test_describe_image_falls_back_to_the_build_tag():
 
 
 def test_upgrade_can_pin_an_older_image():
-    from kiro_remote.provisioning import pinned_image_uri
+    from nightshift.provisioning import pinned_image_uri
 
     latest = "123456789012.dkr.ecr.ca-central-1.amazonaws.com/kr-agent:build-9"
     assert pinned_image_uri(latest, "build-7").endswith("/kr-agent:build-7")
@@ -1128,7 +1130,7 @@ def test_upgrade_can_pin_an_older_image():
 
 
 def test_upgrade_accepts_an_image_option():
-    from kiro_remote.cli import _parser
+    from nightshift.cli import _parser
 
     parser = _parser()
     assert parser.parse_args(["upgrade"]).image is None
@@ -1144,7 +1146,7 @@ def test_short_names_still_satisfy_the_template_pattern(raw, expected):
 
 
 def test_reonboarding_keeps_the_cost_guardrails_of_the_existing_stack(onboarding):
-    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False, yes=True)
     params = onboarding["deploys"][0][1]
     assert params["MonthlyBudgetUsd"] is None and params["BudgetAlertEmail"] is None
     assert params["ActivityAlarmGbHours"] is None
@@ -1193,7 +1195,7 @@ def test_admin_session_works_without_a_saved_config(monkeypatch):
 def test_expired_login_prints_the_profile_instead_of_a_traceback(monkeypatch, capsys):
     import botocore.exceptions as be
 
-    from kiro_remote import cli
+    from nightshift import cli
 
     def boom(args):
         raise be.LoginRefreshRequired()
@@ -1620,7 +1622,7 @@ def test_new_providers_are_tagged_with_the_creating_identity():
 
 
 def test_onboard_reports_a_failed_health_check_and_exits_non_zero(onboarding, monkeypatch, capsys):
-    from kiro_remote import doctor
+    from nightshift import doctor
 
     monkeypatch.setattr(doctor, "run_doctor", lambda quick: 1)
     assert p.cmd_onboard(None, None, "kr", None, 1024, 600, True) == 1
@@ -1630,7 +1632,7 @@ def test_onboard_reports_a_failed_health_check_and_exits_non_zero(onboarding, mo
 
 
 def test_onboard_says_set_up_when_the_health_check_passes(onboarding, monkeypatch, capsys):
-    from kiro_remote import doctor
+    from nightshift import doctor
 
     monkeypatch.setattr(doctor, "run_doctor", lambda quick: 0)
     assert p.cmd_onboard(None, None, "kr", None, 1024, 600, True) == 0
@@ -1693,7 +1695,7 @@ def test_build_image_on_a_dirty_tree_keeps_the_dirty_tag_when_allowed(tmp_path, 
 
 def test_upgrade_does_not_delete_a_failed_stack_it_cannot_recreate():
     cf = FakeCloudFormation("ROLLBACK_COMPLETE")
-    with pytest.raises(KrError, match="kr onboard"):
+    with pytest.raises(KrError, match="ns onboard"):
         p.deploy_stack(session_with(cloudformation=cf), "s", "{}", {"DeveloperName": None, "ImageUri": "i"}, {})
     assert cf.calls == []
 
@@ -1760,7 +1762,7 @@ def test_a_failed_first_deploy_tells_the_user_to_run_onboard_again(onboarding, m
     with pytest.raises(KrError):
         p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
     captured = capsys.readouterr()
-    assert "Run `kr onboard` again" in captured.out + captured.err
+    assert "Run `ns onboard` again" in captured.out + captured.err
 
 
 # ---- onboarding: Region, base stack, identity, budget, Bedrock parameters, GitHub reachability
@@ -1793,7 +1795,7 @@ def test_onboard_without_a_base_stack_says_what_to_do(onboarding, monkeypatch):
         raise KrError("Stack kr-base doesn't exist in ca-central-1.")
 
     monkeypatch.setattr(p, "stack_outputs", missing)
-    with pytest.raises(KrError, match="kr admin deploy-base.*kr admin build-image.*ask your lead"):
+    with pytest.raises(KrError, match="ns admin deploy-base.*ns admin build-image.*ask your lead"):
         p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
 
 
@@ -1817,7 +1819,7 @@ def _terminal(monkeypatch, answers):
 
 def test_onboard_asks_for_a_budget_with_a_suggestion(onboarding, monkeypatch):
     _terminal(monkeypatch, ["", "me@ubc.ca"])
-    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False, yes=True)
     params = onboarding["deploys"][0][1]
     assert params["MonthlyBudgetUsd"] == "100" and params["BudgetAlertEmail"] == "me@ubc.ca"
 
@@ -1827,7 +1829,7 @@ def test_onboard_never_asks_when_a_budget_exists(onboarding, monkeypatch):
     monkeypatch.setattr(p, "_stack_status", lambda *a: "CREATE_COMPLETE")
     monkeypatch.setattr(p, "_stack_tags", lambda *a: {p.IDENTITY_TAG: "jane-doe"})
     monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"MonthlyBudgetUsd": "50", "BudgetAlertEmail": "a@b.ca"})
-    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False, yes=True)
     params = onboarding["deploys"][0][1]
     assert params["MonthlyBudgetUsd"] is None and params["BudgetAlertEmail"] is None
 

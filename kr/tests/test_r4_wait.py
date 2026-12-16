@@ -12,7 +12,7 @@ import pytest
 from botocore.exceptions import ClientError
 from test_wait import J1, J2, Clock, ctx_for, key
 
-from kiro_remote import wait
+from nightshift import wait
 
 
 class CountingS3:

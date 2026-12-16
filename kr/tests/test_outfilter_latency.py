@@ -1,4 +1,4 @@
-from kiro_remote.remote import OutputFilter, begin_marker, rc_marker
+from nightshift.remote import OutputFilter, begin_marker, rc_marker
 
 TOKEN = "tok123"
 

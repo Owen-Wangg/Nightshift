@@ -7,10 +7,10 @@ import types
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote import pool
-from kiro_remote.config import KrError, State
-from kiro_remote.shard import SessionRegistry
+from nightshift import commands as c
+from nightshift import pool
+from nightshift.config import KrError, State
+from nightshift.shard import SessionRegistry
 
 SID = "kr-dev-" + "a" * 32
 SID2 = "kr-dev-" + "b" * 32
@@ -171,7 +171,7 @@ def registry(ctx, monkeypatch, keep=False):
     member(ctx, SID)
     reg = SessionRegistry(ctx, keep, "o/r")
     assert reg.use_pool
-    monkeypatch.setattr("kiro_remote.shard.claim", lambda *a, **k: None)  # no idle member: a cold start
+    monkeypatch.setattr("nightshift.shard.claim", lambda *a, **k: None)  # no idle member: a cold start
     return reg
 
 

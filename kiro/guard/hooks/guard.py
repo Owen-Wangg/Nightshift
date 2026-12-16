@@ -60,7 +60,7 @@ SELF_ONLY_MUTATORS = {"mkdir", "rmdir", "curl", "wget", "tar", "unzip"}
 AWS_BLOCKED_SERVICES = {"secretsmanager", "bedrock-agentcore"}
 # Reserved words that may start a command position. They are dropped before the command is read.
 RESERVED = {"{", "}", "if", "then", "else", "elif", "fi", "while", "until", "do", "done",
-            "!", "esac", "coproc", "function"}
+            "!", "esac", "coproc"}
 MAX_DEPTH = 6
 # Package runners that start the command given after their own subcommand and options.
 RUNNERS = {"uv", "uvx", "npx", "bunx", "pnpm", "pnpx", "yarn", "npm", "poetry", "pipenv", "pdm", "hatch",
@@ -158,9 +158,11 @@ ENV_SPAWN_RE = re.compile(r"[\"'\[,\s/](?:env|printenv|export|set)[\"'\s\]]")
 # Everything else there (settings, hooks, agents, skills, commands, plugins) is configuration.
 CLAUDE_RUNTIME_DIRS = {"projects", "sessions", "todos", "shell-snapshots", "statsig", "ide", "logs", "cache",
                        "debug", "file-history", "plans", "tasks", "session-env", "telemetry", "paste-cache"}
-CLAUDE_CONFIG_FILES = {".mcp.json", "CLAUDE.md", "CLAUDE.local.md"}  # read by Claude Code from any directory
+# Notes and MCP config read from any directory (CLAUDE.md by Claude Code, AGENTS.md by both engines) and
+# injected into later jobs as project notes, so a job must not plant instructions there.
+CLAUDE_CONFIG_FILES = {".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md"}
 SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|(?<![\w])\.claude(?:/(?!projects\b|sessions\b)|(?![\w.-]))"
-                       r"|\.claude\.json\b|/etc/claude-code\b|\.mcp\.json\b|\bCLAUDE(?:\.local)?\.md\b|/opt/kr\b|(?<![\w.~-])/app\b"
+                       r"|\.claude\.json\b|/etc/claude-code\b|\.mcp\.json\b|\b(?:CLAUDE(?:\.local)?|AGENTS(?:\.override)?)\.md\b|/opt/kr\b|(?<![\w.~-])/app\b"
                        r"|\.gitconfig|\.git/(?:config|hooks)\b|\.config/git\b")
 # An interpreter one-liner that names a kr path is blocked only when it can write, delete, run
 # something or build the path at run time.
@@ -187,10 +189,19 @@ SAFE_CONFIG_KEYS = re.compile(
     r"|diff\.(algorithm|renames|colormoved|context)|apply\.whitespace|gc\.auto|safe\.directory"
     r"|branch\.sort|branch\..+\.description|branch\.autosetup(merge|rebase)|i18n\..+"
     r"|push\.autosetupremote|rebase\.updaterefs|submodule\.recurse|protocol\.version|http\.postbuffer"
-    r"|core\.compression|diff\.noprefix|gpg\.format|core\.excludesfile|merge\.autostash)$")
+    r"|core\.compression|diff\.noprefix|gpg\.format|core\.excludesfile|merge\.autostash"
+    r"|commit\.template|(diff|merge)\.tool|difftool\.prompt|mergetool\.(prompt|keepbackup))$")
 # These keys can run a program, so they are allowed only with a value that cannot (see check_config_key).
 VALUE_CHECKED_KEYS = re.compile(r"^(core\.(editor|pager)|pager\..+)$")
 SAFE_PAGER_VALUES = {"false", "cat", "true"}
+# Keys that are harmless with a fixed set of values and blocked with any other (or an unknown) value.
+# core.editor takes a bare, well-known editor name; a command line there would run as a program.
+SAFE_EDITOR_VALUES = {"vim", "vi", "nvim", "nano", "emacs", "micro", "pico"}
+VALUE_SAFE_SETS = (
+    (re.compile(r"^push\.default$"), {"simple", "current"}),
+    (re.compile(r"^http\.sslverify$"), {"true"}),
+    (re.compile(r"^core\.editor$"), SAFE_EDITOR_VALUES),
+)
 BAD_GIT_ENV = re.compile(
     r"^(export\s+|declare\s+(-x\s+)?)?(GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
     r"|GIT_EXEC_PATH|GIT_CONFIG|GIT_TEMPLATE_DIR"
@@ -229,6 +240,18 @@ def hint(msg):
     if msg.startswith("eval is not allowed"):
         return ("for ssh-agent run `ssh-agent -s` without eval and export the SSH_AUTH_SOCK and SSH_AGENT_PID it prints; "
                 "pyenv and uv shims are already on PATH, so `eval \"$(pyenv init -)\"` is not needed. Otherwise use the file edit tool or a script file.")
+    if msg.startswith("git remote"):
+        return ("`git remote add <name> <url>` is allowed for names other than origin and upstream (in a command "
+                "without a push); set-url, rename and remove are not: report the needed change in your final message.")
+    if msg.startswith("printing the environment"):
+        return "use `printenv NAME` or `echo $NAME` for the one variable you need, or report what you need in your final message."
+    if "notes file" in msg:
+        return ("AGENTS.md and CLAUDE.md are read-only for jobs: put the proposed text in your final message "
+                "(ns shows it to the user).")
+    if "written and run in one command" in msg:
+        return "Create the script with the file edit tool first, then run it in a second command."
+    if "HEAD is unknown" in msg:
+        return "Name the branch in the push (git push -u origin agent/<name>), or switch branches in a separate command."
     if msg.startswith("git config"):
         return "Leave git aliases, includes, push targets and hooks as they are; push with: git push -u origin agent/<name>."
     if "kr-managed path" in msg:
@@ -428,6 +451,8 @@ def check_path(raw, cwd, why, self_only=False):
         # Resolve symlinks too, so a link to a protected file is caught.
         for cand in {m, os.path.realpath(m)}:
             if is_self_path(cand):
+                if os.path.basename(cand) in CLAUDE_CONFIG_FILES and os.path.basename(cand) != ".mcp.json":
+                    block("%s: %s is a notes file (kr-managed path: later jobs read it as instructions)" % (why, raw))
                 block("%s: %s is a kr-managed path (launcher, guard, agent files, git config)" % (why, raw))
     # A glob such as .gith* or .[g]ithub reaches the directory through its matches.
     for cand in {c for m in [full] + matches for c in (m, os.path.realpath(m))}:
@@ -460,6 +485,11 @@ def check_config_key(key, via, value=None):
     k = key.strip().lower()
     if VALUE_CHECKED_KEYS.match(k) and value is not None and value.strip(" \t") in SAFE_PAGER_VALUES:
         return
+    if value is not None:
+        v = value.strip(" \t\"'").lower() if k != "core.editor" else value.strip(" \t\"'")
+        for key_re, allowed in VALUE_SAFE_SETS:
+            if key_re.match(k) and v in allowed:
+                return
     if not SAFE_CONFIG_KEYS.match(k):
         block("git config key %r is not on the allowlist of harmless keys (it could change aliases, "
               "push targets, remotes, hooks, credentials or run a program) %s" % (key, via))
@@ -579,6 +609,10 @@ def check_push(args, gcwd, indirect=False):
         block("git push to the upstream remote is not allowed (upstream is fetch-only; push your branch to origin)")
     refspecs = positional if repo is not None else positional[1:]
     current = git_out(["rev-parse", "--abbrev-ref", "HEAD"], gcwd)
+    if COMMAND.get("head_unknown") and (not refspecs or any(
+            r.split(":")[-1] in ("HEAD", "@") or re.search(r"[$`]", r) for r in refspecs)):
+        block("git push of the current branch after a checkout, switch, branch -m or symbolic-ref to a protected "
+              "name in the same command: HEAD is unknown until the command runs (name the branch in the push)")
     if not refspecs:
         # A bare push follows remote.<name>.push, or else push.default.
         name = remote or git_out(["config", "--get", "branch.%s.remote" % current], gcwd) or "origin"
@@ -704,6 +738,55 @@ def check_external_git_command(sub, cwd):
             check_script_file(full, cwd, 1)
 
 
+def remote_add_is_harmless(rest):
+    """`git remote add NAME URL` for a name other than origin and upstream, in a command with no push."""
+    pos, i = [], 0
+    while i < len(rest):
+        a = rest[i]
+        i += 1
+        if a in ("-t", "-m"):
+            i += 1
+        elif a == "--":
+            pos.extend(rest[i:])
+            break
+        elif not a.startswith("-"):
+            pos.append(a)
+    if len(pos) < 2 or re.search(r"[$`]", pos[0]) or pos[0].lower() in ("origin", "upstream"):
+        return False
+    return not re.search(r"\bpush\b|send-pack", COMMAND["text"])
+
+
+def note_head_change(sub, args):
+    """After checkout/switch/branch -m/symbolic-ref to a protected name, HEAD is that branch only when the
+    command runs, so a later bare push or HEAD refspec in the same command cannot be resolved (F-04)."""
+    pos, new_flag, i = [], False, 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            break
+        if sub in ("checkout", "switch") and a in ("-b", "-B", "-c", "-C", "--orphan", "--create", "--force-create"):
+            new_flag = True
+            if i < len(args):
+                pos.insert(0, args[i])  # the new branch name is the one that becomes HEAD
+                i += 1
+            continue
+        if not a.startswith("-"):
+            pos.append(a)
+    names = []
+    if sub in ("checkout", "switch") and pos:
+        names = pos[:1]
+    elif sub == "branch" and any(a in ("-m", "-M", "--move") or re.fullmatch(r"-[A-Za-z]*[mM]", a) for a in args) and pos:
+        names = pos[-1:]
+    elif sub == "symbolic-ref" and pos:
+        names = pos
+    if new_flag and sub in ("checkout", "switch"):
+        names = pos[:1]
+    for n in names:
+        if re.search(r"[$`]", n) or normalize_ref(n).lower() in PROTECTED_BRANCHES:
+            COMMAND["head_unknown"] = True
+
+
 def check_git(tokens, cwd, indirect=False):
     sub, args, gcwd = git_subcommand(tokens, cwd)
     if indirect and not COMMAND["lenient"] and not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", sub):
@@ -715,7 +798,10 @@ def check_git(tokens, cwd, indirect=False):
         block("git subcommand %r is built by expansion and cannot be analysed" % sub)
     if sub == "credential" or sub.startswith("credential-"):
         block("git credential (GitHub token helper) cannot be run from the agent shell")
+    note_head_change(sub, args)
     if sub == "remote" and not COMMAND["lenient"] and args and args[0] in ("add", "set-url", "rename", "set-branches", "remove", "rm"):
+        if args[0] == "add" and remote_add_is_harmless(args[1:]):
+            return
         block("git remote %s could redirect pushes to another repository and is not allowed" % args[0])
     if sub in GIT_INDEX_SUBS and "-C" in tokens[:len(tokens) - len(args) - 1] and (
             is_github_dir(gcwd) or is_workflow_path(gcwd)):
@@ -1645,6 +1731,14 @@ def check_segment(seg, cwd, depth, indirect=False):
         return resolve(target, cwd)
     if cmd in EXTRA_WRAPPERS:
         check_extra_wrapper(cmd, args, cwd, depth, indirect)
+    if (INTERPRETER_RE.fullmatch(cmd) or cmd in RUNNERS) and not COMMAND["lenient"] and COMMAND["written"]:
+        # A python/node/perl/ruby script written and run in one command has no content to read yet, and it can
+        # spell a push or a protected path in pieces. Block it when the command mentions one.
+        for a in plain:
+            if (resolve(expand_home(a), cwd) in COMMAND["written"] and not re.search(r"[$`]", a)
+                    and (looks_protected(COMMAND["text"]) or re.search(r"\bpush\b", COMMAND["text"]))):
+                block("script %s is written and run in one command, so its content cannot be checked "
+                      "(create it with the file edit tool first, then run it)" % a)
     if INTERPRETER_RE.fullmatch(cmd) and not COMMAND["lenient"] and any(
             is_op(t) and t.lstrip("0123456789") in ("<<", "<<-") for t in orig):
         # The script comes from this segment's own heredoc: judge its body, not the rest of the command.
@@ -2264,6 +2358,7 @@ def check_command(cmd, cwd, depth=0, indirect=False):
     if depth == 0:
         COMMAND["text"] = cmd
         COMMAND["written"] = set()
+        COMMAND["head_unknown"] = False
     for sub in subs:
         check_command(sub, cwd, depth + 1, indirect)
     cur, stack = cwd, []

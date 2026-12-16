@@ -1,6 +1,6 @@
 # Headless kiro-cli capabilities (probe)
 
-Probed in the `kr run` runtime on 2026-12-03 with kiro-cli 3.8.1 (`kiro-cli --version`), authenticated by API key. All experiments ran in a throwaway git repo at `/tmp/probe`, with a bare repo at `/tmp/probe-remote.git` as a push target. Nothing in this repository was touched except this file. Each experiment is a real headless run (`kiro-cli chat --no-interactive --trust-workspace ...`), and results are what the run printed or what the marker file and remote showed.
+Probed in the `ns run` runtime on 2026-12-03 with kiro-cli 3.8.1 (`kiro-cli --version`), authenticated by API key. All experiments ran in a throwaway git repo at `/tmp/probe`, with a bare repo at `/tmp/probe-remote.git` as a push target. Nothing in this repository was touched except this file. Each experiment is a real headless run (`kiro-cli chat --no-interactive --trust-workspace ...`), and results are what the run printed or what the marker file and remote showed.
 
 Each experiment ran once. The model's replies are nondeterministic, so tests that depend on the model's behavior are noted as such.
 
@@ -71,7 +71,7 @@ Each experiment ran once. The model's replies are nondeterministic, so tests tha
 | Block `git push` to `main` | `deniedCommands = ["git push .*"]` or a shell `preToolUse` hook that exits 2 when the command matches. Both blocked a push to a feature branch in the probe. | The probe only matched on the command text. Variants such as `git -C dir push`, aliases, or a script that pushes were not tested (unverified). A narrower rule for `main` was not tested. Server-side branch protection is the only control that does not depend on the agent config. The task's token is already limited to forks, so it cannot protect the fork's `main`. |
 | Rules written in steering or `agent.md` | Models followed them in these runs (refused a push to `main`). | Not enforced by the runtime. One run is not evidence of reliability. |
 
-Requirements to make the enforcement real in `kr run`:
+Requirements to make the enforcement real in `ns run`:
 - The job must start `kiro-cli chat` with `--agent <name>`, and the agent file must be present in the worktree or the user's agent directory. Today, `kr` selecting no agent means no hooks or deny rules apply. How `kr` launches kiro-cli was not inspected here (unverified).
 - Choose the engine on purpose. `-a` moves the run to v3, rewrites agent files in place and leaves `.bak` files, so commit hygiene needs a check.
 - Test the final config with the same kind of probe (a marker file and a bare remote) before relying on it.

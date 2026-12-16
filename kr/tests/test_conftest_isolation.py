@@ -9,10 +9,10 @@ from conftest import skip_on_old_python
 
 
 def test_config_dir_is_a_temp_dir():
-    from kiro_remote.config import config_dir
+    from nightshift.config import config_dir
 
     assert Path(os.environ["KR_CONFIG_DIR"]) == config_dir()
-    assert config_dir() != Path.home() / ".kiro-remote"
+    assert config_dir() not in (Path.home() / ".kiro-remote", Path.home() / ".nightshift")
 
 
 def test_skip_only_wrapper_files_on_old_python():

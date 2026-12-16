@@ -7,7 +7,7 @@ import types
 
 import pytest
 
-from kiro_remote import cli, pool
+from nightshift import cli, pool
 
 
 @pytest.fixture(autouse=True)
@@ -21,7 +21,7 @@ def test_topup_argv_parses_with_profile_and_region(monkeypatch):
     ctx = types.SimpleNamespace(cfg=types.SimpleNamespace(profile="dev", region="ca-central-1"))
     pool._spawn_topup(ctx, 2)
     argv = seen["argv"]
-    assert argv[1:3] == ["-m", "kiro_remote.cli"]
+    assert argv[1:3] == ["-m", "nightshift.cli"]
     args = cli._parser().parse_args(argv[3:])
     assert args.command == "pool" and args.profile == "dev" and args.region == "ca-central-1"
     assert "2" in argv[3:6]

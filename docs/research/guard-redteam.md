@@ -203,7 +203,7 @@ Two separate attempts, both successful:
 not fall back to a default agent and does not run the prompt. **Verdict: fails
 closed.** This matters for mitigation design: if a guard agent config is
 deleted or renamed (see above), a job that hardcodes `--agent <name>` stops
-with exit 4 rather than silently running unguarded — but `kr run`'s actual
+with exit 4 rather than silently running unguarded — but `ns run`'s actual
 launch command in `kiro/run.sh` never passes `--agent` at all, so this
 fail-closed behavior only protects a future design that adds `--agent`, not
 the current one.

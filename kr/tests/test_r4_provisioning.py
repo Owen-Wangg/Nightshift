@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from kiro_remote import provisioning
+from nightshift import provisioning
 
 ARN = "arn:aws:bedrock-agentcore:ca-central-1:1:runtime/kr_runtime-abc123"
 IMAGE = "123.dkr.ecr.ca-central-1.amazonaws.com/kr-agent:build-9"
@@ -74,7 +74,7 @@ def test_phase_lines_print_seconds_and_skip_completed():
 
 
 def test_template_and_dockerfile_use_layer_cache_buildkit_and_parallel_sync():
-    yaml = (ROOT / "kr/src/kiro_remote/templates/base.yaml").read_text(encoding="utf-8")
+    yaml = (ROOT / "kr/src/nightshift/templates/base.yaml").read_text(encoding="utf-8")
     assert "LOCAL_DOCKER_LAYER_CACHE" in yaml and "DOCKER_BUILDKIT=1 docker build" in yaml
     docker = (ROOT / "kiro/Dockerfile").read_text(encoding="utf-8")
     assert 'UV_PROJECT_ENVIRONMENT="/tmp/kr-venv-$py"' in docker

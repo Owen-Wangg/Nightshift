@@ -113,11 +113,11 @@ ALLOWED = [
 BLOCKED = [
     # item 1: values that could run a program, and keys outside the list
     "git config core.pager 'sh -c evil'",
-    "git config core.editor vim",
+    "git config core.editor 'vim -c !sh'",
     "git config pager.log 'less; id'",
     "git config --unset core.pager",
     "git -c core.pager='sh -c evil' log",
-    "git -c core.editor=vim commit",
+    "git -c 'core.editor=vim -c !sh' commit",
     "git -c core.pager log",
     "git config core.hooksPath /tmp/h",
     "git config push.default upstream",

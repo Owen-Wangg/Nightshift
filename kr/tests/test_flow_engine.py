@@ -8,9 +8,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote import flow as f
-from kiro_remote.config import Config, KrError
+from nightshift import commands as c
+from nightshift import flow as f
+from nightshift.config import Config, KrError
 
 REPO = types.SimpleNamespace(slug="o/r", to_json=lambda: {"slug": "o/r", "upstream": "u", "fork": "f"})
 EXEC_REPO = {"slug": "o/r", "upstream": "u", "remotes": {}}
@@ -72,7 +72,7 @@ def test_unknown_engines_are_listed_with_the_other_problems():
     text = str(error.value)
     for where in ("engine: 'gpt'", "planner.engine: 3", "reviewer.engine: ''", "tasks[2].engine: ['kiro']", "goal:"):
         assert where in text
-    assert "kiro, claude" in text
+    assert "claude, kiro" in text
 
 
 def test_engine_is_allowed_in_planner_reviewer_and_tasks_only():
@@ -169,7 +169,7 @@ class Remote:
         pass
 
 
-@pytest.mark.parametrize("default", ["kiro", "claude"])
+@pytest.mark.parametrize("default", ["claude", "kiro"])
 def test_starter_puts_each_request_engine_in_its_spec_and_job_record(ctx, monkeypatch, default):
     monkeypatch.setenv("KR_ENGINE", default)
     calls = []

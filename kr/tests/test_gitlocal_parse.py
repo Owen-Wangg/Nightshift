@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from kiro_remote.gitlocal import detect_repo, parse_github, repo_spec, snapshot_bundle
+from nightshift.gitlocal import detect_repo, parse_github, repo_spec, snapshot_bundle
 
 
 @pytest.mark.parametrize("url", [
@@ -219,7 +219,7 @@ def test_snapshot_sweeps_stale_snapshot_refs_only(repo):
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX file modes")
 def test_snapshot_bundle_is_never_created_readable_by_others(repo, monkeypatch):
     """The bundle must be private from the moment git creates it, not after a later chmod."""
-    from kiro_remote import gitlocal
+    from nightshift import gitlocal
     seen = []
     real = gitlocal._git
 

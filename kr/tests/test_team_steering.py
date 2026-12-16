@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import provisioning as p
-from kiro_remote.config import KrError
+from nightshift import provisioning as p
+from nightshift.config import KrError
 
 KIRO = Path(__file__).resolve().parents[2] / "kiro"
 DOCKERFILE = (KIRO / "Dockerfile").read_text(encoding="utf-8")

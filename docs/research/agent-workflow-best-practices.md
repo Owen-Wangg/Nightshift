@@ -1,10 +1,10 @@
-# Agent Workflow Best Practices for `kr run`
+# Agent Workflow Best Practices for `ns run`
 
 ## Scope and method
 
 This note covers eight research angles: orchestrator-worker patterns, context and handoff design, reviewers and judges, fix loops and stopping, observability and evaluation, multi-agent failure modes, git and parallelism, and human-in-the-loop controls on Kiro and AgentCore. Sources are vendor engineering posts, framework documentation, and arXiv papers, mostly from 2024-2026, with some older foundational papers (for example 2023 work on self-refinement and self-correction). Many papers were read only at abstract level, and the OWASP pages only at the intro level. Google ADK and AG2 documentation could not be verified and are not used. Claims marked **(inference)** are the authors' judgment, not findings from a source. Numbers come from the cited sources and often reflect one benchmark or one vendor's internal evaluation, so treat them as indicative.
 
-Repo context: `kr run` starts a headless kiro-cli job in an AgentCore microVM, on a fresh git worktree at the latest upstream default branch. The agent pushes an `agent/*` branch to the developer's fork and prints a compare link. It does not open PRs, and `gh` is not available. The worktree is deleted when the session ends, so work must be committed and pushed first. Several `kr run` tasks can run at once (`docs/user-guide.md`, `docs/architecture-deep-dive.md`).
+Repo context: `ns run` starts a headless kiro-cli job in an AgentCore microVM, on a fresh git worktree at the latest upstream default branch. The agent pushes an `agent/*` branch to the developer's fork and prints a compare link. It does not open PRs, and `gh` is not available. The worktree is deleted when the session ends, so work must be committed and pushed first. Several `ns run` tasks can run at once (`docs/user-guide.md`, `docs/architecture-deep-dive.md`).
 
 ## Ranked practices
 
@@ -94,9 +94,9 @@ Repo context: `kr run` starts a headless kiro-cli job in an AgentCore microVM, o
 - Shared mutable state with no ownership, such as several agents writing the same progress file **(inference)**.
 - Putting message content or PII in traces or baggage by default; OTel marks content capture as opt-in and suggests references.
 
-## Recommended loop for `kr run`
+## Recommended loop for `ns run`
 
-Default: **one agent** works the task on the `kr run` worktree, runs tests, commits, pushes `agent/<name>`, and prints the compare link. Use the loop below only when the task splits cleanly into independent parts (for example separate modules with their own tests), is large enough to exceed one context, or benefits from an independent review. Do not use it for small fixes, tightly coupled changes, refactors across shared files, or exploratory debugging.
+Default: **one agent** works the task on the `ns run` worktree, runs tests, commits, pushes `agent/<name>`, and prints the compare link. Use the loop below only when the task splits cleanly into independent parts (for example separate modules with their own tests), is large enough to exceed one context, or benefits from an independent review. Do not use it for small fixes, tightly coupled changes, refactors across shared files, or exploratory debugging.
 
 The loop is a design **(inference)** assembled from the sources above. It has not been run in this repo. Whether kiro-cli in the headless runtime can spawn subagents with the isolation described is **unverified**; check the installed version before relying on it.
 
@@ -153,13 +153,13 @@ Keep `features.json` as structured data with a `passes` flag (from the long-runn
 
 `kiro/steering/agent.md` sets the rules (fork-based push, `agent/*` branches, no force push, no pushes to default branches, no pipeline edits, no cloud changes). Kiro's docs describe steering as guidance the model should follow, and note that custom agents do not auto-load it (https://kiro.dev/docs/steering/). A model can ignore it. Hard guarantees must come from permissions, credentials and checks outside the model.
 
-Where enforcement could go. **All of this is unverified for the headless kiro-cli runtime in `kr run`**; confirm each against the installed version and the image before relying on it.
+Where enforcement could go. **All of this is unverified for the headless kiro-cli runtime in `ns run`**; confirm each against the installed version and the image before relying on it.
 
 - **Kiro hooks** (PreToolUse, PostFileSave, Stop): could block `git push` to protected branches, `--force`, or edits to `.github/workflows/` and test files. Whether hooks run in headless mode is unverified. Source: https://kiro.dev/docs/hooks/
-- **Custom agent permissions:** `tools` plus `permissions.rules` allow/deny lists could limit a reviewer to read tools, and `subagent/<name>` entries can restrict what an agent may spawn. The docs advise avoiding `"*"` in tools. Whether `kr run` can select a custom agent is unverified. Source: https://kiro.dev/docs/custom-agents/configuration-reference/
+- **Custom agent permissions:** `tools` plus `permissions.rules` allow/deny lists could limit a reviewer to read tools, and `subagent/<name>` entries can restrict what an agent may spawn. The docs advise avoiding `"*"` in tools. Whether `ns run` can select a custom agent is unverified. Source: https://kiro.dev/docs/custom-agents/configuration-reference/
 - **Credentials, not prompts, as the real boundary:** the push token is scoped to the developer's fork and cannot reach `<UPSTREAM_OWNER>/*`, which is the actual guard on upstream. The runtime role has no deploy rights by default. AgentCore documents that execution-role credentials are readable by code inside the VM, so keep that role least-privilege. Sources: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-security-best-practices.html , https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/identity.html
 - **AgentCore Policy** (Cedar) applies to tool calls through AgentCore Gateway only; direct SDK or shell calls bypass it. It offers a LOG_ONLY mode before ENFORCE. It likely does not cover git or shell commands inside the microVM **(inference)**. Sources: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy.html , https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-temporal.html
-- **Specs as approval phases:** Kiro specs (requirements, design, tasks) give human approval gates for interactive work; Quick Spec has none. A headless `kr run` has no such gate except the compare-link PR. Source: https://kiro.dev/docs/specs/
+- **Specs as approval phases:** Kiro specs (requirements, design, tasks) give human approval gates for interactive work; Quick Spec has none. A headless `ns run` has no such gate except the compare-link PR. Source: https://kiro.dev/docs/specs/
 - **Runtime sessions** are one microVM per session and ephemeral, which limits blast radius but also means unpushed work is lost. Source: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-sessions.html
 
 ## Observability and evaluation
@@ -176,7 +176,7 @@ Where enforcement could go. **All of this is unverified for the headless kiro-cl
 - Tool and interface design affects agent performance (SWE-agent ACI). Source: https://arxiv.org/abs/2405.15793
 - Other loop papers: Reflexion https://arxiv.org/abs/2303.11366 , Self-Refine (about 20% absolute gain on subjective tasks) https://arxiv.org/abs/2303.17651 , SCoRe https://arxiv.org/abs/2409.12917 . Self-Correction Bench reports a 64.5% blind-spot rate in non-reasoning open models, cut 89.3% by appending "Wait".
 - Framework notes: OpenAI Agents SDK distinguishes handoffs (control transfers) from agent-as-tool (caller keeps control) and offers `input_filter` https://openai.github.io/openai-agents-python/handoffs/ . AutoGen SelectorGroupChat shares full history and its cost grows with turns https://microsoft.github.io/autogen/stable/user-guide/agentchat-user-guide/selector-group-chat.html . CrewAI hierarchical mode has a manager that validates results, delegation off by default, and still runs roughly sequentially https://docs.crewai.com/en/learn/hierarchical-process . Claude Code subagents have their own context, tool allow/deny, `maxTurns` and worktree isolation https://code.claude.com/docs/en/sub-agents .
-- Merge and PR tooling: GitHub merge queue requires workflows to trigger on `merge_group`; Copilot cloud agent opens one PR per task. `kr run` instead hands the human a compare link. Sources: https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue , https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/create-a-pr
+- Merge and PR tooling: GitHub merge queue requires workflows to trigger on `merge_group`; Copilot cloud agent opens one PR per task. `ns run` instead hands the human a compare link. Sources: https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue , https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/create-a-pr
 
 ## Known gaps
 

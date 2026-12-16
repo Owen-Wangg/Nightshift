@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import types
 
-from kiro_remote import remote as r
+from nightshift import remote as r
 
 
 def frame(channel, payload=b""):

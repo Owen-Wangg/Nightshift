@@ -10,7 +10,7 @@ from importlib import resources
 import pytest
 from office_mod_helper import check_module_is_served_and_registers
 
-SOURCE = resources.files("kiro_remote").joinpath("office_static", "m-bubble.js").read_text(encoding="utf-8")
+SOURCE = resources.files("nightshift").joinpath("office_static", "m-bubble.js").read_text(encoding="utf-8")
 
 DRIVER = r"""
 const mods = [];

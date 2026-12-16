@@ -22,7 +22,7 @@ from importlib import resources
 import pytest
 from test_office import BUCKET, DEV, J1, J2, StubS3, finished_job, put_live, running_job
 
-from kiro_remote import office
+from nightshift import office
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KR_BROWSER_TESTS") != "1" or not shutil.which("playwright-cli"),
@@ -187,7 +187,7 @@ def console_errors(browser) -> int:
 
 # ------------------------------------------------------------------ the module system (window.krOffice)
 # every office_static/m-NAME.js is a module, so a new file needs no edit here
-STUBS = sorted(p.name[2:-3] for p in resources.files("kiro_remote").joinpath("office_static").iterdir() if p.name.startswith("m-") and p.name.endswith(".js"))
+STUBS = sorted(p.name[2:-3] for p in resources.files("nightshift").joinpath("office_static").iterdir() if p.name.startswith("m-") and p.name.endswith(".js"))
 
 
 def open_demo(browser, base, tail: str = ""):

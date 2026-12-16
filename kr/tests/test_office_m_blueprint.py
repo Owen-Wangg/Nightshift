@@ -14,9 +14,9 @@ from office_mod_helper import STATIC, check_module_is_served_and_registers
 from test_flow import EXEC_REPO, REPO, FakeRemote, ctx  # noqa: F401  (ctx is a fixture)
 from test_office import BUCKET, DEV, J1, StubS3, finished_job
 
-from kiro_remote import commands as c
-from kiro_remote import flow as f
-from kiro_remote import office
+from nightshift import commands as c
+from nightshift import flow as f
+from nightshift import office
 
 
 def test_m_blueprint_is_served_and_registers():

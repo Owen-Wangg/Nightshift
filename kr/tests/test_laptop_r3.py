@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import aws, gitlocal, ship
-from kiro_remote.config import KrError
+from nightshift import aws, gitlocal, ship
+from nightshift.config import KrError
 
 DET = {"fork": "me/r", "upstream": "o/r", "fork_remote": "origin", "upstream_remote": "upstream"}
 

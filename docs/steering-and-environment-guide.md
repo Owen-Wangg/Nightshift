@@ -13,9 +13,9 @@ Amazon Bedrock AgentCore provides the runtime environment where Kiro can execute
 
 Together, these components create a consistent, secure, and reliable development environment.
 
-> **Engines.** This guide is written around Kiro, one of the two engines `kr` runs. The other, Claude Code on Amazon Bedrock (the default), receives the same steering instructions (always-on files in its system prompt, manual files listed for it to read on demand) and needs no API key, because it signs in with the runtime's IAM role. Only Kiro reads a repository's own steering folder and Kiro settings; Claude Code jobs ignore the repository's Kiro and Claude settings and MCP servers and get only its `CLAUDE.md`, as project notes. Per-project context for a Claude job goes in `CLAUDE.md` or the prompt. See [Choosing an engine](user-guide.md#choosing-an-engine).
+> **Engines.** This guide is written around Kiro, one of the two engines `ns` runs. The other, Claude Code on Amazon Bedrock (the default), receives the same steering instructions (always-on files in its system prompt, manual files listed for it to read on demand) and needs no API key, because it signs in with the runtime's IAM role. Only Kiro reads a repository's own steering folder and Kiro settings; Claude Code jobs ignore the repository's Kiro and Claude settings and MCP servers and get only its `CLAUDE.md` and `AGENTS.md`, as project notes (the Kiro engine receives them in its prompt too). Per-project context for a Claude job goes in `CLAUDE.md`, `AGENTS.md` or the prompt. See [Choosing an engine](user-guide.md#choosing-an-engine).
 
-> **How this repository (`kr`) does it.** The sections on environment variables are general background. In `kr`, you do not set `GITHUB_TOKEN`, `KIRO_API_KEY` or `AWS_PROFILE` in the runtime. `kr onboard` and `kr keys` store the GitHub token (and the Kiro key, if you use Kiro) in AgentCore Token Vault, and the runtime fetches them on demand with its IAM role. The runtime's AWS permissions come from that role (`--aws-access none|view`), not from a profile. The runtime's own settings (`AWS_REGION`, `GITHUB_USERNAME`, `KR_BUCKET` and similar) come from `developer.yaml`. See the [Security Guide](security-guide.md) and the [Architecture Deep Dive](architecture-deep-dive.md).
+> **How this repository (`ns`) does it.** The sections on environment variables are general background. In `ns`, you do not set `GITHUB_TOKEN`, `KIRO_API_KEY` or `AWS_PROFILE` in the runtime. `ns onboard` and `ns keys` store the GitHub token (and the Kiro key, if you use Kiro) in AgentCore Token Vault, and the runtime fetches them on demand with its IAM role. The runtime's AWS permissions come from that role (`--aws-access none|view`), not from a profile. The runtime's own settings (`AWS_REGION`, `GITHUB_USERNAME`, `KR_BUCKET` and similar) come from `developer.yaml`. See the [Security Guide](security-guide.md) and the [Architecture Deep Dive](architecture-deep-dive.md).
 
 ---
 
@@ -94,7 +94,7 @@ With steering files, Kiro starts each session with a clear understanding of how 
 
 ### **Inclusion modes and context cost**
 
-Every steering file with `inclusion: always` is sent on every turn. In this image `agent.md` uses it. A team's own files (added with `kr admin build-image --team-steering DIR`, see the [Modification Guide](modification-guide.md#team-steering-bundle)) stay always-on only if their front matter says `inclusion: always`; the Dockerfile sets every other team file to `inclusion: manual`, so it is not loaded unless the agent opens it. Keep domain guidance out of the always-on mode.
+Every steering file with `inclusion: always` is sent on every turn. In this image `agent.md` uses it. A team's own files (added with `ns admin build-image --team-steering DIR`, see the [Modification Guide](modification-guide.md#team-steering-bundle)) stay always-on only if their front matter says `inclusion: always`; the Dockerfile sets every other team file to `inclusion: manual`, so it is not loaded unless the agent opens it. Keep domain guidance out of the always-on mode.
 
 Measured with kiro-cli 3.8.1 in headless mode (`kiro-cli chat --no-interactive`, a throwaway `HOME`, a codeword in each file, one to three runs per row):
 
@@ -111,7 +111,7 @@ So headless, `auto` loads the file every turn and `fileMatch` did not fire. The 
 
 # **3\. Recommended Steering File Structure**
 
-A recommended project structure (for the Kiro engine; for Claude put the same content in the repository's `CLAUDE.md`):
+A recommended project structure (for the Kiro engine; for Claude put the same content in the repository's `CLAUDE.md` or `AGENTS.md`):
 
 .kiro/  
 └── steering/  
@@ -559,7 +559,7 @@ Recommended storage options:
 
 # **Python Connection Example**
 
-`kr` itself is the reference client. It uses `boto3` and the `bedrock-agentcore` package, and there is no `agentcore` package with an `AgentCoreClient`. A session is created implicitly the first time you invoke the runtime with a new `runtimeSessionId`:
+`ns` itself is the reference client. It uses `boto3` and the `bedrock-agentcore` package, and there is no `agentcore` package with an `AgentCoreClient`. A session is created implicitly the first time you invoke the runtime with a new `runtimeSessionId`:
 
 import uuid  
 import boto3
@@ -581,19 +581,19 @@ client.stop\_runtime\_session(
     runtimeSessionId=session\_id  
 )
 
-Commands and Kiro tasks run through the runtime shell (a WebSocket opened with the `bedrock-agentcore` package, see `kr/src/kiro_remote/remote.py`). Reusing the same `runtimeSessionId` reaches the same microVM until it ends.
+Commands and Kiro tasks run through the runtime shell (a WebSocket opened with the `bedrock-agentcore` package, see `kr/src/nightshift/remote.py`). Reusing the same `runtimeSessionId` reaches the same microVM until it ends.
 
 ---
 
 # **Resuming Existing Sessions**
 
-Reconnect with the stored session ID. While the session is alive, the same microVM answers. After it ends, the same ID starts a new, empty microVM, so work must be on shared storage (`/mnt/s3files`) or pushed to GitHub to survive. `kr` keeps the current session ID in its local state file.
+Reconnect with the stored session ID. While the session is alive, the same microVM answers. After it ends, the same ID starts a new, empty microVM, so work must be on shared storage (`/mnt/s3files`) or pushed to GitHub to survive. `ns` keeps the current session ID in its local state file.
 
 ---
 
 # **Configuring Session Duration**
 
-AgentCore sessions end after an idle timeout (`kr onboard --idle-timeout`, default 1 hour) and after a maximum lifetime (8 hours in `kr`). Plan work around those limits.
+AgentCore sessions end after an idle timeout (`ns onboard --idle-timeout`, default 1 hour) and after a maximum lifetime (8 hours in `ns`). Plan work around those limits.
 
 Short tasks:
 

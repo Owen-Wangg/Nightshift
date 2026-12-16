@@ -13,8 +13,8 @@ import pytest
 from test_commands import FakeRemote, FakeSnapshot, ctx, use_remote  # noqa: F401  (fixtures and helpers)
 from test_durable_results import load_kr_remote  # noqa: F401  (fixture kr_remote)
 
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift.config import KrError
 
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="kr-remote runs on Linux")
 

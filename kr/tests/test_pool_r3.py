@@ -8,10 +8,10 @@ import types
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote import pool, shard
-from kiro_remote.config import State
-from kiro_remote.shard import SessionRegistry, ShardResult
+from nightshift import commands as c
+from nightshift import pool, shard
+from nightshift.config import State
+from nightshift.shard import SessionRegistry, ShardResult
 
 SID = "kr-dev-" + "a" * 32
 
@@ -75,7 +75,7 @@ def test_failed_shard_session_is_stopped_not_pooled(monkeypatch):
     ctx.state.track_session(SID, "exec")
     ctx.state.save()
     pool.add(SID)
-    monkeypatch.setattr("kiro_remote.shard.claim", lambda *a, **k: None)
+    monkeypatch.setattr("nightshift.shard.claim", lambda *a, **k: None)
     reg = SessionRegistry(ctx, False, "o/r")
     cold = reg.new()
     reg.stop(cold, True, False)  # healthy (it ran) but the shard failed: its files are dirty

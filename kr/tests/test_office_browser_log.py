@@ -19,7 +19,7 @@ from test_office_browser import (  # noqa: F401 - the fixtures are used by name
     s3,
 )
 
-from kiro_remote import office
+from nightshift import office
 
 
 @pytest.fixture

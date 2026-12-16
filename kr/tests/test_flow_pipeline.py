@@ -6,7 +6,7 @@ import dataclasses
 
 from test_flow import FakeS3Jobs, FakeStarter, manifest
 
-from kiro_remote import flow as f
+from nightshift import flow as f
 
 
 class TimedStore(FakeS3Jobs):

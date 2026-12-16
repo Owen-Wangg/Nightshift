@@ -1,6 +1,6 @@
 """kr wait --report: the branch fallback must not read the VM workspace path as a branch."""
 
-from kiro_remote.wait import log_branch
+from nightshift.wait import log_branch
 
 
 def test_workspace_path_is_not_a_branch():

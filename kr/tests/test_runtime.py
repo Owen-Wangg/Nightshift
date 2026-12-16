@@ -137,7 +137,7 @@ def test_job_that_overruns_the_time_limit_is_stopped(kr_remote, tmp_path, monkey
 def test_framed_logs_round_trip_through_the_client_reader(kr_remote, tmp_path, monkeypatch, capsys):
     import io
 
-    from kiro_remote.commands import FramedReader
+    from nightshift.commands import FramedReader
 
     job = tmp_path / "jobs" / "job7"
     job.mkdir()
@@ -660,7 +660,7 @@ def test_framed_logs_for_an_unknown_job_is_an_error(kr_remote):
 
 
 def test_the_client_rejects_framed_output_that_lost_or_changed_a_block(kr_remote, tmp_path, monkeypatch):
-    from kiro_remote.commands import Desync, FramedReader
+    from nightshift.commands import Desync, FramedReader
 
     job = tmp_path / "jobs" / "job-q"
     job.mkdir()

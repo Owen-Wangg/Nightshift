@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 
-from kiro_remote import cli, extras
+from nightshift import cli, extras
 
 
 def test_completion_is_written_with_lf_even_when_stdout_translates_newlines(monkeypatch):

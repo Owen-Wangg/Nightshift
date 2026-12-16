@@ -6,8 +6,8 @@ import pytest
 from test_flow import FakeS3Jobs, manifest
 from test_flow_pipeline import TimedStarter, TimedStore
 
-from kiro_remote import flow as f
-from kiro_remote.config import KrError
+from nightshift import flow as f
+from nightshift.config import KrError
 
 
 class BlipReader:

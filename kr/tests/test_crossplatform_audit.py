@@ -6,7 +6,7 @@ import json
 import pathlib
 import zipfile
 
-from kiro_remote import config, provisioning
+from nightshift import config, provisioning
 
 
 def _cfg() -> dict:
@@ -66,6 +66,6 @@ def test_template_read_is_utf8_whatever_the_locale(monkeypatch):
         seen["encoding"] = encoding
         return real(self, encoding=encoding, errors=errors)
     monkeypatch.setattr(pathlib.Path, "read_text", spy)
-    name = next(p.name for p in provisioning.resources.files("kiro_remote").joinpath("templates").iterdir())
+    name = next(p.name for p in provisioning.resources.files("nightshift").joinpath("templates").iterdir())
     provisioning._template(name)
     assert seen.get("encoding") == "utf-8"

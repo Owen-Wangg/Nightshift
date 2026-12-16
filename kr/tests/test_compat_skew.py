@@ -12,8 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift.config import KrError
 
 SCRIPT = Path(__file__).resolve().parents[2] / "kiro" / "kr-remote"
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="kr-remote is Linux VM code")

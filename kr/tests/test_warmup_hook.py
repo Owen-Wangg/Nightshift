@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 KIRO = Path(__file__).resolve().parents[2] / "kiro"
-TEMPLATE = Path(__file__).resolve().parents[1] / "src" / "kiro_remote" / "templates" / "developer.yaml"
+TEMPLATE = Path(__file__).resolve().parents[1] / "src" / "nightshift" / "templates" / "developer.yaml"
 HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Warmup-Type"
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="runs in the Linux image")
@@ -164,5 +164,5 @@ def test_image_carries_the_warmup_script():
     assert "COPY --chown=root:root --chmod=0644 warmup.py /app/warmup.py" in (KIRO / "Dockerfile").read_text()
     assert "!warmup.py" in (KIRO / ".dockerignore").read_text().splitlines()
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    from kiro_remote import provisioning
+    from nightshift import provisioning
     assert "warmup.py" in provisioning._IMAGE_INCLUDE

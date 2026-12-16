@@ -7,8 +7,8 @@ import re
 import pytest
 import test_provisioning as tp
 
-from kiro_remote import provisioning as p
-from kiro_remote.config import KrError
+from nightshift import provisioning as p
+from nightshift.config import KrError
 
 TEMPLATES, FakeCloudFormation, sts_as = tp.TEMPLATES, tp.FakeCloudFormation, tp.sts_as
 onboarding = tp.onboarding  # the fixture, reused

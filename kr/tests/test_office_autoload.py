@@ -13,9 +13,9 @@ from pathlib import Path
 import pytest
 from test_office import call, s3, server  # noqa: F401  (fixtures)
 
-from kiro_remote import office
+from nightshift import office
 
-REAL = Path(str(resources.files("kiro_remote").joinpath("office_static")))
+REAL = Path(str(resources.files("nightshift").joinpath("office_static")))
 DROPPED = "m-zz-autoload-probe.js"
 
 

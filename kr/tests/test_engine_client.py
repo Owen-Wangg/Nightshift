@@ -1,4 +1,4 @@
-"""kr engine selection: --engine, KR_ENGINE, the saved default, spec.json, kr status and the credits hint."""
+"""ns engine selection: --engine, KR_ENGINE, the saved default, spec.json, kr status and the credits hint."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from unittest.mock import MagicMock
 import pytest
 from test_commands import JOB, FakeRemote, FakeS3, add_job, fan_file, s3_job, use_remote, use_s3
 
-from kiro_remote import cli, config
-from kiro_remote import commands as c
-from kiro_remote.config import JobRecord, KrError, State
+from nightshift import cli, config
+from nightshift import commands as c
+from nightshift.config import JobRecord, KrError, State
 
 
 @pytest.fixture
@@ -51,8 +51,8 @@ def test_engine_command_takes_an_optional_engine():
 def test_completion_lists_the_engine_command_and_flag_values():
     words, values = cli._completion_tables(cli._parser())
     assert "engine" in words[""] and "--engine" in words["run"] and "--engine" in words["resume"]
-    assert values["run --engine"] == ["kiro", "claude"]
-    assert values["fan --engine"] == ["kiro", "claude"]
+    assert values["run --engine"] == ["claude", "kiro"]
+    assert values["fan --engine"] == ["claude", "kiro"]
 
 
 # ------------------------------------------------------------------ precedence
@@ -104,7 +104,7 @@ def test_kr_engine_prints_and_saves(ctx, monkeypatch, capsys):
 
 def test_kr_engine_save_needs_an_onboarded_machine(tmp_path, monkeypatch):
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
-    with pytest.raises(KrError, match="kr onboard"):
+    with pytest.raises(KrError, match="ns onboard"):
         config.save_engine("claude")
 
 

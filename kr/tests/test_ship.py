@@ -9,9 +9,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from kiro_remote import ship
-from kiro_remote.cli import main
-from kiro_remote.config import KrError
+from nightshift import ship
+from nightshift.cli import main
+from nightshift.config import KrError
 
 ENV = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
@@ -405,7 +405,7 @@ def test_ship_requires_test_or_no_test():
 
 
 def test_cli_no_test_excludes_nothing_but_parses():
-    from kiro_remote.cli import _parser
+    from nightshift.cli import _parser
     args = _parser().parse_args(["ship", "agent/x", "--into", "integration/x", "--no-test"])
     assert args.no_test is True and args.test is None
 
