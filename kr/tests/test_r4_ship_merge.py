@@ -11,10 +11,10 @@ from pathlib import Path
 import pytest
 from test_merge import RESULT, _fake_job
 
-from kiro_remote import commands as c
-from kiro_remote import gitlocal, ship
-from kiro_remote import merge as m
-from kiro_remote.merge_remote import drop_stale_editables
+from nightshift import commands as c
+from nightshift import gitlocal, ship
+from nightshift import merge as m
+from nightshift.merge_remote import drop_stale_editables
 
 
 def _git(cwd, *args):

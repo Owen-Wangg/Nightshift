@@ -10,10 +10,10 @@ import test_commands as tc
 from botocore.exceptions import EndpointConnectionError
 from test_commands import BASE, FakeRemote, FakeS3, add_job, fan_file, use_remote, use_s3
 
-from kiro_remote import commands as c
-from kiro_remote import sessions as sess
-from kiro_remote.cli import main
-from kiro_remote.config import SessionRecord, State, config_dir
+from nightshift import commands as c
+from nightshift import sessions as sess
+from nightshift.cli import main
+from nightshift.config import SessionRecord, State, config_dir
 
 NOW = 1_000_000.0
 
@@ -665,8 +665,8 @@ def test_cli_passes_stop_when_done_and_timeout_to_fan(ctx, monkeypatch, tmp_path
 
 
 def test_within_lifetime_is_false_for_a_session_kr_stopped():
-    from kiro_remote.config import JobRecord
-    from kiro_remote.sessions import within_lifetime
+    from nightshift.config import JobRecord
+    from nightshift.sessions import within_lifetime
 
     state = State()
     state.add_job(JobRecord(id="j1", session="S1", mode="run", repo=None, summary="", started=time.time()))

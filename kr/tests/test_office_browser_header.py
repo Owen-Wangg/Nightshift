@@ -16,7 +16,7 @@ from test_office_browser import (  # noqa: F401 - the fixtures are used by name
     s3,
 )
 
-from kiro_remote import office
+from nightshift import office
 
 COUNTS = """(() => { const o = {}; document.querySelectorAll('#counts button.cnt').forEach(b => { o[b.dataset.state] = Number(b.textContent.split(' ').pop()); }); return o; })()"""
 

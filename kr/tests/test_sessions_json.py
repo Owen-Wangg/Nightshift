@@ -7,9 +7,9 @@ import threading
 import time
 from types import SimpleNamespace
 
-from kiro_remote import commands as c
-from kiro_remote import extras, output, sessions
-from kiro_remote.config import SessionRecord, State
+from nightshift import commands as c
+from nightshift import extras, output, sessions
+from nightshift.config import SessionRecord, State
 
 
 def _ctx(jobs):
@@ -29,7 +29,8 @@ def test_status_json_is_array_on_stdout_notes_on_stderr(monkeypatch, capsys):
     captured = capsys.readouterr()
     data = json.loads(captured.out)
     assert [j["id"] for j in data] == ["job-1", "job-2"]
-    assert list(data[0]) == ["id", "state", "mode", "started_at", "repo", "summary"]
+    assert list(data[0]) == ["id", "state", "mode", "started_at", "repo", "summary", "engine", "exit_code",
+                             "duration_s", "cost_usd", "cost_source", "failure_code", "failure_reason"]
     assert "S3 copy" in captured.err
 
 

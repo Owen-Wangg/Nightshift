@@ -10,9 +10,9 @@ from unittest.mock import MagicMock
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import commands as c
-from kiro_remote import extras
-from kiro_remote.config import Config, JobRecord
+from nightshift import commands as c
+from nightshift import extras
+from nightshift.config import Config, JobRecord
 
 JOB = "20260101-000000-abcd"
 
@@ -54,7 +54,7 @@ def ctx(tmp_path, monkeypatch):
 
 def test_cancel_finished_in_s3_opens_no_shell(ctx, monkeypatch, capsys):
     monkeypatch.setattr(extras, "_exit_code_in_s3", lambda *a: True)
-    monkeypatch.setattr("kiro_remote.sessions.session_ended", lambda *a: False)
+    monkeypatch.setattr("nightshift.sessions.session_ended", lambda *a: False)
     ctx.tool_session = MagicMock(side_effect=AssertionError("shell opened"))
     assert extras.cmd_cancel(ctx, JOB) == 0
     captured = capsys.readouterr()

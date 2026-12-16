@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from test_wait import J1, J2, Clock, FakeS3, ctx_for, key
 
-from kiro_remote import cli, wait
+from nightshift import cli, wait
 
 LOG = "Summary\nAdded retry to the uploader\nmore\nTo github.com:me/r.git\n * [new branch]      HEAD -> agent/retry-upload\ndone\n"
 
@@ -56,8 +56,8 @@ def test_cli_flags_parse():
 def test_fan_wait_conflicts_with_stop_when_done():
     import pytest
 
-    from kiro_remote import commands
-    from kiro_remote.config import KrError
+    from nightshift import commands
+    from nightshift.config import KrError
 
     with pytest.raises(KrError, match="--wait and --stop-when-done"):
         commands.cmd_fan(None, "p.txt", None, None, None, False, wait=True, stop_when_done=True)

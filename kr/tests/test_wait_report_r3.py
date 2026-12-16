@@ -8,7 +8,7 @@ import io
 from botocore.exceptions import ClientError
 from test_wait import J1, Clock, ctx_for, key
 
-from kiro_remote import wait
+from nightshift import wait
 
 
 def test_log_branch_ignores_fetch_blocks():

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from kiro_remote import cli, extras
-from kiro_remote import commands as c
+from nightshift import cli, extras
+from nightshift import commands as c
 
 
 def test_eof_hint_only_mentions_yes_for_offboard(monkeypatch, capsys):

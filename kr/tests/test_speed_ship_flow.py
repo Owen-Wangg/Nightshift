@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import types
 
-from kiro_remote import flow as f
-from kiro_remote import ship
-from kiro_remote.config import KrError
+from nightshift import flow as f
+from nightshift import ship
+from nightshift.config import KrError
 
 
 def fake(merged, push_fail_batch=False, calls=None):

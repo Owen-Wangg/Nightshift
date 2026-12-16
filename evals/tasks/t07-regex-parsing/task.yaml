@@ -1,0 +1,6 @@
+id: t07-regex-parsing
+prompt: "parse_duration() in durations.py ignores everything after the first unit, so 1h30m gives 3600. Fix it as the README describes and do not change the tests."
+test: "{python} -m unittest discover -s hidden -t . -q"
+timeout_min: 15
+max_usd: 1.00
+tags: [bugfix, regex, python]

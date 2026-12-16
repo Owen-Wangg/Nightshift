@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote.cli import main
+from nightshift.cli import main
 
 ROOT = Path(__file__).resolve().parents[2]
+# The command is `ns` (alias `night`); `kr` is the legacy alias. Docs may use any of the three as a prefix.
+CMD = r"(?:ns|night|kr)"
 README = ROOT / "README.md"
 USER_GUIDE = ROOT / "docs" / "user-guide.md"
 DOCS = [README, *sorted((ROOT / "docs").glob("*.md"))]
@@ -54,11 +56,11 @@ def test_user_guide_commands_exist_and_are_all_documented() -> None:
     top = _commands(_help())
     admin = _commands(_help("admin"))
     code = _code_text(USER_GUIDE)
-    used = set(re.findall(r"\bkr ([a-z][a-z-]*)", code))
+    used = set(re.findall(rf"\b{CMD} ([a-z][a-z-]*)", code))
     assert not used - set(top), f"user-guide.md lists commands missing from kr --help: {sorted(used - set(top))}"
-    used_admin = set(re.findall(r"\bkr admin ([a-z][a-z-]*)", code))
+    used_admin = set(re.findall(rf"\b{CMD} admin ([a-z][a-z-]*)", code))
     assert not used_admin - set(admin), f"unknown admin commands in user-guide.md: {sorted(used_admin - set(admin))}"
-    undocumented = [c for c in top if not re.search(rf"\bkr {c}\b", code)]
+    undocumented = [c for c in top if not re.search(rf"\b{CMD} {c}\b", code)]
     assert not undocumented, f"commands in kr --help not mentioned in user-guide.md: {undocumented}"
 
 
@@ -88,7 +90,7 @@ def test_readme_directory_tree_paths_exist() -> None:
 
 DIAGRAM = ROOT / "docs" / "media" / "architecture.drawio"
 DEEP_DIVE = ROOT / "docs" / "architecture-deep-dive.md"
-TEMPLATES = ROOT / "kr" / "src" / "kiro_remote" / "templates"
+TEMPLATES = ROOT / "kr" / "src" / "nightshift" / "templates"
 
 
 def _diagram() -> tuple[dict[str, str], list[tuple[str, str, str]]]:
@@ -180,7 +182,7 @@ def test_diagram_badges_match_walkthrough_steps() -> None:
 
 def test_deep_dive_says_kr_publishes_the_image_uri() -> None:
     step = re.search(r"^9\. .*$", DEEP_DIVE.read_text(encoding="utf-8"), re.MULTILINE)
-    assert step and "kr admin build-image" in step.group(0) and "/<prefix>/agent-image-uri" in step.group(0)
+    assert step and "ns admin build-image" in step.group(0) and "/<prefix>/agent-image-uri" in step.group(0)
 
 
 def _diagram_labels() -> str:
@@ -192,7 +194,7 @@ def _diagram_labels() -> str:
 
 
 def test_network_diagram_matches_base_template() -> None:
-    base = (ROOT / "kr" / "src" / "kiro_remote" / "templates" / "base.yaml").read_text(encoding="utf-8")
+    base = (ROOT / "kr" / "src" / "nightshift" / "templates" / "base.yaml").read_text(encoding="utf-8")
     labels = _diagram_labels()
     # Subnets are the first four /24 blocks of VpcCidr, in template order.
     assert re.search(r'VpcCidr:\s+Type: String\s+Default: "10\.40\.0\.0/16"', base)
@@ -247,13 +249,13 @@ def test_bg_flag_is_documented_only_for_commands_that_take_it() -> None:
     text = USER_GUIDE.read_text(encoding="utf-8")
     sentence = re.search(r"([^.\n]*`--bg`[^.\n]*)\.", text)
     assert sentence, "user-guide.md does not mention --bg"
-    documented = set(re.findall(r"`kr ([a-z]+)`", sentence.group(1)))
+    documented = set(re.findall(rf"`{CMD} ([a-z]+)`", sentence.group(1)))
     accepted = {c for c in _commands(_help()) if "--bg" in _help(c)}
     assert documented == accepted
 
 
 def test_developer_stack_name_in_docs_matches_code() -> None:
-    from kiro_remote.provisioning import Names
+    from nightshift.provisioning import Names
 
     stack = Names("<prefix>", "<name>").stack
     deployment = (ROOT / "docs" / "deployment-guide.md").read_text(encoding="utf-8")
@@ -354,7 +356,7 @@ def _subparsers(parser):
 
 
 def _flags_by_command() -> dict[str, set[str]]:
-    from kiro_remote.cli import _parser
+    from nightshift.cli import _parser
 
     flags: dict[str, set[str]] = {}
 
@@ -375,7 +377,7 @@ def test_documented_kr_flags_exist_in_cli() -> None:
         if doc.name == "changelog.md":
             continue  # history may name flags that were later renamed
         for line in _code_text(doc).splitlines():
-            for m in re.finditer(r"\bkr ((?:admin )?[a-z][a-z-]*)((?: +(?:--[a-z][a-z-]*|[A-Za-z0-9_.<>/:=-]+|\"[^\"]*\"))*)", line):
+            for m in re.finditer(rf"\b{CMD} ((?:admin )?[a-z][a-z-]*)((?: +(?:--[a-z][a-z-]*|[A-Za-z0-9_.<>/:=-]+|\"[^\"]*\"))*)", line):
                 cmd = m.group(1)
                 if cmd not in flags:
                     continue
@@ -394,7 +396,7 @@ def test_no_doc_runs_kr_stop_with_a_bare_session_id() -> None:
     for doc in [*DOCS, ROOT / "CONTRIBUTING.md"]:
         if doc.name in STOP_BARE_ID_PENDING:
             continue
-        for m in re.finditer(r"\bkr stop +(?:<[^>]+>|SESSION_ID|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)", doc.read_text(encoding="utf-8")):
+        for m in re.finditer(rf"\b{CMD} stop +(?:<[^>]+>|SESSION_ID|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)", doc.read_text(encoding="utf-8")):
             bad.append(f"{doc.name}: {m.group(0)}")
     assert not bad, f"kr stop takes --session SESSION_ID, not a bare ID: {bad}"
 
@@ -449,7 +451,7 @@ def test_scanner_table_matches_ci() -> None:
 def test_security_guide_states_residual_secret_risk() -> None:
     security = (ROOT / "docs" / "security-guide.md").read_text(encoding="utf-8")
     section = security.split("## Residual risk: secrets reachable from inside the runtime", 1)[1].split("\n## ", 1)[0]
-    for needle in ("git credential fill", "GetResourceApiKey", "fine-grained", "kr keys", "expiry"):
+    for needle in ("git credential fill", "GetResourceApiKey", "fine-grained", "ns keys", "expiry"):
         assert needle in section, needle
 
 

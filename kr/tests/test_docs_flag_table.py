@@ -14,7 +14,7 @@ def _table_rows(path: Path) -> list[tuple[str, str]]:
     """(first cell, rest of the row) of every table row whose first cell is a `kr ...` command."""
     rows = []
     for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.startswith("| `kr "):
+        if not re.match(r"\| `(?:ns|night|kr) ", line):
             continue
         cells = [c.strip() for c in line.strip().strip("|").split(" | ", 1)]
         if len(cells) == 2:
@@ -23,7 +23,7 @@ def _table_rows(path: Path) -> list[tuple[str, str]]:
 
 
 def _command(span: str) -> str | None:
-    m = re.match(r"kr ((?:admin )?[a-z][a-z-]*)", span)
+    m = re.match(r"(?:ns|night|kr) ((?:admin )?[a-z][a-z-]*)", span)
     return m.group(1) if m else None
 
 
@@ -82,5 +82,5 @@ def test_json_flags_are_in_their_rows() -> None:
     flags = _flags_by_command()
     for cmd in ("status", "sessions"):
         assert "--json" in flags[cmd]
-        row = next(rest for first, rest in _table_rows(USER_GUIDE) if f"`kr {cmd}`" in first)
+        row = next(rest for first, rest in _table_rows(USER_GUIDE) if any(f"`{p} {cmd}`" in first for p in ("ns", "night", "kr")))
         assert "--json" in row, f"the `kr {cmd}` row does not mention --json"

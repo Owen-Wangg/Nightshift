@@ -1,6 +1,6 @@
-# kr office rooms: state by place
+# ns office rooms: state by place
 
-Prototype of one variant for the canvas world of `kr office`. The page chrome (header chips, attention strip, More menu,
+Prototype of one variant for the canvas world of `ns office`. The page chrome (header chips, attention strip, More menu,
 panel, filters) is unchanged. Open it with `?demo=1&n=N` (N = 0, 1, 10, 30 ...).
 
 Pictures: the prototype screenshots (n=0, n=1, n=10, n=30 and a panel open) were removed when the final layout was built; the final layout is described in [docs/office.md](../office.md#places-where-a-job-stands-is-its-state). Open `?demo=1&n=N` to see any size.

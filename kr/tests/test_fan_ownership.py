@@ -3,8 +3,8 @@ import pytest
 import test_commands as tc
 from test_commands import FakeRemote, fan_file, use_remote
 
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift.config import KrError
 
 ctx = tc.ctx  # fixture shared with test_commands.py
 
@@ -62,7 +62,7 @@ def test_disjoint_and_undeclared_lines_start_without_the_flag(ctx, monkeypatch, 
 
 
 def test_allow_overlap_flag_reaches_cmd_fan(monkeypatch):
-    from kiro_remote import cli
+    from nightshift import cli
 
     seen = {}
     monkeypatch.setattr(c, "Context", lambda *a: object())

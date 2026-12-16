@@ -12,8 +12,8 @@ from botocore.exceptions import (
     TokenRetrievalError,
 )
 
-from kiro_remote import aws
-from kiro_remote import remote as r
+from nightshift import aws
+from nightshift import remote as r
 
 
 def _wake_with(monkeypatch, error, retry_seconds=150):
@@ -65,10 +65,10 @@ def test_hints_one_line_per_case(monkeypatch):
         "region": (InvalidRegionError(region_name="bad region"), "region"),
         "runtime": (ClientError({"Error": {"Code": "ResourceNotFoundException",
                                            "Message": "Runtime arn:x not found"}}, "InvokeAgentRuntime"),
-                    "kr onboard"),
+                    "ns onboard"),
         "stack": (ClientError({"Error": {"Code": "ValidationError",
                                          "Message": "Stack with id kr does not exist"}}, "DescribeStacks"),
-                  "kr onboard"),
+                  "ns onboard"),
     }
     for name, (error, needle) in cases.items():
         hint = aws.login_hint(error, "P")

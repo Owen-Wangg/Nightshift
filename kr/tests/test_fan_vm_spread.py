@@ -7,8 +7,8 @@ import types
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote.config import JobRecord, KrError, State
+from nightshift import commands as c
+from nightshift.config import JobRecord, KrError, State
 
 SID = "kr-dev-" + "a" * 32
 

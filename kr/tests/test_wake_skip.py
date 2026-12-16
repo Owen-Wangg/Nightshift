@@ -7,8 +7,8 @@ import asyncio
 import pytest
 from test_remote_shell import FakeClient, ScriptedShell
 
-from kiro_remote import remote as r
-from kiro_remote.config import KrError
+from nightshift import remote as r
+from nightshift.config import KrError
 
 
 class Shell(ScriptedShell):
@@ -124,7 +124,7 @@ def test_silent_second_shell_still_times_out_in_the_ready_phase(monkeypatch):
 
 
 def _ctx(known_up):
-    from kiro_remote import commands
+    from nightshift import commands
 
     ctx = object.__new__(commands.Context)
     ctx.boto, ctx.cfg, ctx._known_up = object(), type("Cfg", (), {"runtime_arn": "arn"})(), known_up
@@ -132,7 +132,7 @@ def _ctx(known_up):
 
 
 def test_only_the_session_fresh_before_the_command_is_known_up(monkeypatch):
-    from kiro_remote import commands
+    from nightshift import commands
 
     seen = []
     monkeypatch.setattr(commands, "Remote", lambda boto, arn, sid, known_up=False: seen.append((sid, known_up)))
@@ -143,8 +143,8 @@ def test_only_the_session_fresh_before_the_command_is_known_up(monkeypatch):
 
 
 def test_a_new_session_is_not_known_up_after_touch(tmp_path, monkeypatch):
-    from kiro_remote import commands
-    from kiro_remote.config import State
+    from nightshift import commands
+    from nightshift.config import State
 
     state = State()
     assert not state.session_is_fresh(3600)

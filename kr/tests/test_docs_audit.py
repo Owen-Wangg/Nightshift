@@ -17,10 +17,9 @@ def _row(text: str, parameter: str) -> list[str]:
 
 
 def test_parameters_kept_by_onboard_and_upgrade_are_documented_as_kept() -> None:
-    from kiro_remote import provisioning
+    from nightshift import provisioning
 
-    source = Path(provisioning.__file__).read_text(encoding="utf-8")
-    assert '"MaxLifetimeSeconds": None' in source and '"JobTimeoutSeconds": None' in source
+    assert {"MaxLifetimeSeconds", "JobTimeoutSeconds"} <= set(provisioning.DEVELOPER_PARAMETERS)
     text = _read("deployment-guide.md")
     for parameter in ("MaxLifetimeSeconds", "ActivityAlarmGbHours", "ActivityAlarmHourlyGbHours", "JobTimeoutSeconds"):
         cells = _row(text, parameter)
@@ -30,7 +29,7 @@ def test_parameters_kept_by_onboard_and_upgrade_are_documented_as_kept() -> None
 
 
 def test_build_image_documents_allow_dirty_and_source() -> None:
-    from kiro_remote.cli import _parser
+    from nightshift.cli import _parser
 
     admin = _parser().commands["admin"]
     build = admin._subparsers._group_actions[0].choices["build-image"]
@@ -49,7 +48,7 @@ def test_exit_code_4_lists_the_github_token_check() -> None:
 
 def test_readme_lists_every_client_module() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    line = next(item for item in readme.splitlines() if "src/kiro_remote/" in item)
-    for module in (ROOT / "kr" / "src" / "kiro_remote").glob("*.py"):
+    line = next(item for item in readme.splitlines() if "src/nightshift/" in item)
+    for module in (ROOT / "kr" / "src" / "nightshift").glob("*.py"):
         if module.stem != "__init__":
             assert module.stem in line, module.stem

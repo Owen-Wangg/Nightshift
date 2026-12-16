@@ -46,7 +46,7 @@ jobs:
       - name: Lint
         run: uv run --frozen ruff check .
       - name: Tests and coverage (floor set in pyproject.toml)
-        run: uv run --frozen pytest -q --cov=kiro_remote --cov-report=term-missing:skip-covered
+        run: uv run --frozen pytest -q --cov=nightshift --cov-report=term-missing:skip-covered
       - name: Dependency audit
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: uv run --frozen --project ../ci pip-audit --strict --progress-spinner off -r <(uv export --frozen --no-hashes --no-emit-project)
@@ -102,7 +102,7 @@ jobs:
       # so those checks are ignored: E3006 (unknown resource type), E3002 (unknown property),
       # W3037 (unknown IAM service prefix), W3005 (redundant DependsOn).
       - name: cfn-lint
-        run: uv run --frozen --project ci cfn-lint -i E3006 E3002 W3037 W3005 -- kr/src/kiro_remote/templates/*.yaml
+        run: uv run --frozen --project ci cfn-lint -i E3006 E3002 W3037 W3005 -- kr/src/nightshift/templates/*.yaml
       # Accepted for the shared base stack (see docs/security-guide.md, "Accepted scanner findings"):
       #   CKV_AWS_18  S3 server access logging is not enabled.
       #   CKV_AWS_158 log groups use the default encryption, not a customer KMS key.
@@ -110,7 +110,7 @@ jobs:
       #   CKV_AWS_51  ECR tags are mutable; the build re-pushes a tag.
       - name: Checkov
         run: >
-          uv run --frozen --project ci checkov -d kr/src/kiro_remote/templates --framework cloudformation
+          uv run --frozen --project ci checkov -d kr/src/nightshift/templates --framework cloudformation
           --compact --quiet --skip-check CKV_AWS_18,CKV_AWS_158,CKV_AWS_136,CKV_AWS_51
 
   sast:

@@ -14,7 +14,7 @@ from importlib import resources
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import cli, office
+from nightshift import cli, office
 
 DEV = "jane-doe"
 BUCKET = "bkt"
@@ -424,7 +424,7 @@ def test_only_get_is_allowed(server):
 
 
 def test_the_page_ships_inside_the_package():
-    page = resources.files("kiro_remote").joinpath("office_static", "index.html")
+    page = resources.files("nightshift").joinpath("office_static", "index.html")
     assert page.is_file() and "<html" in page.read_text(encoding="utf-8")
 
 
@@ -446,6 +446,7 @@ def test_bad_port_is_an_error(s3):
 
 def test_run_office_prints_the_url_opens_the_browser_and_stops_on_ctrl_c(s3, monkeypatch, capsys):
     opened = []
+    monkeypatch.setattr(office, "_can_open_browser", lambda: True)
     monkeypatch.setattr(office.webbrowser, "open", opened.append)
 
     def interrupt(self, *a, **k):
@@ -454,13 +455,13 @@ def test_run_office_prints_the_url_opens_the_browser_and_stops_on_ctrl_c(s3, mon
     monkeypatch.setattr(office.OfficeServer, "serve_forever", interrupt)
     assert office.run_office(s3, BUCKET, DEV, 0, True) == 0
     url = capsys.readouterr().out.strip()
-    assert url.startswith("http://127.0.0.1:") and "/?token=" in url and opened == [url]
+    assert url.startswith("http://127.0.0.1:") and "/open/" in url and "token" not in url and opened == [url]
     assert office.run_office(s3, BUCKET, DEV, 0, False) == 0 and opened == [url]
 
 
 def test_cli_office_passes_port_and_browser_flag(monkeypatch):
     seen = {}
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     class FakeCtx:
         def __init__(self, *a):
@@ -475,7 +476,7 @@ def test_cli_office_passes_port_and_browser_flag(monkeypatch):
 
 
 def test_cli_roles_match_the_commands_module():
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     assert cli.ROLE_CHOICES == c.ROLE_CHOICES
 
@@ -1027,7 +1028,7 @@ def test_result_json_with_odd_content_is_cleaned_or_ignored(server, s3):
     finished_job(s3, J1, "0", spec=RESULT_SPEC, log="x\n")
     put_result(s3, J1, status="weird", branch="not a branch!", head_branch=["x"], reason="r" * 1000, ended_at=True)
     job = api(server, "/api/jobs")[2]["jobs"][0]
-    assert job["result"] == {"status": None, "branch": None, "head_branch": None, "reason": "r" * office.RESULT_TEXT_CHARS,
+    assert job["result"] == {"usage": None, "status": None, "branch": None, "head_branch": None, "reason": "r" * office.RESULT_TEXT_CHARS,
                              "began_at": None, "ended_at": None, "diff": None}
     s3.put(J1, "result.json", "[1, 2")
     office_data = office.OfficeData(s3, BUCKET, DEV)
@@ -1257,8 +1258,8 @@ def test_session_endpoint_is_empty_without_a_source_or_when_the_source_fails(s3,
 def test_cmd_office_gives_the_server_a_reader_of_the_local_session_record(monkeypatch):
     import time as _time
 
-    from kiro_remote import commands as c
-    from kiro_remote.config import SessionRecord, State
+    from nightshift import commands as c
+    from nightshift.config import SessionRecord, State
 
     now = _time.time()
     state = State(session="sess-" + "a" * 40, sessions=[SessionRecord("sess-" + "a" * 40, now - 900, now - 700)])
@@ -1655,6 +1656,7 @@ def _stop_at_once(monkeypatch):
 
 def test_run_office_serves_when_no_browser_can_be_opened(s3, monkeypatch, capsys):
     served = []
+    monkeypatch.setattr(office, "_can_open_browser", lambda: True)
 
     def no_browser(url):
         raise office.webbrowser.Error("could not locate runnable browser")
@@ -1796,13 +1798,13 @@ def test_index_puts_the_script_nonce_on_the_style_tag(server):
     _, headers, body = call(server, "/?token=tok")
     nonce = re.search(r"style-src 'nonce-([\w-]+)'", headers["Content-Security-Policy"]).group(1)
     assert f'<style nonce="{nonce}">' in body.decode()
-    raw = resources.files("kiro_remote").joinpath("office_static/index.html").read_text(encoding="utf-8")
+    raw = resources.files("nightshift").joinpath("office_static/index.html").read_text(encoding="utf-8")
     assert "style=" not in raw
 
 
 def test_local_repo_slugs_come_from_the_remotes_of_the_current_repository(monkeypatch):
-    from kiro_remote import commands as c
-    from kiro_remote import gitlocal
+    from nightshift import commands as c
+    from nightshift import gitlocal
     monkeypatch.setattr(gitlocal, "repo_root", lambda: "root")
     monkeypatch.setattr(gitlocal, "github_remote_urls",
                         lambda root: ["https://github.com/Me/Repo.git", "https://github.com/Up/Repo.git"])
@@ -1815,6 +1817,6 @@ def test_local_repo_slugs_come_from_the_remotes_of_the_current_repository(monkey
 
 
 def test_the_page_marks_links_to_other_repositories_as_unverified():
-    js = resources.files("kiro_remote").joinpath("office_static/office.js").read_text(encoding="utf-8")
+    js = resources.files("nightshift").joinpath("office_static/office.js").read_text(encoding="utf-8")
     assert "trusted_repos" in js and "unverified link to" in js and "'Open ' + lk.repo" in js
 

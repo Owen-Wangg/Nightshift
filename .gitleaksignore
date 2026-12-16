@@ -5,3 +5,6 @@ a141b4cf43eca7616cf26459fcd5b335be0b4ed3:kr/tests/test_imp_gitlocal_office.py:aw
 a141b4cf43eca7616cf26459fcd5b335be0b4ed3:kr/tests/test_imp_gitlocal_office.py:aws-access-token:50
 a141b4cf43eca7616cf26459fcd5b335be0b4ed3:kr/tests/test_imp_gitlocal_office.py:private-key:41
 1633320b90b825d7f78021e0af72fc78272ef703:kr/tests/test_office_m_triage.py:generic-api-key:143
+
+# The same fixture after the 2026-12-17 history rewrite (commit ids changed, fingerprints include them).
+fb53b27793a4705488b597224200458469e5aec6:kr/tests/test_office_m_triage.py:generic-api-key:143

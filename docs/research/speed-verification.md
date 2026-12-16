@@ -59,10 +59,10 @@ Not in scope of this task; not measured.
 
 ## Tests
 
-`cd kr && uv run pytest -n auto -q`: 3548 passed, 158 skipped. Python 3.10 run of `test_remote_round3`, `test_runtime`, `test_audit_run_guard`, `test_live_runner`: 148 passed.
+`cd kr && uv run pytest -n auto -q`: 3548 passed, 158 skipped. Python 3.10 run of `test_kr_remote_locks_and_atomic_files`, `test_runtime`, `test_audit_run_guard`, `test_live_runner`: 148 passed.
 
 Tests changed because the behaviour changed:
-- `test_remote_round3.py`: the "start prunes after the job is placed" test now asserts `spawn_housekeeping` runs after `start_job` and no inline prune happens. New tests for the marker interval, the detached flags, a failing spawn, and `_prune`.
+- `test_kr_remote_locks_and_atomic_files.py`: the "start prunes after the job is placed" test now asserts `spawn_housekeeping` runs after `start_job` and no inline prune happens. New tests for the marker interval, the detached flags, a failing spawn, and `_prune`.
 - `test_runtime.py`: the `kr_remote` fixture sets a fresh marker so tests do not spawn a process. The "runs on start" test now checks that start leaves the old folder and that `housekeeping()` removes it.
 - `test_live_runner.py`: clears the marker before the third start and waits (up to 15 s) for the detached prune.
 - `test_audit_run_guard.py`: new source-order test for the overlapped check.

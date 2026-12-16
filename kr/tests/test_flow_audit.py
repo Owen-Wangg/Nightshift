@@ -6,8 +6,8 @@ import types
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import flow
-from kiro_remote.config import KrError
+from nightshift import flow
+from nightshift.config import KrError
 
 
 @pytest.mark.parametrize("a,b", [("src", "src/ui/**"), ("src/ui/**", "src"), ("src/", "src/ui/*.py")])

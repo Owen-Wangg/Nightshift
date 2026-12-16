@@ -7,8 +7,8 @@ import types
 import pytest
 from botocore.exceptions import SSOTokenLoadError
 
-from kiro_remote import commands as c
-from kiro_remote.config import State
+from nightshift import commands as c
+from nightshift.config import State
 
 SESSION = "kr-me-" + "a" * 32
 
@@ -51,7 +51,7 @@ def test_failed_start_with_expired_login_names_the_fix(monkeypatch):
 
 
 def test_command_typo_suggests_the_command(capsys):
-    from kiro_remote import cli
+    from nightshift import cli
 
     with pytest.raises(SystemExit) as caught:
         cli.main(["runn", "hi"])
@@ -60,7 +60,7 @@ def test_command_typo_suggests_the_command(capsys):
 
 
 def test_unrelated_word_gets_no_suggestion(capsys):
-    from kiro_remote import cli
+    from nightshift import cli
 
     with pytest.raises(SystemExit) as caught:
         cli.main(["zzzzzz"])

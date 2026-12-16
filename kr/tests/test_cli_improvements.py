@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from kiro_remote import cli, extras
-from kiro_remote.config import KrError
+from nightshift import cli, extras
+from nightshift.config import KrError
 
 
 def _script():
@@ -96,4 +96,4 @@ def test_unexpected_error_points_to_debug_and_report(capsys, monkeypatch):
             patch.object(cli.Config, "load", side_effect=KrError("none")):
         assert cli.main(["whoami"]) == 2
     err = capsys.readouterr().err
-    assert "KR_DEBUG=1" in err and "issues" in err
+    assert "KR_DEBUG=1" in err and "issue tracker" in err

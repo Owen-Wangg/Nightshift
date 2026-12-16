@@ -1,4 +1,4 @@
-"""Tests for kr doctor with stubbed AWS clients (no real AWS calls)."""
+"""Tests for ns doctor with stubbed AWS clients (no real AWS calls)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from kiro_remote import doctor
-from kiro_remote.config import Config, State
+from nightshift import doctor
+from nightshift.config import Config, State
 
 RUNTIME_ARN = "arn:aws:bedrock-agentcore:ca-central-1:123456789012:runtime/kr_runtime-abc123"
 IMAGE_OLD = "123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-4"
@@ -110,12 +110,13 @@ def test_report_counts_only_failures_and_prints_the_fix(capsys):
     assert "[FAIL] broken\n         fix: fix it\n" in out
 
 
-def test_missing_settings_fails_with_onboard_hint(tmp_path, monkeypatch, capsys):
+def test_corrupt_settings_fail_with_onboard_hint(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.json").write_text("not json")
     assert run() == 1
     out = capsys.readouterr().out
-    assert "[FAIL] Settings not found" in out
-    assert "Run `kr onboard`" in out
+    assert "[FAIL] Settings can't be used" in out
+    assert "run `ns onboard`" in out
 
 
 def test_quick_run_passes_when_everything_is_fine(env, capsys):
@@ -171,7 +172,7 @@ def test_runtime_in_bad_state_fails(env, capsys):
     assert run() == 1
     out = capsys.readouterr().out
     assert "[FAIL] Runtime kr_runtime: CREATE_FAILED" in out
-    assert "Run `kr upgrade`" in out
+    assert "Run `ns upgrade`" in out
 
 
 def test_runtime_without_sizing_says_default(env, capsys):
@@ -187,7 +188,7 @@ def test_runtime_lookup_error_fails_and_uses_the_runtime_id(env, capsys):
     assert control.calls["get_agent_runtime"] == [{"agentRuntimeId": "kr_runtime-abc123"}]
     out = capsys.readouterr().out
     assert "[FAIL] Runtime" in out
-    assert "not found. Run `kr onboard` again." in out
+    assert "not found. Run `ns onboard` again." in out
     assert "Image:" not in out  # nothing to compare against
 
 
@@ -196,7 +197,7 @@ def test_outdated_image_warns(env, capsys):
     assert run() == 0
     out = capsys.readouterr().out
     assert "[warn] Image: " in out and "; newer one available (" in out
-    assert "fix: kr upgrade" in out
+    assert "fix: ns upgrade" in out
 
 
 def test_image_parameter_error_is_a_warning(env, capsys):
@@ -219,7 +220,7 @@ def test_upload_failure_fails_with_permissions_hint(env, capsys):
     env["clients"]["s3"] = Stub(put_object=RuntimeError("AccessDenied"), delete_object={})
     assert run() == 1
     out = capsys.readouterr().out
-    assert "[FAIL] Upload access for kr exec" in out
+    assert "[FAIL] Upload access for ns exec" in out
     assert "Ask an AWS admin for s3:PutObject and s3:DeleteObject" in out
 
 
@@ -261,7 +262,7 @@ class FakeRemote:
 @pytest.fixture
 def remote(env, monkeypatch):
     """Replace commands.Context so the runtime session returns a configurable report."""
-    from kiro_remote import commands
+    from nightshift import commands
 
     box = {"report": {}, "remote": None, "error": None}
 
@@ -322,9 +323,9 @@ def test_missing_storage_and_kiro_key_fail(env, remote, capsys):
     assert run(quick=False) == 1
     out = capsys.readouterr().out
     assert "[FAIL] Shared storage mounted at /mnt/s3files" in out
-    assert "Run `kr upgrade`; if it still fails, check the developer stack's access point and runtime role." in out
+    assert "Run `ns upgrade`; if it still fails, check the developer stack's access point and runtime role." in out
     assert "[FAIL] Kiro API key (kiro-api-key in Token Vault) is missing" in out
-    assert "Run `kr keys` and paste a new Kiro API key" in out
+    assert "Run `ns keys` and paste a new Kiro API key" in out
     assert "2 problem(s) found." in out
 
 
@@ -333,7 +334,7 @@ def test_missing_github_token_fails(env, remote, capsys):
     assert run(quick=False) == 1
     out = capsys.readouterr().out
     assert "[FAIL] GitHub token (github-pat in Token Vault)" in out
-    assert "fix: Run `kr keys` and paste a GitHub token." in out
+    assert "fix: Run `ns keys` and paste a GitHub token." in out
 
 
 def test_rejected_github_token_fails(env, remote, capsys):
@@ -341,7 +342,7 @@ def test_rejected_github_token_fails(env, remote, capsys):
     assert run(quick=False) == 1
     out = capsys.readouterr().out
     assert "[FAIL] GitHub token: Bad credentials" in out
-    assert "then run `kr keys`." in out
+    assert "then run `ns keys`." in out
 
 
 def test_github_token_expiring_soon_warns(env, remote, capsys):
@@ -350,7 +351,7 @@ def test_github_token_expiring_soon_warns(env, remote, capsys):
     assert run(quick=False) == 0
     out = capsys.readouterr().out
     assert "[warn] GitHub token (alice) expires in 3 days" in out
-    assert "fix: kr keys" in out
+    assert "fix: ns keys" in out
 
 
 def test_github_token_unreadable_expiry_warns(env, remote, capsys):
@@ -358,7 +359,7 @@ def test_github_token_unreadable_expiry_warns(env, remote, capsys):
     assert run(quick=False) == 0
     out = capsys.readouterr().out
     assert "couldn't read its expiry date ('someday')" in out
-    assert "Run `kr keys` to store a fresh token" in out
+    assert "Run `ns keys` to store a fresh token" in out
 
 
 def test_github_token_without_expiry_is_ok(env, remote, capsys):
@@ -371,7 +372,7 @@ def test_github_token_without_expiry_is_ok(env, remote, capsys):
 def test_token_for_another_github_user_warns_case_insensitively(env, remote, capsys):
     remote["report"] = healthy_report(github_login="bob")
     assert run(quick=False) == 0
-    assert "[warn] Token is for bob but kr is configured for Alice" in capsys.readouterr().out
+    assert "[warn] Token is for bob but ns is configured for Alice" in capsys.readouterr().out
     remote["report"] = healthy_report(github_login="ALICE")
     run(quick=False)
     assert "Token is for" not in capsys.readouterr().out
@@ -384,7 +385,7 @@ def test_recent_session_is_reported_as_possibly_running(env, remote, capsys):
     state.save()
     assert run(quick=False) == 0
     out = capsys.readouterr().out
-    assert "[info] Session ...123456 may still be running (billed while idle). End it: kr stop" in out
+    assert "[info] Session ...123456 may still be running (billed while idle). End it: ns stop" in out
 
 
 def test_stale_session_is_not_reported(env, remote, capsys):
@@ -425,7 +426,7 @@ def test_first_deploy_failure_points_to_onboard_not_upgrade(env, capsys):
     env["clients"]["cloudformation"] = Stub(describe_stacks=stack_reply("ROLLBACK_COMPLETE"))
     assert run() == 1
     out = capsys.readouterr().out
-    assert "kr onboard" in out and "`kr upgrade` can't fix this" in out
+    assert "ns onboard" in out and "`ns upgrade` can't fix this" in out
 
 
 def test_rolled_back_update_warns(env, capsys):
@@ -453,7 +454,7 @@ def test_a_higher_published_build_number_is_newer_even_when_the_string_sorts_low
         "Value": "123.dkr.ecr.ca-central-1.amazonaws.com/kr:build-10"}})
     assert run() == 0
     out = capsys.readouterr().out
-    assert "[warn] Image: " in out and "; newer one available (" in out and "fix: kr upgrade" in out
+    assert "[warn] Image: " in out and "; newer one available (" in out and "fix: ns upgrade" in out
 
 
 def test_a_runtime_on_a_higher_build_than_the_published_one_is_ahead_not_outdated(env, capsys):
@@ -491,7 +492,7 @@ def test_expired_github_token_fails(env, remote, capsys):
     assert run(quick=False) == 1
     out = capsys.readouterr().out
     assert "[FAIL] GitHub token (alice) expired" in out
-    assert "kr keys" in out
+    assert "ns keys" in out
 
 
 def _claude(data, params=None, engines=("claude",)):
@@ -510,7 +511,7 @@ def test_a_failed_claude_version_shows_the_error_not_not_installed():
     ("ThrottlingException", "warn", "again in a minute"),
     ("ReadTimeoutError", "warn", "NAT gateway"),
     ("ValidationException", "FAIL", "BedrockProfilePrefix"),
-    ("AccessDeniedException", "FAIL", "enable the Anthropic model")])
+    ("AccessDeniedException", "FAIL", "Bedrock > Model access")])
 def test_bedrock_errors_get_the_right_advice(code, level, words):
     _, (got, _what, fix) = _claude({"claude_version": "2.1", "claude_access": False, "claude_access_error": code})
     assert got == level and words in fix
@@ -533,7 +534,7 @@ def test_a_missing_developer_stack_fails_and_doctor_exits_nonzero(env, capsys):
         "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id kr-alice does not exist"))
     assert run() == 1
     out = capsys.readouterr().out
-    assert "[FAIL] Stack kr-alice not found" in out and "kr onboard" in out
+    assert "[FAIL] Stack kr-alice not found" in out and "ns onboard" in out
 
 
 def test_a_zero_monthly_budget_is_an_info_row(env, capsys):

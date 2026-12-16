@@ -8,8 +8,8 @@ import threading
 
 import pytest
 
-from kiro_remote import ship
-from kiro_remote.config import KrError
+from nightshift import ship
+from nightshift.config import KrError
 
 DET = {"fork": "me/r", "upstream": "o/r", "fork_remote": "origin", "upstream_remote": "upstream"}
 

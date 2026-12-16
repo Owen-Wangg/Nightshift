@@ -13,8 +13,8 @@ import pytest
 from conftest import unique_job_id
 from test_commands import BASE, JOB, FakeS3
 
-from kiro_remote import commands as c
-from kiro_remote.config import SESSION_MAX_SECONDS
+from nightshift import commands as c
+from nightshift.config import SESSION_MAX_SECONDS
 
 # Unique per process: kr-remote sweeps processes by KR_JOB_ID, so a fixed id could kill another run's job.
 JOB_1 = unique_job_id()

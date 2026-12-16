@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from kiro_remote import doctor
+from nightshift import doctor
 
 
 def _with_offset(delta: timedelta, hours: int) -> str:
@@ -26,7 +26,7 @@ def test_wake_does_not_sleep_past_its_deadline(monkeypatch):
 
     from botocore.exceptions import ClientError
 
-    from kiro_remote import remote as r
+    from nightshift import remote as r
 
     busy = ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "InvokeAgentRuntime")
     clock = [0.0]

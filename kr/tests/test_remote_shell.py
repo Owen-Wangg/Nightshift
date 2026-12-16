@@ -13,8 +13,8 @@ import types
 
 import pytest
 
-from kiro_remote import remote as r
-from kiro_remote.config import KrError
+from nightshift import remote as r
+from nightshift.config import KrError
 
 posix_bash = pytest.mark.skipif(not sys.platform.startswith("linux") or shutil.which("bash") is None,
                                 reason="needs a POSIX pty and bash")
@@ -352,7 +352,7 @@ def test_replay_does_not_repeat_output_through_the_filter():
 
 
 def test_run_json_ignores_noise_around_the_json(monkeypatch):
-    from kiro_remote import remote as r
+    from nightshift import remote as r
 
     remote = r.Remote(None, "arn:x", "sess")
     for out in ('{"ok": true}\nwarning: x', '[warn] odd\n{"ok": true}', '  {"ok": true}  '):
@@ -361,8 +361,8 @@ def test_run_json_ignores_noise_around_the_json(monkeypatch):
 
 
 def test_run_json_raises_when_ok_is_false_without_an_error(monkeypatch):
-    from kiro_remote import remote as r
-    from kiro_remote.config import KrError
+    from nightshift import remote as r
+    from nightshift.config import KrError
 
     remote = r.Remote(None, "arn:x", "sess")
     monkeypatch.setattr(remote, "run", lambda *a, **k: (3, '{"ok": false}'))
@@ -375,7 +375,7 @@ def test_waking_retries_throttling(monkeypatch):
 
     from botocore.exceptions import ClientError
 
-    from kiro_remote import remote as r
+    from nightshift import remote as r
 
     outcomes = [ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "InvokeAgentRuntime"),
                 {"response": types.SimpleNamespace(read=lambda: b"{}")}]
@@ -396,7 +396,7 @@ def test_waking_retries_throttling(monkeypatch):
 def test_stop_makes_the_next_command_wake_again():
     import types
 
-    from kiro_remote import remote as r
+    from nightshift import remote as r
 
     class Gone(Exception):
         pass

@@ -1,0 +1,6 @@
+id: t02-missing-feature
+prompt: "The README documents a --json flag for wordstat.py but it does not exist. Implement it exactly as the README describes."
+test: "{python} -m unittest discover -s hidden -t . -q"
+timeout_min: 15
+max_usd: 1.00
+tags: [feature, python]

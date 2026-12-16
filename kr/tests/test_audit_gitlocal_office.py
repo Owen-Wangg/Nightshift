@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from test_office import call, s3, server  # noqa: F401 (fixtures)
 
-from kiro_remote.gitlocal import _SECRET_NAME, _SECRET_OK, _should_skip, parse_github
+from nightshift.gitlocal import _SECRET_NAME, _SECRET_OK, _should_skip, parse_github
 
 
 @pytest.mark.parametrize("name", ["prod.env", "app.env", ".envrc", ".pgpass", ".boto", ".s3cfg"])

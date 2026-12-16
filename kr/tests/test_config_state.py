@@ -8,8 +8,8 @@ import time
 
 import pytest
 
-from kiro_remote import config
-from kiro_remote.config import Config, JobRecord, KrError, SessionRecord, State, file_lock
+from nightshift import config
+from nightshift.config import Config, JobRecord, KrError, SessionRecord, State, file_lock
 
 GOOD = {"profile": "dev", "region": "ca-central-1", "prefix": "kr", "developer": "alice", "github_user": "alice",
         "bucket": "b", "runtime_arn": "arn", "stack": "kr-alice", "idle_timeout": 3600}
@@ -181,7 +181,7 @@ def test_load_leaves_a_file_a_writer_replaced_in_the_meantime(cfg_dir, monkeypat
 
 
 def test_sessions_commands_refuse_an_unreadable_state_file(cfg_dir, monkeypatch):
-    from kiro_remote import sessions
+    from nightshift import sessions
 
     unreadable = State()
     unreadable._unreadable = True

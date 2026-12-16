@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote import merge as m
-from kiro_remote import merge_remote as mr
-from kiro_remote.gitlocal import RepoSpec
+from nightshift import commands as c
+from nightshift import merge as m
+from nightshift import merge_remote as mr
+from nightshift.gitlocal import RepoSpec
 
 RESULT = {"status": "ok", "into": "agent/integration-x", "merged": ["agent/a"], "pushed": True, "conflicted": [],
           "refused": [], "skipped": [], "conflict_pairs": [], "test_exit": 0, "head": "f" * 40, "seconds": {}}
@@ -54,7 +54,7 @@ def _setup(monkeypatch, commit, recorded=False):
                                                                       "https://github.com/me/r.git"))
     monkeypatch.setattr(c, "_exec_repo", lambda ctx, root: {"slug": "o/r", "upstream": None, "remotes": []})
     monkeypatch.setattr(c, "_clean_commit", lambda root, history, find: (commit, find()))
-    monkeypatch.setattr("kiro_remote.gitlocal.repo_root", lambda: Path("."))
+    monkeypatch.setattr("nightshift.gitlocal.repo_root", lambda: Path("."))
 
     def imp(ctx, remote, root, job_id, repo, history, *a, **k):
         seen["import"] = k

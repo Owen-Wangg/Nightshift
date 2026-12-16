@@ -1,6 +1,6 @@
 # Guard compatibility: `kiro-cli chat --agent <custom>` vs no agent (headless)
 
-Probed in the `kr run` runtime on 2026-12-03 with kiro-cli 3.8.1, authenticated by API key. All experiments ran in throwaway repos under `/tmp/gc` (a repo, a bare remote `/tmp/gc/remote.git`, a clone, and an empty repo). Nothing in this repository was touched except this file. Throwaway agents, a steering file and a `cli.json` change were removed or restored afterwards.
+Probed in the `ns run` runtime on 2026-12-03 with kiro-cli 3.8.1, authenticated by API key. All experiments ran in throwaway repos under `/tmp/gc` (a repo, a bare remote `/tmp/gc/remote.git`, a clone, and an empty repo). Nothing in this repository was touched except this file. Throwaway agents, a steering file and a `cli.json` change were removed or restored afterwards.
 
 Every experiment ran once. Results that depend on what the model chose to do are marked **(nondeterministic)**. Runtime behavior that the CLI itself decided (tool blocked, file rewritten, exit code) is marked **(runtime)**, but still comes from a single run. Tool lists are the model's own report of its tool list, so they are **(self-reported)**.
 
@@ -142,7 +142,7 @@ Differences are inside run-to-run noise. Earlier single runs with a longer answe
    exec kiro-cli chat "${MODEL_ARGS[@]}" --agent kr-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
    ```
 
-   An explicit `--agent` fails closed (exit 4) if the agent is missing, while `chat.defaultAgent` fails open. Do not use the default as the only control. Setting `chat.defaultAgent` to `kr-guard` in `~/.kiro/settings/cli.json` as well is a reasonable second layer for `kiro-cli` calls that do not go through `run.sh` (for example `kr attach`), with the fail-open caveat.
+   An explicit `--agent` fails closed (exit 4) if the agent is missing, while `chat.defaultAgent` fails open. Do not use the default as the only control. Setting `chat.defaultAgent` to `kr-guard` in `~/.kiro/settings/cli.json` as well is a reasonable second layer for `kiro-cli` calls that do not go through `run.sh` (for example `ns attach`), with the fail-open caveat.
 5. **Shadowing.** A workspace `.kiro/agents/kr-guard.json` overrides the global one. Before `exec`, `run.sh` should refuse to start if that file exists in the working directory (a check like `[ -e .kiro/agents/kr-guard.json ] && exit 1`; not tested **(unverified)**). The guard's deny on `**/.kiro/agents/**` stops the agent creating it through the write tool, but shell can still create it.
 6. **Subagent names.** Tell the model in the task or a steering file that `general-task-execution` is not available under the guard. It can call `kr-guard` itself (observed with the `gprot` equivalent) or other agents defined in the global or workspace directories. Child agents must carry their own guard, since a child with no `tools` has no tools and a child with `*` and no denies was still blocked in the one parent-denied run, so the inheritance is observed but not understood **(unverified mechanism)**.
 7. **Verify after any kiro-cli upgrade.** Re-run the smoke checks: write to a `*.test.ts` through `fs_write` and `str_replace`, a push to a throwaway bare remote, a shell redirect into a test file, `--resume`, and `git status --porcelain` after the run.
@@ -163,6 +163,6 @@ Differences are inside run-to-run noise. Earlier single runs with a longer answe
 - MCP tool rules (`@server/tool` deny) under `--trust-all-tools`.
 - `git -C dir push`, aliases, scripts, and `git push` through MCP or `code` tools.
 - Whether the image's agent directory can be made read-only so the agent user cannot change it, and what `agent upgrade` does then.
-- `--cloud` runs, `--resume-id`, `--mode spec`, and `kr attach` (interactive `kiro-cli` with no `--agent`).
+- `--cloud` runs, `--resume-id`, `--mode spec`, and `ns attach` (interactive `kiro-cli` with no `--agent`).
 - Why `kiro_default` is missing from the subagent registry under `--agent`.
 - Two sessions running at the same time share `~/.kiro` (other agents' files appeared and disappeared in `~/.kiro/agents` and `~/.kiro/steering` during this probe). I only removed files I created.

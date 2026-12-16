@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 from test_durable_results import load_kr_remote  # noqa: F401  (fixture kr_remote)
 
-from kiro_remote import commands as c
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift.config import KrError
 
 
 def _tar(tmp_path, members):
@@ -103,7 +103,7 @@ def test_fetch_turns_hostile_archives_into_a_kr_error(tmp_path, monkeypatch, mem
 
     from test_commands import FakeRemote, legacy_tarfile
 
-    from kiro_remote.config import Config
+    from nightshift.config import Config
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     Config(profile=None, region="ca-central-1", prefix="kr", developer="jane-doe", github_user="jane",
            bucket="bkt", runtime_arn="arn:x:runtime/rt-1", stack="kr-dev-jane-doe").save()
@@ -131,7 +131,7 @@ def test_fetch_turns_hostile_archives_into_a_kr_error(tmp_path, monkeypatch, mem
 def test_office_log_offset_is_an_integer_of_at_least_minus_one(raw):
     from types import SimpleNamespace
 
-    from kiro_remote import office
+    from nightshift import office
     seen, errors = [], []
     fake = SimpleNamespace(
         server=SimpleNamespace(data=SimpleNamespace(log=lambda job, off: seen.append(off) or {})),
@@ -191,7 +191,7 @@ def _hostile_documents():
 
 @pytest.mark.parametrize("raw", _hostile_documents())
 def test_state_load_survives_any_file_content(tmp_path, monkeypatch, raw):
-    from kiro_remote.config import State
+    from nightshift.config import State
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     (tmp_path / "state.json").write_bytes(raw)
     state = State.load()
@@ -202,7 +202,7 @@ def test_state_load_survives_any_file_content(tmp_path, monkeypatch, raw):
 
 @pytest.mark.parametrize("raw", _hostile_documents())
 def test_config_load_refuses_any_bad_file_with_a_kr_error(tmp_path, monkeypatch, raw):
-    from kiro_remote.config import Config
+    from nightshift.config import Config
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     (tmp_path / "config.json").write_bytes(raw)
     try:
@@ -224,7 +224,7 @@ def _noise(rng):
 def test_flow_parsers_never_crash_and_never_accept_unnonced_markers():
     import random
 
-    from kiro_remote import flow
+    from nightshift import flow
     rng = random.Random(3)
     nonce = "0123456789abcdef"
     for _ in range(2000):
@@ -251,7 +251,7 @@ def test_flow_parsers_never_crash_and_never_accept_unnonced_markers():
 
 @pytest.mark.parametrize("value", ["j1\n", "agent/x\n", "main\n"])
 def test_flow_branch_names_refuse_a_trailing_newline(value):
-    from kiro_remote import flow
+    from nightshift import flow
     for pattern in (flow._AGENT_BRANCH, flow._BASE_BRANCH):
         errors: list[str] = []
         if pattern.match(value) is None:
@@ -260,13 +260,13 @@ def test_flow_branch_names_refuse_a_trailing_newline(value):
 
 
 def test_flow_names_refuse_a_trailing_newline():
-    from kiro_remote import flow
+    from nightshift import flow
     assert flow._NAME.match("name\n") is None
     assert flow._TASK_ID.match("t1\n") is None
 
 
 def test_extras_job_id_refuses_a_trailing_newline():
-    from kiro_remote import extras
+    from nightshift import extras
     assert extras.JOB_ID.match("j20260101-000000-abcd\n") is None
 
 

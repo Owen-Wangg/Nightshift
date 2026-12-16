@@ -1,10 +1,10 @@
-# Why the first `kr exec` on a new session is slow
+# Why the first `ns exec` on a new session is slow
 
 Reported: about 21 s cold, about 5 s warm (image build-60, Windows laptop). Cold means the first job on a freshly started microVM.
 
 ## What was and was not measured
 
-I had no AgentCore session in this job, so the VM-side cold numbers are **not measured**. What I could measure is the CPU part on a warm local disk (aarch64 microVM, Python 3.12, `/opt/kr/bin/python`). The cold-only part is lazy disk loading, which a warm local disk hides. Read the table as "what each step costs even when every file is cached" plus a list of the files each step loads for the first time. To get the real split, read the `[kr] timing:` line and `phases` in `result.json` of a cold and a warm job (`kr logs`, `kr result`); the steps below map to `prepare` (cache, worktree) and `boot` (run.sh).
+I had no AgentCore session in this job, so the VM-side cold numbers are **not measured**. What I could measure is the CPU part on a warm local disk (aarch64 microVM, Python 3.12, `/opt/kr/bin/python`). The cold-only part is lazy disk loading, which a warm local disk hides. Read the table as "what each step costs even when every file is cached" plus a list of the files each step loads for the first time. To get the real split, read the `[kr] timing:` line and `phases` in `result.json` of a cold and a warm job (`ns logs`, `kr result`); the steps below map to `prepare` (cache, worktree) and `boot` (run.sh).
 
 ## Where the first exec job spends time (VM side)
 
@@ -39,4 +39,4 @@ Not done, on purpose: no real repository is cloned and no token is fetched (the 
 
 ## Expected saving
 
-Local warm cost of the new steps is 0.5 s in total, so they add about that much to the warm-up, which runs before the session takes traffic. The saving is the disk-load time of the files above, which I cannot size without a cold VM. My estimate (unverified) is 2 to 5 s of the 16 s gap: the two service models and the git bundle tools are the largest items not covered before. The rest of the gap is likely the first network round trips (Token Vault, GitHub, S3 mount) which warm-up cannot do. To verify: build the image, start a fresh session, run `kr exec` twice, compare `prepare` and `boot` in the `[kr] timing:` line with the build-60 numbers.
+Local warm cost of the new steps is 0.5 s in total, so they add about that much to the warm-up, which runs before the session takes traffic. The saving is the disk-load time of the files above, which I cannot size without a cold VM. My estimate (unverified) is 2 to 5 s of the 16 s gap: the two service models and the git bundle tools are the largest items not covered before. The rest of the gap is likely the first network round trips (Token Vault, GitHub, S3 mount) which warm-up cannot do. To verify: build the image, start a fresh session, run `ns exec` twice, compare `prepare` and `boot` in the `[kr] timing:` line with the build-60 numbers.

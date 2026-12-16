@@ -10,9 +10,9 @@ import types
 import pytest
 from botocore.exceptions import ClientError
 
-from kiro_remote import commands as c
-from kiro_remote import merge, office, wait
-from kiro_remote.config import State
+from nightshift import commands as c
+from nightshift import merge, office, wait
+from nightshift.config import State
 
 
 @pytest.fixture(autouse=True)

@@ -8,8 +8,8 @@ import types
 
 import pytest
 
-from kiro_remote import pool
-from kiro_remote.config import MAX_JOBS, SESSION_MAX_SECONDS, JobRecord, State, _cap_jobs
+from nightshift import pool
+from nightshift.config import MAX_JOBS, SESSION_MAX_SECONDS, JobRecord, State, _cap_jobs
 
 SID = "kr-dev-" + "a" * 32
 
@@ -60,7 +60,7 @@ def test_claim_skips_session_of_old_unfinished_job_after_100_newer_records(monke
     ctx.state.save()
     saved = State.load()
     assert any(j.session == SID for j in saved.jobs)
-    from kiro_remote import commands as c
+    from nightshift import commands as c
     monkeypatch.setattr(c, "_exit_code", lambda _c, _j: None)
     monkeypatch.setattr(c, "looks_dead", lambda *_: False)
     ctx.__dict__["remote"] = lambda sid: types.SimpleNamespace()

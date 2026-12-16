@@ -12,9 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from kiro_remote import sessions
-from kiro_remote.config import SessionRecord, State
-from kiro_remote.remote import Remote
+from nightshift import sessions
+from nightshift.config import SessionRecord, State
+from nightshift.remote import Remote
 
 SCRIPT = Path(__file__).resolve().parents[2] / "kiro" / "kr-remote"
 

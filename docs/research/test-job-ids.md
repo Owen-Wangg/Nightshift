@@ -18,7 +18,7 @@ These tests ran real git or wrote real job folders and worktrees under a fixed `
 - `test_claude_runtime.py`: job folders, `/work/<id>` paths, resume checks.
 - `test_low_items.py`: job folders and worktrees. `JOB_6` and `JOB_7` use `later_by`, since the prune ignores job folders that sort before the oldest worktree.
 - `test_git_calls.py`: `import_bundle` with real git and `refs/kr/jobs/<id>`.
-- `test_r5_vmremote.py`: `import_patch` with real git.
+- `test_kr_remote_crash_marker_and_patch_caps.py`: `import_patch` with real git.
 
 ## Left alone
 

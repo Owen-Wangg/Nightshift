@@ -1,5 +1,5 @@
 # Only what the Dockerfile COPYs goes into the build context. Keep in step with
-# _IMAGE_INCLUDE in kr/src/kiro_remote/provisioning.py (kr admin build-image zips the same list).
+# _IMAGE_INCLUDE in kr/src/nightshift/provisioning.py (kr admin build-image zips the same list).
 *
 !Dockerfile
 !healthcheck.py

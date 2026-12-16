@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import commands as c
-from kiro_remote import config, gitlocal
-from kiro_remote.config import KrError
+from nightshift import commands as c
+from nightshift import config, gitlocal
+from nightshift.config import KrError
 
 
 def test_progress_goes_to_stderr_off_windows(monkeypatch):
@@ -44,17 +44,17 @@ def test_say_follows_the_progress_stream(monkeypatch, capsys):
 
 
 def test_errors_stay_on_stderr_even_when_progress_is_stdout(monkeypatch, capsys):
-    from kiro_remote import cli
+    from nightshift import cli
 
     monkeypatch.setenv("KR_PROGRESS", "stdout")
     monkeypatch.setattr(cli, "_dispatch", lambda args: (_ for _ in ()).throw(KrError("boom")))
     assert cli.main(["status"]) == 2
     captured = capsys.readouterr()
-    assert captured.err == "kr: boom\n" and captured.out == ""
+    assert captured.err == "ns: boom\n" and captured.out == ""
 
 
 def test_main_makes_output_utf8_for_legacy_code_pages(monkeypatch):
-    from kiro_remote import cli
+    from nightshift import cli
 
     seen = []
 

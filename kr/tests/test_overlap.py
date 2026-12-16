@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from kiro_remote import cli
-from kiro_remote import remote as r
+from nightshift import cli
+from nightshift import remote as r
 
 SCRIPT = Path(__file__).resolve().parents[2] / "kiro" / "kr-remote"
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="kr-remote is Linux VM code")
@@ -108,7 +108,7 @@ def test_no_preopen_for_a_session_that_may_be_cold(monkeypatch):
 
 
 def test_exec_closes_the_preopened_shell_on_error(monkeypatch):
-    from kiro_remote import commands as c
+    from nightshift import commands as c
 
     events = []
 
@@ -151,7 +151,7 @@ def test_exec_closes_the_preopened_shell_on_error(monkeypatch):
 @pytest.mark.parametrize("command,starts", [("exec", True), ("status", True), ("resume", True), ("doctor", False),
                                             ("onboard", False), (None, False)])
 def test_sdk_preload_only_for_session_commands(monkeypatch, command, starts):
-    from kiro_remote import aws
+    from nightshift import aws
 
     called = threading.Event()
     monkeypatch.setattr(aws, "load_sdk", lambda runtime=False: called.set() if runtime else None)
@@ -161,7 +161,7 @@ def test_sdk_preload_only_for_session_commands(monkeypatch, command, starts):
 
 
 def test_sdk_preload_swallows_errors(monkeypatch):
-    from kiro_remote import aws
+    from nightshift import aws
 
     done = threading.Event()
 
@@ -212,7 +212,7 @@ def test_a_preopened_run_still_stops_on_ctrl_c():
     import threading
     import time
 
-    from kiro_remote import remote as r
+    from nightshift import remote as r
 
     pre = object.__new__(r._PreOpened)
     pre.loop = asyncio.new_event_loop()
