@@ -1,5 +1,5 @@
 # Pinned by digest; Dependabot (docker ecosystem) proposes updates. Tag: 2023.
-FROM public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:2a72550bb0fa21f562db34ad3ed2813f388a20a82cb38fafa9f040078f1cda76
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:fac8d9a44a3e7aa9bdff0457e32af541b2b317fe9673bf6cca3f0fc61f4670db
 LABEL org.opencontainers.image.title="kr agent" \
       org.opencontainers.image.description="Kiro CLI and Claude Code (two agent engines), Node, uv, AWS CLI, AWS CDK and Playwright for AgentCore Runtime (kr)" \
       org.opencontainers.image.source="https://github.com/Owen-Wangg/Kiro-AgentCore"
