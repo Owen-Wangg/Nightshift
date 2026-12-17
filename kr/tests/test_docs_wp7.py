@@ -24,7 +24,7 @@ DOC_FILES = sorted(
     - {ROOT / "docs" / "changelog.md"}
 )
 def IDS(p: Path) -> str:
-    return str(p.relative_to(ROOT))
+    return p.relative_to(ROOT).as_posix()
 
 # Files owned by another change that still say `kr <cmd>`; remove an entry when it is fixed.
 BARE_KR_PENDING = {

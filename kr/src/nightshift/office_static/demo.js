@@ -177,7 +177,7 @@ function demoApi(path) {
   return new Promise(resolve => {
     const now = Date.now() / 1000;
     if (path.split('?')[0] === '/api/health') return resolve(demoHealth(path));
-    if (path === '/api/session') return resolve({ sessions: liveSessions(), idle_timeout: 3600 });
+    if (path === '/api/session') return resolve({ sessions: liveSessions(), idle_timeout: 3600, trusted_repos: ['acme/infra', 'acme/shop', 'acme/web'] });
     if (path.startsWith('/api/jobs?') || path === '/api/jobs') {
       const jobs = liveJobs().reverse().map(j => {
         const lines = demoLines(j, demoCount(j));

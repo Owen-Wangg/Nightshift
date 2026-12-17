@@ -1,6 +1,7 @@
 """WP8: ns naming, the dead-link page, cost, ticket default, debug log, browser opening, link trust."""
 import http.client
 import re
+import time
 
 import pytest
 from test_office import BUCKET, DEV, J1, api, call, finished_job, put_result, s3, server  # noqa: F401
@@ -103,7 +104,12 @@ def test_debug_logs_method_path_status_but_no_query_or_ticket(server, monkeypatc
     monkeypatch.setenv(office.DEBUG_ENV, "1")
     call(server, "/api/jobs?limit=3&secret=abc", {"X-Kr-Token": "tok"})
     call(server, "/open/ticketvalue")
-    err = capsys.readouterr().err
+    err = ""
+    for _ in range(100):   # the server prints after it sent the reply: wait for both lines
+        err += capsys.readouterr().err
+        if "GET /api/jobs 200" in err and "/open/<ticket>" in err:
+            break
+        time.sleep(0.05)
     assert "GET /api/jobs 200" in err and "secret" not in err and "limit" not in err
     assert "/open/<ticket>" in err and "ticketvalue" not in err
 
@@ -118,5 +124,10 @@ def test_debug_logs_the_exception_class(server, monkeypatch, capsys):  # noqa: F
     monkeypatch.setenv(office.DEBUG_ENV, "1")
     monkeypatch.setattr(office.OfficeData, "jobs", lambda *a, **k: (_ for _ in ()).throw(ZeroDivisionError("boom")))
     assert call(server, "/api/jobs", {"X-Kr-Token": "tok"})[0] == 500
-    err = capsys.readouterr().err
+    err = ""
+    for _ in range(100):   # the server prints after it sent the reply: wait for the line
+        err += capsys.readouterr().err
+        if "500 ZeroDivisionError" in err:
+            break
+        time.sleep(0.05)
     assert "500 ZeroDivisionError" in err and "boom" not in err
