@@ -26,7 +26,7 @@ jobs:
         # Windows and macOS run only in the upstream repository. On a private fork GitHub bills Windows minutes at 2x and
         # macOS minutes at 10x against the fork owner's quota, so forks run the two Linux entries.
         include: >-
-          ${{ fromJSON(github.repository == 'UBC-CIC/Kiro-AgentCore'
+          ${{ fromJSON(github.repository == 'Owen-Wangg/Nightshift'
           && '[{"os":"ubuntu-latest","python":"3.12"},{"os":"ubuntu-latest","python":"3.10"},{"os":"windows-latest","python":"3.12"},{"os":"macos-latest","python":"3.12"}]'
           || '[{"os":"ubuntu-latest","python":"3.12"},{"os":"ubuntu-latest","python":"3.10"}]') }}
     env:

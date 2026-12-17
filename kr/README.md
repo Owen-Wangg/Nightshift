@@ -7,7 +7,7 @@ Commands: `ns` (alias `night`; the old `kr` still works).
 ## Install
 
 ```bash
-uv tool install "git+https://github.com/Owen-Wangg/Kiro-AgentCore#subdirectory=kr"   # a fork replaces the owner
+uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=kr"   # a fork replaces the owner
 ns --help
 ```
 
@@ -15,8 +15,8 @@ Needs Python 3.10+. It is not published on PyPI. Setting up the AWS side (`ns on
 
 ## Learn more
 
-- [Project README](https://github.com/Owen-Wangg/Kiro-AgentCore#readme)
-- [Documentation](https://github.com/Owen-Wangg/Kiro-AgentCore/tree/main/docs)
-- [Security policy](https://github.com/Owen-Wangg/Kiro-AgentCore/blob/main/SECURITY.md)
+- [Project README](https://github.com/Owen-Wangg/Nightshift#readme)
+- [Documentation](https://github.com/Owen-Wangg/Nightshift/tree/main/docs)
+- [Security policy](https://github.com/Owen-Wangg/Nightshift/blob/main/SECURITY.md)
 
-Created and maintained by Owen Wang; started at the UBC Cloud Innovation Centre. Released under the MIT License (see `LICENSE`).
+Created and maintained by Owen Wang. Released under the MIT License (see `LICENSE`).

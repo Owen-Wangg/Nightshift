@@ -13,7 +13,7 @@ def _read(path: str) -> str:
 def test_install_lines_point_at_the_owner_repository():
     for path in INSTALL_DOCS:
         text = _read(path)
-        assert "github.com/Owen-Wangg/Kiro-AgentCore#subdirectory=kr" in text, path
+        assert "github.com/Owen-Wangg/Nightshift#subdirectory=kr" in text, path
         assert "github.com/UBC-CIC" not in text, path
     assert "repository is private" not in _read("docs/user-guide.md")
 
@@ -21,7 +21,7 @@ def test_install_lines_point_at_the_owner_repository():
 def test_readme_names_the_author_and_the_origin_without_inventing_numbers():
     readme = _read("README.md")
     credits = readme.split("## Credits", 1)[1].split("## License", 1)[0]
-    assert "Owen Wang" in credits and "UBC Cloud Innovation Centre" in credits
+    assert "Owen Wang" in credits and "Cloud Innovation Centre" not in credits
     for claim in ("stars", "downloads", "users", "hours saved", "speed-up of"):
         assert claim not in readme.split("### Facts about the repository", 1)[1].split("### Security controls", 1)[0].replace(
             "Not measured, so not claimed: cost per job, speed-up, number of users.", ""

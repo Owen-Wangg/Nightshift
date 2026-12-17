@@ -15,7 +15,7 @@ __pycache__/
 
 # Personal steering: project settings, old copied team standards and the team bundle (kr admin build-image --team-steering)
 kiro/steering/project.md
-kiro/steering/ubc-cic-*.md
+kiro/steering/org-*.md
 kiro/team-steering/
 .coverage
 
