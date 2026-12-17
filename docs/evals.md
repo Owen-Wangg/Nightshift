@@ -25,7 +25,7 @@ Flags of `ns eval run` (`--repo`, `--tasks`, `--dir` and `--max-usd-total` also 
 |------|---------|
 | `--repo OWNER/NAME` | The fixtures repository (also `$NS_EVAL_REPO`; there is no default). When it is not yours, jobs push to your fork, and grading clones from the fork. |
 | `--tasks t01,t03` | Only these tasks, by full id or its first part. `setup` takes it too. |
-| `--engine claude\|kiro`, `--model` | As for `ns run`. Without `--engine`: `$KR_ENGINE`, else the saved engine. |
+| `--engine claude\|kiro`, `--model` | As for `ns run`. Without `--engine`: `$NS_ENGINE`, else the saved engine. |
 | `--max-usd-total N` | Refuse when the worst case is above N US dollars (default 10). Claude only. |
 | `--yes` | Start the jobs. They spend real money (Claude) or Kiro credits. |
 | `--dry-run` | Check the tasks, the fixtures on GitHub and the budget; start nothing. |

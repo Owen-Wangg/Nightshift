@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/opt/kr/guard/hooks/run-guard.sh",
+            "command": "/opt/ns/guard/hooks/run-guard.sh",
             "timeout": 10
           }
         ]

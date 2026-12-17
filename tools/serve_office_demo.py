@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Serve the Nightshift office page with generated demo data, with no AWS account.
 
-Run it from a checkout:  cd kr && uv run python ../tools/serve_office_demo.py [--port 8765]
+Run it from a checkout:  cd ns && uv run python ../tools/serve_office_demo.py [--port 8765]
 
 It starts the real `ns office` server on 127.0.0.1 over an empty in-memory S3 stub (the one the
-tests use, kr/tests/test_office.py). The page's own demo mode (`?demo=1&n=N`) then draws N generated
+tests use, ns/tests/test_office.py). The page's own demo mode (`?demo=1&n=N`) then draws N generated
 jobs in the browser. Everything you see is demo data, not a real job. It never reads AWS.
 Stop it with Ctrl-C.
 """
@@ -17,7 +17,7 @@ import sys
 import threading
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "kr" / "tests"))  # the test stub; this tool is for a checkout, not an installed package
+sys.path.insert(0, str(ROOT / "ns" / "tests"))  # the test stub; this tool is for a checkout, not an installed package
 
 TOKEN = "demo"  # loopback only, no data behind it
 

@@ -15,7 +15,7 @@ Together, these components create a consistent, secure, and reliable development
 
 > **Engines.** This guide is written around Kiro, one of the two engines `ns` runs. The other, Claude Code on Amazon Bedrock (the default), receives the same steering instructions (always-on files in its system prompt, manual files listed for it to read on demand) and needs no API key, because it signs in with the runtime's IAM role. Only Kiro reads a repository's own steering folder and Kiro settings; Claude Code jobs ignore the repository's Kiro and Claude settings and MCP servers and get only its `CLAUDE.md` and `AGENTS.md`, as project notes (the Kiro engine receives them in its prompt too). Per-project context for a Claude job goes in `CLAUDE.md`, `AGENTS.md` or the prompt. See [Choosing an engine](user-guide.md#choosing-an-engine).
 
-> **How this repository (`ns`) does it.** The sections on environment variables are general background. In `ns`, you do not set `GITHUB_TOKEN`, `KIRO_API_KEY` or `AWS_PROFILE` in the runtime. `ns onboard` and `ns keys` store the GitHub token (and the Kiro key, if you use Kiro) in AgentCore Token Vault, and the runtime fetches them on demand with its IAM role. The runtime's AWS permissions come from that role (`--aws-access none|view`), not from a profile. The runtime's own settings (`AWS_REGION`, `GITHUB_USERNAME`, `KR_BUCKET` and similar) come from `developer.yaml`. See the [Security Guide](security-guide.md) and the [Architecture Deep Dive](architecture-deep-dive.md).
+> **How this repository (`ns`) does it.** The sections on environment variables are general background. In `ns`, you do not set `GITHUB_TOKEN`, `KIRO_API_KEY` or `AWS_PROFILE` in the runtime. `ns onboard` and `ns keys` store the GitHub token (and the Kiro key, if you use Kiro) in AgentCore Token Vault, and the runtime fetches them on demand with its IAM role. The runtime's AWS permissions come from that role (`--aws-access none|view`), not from a profile. The runtime's own settings (`AWS_REGION`, `GITHUB_USERNAME`, `NS_BUCKET` and similar) come from `developer.yaml`. See the [Security Guide](security-guide.md) and the [Architecture Deep Dive](architecture-deep-dive.md).
 
 ---
 
@@ -566,7 +566,7 @@ import boto3
 
 client \= boto3.client("bedrock-agentcore", region\_name="ca-central-1")
 
-session\_id \= f"kr-example-{uuid.uuid4().hex}"  \# 33 characters or more
+session\_id \= f"ns-example-{uuid.uuid4().hex}"  \# 33 characters or more
 
 \# Starts (or wakes) the session's microVM  
 client.invoke\_agent\_runtime(  
@@ -581,7 +581,7 @@ client.stop\_runtime\_session(
     runtimeSessionId=session\_id  
 )
 
-Commands and Kiro tasks run through the runtime shell (a WebSocket opened with the `bedrock-agentcore` package, see `kr/src/nightshift/remote.py`). Reusing the same `runtimeSessionId` reaches the same microVM until it ends.
+Commands and Kiro tasks run through the runtime shell (a WebSocket opened with the `bedrock-agentcore` package, see `ns/src/nightshift/remote.py`). Reusing the same `runtimeSessionId` reaches the same microVM until it ends.
 
 ---
 

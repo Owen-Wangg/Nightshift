@@ -13,14 +13,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  kr:
-    name: kr tests (${{ matrix.os }}, py${{ matrix.python || '3.12' }})
+  ns:
+    name: ns tests (${{ matrix.os }}, py${{ matrix.python || '3.12' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # Explicit combinations: kr runs on Windows, macOS and Linux laptops, so each has a runner. The 3.10 entry tests the floor in
+        # Explicit combinations: ns runs on Windows, macOS and Linux laptops, so each has a runner. The 3.10 entry tests the floor in
         # pyproject.toml (requires-python >=3.10). An `include` entry that only adds a key would merge into
         # the existing ubuntu entry and drop ubuntu on 3.12, so each combination is listed in full.
         # Windows and macOS run only in the upstream repository. On a private fork GitHub bills Windows minutes at 2x and
@@ -33,7 +33,7 @@ jobs:
       UV_PYTHON: ${{ matrix.python || '3.12' }}
     defaults:
       run:
-        working-directory: kr
+        working-directory: ns
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,16 +78,16 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       # The guard hook is the only check between an agent and a push to main; its cases are its tests.
-      - name: kr-guard cases
+      - name: ns-guard cases
         run: bash kiro/guard/test-guard.sh
-      # kiro/ runs on the image's system Python 3.9, while kr/ is tested on 3.12.
+      # kiro/ runs on the image's system Python 3.9, while ns/ is tested on 3.12.
       - name: Compile on Python 3.9
-        run: uv run --no-project --python 3.9 python -m py_compile kiro/kr-remote kiro/healthcheck.py kiro/guard/hooks/guard.py
+        run: uv run --no-project --python 3.9 python -m py_compile kiro/ns-remote kiro/healthcheck.py kiro/guard/hooks/guard.py
       - name: Lint for Python 3.9
-        working-directory: kr
+        working-directory: ns
         run: >
           uv sync --locked && uv run --frozen ruff check --config ../kiro/ruff.toml
-          ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py
+          ../kiro/ns-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py
 
   iac:
     name: CloudFormation templates
@@ -102,7 +102,7 @@ jobs:
       # so those checks are ignored: E3006 (unknown resource type), E3002 (unknown property),
       # W3037 (unknown IAM service prefix), W3005 (redundant DependsOn).
       - name: cfn-lint
-        run: uv run --frozen --project ci cfn-lint -i E3006 E3002 W3037 W3005 -- kr/src/nightshift/templates/*.yaml
+        run: uv run --frozen --project ci cfn-lint -i E3006 E3002 W3037 W3005 -- ns/src/nightshift/templates/*.yaml
       # Accepted for the shared base stack (see docs/security-guide.md, "Accepted scanner findings"):
       #   CKV_AWS_18  S3 server access logging is not enabled.
       #   CKV_AWS_158 log groups use the default encryption, not a customer KMS key.
@@ -110,7 +110,7 @@ jobs:
       #   CKV_AWS_51  ECR tags are mutable; the build re-pushes a tag.
       - name: Checkov
         run: >
-          uv run --frozen --project ci checkov -d kr/src/nightshift/templates --framework cloudformation
+          uv run --frozen --project ci checkov -d ns/src/nightshift/templates --framework cloudformation
           --compact --quiet --skip-check CKV_AWS_18,CKV_AWS_158,CKV_AWS_136,CKV_AWS_51
 
   sast:
@@ -123,12 +123,12 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Bandit (medium and above)
-        # kiro/kr-remote has no .py extension, so bandit -r skips it unless it is named.
-        run: uv run --frozen --project ci bandit -q -r kr/src kiro kiro/kr-remote -ll
+        # kiro/ns-remote has no .py extension, so bandit -r skips it unless it is named.
+        run: uv run --frozen --project ci bandit -q -r ns/src kiro kiro/ns-remote -ll
       - name: Semgrep
         run: >
           uv run --frozen --project ci semgrep scan --config p/owasp-top-ten --config p/python
-          --metrics off --error --quiet kr/src kiro
+          --metrics off --error --quiet ns/src kiro
 
   secrets:
     name: secret scan
@@ -162,47 +162,47 @@ jobs:
           docker run --rm -v "$PWD/kiro:/work" -w /work
           ghcr.io/hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
           hadolint --failure-threshold warning Dockerfile
-      # The image pre-warms the uv cache from the lock files of this commit (kiro/kr-lock, as kr admin build-image does).
+      # The image pre-warms the uv cache from the lock files of this commit (kiro/ns-lock, as ns admin build-image does).
       - name: Build image
         run: |
-          mkdir -p kiro/kr-lock && cp kr/pyproject.toml kr/uv.lock kiro/kr-lock/
-          docker build -t kr-agent:ci kiro && docker image ls kr-agent:ci
+          mkdir -p kiro/ns-lock && cp ns/pyproject.toml ns/uv.lock kiro/ns-lock/
+          docker build -t ns-agent:ci kiro && docker image ls ns-agent:ci
       # Fails on CRITICAL findings that have a fix available (the same bar as the standards' ECR rule).
       - name: Trivy
         run: >
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
           ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
-          image --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress kr-agent:ci
+          image --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress ns-agent:ci
       # HIGH findings with a fix are reported but do not fail the build (CRITICAL above does).
       - name: Trivy (HIGH, report only)
         run: >
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
           ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
-          image --severity HIGH --ignore-unfixed --exit-code 0 --no-progress kr-agent:ci
+          image --severity HIGH --ignore-unfixed --exit-code 0 --no-progress ns-agent:ci
       # The guard hook runs on the image's own Python 3.9, so run its cases there, not on the runner's Python.
-      - name: kr-guard cases inside the image
-        run: docker run --rm --entrypoint bash kr-agent:ci /opt/kr/guard/test-guard.sh
+      - name: ns-guard cases inside the image
+        run: docker run --rm --entrypoint bash ns-agent:ci /opt/ns/guard/test-guard.sh
       - name: Smoke test the image
         run: |
-          docker run --rm --entrypoint kiro-cli kr-agent:ci --version
-          docker run --rm --entrypoint /opt/kr/bin/python kr-agent:ci -s -E -c "import ast,sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]" /app/healthcheck.py /app/kr-remote
+          docker run --rm --entrypoint kiro-cli ns-agent:ci --version
+          docker run --rm --entrypoint /opt/ns/bin/python ns-agent:ci -s -E -c "import ast,sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]" /app/healthcheck.py /app/ns-remote
       # Exercise the tools agents rely on, including a real headless Chromium launch, so a missing
       # shared library (for example after a dnf package change) fails here instead of in a job.
       - name: Smoke test the agent tools
         run: |
-          docker run --rm -i --entrypoint bash kr-agent:ci -euo pipefail -s <<'EOF'
+          docker run --rm -i --entrypoint bash ns-agent:ci -euo pipefail -s <<'EOF'
           git --version; aws --version; gcc --version | head -1; node --version; uv --version
           tsc --version; cdk --version; playwright-cli --help >/dev/null
           uv python find 3.12
           chrome=$(find ~/.cache/ms-playwright -type f -name chrome | head -1)
           test -n "$chrome"
-          "$chrome" --headless --no-sandbox --disable-gpu --dump-dom "data:text/html,<p>kr-ok</p>" 2>/dev/null | grep -q kr-ok
+          "$chrome" --headless --no-sandbox --disable-gpu --dump-dom "data:text/html,<p>ns-ok</p>" 2>/dev/null | grep -q ns-ok
           echo "chromium ok"
           EOF
-      # The kr office Chromium tests need playwright-cli and Chrome, which this image has. Run them in the
+      # The ns office Chromium tests need playwright-cli and Chrome, which this image has. Run them in the
       # image on a copy of the checkout, so a browser-only break (a ReferenceError after a merge) fails CI.
-      - name: kr office Chromium tests inside the image
+      - name: ns office Chromium tests inside the image
         run: |
-          docker run --rm --shm-size=1g -v "$PWD:/src:ro" --entrypoint bash kr-agent:ci -euo pipefail -c '
-            mkdir /tmp/repo && tar -C /src --exclude=./.git -cf - . | tar -C /tmp/repo -xf - && cd /tmp/repo/kr && uv sync --locked
-            KR_REQUIRE_NODE=1 KR_BROWSER_TESTS=1 uv run pytest -q -rs -p no:cacheprovider --no-cov -n 4 tests/test_office_browser*.py'
+          docker run --rm --shm-size=1g -v "$PWD:/src:ro" --entrypoint bash ns-agent:ci -euo pipefail -c '
+            mkdir /tmp/repo && tar -C /src --exclude=./.git -cf - . | tar -C /tmp/repo -xf - && cd /tmp/repo/ns && uv sync --locked
+            NS_REQUIRE_NODE=1 NS_BROWSER_TESTS=1 uv run pytest -q -rs -p no:cacheprovider --no-cov -n 4 tests/test_office_browser*.py'

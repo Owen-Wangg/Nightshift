@@ -15,9 +15,9 @@ The thing to protect is the developer's repository, their GitHub token and their
 | Agent pushes to `main`, force pushes, or rewrites git config to redirect a push | Tool-layer guard hook | [`kiro/guard/README.md`](../kiro/guard/README.md), [`kiro/guard/hooks/guard.py`](../kiro/guard/hooks/guard.py), [`kiro/guard/test-guard.sh`](../kiro/guard/test-guard.sh) |
 | Agent edits CI workflows, the guard's own files or the engine's config | Same hook (write checks on those paths) | [`kiro/guard/README.md`](../kiro/guard/README.md) |
 | Agent reads credentials or the GitHub token helper | Hook blocks the credential files and commands; the helper only answers for the job's own repositories | [`docs/security-guide.md`](security-guide.md) (Jobs) |
-| One developer reads another's files, secrets or logs | Own runtime, IAM role, Token Vault keys and S3 Files access point per developer | [`docs/security-guide.md`](security-guide.md) (Per-developer isolation), `kr/src/nightshift/templates/developer.yaml` |
+| One developer reads another's files, secrets or logs | Own runtime, IAM role, Token Vault keys and S3 Files access point per developer | [`docs/security-guide.md`](security-guide.md) (Per-developer isolation), `ns/src/nightshift/templates/developer.yaml` |
 | Job output fakes an exit status | Random per-run markers and checksummed log blocks | [`docs/security-guide.md`](security-guide.md) (Jobs) |
-| Runaway model spend | Per-job cap, budgets and alarms (see "Cost controls") | [`docs/security-guide.md`](security-guide.md), `kr/tests/test_cost_controls.py` |
+| Runaway model spend | Per-job cap, budgets and alarms (see "Cost controls") | [`docs/security-guide.md`](security-guide.md), `ns/tests/test_cost_controls.py` |
 | Hostile text in job logs reaching the browser | `ns office` binds to `127.0.0.1`, nonce-protected scripts, `textContent` | [`docs/security-guide.md`](security-guide.md) (ns office) |
 
 The red-team attempts that shaped the hook are in [`docs/research/guard-redteam.md`](research/guard-redteam.md), and the checks of how the engine treats a hook are in [`docs/research/guard-compat.md`](research/guard-compat.md) and [`docs/research/headless-kiro-capabilities.md`](research/headless-kiro-capabilities.md). Each experiment there ran once on kiro-cli 3.8.1, and the files say so.
@@ -26,11 +26,11 @@ The red-team attempts that shaped the hook are in [`docs/research/guard-redteam.
 
 Probe results in [`kiro/guard/README.md`](../kiro/guard/README.md) ("Findings that shaped the design", finding 4): on the tested kiro-cli version a hook that exits 1, times out, or whose script is missing lets the tool call run. Only exit code 2 blocks. A guard that is skipped when it breaks protects nothing, so [`kiro/guard/hooks/run-guard.sh`](../kiro/guard/hooks/run-guard.sh) wraps `guard.py` and turns every outcome except a clean exit 0 into exit 2. It also:
 
-- uses a timeout of 8 s, below the 10 s the hook config allows ([`kiro/guard/kr-guard.json`](../kiro/guard/kr-guard.json));
+- uses a timeout of 8 s, below the 10 s the hook config allows ([`kiro/guard/ns-guard.json`](../kiro/guard/ns-guard.json));
 - uses absolute `/usr/bin` paths, a fixed `PATH` and a clean environment for Python, because the job controls the environment the hook inherits;
 - falls back from the precompiled `guard.pyc` to `guard.py` when the pyc is stale or fails to load, so the check is never skipped.
 
-The image build also fails if anything under `/app` or `/opt/kr` is writable by the agent user (`kiro/Dockerfile`), and `kiro/run.sh` refuses to start a guarded job when `run-guard.sh` is missing. Behaviour is covered by `kiro/guard/test-guard.sh` and the `kr/tests/test_guard_*.py` files, for example [`kr/tests/test_guard_hook.py`](../kr/tests/test_guard_hook.py).
+The image build also fails if anything under `/app` or `/opt/ns` is writable by the agent user (`kiro/Dockerfile`), and `kiro/run.sh` refuses to start a guarded job when `run-guard.sh` is missing. Behaviour is covered by `kiro/guard/test-guard.sh` and the `ns/tests/test_guard_*.py` files, for example [`ns/tests/test_guard_hook.py`](../ns/tests/test_guard_hook.py).
 
 ## Why one microVM per developer
 
@@ -41,14 +41,14 @@ The image build also fails if anything under `/app` or `/opt/kr` is writable by 
 
 ## Why a deterministic merge, not an LLM
 
-When several agents each push a branch, `ns merge` combines them with a fixed script on the VM, not with another agent ([`docs/merge.md`](merge.md), code in `kr/src/nightshift/merge_remote.py`):
+When several agents each push a branch, `ns merge` combines them with a fixed script on the VM, not with another agent ([`docs/merge.md`](merge.md), code in `ns/src/nightshift/merge_remote.py`):
 
 - The same input gives the same result and the run takes seconds. Branches are ordered by how much they conflict, each is merged with `--no-ff`, and every conflict is reported in one pass.
 - The conflict policy is small and fixed: Markdown under `docs/` and changelog-like files are union-merged, and everything else is left unmerged and listed, never guessed.
 - Nothing is pushed unless every branch merged and the tests passed, and only to a new `agent/integration-*` or `integration/*` branch, never to `main`, `master` or `develop`, and never with force.
 - An agent is optional and bounded: with `--resolve`, one `ns run` job gets the conflict report after the clean part is pushed.
 
-The cost of this choice is that real semantic conflicts are not resolved by default. Tests: [`kr/tests/test_merge.py`](../kr/tests/test_merge.py) and `kr/tests/test_merge_remote_job.py`.
+The cost of this choice is that real semantic conflicts are not resolved by default. Tests: [`ns/tests/test_merge.py`](../ns/tests/test_merge.py) and `ns/tests/test_merge_remote_job.py`.
 
 ## Cost controls
 

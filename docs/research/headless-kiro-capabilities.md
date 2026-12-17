@@ -72,7 +72,7 @@ Each experiment ran once. The model's replies are nondeterministic, so tests tha
 | Rules written in steering or `agent.md` | Models followed them in these runs (refused a push to `main`). | Not enforced by the runtime. One run is not evidence of reliability. |
 
 Requirements to make the enforcement real in `ns run`:
-- The job must start `kiro-cli chat` with `--agent <name>`, and the agent file must be present in the worktree or the user's agent directory. Today, `kr` selecting no agent means no hooks or deny rules apply. How `kr` launches kiro-cli was not inspected here (unverified).
+- The job must start `kiro-cli chat` with `--agent <name>`, and the agent file must be present in the worktree or the user's agent directory. Today, `ns` selecting no agent means no hooks or deny rules apply. How `ns` launches kiro-cli was not inspected here (unverified).
 - Choose the engine on purpose. `-a` moves the run to v3, rewrites agent files in place and leaves `.bak` files, so commit hygiene needs a check.
 - Test the final config with the same kind of probe (a marker file and a bare remote) before relying on it.
 

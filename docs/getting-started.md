@@ -14,7 +14,7 @@ This page is for someone who is new to Nightshift, or who sets it up alone with 
 Install `ns` (a fork installs the same way: replace `Owen-Wangg` with the fork owner):
 
 ```bash
-uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=kr"
+uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=ns"
 ns doctor
 ```
 

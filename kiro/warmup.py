@@ -16,19 +16,19 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-BUDGET_SECONDS = float(os.environ.get("KR_WARMUP_BUDGET", "90"))
+BUDGET_SECONDS = float(os.environ.get("NS_WARMUP_BUDGET", "90"))
 STEP_SECONDS = 30.0
-KR_PYTHON = "/opt/kr/bin/python"
-KR_REMOTE = "/app/kr-remote"
+NS_PYTHON = "/opt/ns/bin/python"
+NS_REMOTE = "/app/ns-remote"
 WORKERS = 8
-GUARD_HOOK = "/" + "/".join(("opt", "kr", "guard", "hooks", "run-guard.sh"))
+GUARD_HOOK = "/" + "/".join(("opt", "ns", "guard", "hooks", "run-guard.sh"))
 GUARD_JSON = '{"hook_event_name": "preToolUse", "tool_name": "fs_read", "tool_input": {}}'
 IMPORTS = "import ssl, json, sqlite3, asyncio"
-# Where kr-remote keeps its repo cache, workspaces and job folders (the same defaults as kiro/kr-remote).
-REPO_CACHE = os.environ.get("KR_REPO_CACHE", "/home/agent/repos")
-WORK_ROOT = os.environ.get("KR_WORK_ROOT", "/home/agent/work")
-JOBS_DIR = os.environ.get("KR_JOBS_DIR", "/mnt/s3files/jobs")
-# What the first `kr exec` job runs in Python: both boto3 clients (the S3 one in kr-remote, the Token Vault one in
+# Where ns-remote keeps its repo cache, workspaces and job folders (the same defaults as kiro/ns-remote).
+REPO_CACHE = os.environ.get("NS_REPO_CACHE", "/home/agent/repos")
+WORK_ROOT = os.environ.get("NS_WORK_ROOT", "/home/agent/work")
+JOBS_DIR = os.environ.get("NS_JOBS_DIR", "/mnt/s3files/jobs")
+# What the first `ns exec` job runs in Python: both boto3 clients (the S3 one in ns-remote, the Token Vault one in
 # the git credential helper) are built, which reads the botocore service models and endpoint rules from disk.
 BOTO_CLIENTS = (
     "import os, boto3, urllib3, tarfile, zlib\n"
@@ -92,7 +92,7 @@ def warm_claude() -> bool:
 
 
 def warm_job_start(tmp: str) -> bool:
-    """What kr-remote and run.sh run at job start, against a throwaway repo."""
+    """What ns-remote and run.sh run at job start, against a throwaway repo."""
     repo, tree = os.path.join(tmp, "repo"), os.path.join(tmp, "tree")
     git = ["git", "-c", "user.name=warmup", "-c", "user.email=warmup@localhost"]
     os.makedirs(repo)
@@ -100,8 +100,8 @@ def warm_job_start(tmp: str) -> bool:
     run(git + ["-C", repo, "commit", "-q", "--allow-empty", "-m", "warmup"])
     run(git + ["-C", repo, "worktree", "add", "-q", "--detach", tree])
     run(git + ["-C", repo, "worktree", "remove", "--force", tree])
-    run([KR_PYTHON, "-s", "-E", "-c", "import boto3"])
-    run([KR_PYTHON, "-s", "-E", KR_REMOTE, "status"], cwd=tmp)
+    run([NS_PYTHON, "-s", "-E", "-c", "import boto3"])
+    run([NS_PYTHON, "-s", "-E", NS_REMOTE, "status"], cwd=tmp)
     return True
 
 
@@ -118,7 +118,7 @@ def warm_cold_dirs() -> bool:
 
 
 def warm_boto_clients() -> bool:
-    return run([KR_PYTHON, "-s", "-E", "-c", BOTO_CLIENTS])
+    return run([NS_PYTHON, "-s", "-E", "-c", BOTO_CLIENTS])
 
 
 def warm_exec_git(tmp: str) -> bool:
@@ -129,19 +129,19 @@ def warm_exec_git(tmp: str) -> bool:
     bundle = os.path.join(tmp, "job.bundle")
     run(["git", "init", "-q", src])
     run(git + ["-C", src, "commit", "-q", "--allow-empty", "-m", "warmup"])
-    run(git + ["-C", src, "branch", "-f", "kr-warm"])
+    run(git + ["-C", src, "branch", "-f", "ns-warm"])
     run(["git", "init", "--bare", "--quiet", cache])
     run(["git", "remote", "add", "upstream", "https://github.com/warmup/warmup"], cwd=cache)
     run(["git", "config", "remote.upstream.followRemoteHEAD", "always"], cwd=cache)
     run(["git", "remote"], cwd=cache)
-    run(["git", "-C", src, "bundle", "create", "-q", bundle, "kr-warm"])
+    run(["git", "-C", src, "bundle", "create", "-q", bundle, "ns-warm"])
     run(["git", "bundle", "verify", bundle], cwd=cache)
-    run(["git", "fetch", "--quiet", bundle, "+kr-warm:refs/kr/jobs/warm"], cwd=cache)
-    run(["git", "rev-parse", "refs/kr/jobs/warm"], cwd=cache)
-    run(["git", "cat-file", "-e", "refs/kr/jobs/warm^{commit}"], cwd=cache)
-    run(["git", "update-ref", "refs/kr/jobs/warm2", "refs/kr/jobs/warm"], cwd=cache)
-    run(git + ["worktree", "add", "-q", "--detach", "--force", tree, "refs/kr/jobs/warm"], cwd=cache)
-    run(["git", "checkout", "--quiet", "--force", "--detach", "refs/kr/jobs/warm"], cwd=tree)
+    run(["git", "fetch", "--quiet", bundle, "+ns-warm:refs/ns/jobs/warm"], cwd=cache)
+    run(["git", "rev-parse", "refs/ns/jobs/warm"], cwd=cache)
+    run(["git", "cat-file", "-e", "refs/ns/jobs/warm^{commit}"], cwd=cache)
+    run(["git", "update-ref", "refs/ns/jobs/warm2", "refs/ns/jobs/warm"], cwd=cache)
+    run(git + ["worktree", "add", "-q", "--detach", "--force", tree, "refs/ns/jobs/warm"], cwd=cache)
+    run(["git", "checkout", "--quiet", "--force", "--detach", "refs/ns/jobs/warm"], cwd=tree)
     run(["git", "clean", "-ffdxq"], cwd=tree)
     run(["git", "worktree", "remove", "--force", tree], cwd=cache)
     # The https transport is only read, never started: it would need the network.
@@ -160,7 +160,7 @@ def warm_python(version: str) -> bool:
 
 
 def warm_tmux() -> bool:
-    name = f"kr-warmup-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    name = f"ns-warmup-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     ok = run(["tmux", "new-session", "-d", "-s", name, "sleep", "1"])
     run(["tmux", "kill-session", "-t", name])
     return ok
@@ -230,7 +230,7 @@ def run_chromium(binary: str) -> bool:
     run (zygote, gpu and utility helpers outlive a killed parent) and the profile folder is removed."""
     if remaining() <= 0:
         return False
-    profile = tempfile.mkdtemp(prefix="kr-chromium-")
+    profile = tempfile.mkdtemp(prefix="ns-chromium-")
     args = [binary, "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
             f"--user-data-dir={profile}", "--dump-dom", "about:blank"]
     proc = None
@@ -283,7 +283,7 @@ def warm_git_steps(tmp: str) -> None:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="kr-warmup-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ns-warmup-") as tmp:
         # The biggest cold reads go first so they start at once; every task shares the one deadline.
         steps = [
             ("claude", warm_claude),

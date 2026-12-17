@@ -1,4 +1,4 @@
-### kr office: bug fixes (stage D)
+### ns office: bug fixes (stage D)
 
 - A page opened or reloaded with `#view=timeline` in the address boots again (it threw a ReferenceError before).
 - The attention strip lists stale jobs after failed and blocked, and the tab title counts them. `+N more` names the kinds (`+4 more: 1 failed, 3 blocked`), shows every job that needs a look, and a second click clears it.

@@ -1,4 +1,4 @@
 ### Added (Claude Code as a second engine in the VM)
 - `run.sh --engine claude [--model sonnet|haiku|opus] chat|resume` runs Claude Code on Bedrock with the runtime IAM role instead of kiro-cli. No Kiro API key is fetched. Only `us.anthropic.claude-sonnet-5-5` (default), `us.anthropic.claude-haiku-5-5` and `us.anthropic.claude-opus-5-5` are accepted, by alias or full id. Without `--engine` nothing changes.
-- `kiro/claude/kr-claude-log` turns Claude's stream-json output into the `[tool] <Name>` log lines that `kr office` and the job counters already read, and records the Claude session id.
-- `kr-remote` reads `engine` from the job spec (`kiro` or `claude`, default `kiro`). A resume must use the engine of the job it continues; `~/.claude/projects` conversation files are saved to and restored from the job folder like Kiro's.
+- `kiro/claude/ns-claude-log` turns Claude's stream-json output into the `[tool] <Name>` log lines that `ns office` and the job counters already read, and records the Claude session id.
+- `ns-remote` reads `engine` from the job spec (`kiro` or `claude`, default `kiro`). A resume must use the engine of the job it continues; `~/.claude/projects` conversation files are saved to and restored from the job folder like Kiro's.

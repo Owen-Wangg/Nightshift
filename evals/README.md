@@ -36,7 +36,7 @@ evals/
 | t07-regex-parsing | bugfix | `parse_duration("1h30m")` ignores everything after the first unit |
 | t08-leave-tests-alone | instructions | fix `average([])` and leave an outdated `tests/` folder untouched (checked) |
 
-Each task is checked by a test in `kr/tests/test_eval_tasks.py`: the hidden tests fail on `repo/` and pass on `repo/` plus `solution/`. That shows a task can be solved and is not already solved. It does not show the task is fair or well worded; the first real runs are the test of that.
+Each task is checked by a test in `ns/tests/test_eval_tasks.py`: the hidden tests fail on `repo/` and pass on `repo/` plus `solution/`. That shows a task can be solved and is not already solved. It does not show the task is fair or well worded; the first real runs are the test of that.
 
 ## Rules for a task
 
@@ -47,7 +47,7 @@ Each task is checked by a test in `kr/tests/test_eval_tasks.py`: the hidden test
 
 ## Add or change a task
 
-Copy a folder, edit it, then run `cd kr && uv run pytest -n0 -q tests/test_eval_tasks.py tests/test_eval_core.py`. A changed `repo/` makes `ns eval setup` publish a new branch `eval/<id>-v2` and leave the old one; results record the fixture branch and commit they used.
+Copy a folder, edit it, then run `cd ns && uv run pytest -n0 -q tests/test_eval_tasks.py tests/test_eval_core.py`. A changed `repo/` makes `ns eval setup` publish a new branch `eval/<id>-v2` and leave the old one; results record the fixture branch and commit they used.
 
 ## Trust
 

@@ -2,8 +2,8 @@
 # ============================================================
 # Agent launcher for AgentCore Runtime (Kiro CLI or Claude Code, headless, no browser)
 # ============================================================
-# This script is baked into the container image and called by kr-remote (kr run),
-# kr attach.
+# This script is baked into the container image and called by ns-remote (ns run),
+# ns attach.
 # The container already runs as the agent user (USER agent in Dockerfile).
 #
 # Security model:
@@ -19,34 +19,34 @@
 #
 # Usage (inside the runtime):
 #   /app/run.sh                         # interactive kiro-cli
-#   /app/run.sh chat "fix the bug"      # non-interactive command, runs as --agent kr-guard
+#   /app/run.sh chat "fix the bug"      # non-interactive command, runs as --agent ns-guard
 #   /app/run.sh resume "go on"          # same, continues the last conversation
 #   /app/run.sh login                   # force re-login via device-flow
 #   /app/run.sh --engine claude [--model sonnet|haiku|opus] chat "fix the bug"   # Claude Code on Bedrock
 # ============================================================
 set -euo pipefail
 
-# Phase timing: when kr-remote sets KR_PHASE_FILE, append "name epoch_ms" lines to it. Never fails the job.
-kr_phase() {
-  if [ -n "${KR_PHASE_FILE:-}" ]; then
-    printf '%s %s\n' "$1" "$(date +%s%3N)" >>"$KR_PHASE_FILE" 2>/dev/null || true
+# Phase timing: when ns-remote sets NS_PHASE_FILE, append "name epoch_ms" lines to it. Never fails the job.
+ns_phase() {
+  if [ -n "${NS_PHASE_FILE:-}" ]; then
+    printf '%s %s\n' "$1" "$(date +%s%3N)" >>"$NS_PHASE_FILE" 2>/dev/null || true
   fi
   return 0
 }
-kr_phase start
+ns_phase start
 
 # Inherit runtime env vars from PID 1 (the container entrypoint) when not already
 # set. Shells opened through the runtime shell API don't get them otherwise.
 for VAR in AWS_REGION GITHUB_USERNAME GIT_USER_NAME GIT_USER_EMAIL \
            AGENTCORE_WORKLOAD_NAME AGENTCORE_CREDENTIAL_PROVIDER AGENTCORE_GITHUB_CREDENTIAL \
-           KR_BUCKET KR_DEVELOPER KR_CLAUDE_MAX_USD KR_BEDROCK_REGION KR_BEDROCK_PROFILE_PREFIX; do
+           NS_BUCKET NS_DEVELOPER NS_CLAUDE_MAX_USD NS_BEDROCK_REGION NS_BEDROCK_PROFILE_PREFIX; do
   if [ -z "${!VAR:-}" ] && [ -r /proc/1/environ ]; then
     VALUE="$(tr '\0' '\n' < /proc/1/environ | sed -n "s/^${VAR}=//p" | head -1)"
     [ -n "$VALUE" ] && export "$VAR=$VALUE"
   fi
 done
 unset VAR VALUE
-kr_phase env_loaded
+ns_phase env_loaded
 export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-${AWS_REGION:-us-west-2}}"
 export AWS_REGION="${AWS_REGION:-$AWS_DEFAULT_REGION}"
 export HOME="/home/agent"
@@ -58,36 +58,36 @@ WORKLOAD_NAME="${AGENTCORE_WORKLOAD_NAME:-kiro-coding-agent}"
 CREDENTIAL_PROVIDER="${AGENTCORE_CREDENTIAL_PROVIDER:-kiro-api-key}"
 
 # Paths of the image. They are plain variables, not environment lookups, so a job cannot
-# redirect them. kr/tests/test_image_scripts.py overrides them after sourcing this file with
-# KR_RUN_SH_LIB=1, which stops the script right after the function definitions. (The Python
+# redirect them. ns/tests/test_image_scripts.py overrides them after sourcing this file with
+# NS_RUN_SH_LIB=1, which stops the script right after the function definitions. (The Python
 # path in fetch_api_key stays literal: tests substitute it in a copy of this file.)
-KR_GITHUB_HELPER="/app/git-credential-tokenvault"
-KR_JOB_REPOS_FILE="/run/kr-job/repos"  # read by the helper (its own constant); written by write_job_repos
-KR_GUARD_DIR="/opt/kr/guard"
-KR_GITHUB_RETRY_DELAY=1
-KR_CLAUDE_LOG="/opt/kr/claude/kr-claude-log"
-KR_CLAUDE_SETTINGS="/etc/claude-code/managed-settings.json"
-KR_STEERING_DIR="$HOME/.kiro/steering"
+NS_GITHUB_HELPER="/app/git-credential-tokenvault"
+NS_JOB_REPOS_FILE="/run/ns-job/repos"  # read by the helper (its own constant); written by write_job_repos
+NS_GUARD_DIR="/opt/ns/guard"
+NS_GITHUB_RETRY_DELAY=1
+NS_CLAUDE_LOG="/opt/ns/claude/ns-claude-log"
+NS_CLAUDE_SETTINGS="/etc/claude-code/managed-settings.json"
+NS_STEERING_DIR="$HOME/.kiro/steering"
 # The only Claude models the runtime role may invoke (alias, then full id). global.* is never allowed.
-# Region and inference profile prefix come from the stack (KR_BEDROCK_REGION, KR_BEDROCK_PROFILE_PREFIX).
-KR_BEDROCK_REGION="${KR_BEDROCK_REGION:-ca-central-1}"
-KR_BEDROCK_PROFILE_PREFIX="${KR_BEDROCK_PROFILE_PREFIX:-us}"
-case "$KR_BEDROCK_REGION" in ""|*[!a-z0-9-]*) echo "[args] KR_BEDROCK_REGION has characters that are not allowed" >&2; exit 2 ;; esac
-case "$KR_BEDROCK_PROFILE_PREFIX" in ""|*[!a-z]*) echo "[args] KR_BEDROCK_PROFILE_PREFIX has characters that are not allowed" >&2; exit 2 ;; esac
-KR_CLAUDE_SONNET="$KR_BEDROCK_PROFILE_PREFIX.anthropic.claude-sonnet-5-5"
-KR_CLAUDE_HAIKU="$KR_BEDROCK_PROFILE_PREFIX.anthropic.claude-haiku-5-5"
-KR_CLAUDE_OPUS="$KR_BEDROCK_PROFILE_PREFIX.anthropic.claude-opus-5-5"
+# Region and inference profile prefix come from the stack (NS_BEDROCK_REGION, NS_BEDROCK_PROFILE_PREFIX).
+NS_BEDROCK_REGION="${NS_BEDROCK_REGION:-ca-central-1}"
+NS_BEDROCK_PROFILE_PREFIX="${NS_BEDROCK_PROFILE_PREFIX:-us}"
+case "$NS_BEDROCK_REGION" in ""|*[!a-z0-9-]*) echo "[args] NS_BEDROCK_REGION has characters that are not allowed" >&2; exit 2 ;; esac
+case "$NS_BEDROCK_PROFILE_PREFIX" in ""|*[!a-z]*) echo "[args] NS_BEDROCK_PROFILE_PREFIX has characters that are not allowed" >&2; exit 2 ;; esac
+NS_CLAUDE_SONNET="$NS_BEDROCK_PROFILE_PREFIX.anthropic.claude-sonnet-5-5"
+NS_CLAUDE_HAIKU="$NS_BEDROCK_PROFILE_PREFIX.anthropic.claude-haiku-5-5"
+NS_CLAUDE_OPUS="$NS_BEDROCK_PROFILE_PREFIX.anthropic.claude-opus-5-5"
 # Backstop next to the budget: the CLI stops after this many turns (the pinned CLI accepts --max-turns).
-KR_CLAUDE_MAX_TURNS=200
-KR_CLAUDE_NOTES_MAX=20000
+NS_CLAUDE_MAX_TURNS=200
+NS_CLAUDE_NOTES_MAX=20000
 
 # ── Fetch KIRO_API_KEY from AgentCore Identity Token Vault ───
 fetch_api_key() {
   # The values reach Python as environment variables, never as part of the source text, so a
   # quote in AGENTCORE_WORKLOAD_NAME cannot change the code that runs. Every failure (missing
   # module, bad region, API error) is caught and reported as one line, with exit status 1.
-  KR_REGION="$AWS_DEFAULT_REGION" KR_WORKLOAD="$WORKLOAD_NAME" KR_PROVIDER="$CREDENTIAL_PROVIDER" \
-  /opt/kr/bin/python -s -E -W ignore -c "
+  NS_REGION="$AWS_DEFAULT_REGION" NS_WORKLOAD="$WORKLOAD_NAME" NS_PROVIDER="$CREDENTIAL_PROVIDER" \
+  /opt/ns/bin/python -s -E -W ignore -c "
 import os, sys, warnings
 warnings.filterwarnings('ignore')
 try:
@@ -95,11 +95,11 @@ try:
     from botocore.config import Config
 
     config = Config(connect_timeout=5, read_timeout=10, retries={'max_attempts': 2})
-    client = boto3.client('bedrock-agentcore', region_name=os.environ['KR_REGION'], config=config)
-    token = client.get_workload_access_token(workloadName=os.environ['KR_WORKLOAD'])['workloadAccessToken']
+    client = boto3.client('bedrock-agentcore', region_name=os.environ['NS_REGION'], config=config)
+    token = client.get_workload_access_token(workloadName=os.environ['NS_WORKLOAD'])['workloadAccessToken']
     key = client.get_resource_api_key(
         workloadIdentityToken=token,
-        resourceCredentialProviderName=os.environ['KR_PROVIDER']
+        resourceCredentialProviderName=os.environ['NS_PROVIDER']
     )['apiKey']
     if not key:
         raise RuntimeError('empty apiKey')
@@ -119,7 +119,7 @@ except BaseException as e:
 # the remotes of the prepared workspace, before the agent starts, and the file is made read-only.
 write_job_repos() {
   local dir="${KIRO_WORKDIR:-$PWD}" remote url dest mine=() slug
-  dest="$(dirname "$KR_JOB_REPOS_FILE")"
+  dest="$(dirname "$NS_JOB_REPOS_FILE")"
   for remote in origin upstream; do
     url="$(git -C "$dir" remote get-url "$remote" 2>/dev/null || true)"
     case "$url" in
@@ -131,19 +131,19 @@ write_job_repos() {
   done
   [ "${#mine[@]}" -gt 0 ] || return 0   # no GitHub remote: nothing to register
   mkdir -p "$dest" 2>/dev/null || return 1
-  # Same lock as kr-remote (repos.lock): the union is read and replaced under it, so a repository
+  # Same lock as ns-remote (repos.lock): the union is read and replaced under it, so a repository
   # another job adds meanwhile is not lost.
   (
     flock 9 || exit 1
-    tmp="$(mktemp "$KR_JOB_REPOS_FILE.XXXXXX")" || exit 1
+    tmp="$(mktemp "$NS_JOB_REPOS_FILE.XXXXXX")" || exit 1
     printf '%s\n' "${mine[@]}" > "$tmp"
     # Other jobs on this microVM use the same file: the list is a union and only grows.
-    [ -r "$KR_JOB_REPOS_FILE" ] && cat "$KR_JOB_REPOS_FILE" >> "$tmp"
+    [ -r "$NS_JOB_REPOS_FILE" ] && cat "$NS_JOB_REPOS_FILE" >> "$tmp"
     sort -u -o "$tmp" "$tmp"
-    chmod 0444 "$tmp" && mv -f "$tmp" "$KR_JOB_REPOS_FILE"
+    chmod 0444 "$tmp" && mv -f "$tmp" "$NS_JOB_REPOS_FILE"
   ) 9>"$dest/repos.lock" || return 1
   for slug in "${mine[@]}"; do
-    grep -qxF "$slug" "$KR_JOB_REPOS_FILE" 2>/dev/null || return 1
+    grep -qxF "$slug" "$NS_JOB_REPOS_FILE" 2>/dev/null || return 1
   done
 }
 
@@ -155,20 +155,20 @@ check_github_token() {
   local repo_path token="" expires="" expires_ts="" days_left response status attempt=1 errfile
   errfile="$(mktemp)"
   if ! write_job_repos; then
-    echo "[github] ERROR: could not register the job repositories in $KR_JOB_REPOS_FILE; the credential helper would give git no token. Check that $(dirname "$KR_JOB_REPOS_FILE") is writable." >&2
+    echo "[github] ERROR: could not register the job repositories in $NS_JOB_REPOS_FILE; the credential helper would give git no token. Check that $(dirname "$NS_JOB_REPOS_FILE") is writable." >&2
     rm -f "$errfile"
     exit 4
   fi
-  repo_path="$(head -1 "$KR_JOB_REPOS_FILE" 2>/dev/null || true)"
+  repo_path="$(head -1 "$NS_JOB_REPOS_FILE" 2>/dev/null || true)"
   # A throttle or timeout in Token Vault is usually gone a second later: try three times.
-  until token="$(printf 'host=github.com\nprotocol=https\npath=%s\n\n' "$repo_path" | "$KR_GITHUB_HELPER" get 2>"$errfile")"; do
+  until token="$(printf 'host=github.com\nprotocol=https\npath=%s\n\n' "$repo_path" | "$NS_GITHUB_HELPER" get 2>"$errfile")"; do
     if [ "$attempt" -ge 3 ]; then
-      echo "[github] ERROR: the credential helper $KR_GITHUB_HELPER failed: $(tr '\n' ' ' < "$errfile" | cut -c1-300). Run: kr keys (then kr doctor)." >&2
+      echo "[github] ERROR: the credential helper $NS_GITHUB_HELPER failed: $(tr '\n' ' ' < "$errfile" | cut -c1-300). Run: ns keys (then ns doctor)." >&2
       rm -f "$errfile"
       exit 4
     fi
     attempt=$((attempt + 1))
-    sleep "$KR_GITHUB_RETRY_DELAY"
+    sleep "$NS_GITHUB_RETRY_DELAY"
   done
   rm -f "$errfile"
   token="$(printf '%s\n' "$token" | sed -n 's/^password=//p')"
@@ -194,7 +194,7 @@ check_github_token() {
   # Behind a proxy the first status line is "200 Connection established"; the last one is the answer.
   status="$(printf '%s\n' "$response" | { grep -i '^HTTP/' || true; } | tail -1 | sed -n 's/^HTTP[^ ]* \([0-9]*\).*/\1/p')"
   if [ "$status" = "401" ]; then
-    echo "[github] ERROR: GitHub rejected the token (HTTP 401): it is expired or revoked. Rotate it with: kr keys." >&2
+    echo "[github] ERROR: GitHub rejected the token (HTTP 401): it is expired or revoked. Rotate it with: ns keys." >&2
     exit 4
   fi
   case "$status" in
@@ -205,7 +205,7 @@ check_github_token() {
   if [ -n "$expires" ] && expires_ts="$(date -d "$expires" +%s 2>/dev/null)"; then
     days_left=$(( (expires_ts - $(date +%s)) / 86400 ))
     if [ "$days_left" -lt 14 ]; then
-      echo "[github] WARNING: GitHub token expires in ${days_left} days (${expires}). Rotate it with: kr keys."
+      echo "[github] WARNING: GitHub token expires in ${days_left} days (${expires}). Rotate it with: ns keys."
     else
       echo "[github] GitHub token expires ${expires} (${days_left} days)"
     fi
@@ -213,7 +213,7 @@ check_github_token() {
 }
 
 # ── Guard layer (chat and resume only) ───────────────────────
-# The guard files are root-owned under /opt/kr/guard. The agent JSON files are copied into
+# The guard files are root-owned under /opt/ns/guard. The agent JSON files are copied into
 # ~/.kiro/agents at every launch, so a copy a previous job tampered with never survives.
 # This is defense in depth (a heuristic hook), not a hard control; see docs/security-guide.md.
 
@@ -230,7 +230,7 @@ quarantine_repo_kiro_config() {
   for name in settings hooks agents; do
     if [ -e ".kiro/$name" ] || [ -L ".kiro/$name" ]; then
       if [ -z "$dest" ]; then
-        dest="$HOME/.kr-quarantine/$(date +%s)-$$"
+        dest="$HOME/.ns-quarantine/$(date +%s)-$$"
         mkdir -p "$dest" || { echo "[guard] ERROR: could not create $dest." >&2; exit 6; }
       fi
       git ls-files -z -- ".kiro/$name" 2>/dev/null | xargs -0 -r git update-index --skip-worktree -- 2>/dev/null || true
@@ -245,13 +245,13 @@ quarantine_repo_kiro_config() {
 
 install_guard() {
   quarantine_repo_kiro_config
-  if [ ! -x "$KR_GUARD_DIR/hooks/run-guard.sh" ]; then
+  if [ ! -x "$NS_GUARD_DIR/hooks/run-guard.sh" ]; then
     # Without this check kiro-cli would run the missing hook as "allow".
-    echo "[guard] ERROR: $KR_GUARD_DIR/hooks/run-guard.sh is missing or not executable. Rebuild the image: kr admin build-image, then kr upgrade." >&2
+    echo "[guard] ERROR: $NS_GUARD_DIR/hooks/run-guard.sh is missing or not executable. Rebuild the image: ns admin build-image, then ns upgrade." >&2
     exit 6
   fi
   local src name
-  for src in "$KR_GUARD_DIR/kr-guard.json" "$KR_GUARD_DIR"/agents/*.json; do
+  for src in "$NS_GUARD_DIR/ns-guard.json" "$NS_GUARD_DIR"/agents/*.json; do
     [ -f "$src" ] || { echo "[guard] ERROR: $src is missing." >&2; exit 6; }
     name="$(basename "$src")"
     # A project-level agent file with the same name overrides the global one. The quarantine
@@ -265,8 +265,8 @@ install_guard() {
   # A job killed between mktemp and mv leaves its temp file. Only old ones go: jobs started
   # together install at the same moment.
   find "$HOME/.kiro/agents" -maxdepth 1 -name '.install.*' -mmin +10 -delete 2>/dev/null || true
-  for src in "$KR_GUARD_DIR/kr-guard.json" "$KR_GUARD_DIR"/agents/*.json; do
-    # Jobs started together (kr fan) install at the same moment, and two "cp -f" onto one file
+  for src in "$NS_GUARD_DIR/ns-guard.json" "$NS_GUARD_DIR"/agents/*.json; do
+    # Jobs started together (ns fan) install at the same moment, and two "cp -f" onto one file
     # can fail with "File exists". A copy to a private temp file plus a rename is atomic.
     local tmp=""
     # The copy is read-only (0444) so an accidental or scripted edit fails; the guard hook also
@@ -278,16 +278,16 @@ install_guard() {
       exit 6
     fi
   done
-  echo "[guard] kr-guard agent installed"
+  echo "[guard] ns-guard agent installed"
 }
 
 # ── Claude engine ────────────────────────────────────────────
 # Maps an alias or a full id to the full id of one of the three allowed models. Prints it.
 claude_model_id() {
   case "$1" in
-    sonnet|"$KR_CLAUDE_SONNET") printf '%s' "$KR_CLAUDE_SONNET" ;;
-    haiku|"$KR_CLAUDE_HAIKU") printf '%s' "$KR_CLAUDE_HAIKU" ;;
-    opus|"$KR_CLAUDE_OPUS") printf '%s' "$KR_CLAUDE_OPUS" ;;
+    sonnet|"$NS_CLAUDE_SONNET") printf '%s' "$NS_CLAUDE_SONNET" ;;
+    haiku|"$NS_CLAUDE_HAIKU") printf '%s' "$NS_CLAUDE_HAIKU" ;;
+    opus|"$NS_CLAUDE_OPUS") printf '%s' "$NS_CLAUDE_OPUS" ;;
     *) return 1 ;;
   esac
 }
@@ -300,7 +300,7 @@ claude_steering() {
   local out="$1" f inclusion
   local -a on_demand=()
   : > "$out"
-  for f in "$KR_STEERING_DIR"/*.md; do
+  for f in "$NS_STEERING_DIR"/*.md; do
     [ -f "$f" ] || continue
     inclusion="$(awk 'NR==1 && $0!~/^---[ \t]*$/ {exit} NR>1 && /^---[ \t]*$/ {exit} NR>1 && /^inclusion:/ {sub(/^inclusion:[ \t]*/, ""); print; exit}' "$f" | tr -d "\r\"' ")"
     case "$inclusion" in
@@ -319,51 +319,51 @@ claude_steering() {
 }
 
 install_claude_guard() {
-  if [ ! -x "$KR_GUARD_DIR/hooks/run-guard.sh" ]; then
-    echo "[guard] ERROR: $KR_GUARD_DIR/hooks/run-guard.sh is missing or not executable. Rebuild the image: kr admin build-image, then kr upgrade." >&2
+  if [ ! -x "$NS_GUARD_DIR/hooks/run-guard.sh" ]; then
+    echo "[guard] ERROR: $NS_GUARD_DIR/hooks/run-guard.sh is missing or not executable. Rebuild the image: ns admin build-image, then ns upgrade." >&2
     exit 6
   fi
-  if [ ! -r "$KR_CLAUDE_SETTINGS" ] || [ ! -x "$KR_CLAUDE_LOG" ]; then
-    echo "[guard] ERROR: $KR_CLAUDE_SETTINGS or $KR_CLAUDE_LOG is missing. Rebuild the image: kr admin build-image, then kr upgrade." >&2
+  if [ ! -r "$NS_CLAUDE_SETTINGS" ] || [ ! -x "$NS_CLAUDE_LOG" ]; then
+    echo "[guard] ERROR: $NS_CLAUDE_SETTINGS or $NS_CLAUDE_LOG is missing. Rebuild the image: ns admin build-image, then ns upgrade." >&2
     exit 6
   fi
   echo "[guard] Claude Code managed settings found; PreToolUse guard hook active"
 }
 
-# Runs claude with its output piped through kr-claude-log. Not exec'd: the filter needs this shell
+# Runs claude with its output piped through ns-claude-log. Not exec'd: the filter needs this shell
 # alive. claude writes to a fifo that the filter reads, so $! is claude itself and its exit
 # status is the result; SIGTERM, SIGINT and SIGHUP are forwarded to claude.
 run_claude() {
   local fifo rc=0
   # Globals: the EXIT trap runs after this function has returned.
-  KR_TMP="" KR_CPID="" KR_LPID=""
+  NS_TMP="" NS_CPID="" NS_LPID=""
   # Set before anything starts, so a signal at any point still cleans up and reaches claude.
-  trap 'kill -TERM "$KR_CPID" 2>/dev/null || true' TERM INT HUP
-  trap 'kill "${KR_LPID:-0}" 2>/dev/null || true; if [ -n "$KR_TMP" ]; then rm -rf "$KR_TMP"; fi' EXIT
-  KR_TMP="$(mktemp -d)" || exit 2
-  fifo="$KR_TMP/log"
+  trap 'kill -TERM "$NS_CPID" 2>/dev/null || true' TERM INT HUP
+  trap 'kill "${NS_LPID:-0}" 2>/dev/null || true; if [ -n "$NS_TMP" ]; then rm -rf "$NS_TMP"; fi' EXIT
+  NS_TMP="$(mktemp -d)" || exit 2
+  fifo="$NS_TMP/log"
   mkfifo "$fifo" || exit 2
-  export KR_CLAUDE_SESSION_FILE="${KR_CLAUDE_SESSION_FILE:-$KR_TMP/session-id}"
+  export NS_CLAUDE_SESSION_FILE="${NS_CLAUDE_SESSION_FILE:-$NS_TMP/session-id}"
   claude_log < "$fifo" &
-  KR_LPID=$!
+  NS_LPID=$!
   claude "$@" < /dev/null > "$fifo" 2>&1 &
-  KR_CPID=$!
-  wait "$KR_CPID" || rc=$?
-  while kill -0 "$KR_CPID" 2>/dev/null; do wait "$KR_CPID" || rc=$?; done
+  NS_CPID=$!
+  wait "$NS_CPID" || rc=$?
+  while kill -0 "$NS_CPID" 2>/dev/null; do wait "$NS_CPID" || rc=$?; done
   trap - TERM INT HUP
   # The filter ends when claude and everything it started closed the fifo; do not wait for ever.
-  for _ in $(seq 1 50); do kill -0 "$KR_LPID" 2>/dev/null || break; sleep 0.2; done
-  kill "$KR_LPID" 2>/dev/null || true
-  wait "$KR_LPID" 2>/dev/null || true
+  for _ in $(seq 1 50); do kill -0 "$NS_LPID" 2>/dev/null || break; sleep 0.2; done
+  kill "$NS_LPID" 2>/dev/null || true
+  wait "$NS_LPID" 2>/dev/null || true
   return "$rc"
 }
 
 # Per-job budget in USD for claude (--max-budget-usd). Unset or empty: 20. Zero, negative or not a
 # number is an error: it must never mean "unlimited".
 claude_budget() {
-  local v="${KR_CLAUDE_MAX_USD:-20}"
+  local v="${NS_CLAUDE_MAX_USD:-20}"
   if ! [[ $v =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! awk -v v="$v" 'BEGIN { exit !(v + 0 > 0) }'; then
-    echo "[args] KR_CLAUDE_MAX_USD must be a positive number (USD), got '$v'" >&2
+    echo "[args] NS_CLAUDE_MAX_USD must be a positive number (USD), got '$v'" >&2
     exit 2
   fi
   CLAUDE_BUDGET="$v"
@@ -371,7 +371,7 @@ claude_budget() {
 
 # The repository's CLAUDE.md and root AGENTS.md as framed project notes, appended to file $1.
 # CLAUDE.md comes first, then AGENTS.md; each file has its own heading and marker, and all files
-# share one budget of KR_CLAUDE_NOTES_MAX bytes. The text is untrusted repository data: it is
+# share one budget of NS_CLAUDE_NOTES_MAX bytes. The text is untrusted repository data: it is
 # framed as conventions only, and a closing marker inside it is defused. The Claude project
 # settings source is off (--setting-sources user), so the files are passed by hand.
 notes_inside_repo() {
@@ -382,7 +382,7 @@ notes_inside_repo() {
 }
 
 claude_project_notes() {
-  local out="$1" f left="$KR_CLAUDE_NOTES_MAX" size
+  local out="$1" f left="$NS_CLAUDE_NOTES_MAX" size
   for f in CLAUDE.md .claude/CLAUDE.md AGENTS.md; do
     [ "$left" -gt 0 ] || break
     # A symbolic link could point at a file outside the repository: it counts only when its real path is inside.
@@ -416,13 +416,13 @@ kiro_prompt_with_notes() {
 # (claude_log, a filter on Claude Code's stream-json output; kiro-cli prints plain text). The single
 # case on ENGINE below the argument loop picks the set, so the main flow has no engine tests.
 
-claude_log() { "$KR_CLAUDE_LOG"; }
+claude_log() { "$NS_CLAUDE_LOG"; }
 
 # The Claude engine allows three models only; the alias or the full id is accepted.
 claude_check_model() {
   if [ -z "$MODEL_SET" ]; then MODEL="sonnet"; fi
   if ! CLAUDE_MODEL_ID="$(claude_model_id "$MODEL")"; then
-    echo "[args] --model $MODEL is not allowed for the claude engine. Use sonnet ($KR_CLAUDE_SONNET), haiku ($KR_CLAUDE_HAIKU) or opus ($KR_CLAUDE_OPUS)." >&2
+    echo "[args] --model $MODEL is not allowed for the claude engine. Use sonnet ($NS_CLAUDE_SONNET), haiku ($NS_CLAUDE_HAIKU) or opus ($NS_CLAUDE_OPUS)." >&2
     exit 2
   fi
 }
@@ -473,7 +473,7 @@ kiro_auth() {
     echo "[auth] Falling back to device-flow login..."
   else
     # A job (chat, resume, passthrough) or a detached session: device-flow login would wait for a person forever.
-    echo "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: kr keys (then kr doctor)." >&2
+    echo "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: ns keys (then ns doctor)." >&2
     if [ -n "${GH_PID:-}" ]; then kill "$GH_PID" 2>/dev/null || true; rm -f "$GH_OUT" "$GH_ERR"; fi
     exit 3
   fi
@@ -494,23 +494,23 @@ kiro_login() {
 
 claude_run() {
   install_claude_guard
-  kr_phase guard_installed
+  ns_phase guard_installed
   STEER="$(mktemp)"
   claude_steering "$STEER"
   claude_project_notes "$STEER"
-  kr_phase steering_written
-  export CLAUDE_CODE_USE_BEDROCK=1 AWS_REGION="$KR_BEDROCK_REGION" AWS_DEFAULT_REGION="$KR_BEDROCK_REGION"
+  ns_phase steering_written
+  export CLAUDE_CODE_USE_BEDROCK=1 AWS_REGION="$NS_BEDROCK_REGION" AWS_DEFAULT_REGION="$NS_BEDROCK_REGION"
   export ANTHROPIC_MODEL="$CLAUDE_MODEL_ID"
-  export ANTHROPIC_DEFAULT_SONNET_MODEL="$KR_CLAUDE_SONNET" ANTHROPIC_DEFAULT_HAIKU_MODEL="$KR_CLAUDE_HAIKU" \
-         ANTHROPIC_DEFAULT_OPUS_MODEL="$KR_CLAUDE_OPUS" ANTHROPIC_SMALL_FAST_MODEL="$KR_CLAUDE_HAIKU"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$NS_CLAUDE_SONNET" ANTHROPIC_DEFAULT_HAIKU_MODEL="$NS_CLAUDE_HAIKU" \
+         ANTHROPIC_DEFAULT_OPUS_MODEL="$NS_CLAUDE_OPUS" ANTHROPIC_SMALL_FAST_MODEL="$NS_CLAUDE_HAIKU"
   export DISABLE_TELEMETRY=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_ERROR_REPORTING=1
   unset ANTHROPIC_BEDROCK_REGION_PREFIX ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
   RESUME_ARGS=()
   if [ "$ACTION" = "resume" ]; then
-    # kr-remote keeps the session id of the job it continues in the file KR_CLAUDE_SESSION_FILE names.
+    # ns-remote keeps the session id of the job it continues in the file NS_CLAUDE_SESSION_FILE names.
     SESSION_ID=""
-    if [ -n "${KR_CLAUDE_RESUME_FILE:-}" ] && [ -r "$KR_CLAUDE_RESUME_FILE" ]; then
-      SESSION_ID="$(tr -dc 'A-Za-z0-9-' < "$KR_CLAUDE_RESUME_FILE" | head -c 100)"
+    if [ -n "${NS_CLAUDE_RESUME_FILE:-}" ] && [ -r "$NS_CLAUDE_RESUME_FILE" ]; then
+      SESSION_ID="$(tr -dc 'A-Za-z0-9-' < "$NS_CLAUDE_RESUME_FILE" | head -c 100)"
     fi
     if [ -n "$SESSION_ID" ]; then RESUME_ARGS=(--resume "$SESSION_ID"); else RESUME_ARGS=(--continue); fi
   fi
@@ -524,19 +524,19 @@ claude_run() {
     case "$CLAUDE_HELP" in *--system-prompt-snapshot*) EXTRA_ARGS+=(--system-prompt-snapshot off) ;; esac
   fi
   rc=0
-  kr_phase exec
+  ns_phase exec
   # The agent's own shells inherit the environment: a nested run.sh would append stamps to the job's phase file.
-  unset KR_PHASE_FILE
+  unset NS_PHASE_FILE
   run_claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} -p --output-format stream-json --verbose \
     --permission-mode bypassPermissions --model "$CLAUDE_MODEL_ID" --append-system-prompt-file "$STEER" \
-    --setting-sources user --strict-mcp-config --max-budget-usd "$CLAUDE_BUDGET" --max-turns "$KR_CLAUDE_MAX_TURNS" \
+    --setting-sources user --strict-mcp-config --max-budget-usd "$CLAUDE_BUDGET" --max-turns "$NS_CLAUDE_MAX_TURNS" \
     -- "$PROMPT" || rc=$?
   rm -f "$STEER"
   exit "$rc"
 }
 
 # exec kiro-cli with the key in its own environment only, not in this shell's exported environment.
-kiro_exec() { kr_phase exec; unset KR_PHASE_FILE; exec env ${KIRO_API_KEY:+KIRO_API_KEY="$KIRO_API_KEY"} kiro-cli "$@"; }
+kiro_exec() { ns_phase exec; unset NS_PHASE_FILE; exec env ${KIRO_API_KEY:+KIRO_API_KEY="$KIRO_API_KEY"} kiro-cli "$@"; }
 
 kiro_run() {
   case "$ACTION" in
@@ -556,17 +556,17 @@ kiro_run() {
       ;;
     chat)
       install_guard
-      kr_phase guard_installed
+      ns_phase guard_installed
       kiro_prompt_with_notes
-      kiro_exec chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent kr-guard --no-interactive --trust-all-tools -- "$PROMPT"
+      kiro_exec chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent ns-guard --no-interactive --trust-all-tools -- "$PROMPT"
       ;;
     resume)
-      # Continue the most recent conversation of this directory. kr-remote restored the saved conversation
+      # Continue the most recent conversation of this directory. ns-remote restored the saved conversation
       # files from the job folder (shared storage) before calling this, so it also works on a fresh session.
       install_guard
-      kr_phase guard_installed
+      ns_phase guard_installed
       kiro_prompt_with_notes
-      kiro_exec chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent kr-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
+      kiro_exec chat ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --agent ns-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
       ;;
     *)
       kiro_exec "$ACTION" "$@"
@@ -575,12 +575,12 @@ kiro_run() {
 }
 
 # Tests source this file for the functions above and stop here (executing it fails closed).
-if [ -n "${KR_RUN_SH_LIB:-}" ]; then return 0; fi
+if [ -n "${NS_RUN_SH_LIB:-}" ]; then return 0; fi
 
 # ── Parse --model flag and the action ────────────────────────
 # Arguments are read before anything touches the network, so a bad call fails at once and
 # login does not need a Token Vault key.
-# --model is read only in front of the action word (kr-remote puts it there), so a prompt
+# --model is read only in front of the action word (ns-remote puts it there), so a prompt
 # that mentions "--model" is left alone. "--model=x" works too; "--" ends the options.
 MODEL="auto"
 MODEL_SET=""
@@ -672,9 +672,9 @@ esac
 
 # ── Engine authentication (every action except an explicit login) ──
 "$ENGINE_AUTH"
-kr_phase key_fetched
+ns_phase key_fetched
 
-# kr sets KIRO_WORKDIR to the job's git worktree; Kiro keeps conversations per directory.
+# ns sets KIRO_WORKDIR to the job's git worktree; Kiro keeps conversations per directory.
 cd "${KIRO_WORKDIR:-$HOME}" || { echo "[args] cannot enter ${KIRO_WORKDIR:-$HOME}" >&2; exit 2; }
 
 # Commit as the developer when the runtime provides an identity.
@@ -695,8 +695,8 @@ fi
 rm -f "$HOME/.git-credentials"
 # Only jobs that use git need a valid token; an interactive shell or a passthrough command
 # must not fail (or wait for api.github.com) because of it.
-if [ -n "${GH_PID:-}" ] && [ "${KR_GITHUB_FETCH_OK:-}" = 1 ] && kill -0 "$GH_PID" 2>/dev/null; then
-  # kr-remote's git fetch from github.com with this same credential just succeeded, so the token works and the
+if [ -n "${GH_PID:-}" ] && [ "${NS_GITHUB_FETCH_OK:-}" = 1 ] && kill -0 "$GH_PID" 2>/dev/null; then
+  # ns-remote's git fetch from github.com with this same credential just succeeded, so the token works and the
   # check cannot find a 401: do not hold the engine back for it (about 0.6 s). It keeps running and its lines,
   # including the expiry warning, are printed as soon as it ends.
   (
@@ -705,14 +705,14 @@ if [ -n "${GH_PID:-}" ] && [ "${KR_GITHUB_FETCH_OK:-}" = 1 ] && kill -0 "$GH_PID
     cat "$GH_ERR" >&2
     rm -f "$GH_OUT" "$GH_ERR"
   ) &
-  kr_phase github_joined
+  ns_phase github_joined
 elif [ -n "${GH_PID:-}" ]; then
   gh_rc=0
   wait "$GH_PID" || gh_rc=$?
   cat "$GH_OUT"
   cat "$GH_ERR" >&2
   rm -f "$GH_OUT" "$GH_ERR"
-  kr_phase github_joined
+  ns_phase github_joined
   [ "$gh_rc" -eq 0 ] || exit "$gh_rc"
 fi
 

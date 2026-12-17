@@ -1,7 +1,7 @@
 flowchart LR
-  %% Source of truth: kr/src/nightshift/templates/base.yaml and developer.yaml.
+  %% Source of truth: ns/src/nightshift/templates/base.yaml and developer.yaml.
   %% Each `%% cfn: <template>:<LogicalId>:<Type>` line is checked against the template by
-  %% kr/tests/test_demo_architecture_diagram.py. Nodes with no cfn line are not template resources.
+  %% ns/tests/test_demo_architecture_diagram.py. Nodes with no cfn line are not template resources.
   Dev["Developer laptop<br/>ns CLI (SigV4, IAM Identity Center)"]
 
   subgraph Dev_stack["One stack per developer (developer.yaml)"]

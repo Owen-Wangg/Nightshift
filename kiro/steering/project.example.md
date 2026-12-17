@@ -6,7 +6,7 @@ inclusion: always
 Copy this file to project.md in the same folder and fill in the placeholders.
 project.md is git-ignored and is NOT copied into the image (.dockerignore and
 the image file list exclude it), so the agent never sees it. Put these values
-in the task prompt instead; kr already adds a context block with them.
+in the task prompt instead; ns already adds a context block with them.
 -->
 
 # Project Settings

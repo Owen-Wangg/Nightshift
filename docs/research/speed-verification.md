@@ -8,7 +8,7 @@ Base: `6b5e2d1`. Machine: this VM (8 cores, aarch64, Python 3.9 system / uv 3.10
 |---|---|
 | bare `python3 -c pass` | 19 ms |
 | `import boto3` + `boto3.client('bedrock-agentcore')` (one fresh process, as `fetch_api_key` and each helper call do) | 240 to 249 ms |
-| `kr-remote --help` process start | 61 ms |
+| `ns-remote --help` process start | 61 ms |
 | `bash run.sh --help` | 3 ms |
 | local `git clone --bare` / `fetch` / `ls-remote` / `worktree add` of this repo | 10 / 8 / 3 / 40 ms |
 | Token Vault calls, GitHub clone/fetch, `api.github.com` check, S3 Files mount | not measured |
@@ -36,7 +36,7 @@ Not prototyped (not asked) and not measurable here: it needs live AgentCore sess
 
 ## Finding 6: housekeeping on the start path
 
-2000 synthetic job folders (recent mtimes, so nothing is deleted and the full scan is measured), `kr-remote` loaded as a module. Time the `start` response waits for the prune work:
+2000 synthetic job folders (recent mtimes, so nothing is deleted and the full scan is measured), `ns-remote` loaded as a module. Time the `start` response waits for the prune work:
 
 | | Before (inline prune) | After (`spawn_housekeeping`) |
 |---|---|---|
@@ -44,9 +44,9 @@ Not prototyped (not asked) and not measurable here: it needs live AgentCore sess
 | second start within 10 min (marker hit) | 12 ms (always runs) | 0.0 ms |
 | shared mount, **simulated** at 1 ms per stat / listdir / open | 2147 ms | 3 ms |
 
-The audit's lower bound holds: on local disk the prune is 13 ms, so the saving there is about 11 ms. The simulated 1 ms/operation figure is an assumption, not a measurement of S3 Files; if the mount is that slow, a 2000-folder job store costs about 2.1 s on every `start` and `start-many`, and the change removes it. Verify the real per-operation cost on a runtime with `time kr-remote _prune` before relying on the number.
+The audit's lower bound holds: on local disk the prune is 13 ms, so the saving there is about 11 ms. The simulated 1 ms/operation figure is an assumption, not a measurement of S3 Files; if the mount is that slow, a 2000-folder job store costs about 2.1 s on every `start` and `start-many`, and the change removes it. Verify the real per-operation cost on a runtime with `time ns-remote _prune` before relying on the number.
 
-Change (`kiro/kr-remote`): `cmd_start` and `cmd_start_many` call `spawn_housekeeping()`, which touches `$WORK_ROOT/.kr-housekeeping` and starts `kr-remote _prune` detached (`start_new_session`, no inherited pipes). It skips when the marker is younger than 600 s. It never raises. The new hidden `_prune` subcommand runs `prune_old_jobs()` and `prune_finished_worktrees()`.
+Change (`kiro/ns-remote`): `cmd_start` and `cmd_start_many` call `spawn_housekeeping()`, which touches `$WORK_ROOT/.ns-housekeeping` and starts `ns-remote _prune` detached (`start_new_session`, no inherited pipes). It skips when the marker is younger than 600 s. It never raises. The new hidden `_prune` subcommand runs `prune_old_jobs()` and `prune_finished_worktrees()`.
 
 Behaviour differences to know about:
 - Pruning now happens at most every 10 minutes and after the start response, so an old job folder can live up to that much longer.
@@ -59,11 +59,11 @@ Not in scope of this task; not measured.
 
 ## Tests
 
-`cd kr && uv run pytest -n auto -q`: 3548 passed, 158 skipped. Python 3.10 run of `test_kr_remote_locks_and_atomic_files`, `test_runtime`, `test_audit_run_guard`, `test_live_runner`: 148 passed.
+`cd ns && uv run pytest -n auto -q`: 3548 passed, 158 skipped. Python 3.10 run of `test_ns_remote_locks_and_atomic_files`, `test_runtime`, `test_audit_run_guard`, `test_live_runner`: 148 passed.
 
 Tests changed because the behaviour changed:
-- `test_kr_remote_locks_and_atomic_files.py`: the "start prunes after the job is placed" test now asserts `spawn_housekeeping` runs after `start_job` and no inline prune happens. New tests for the marker interval, the detached flags, a failing spawn, and `_prune`.
-- `test_runtime.py`: the `kr_remote` fixture sets a fresh marker so tests do not spawn a process. The "runs on start" test now checks that start leaves the old folder and that `housekeeping()` removes it.
+- `test_ns_remote_locks_and_atomic_files.py`: the "start prunes after the job is placed" test now asserts `spawn_housekeeping` runs after `start_job` and no inline prune happens. New tests for the marker interval, the detached flags, a failing spawn, and `_prune`.
+- `test_runtime.py`: the `ns_remote` fixture sets a fresh marker so tests do not spawn a process. The "runs on start" test now checks that start leaves the old folder and that `housekeeping()` removes it.
 - `test_live_runner.py`: clears the marker before the third start and waits (up to 15 s) for the detached prune.
 - `test_audit_run_guard.py`: new source-order test for the overlapped check.
 
@@ -71,5 +71,5 @@ No test was weakened or skipped. Not covered by a test: an end-to-end `run.sh` r
 
 ## Blocked by the guard
 
-- `git credential-cache` probe: "kr-guard BLOCKED: git credential (GitHub token helper) cannot be run from the agent shell".
-- A benchmark script that sourced `run.sh`: "kr-guard BLOCKED: reading the process environment (/proc/*/environ, $KIRO_API_KEY) is not allowed". I did not retry by another route; the finding 2 table uses stand-ins instead.
+- `git credential-cache` probe: "ns-guard BLOCKED: git credential (GitHub token helper) cannot be run from the agent shell".
+- A benchmark script that sourced `run.sh`: "ns-guard BLOCKED: reading the process environment (/proc/*/environ, $KIRO_API_KEY) is not allowed". I did not retry by another route; the finding 2 table uses stand-ins instead.

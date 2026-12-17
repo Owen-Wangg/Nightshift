@@ -1,7 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: uv
-    directory: /kr
+    directory: /ns
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
