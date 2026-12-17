@@ -1,4 +1,4 @@
-"""ns engine selection: --engine, KR_ENGINE, the saved default, spec.json, kr status and the credits hint."""
+"""ns engine selection: --engine, KR_ENGINE, the saved default, spec.json, ns status and the credits hint."""
 
 from __future__ import annotations
 
@@ -207,7 +207,7 @@ def test_old_state_records_without_an_engine_still_load(ctx):
     assert [j.engine for j in State.load().jobs] == ["kiro"]
 
 
-# ------------------------------------------------------------------ kr status
+# ------------------------------------------------------------------ ns status
 
 
 def test_status_shows_the_engine_in_the_mode_column(ctx, monkeypatch, capsys):
@@ -256,4 +256,4 @@ def run_with_log(ctx, monkeypatch, state, log, engine=None):
 def test_log_words_alone_no_longer_print_a_credits_hint(ctx, monkeypatch, capsys):
     """The old regex hint is gone: only the runtime's engine-unavailable record (test_handoff.py) prints a hint."""
     run_with_log(ctx, monkeypatch, "1", "Error: You have run out of credits", "kiro")
-    assert "kr resume" not in capsys.readouterr().err
+    assert "ns resume" not in capsys.readouterr().err

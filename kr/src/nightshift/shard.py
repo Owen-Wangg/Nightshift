@@ -1,7 +1,7 @@
-"""kr shard: run one pytest command split by test file across several microVMs.
+"""ns shard: run one pytest command split by test file across several microVMs.
 
 The split, the command rewriting and the result parsing are pure functions (testable without AWS).
-cmd_shard starts one `kr exec` style job per shard, each in its own new session, waits for all of
+cmd_shard starts one `ns exec` style job per shard, each in its own new session, waits for all of
 them, prints one table and ends every session it started.
 """
 

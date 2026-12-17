@@ -87,7 +87,7 @@ FAST_OPEN_TIMEOUT = 10
 # How long the SDK keeps trying to reattach after the connection drops (close code 1001 and others).
 RECONNECT_WINDOW = 300
 # AgentCore answers "Session operation in progress, please retry" when several kr commands wake the
-# same cold session at once (for example three kr exec --bg in a row). They all get through if they retry.
+# same cold session at once (for example three ns exec --bg in a row). They all get through if they retry.
 WAKE_RETRY_SECONDS = 150
 # When AWS cannot even be reached (no connection, DNS failure), give up after this long instead of retrying
 # for WAKE_RETRY_SECONDS: a laptop that is offline will not come back while we wait.
@@ -95,7 +95,7 @@ WAKE_OFFLINE_SECONDS = 20
 # A WebSocket that fails before any of the command was sent is opened again this many times in total.
 RUN_CONNECT_ATTEMPTS = 3
 # A boto3 Session is not thread safe: creating clients from one session in several threads at once
-# (kr stop --all) can fail at random. Client creation goes through this lock; the clients themselves are safe.
+# (ns stop --all) can fail at random. Client creation goes through this lock; the clients themselves are safe.
 _CLIENT_LOCK = threading.Lock()
 
 
@@ -279,7 +279,7 @@ class OutputFilter:
         self._captured_size += len(text)
         if self.on_text:
             self.on_text(text)
-            # Streaming callers (kr logs --follow) never read the text: keep only a tail.
+            # Streaming callers (ns logs --follow) never read the text: keep only a tail.
             while self._captured_size > self.STREAM_CAPTURE_LIMIT and len(self.captured) > 1:
                 self._captured_size -= len(self.captured.pop(0))
 
@@ -296,7 +296,7 @@ def build_script(command: str, token: str, stdin: bytes | None = None, tty_stdin
     a line over 4095 bytes is cut off. So the command travels as a base64 file (short
     lines, before the begin marker) and runs with bash; the shell only sees one line.
     Without stdin, bash reads /dev/null so a command that reads input ends instead of
-    waiting on the terminal forever. tty_stdin=True (kr sh) leaves stdin on the terminal.
+    waiting on the terminal forever. tty_stdin=True (ns sh) leaves stdin on the terminal.
     """
     script = "stty -echo 2>/dev/null\n"
     command = command.replace("\r\n", "\n")  # a CRLF file or PowerShell here-string: bash would see "then\r"
@@ -343,7 +343,7 @@ def _unreachable(error: BaseException) -> bool:
 
 
 def _transient(error: BaseException) -> bool:
-    """A failure a reconnecting caller (kr logs --follow) should retry. Login and config errors are not."""
+    """A failure a reconnecting caller (ns logs --follow) should retry. Login and config errors are not."""
     load_sdk()
     import botocore.exceptions as boto_errors
 
@@ -512,7 +512,7 @@ class Remote:
 
         stdin, if given, is written to a temporary file first and piped in.
         on_text, if given, receives output as it arrives.
-        tty_stdin keeps the command's stdin on the terminal (for kr sh) instead of /dev/null.
+        tty_stdin keeps the command's stdin on the terminal (for ns sh) instead of /dev/null.
         """
         if stdin is not None and len(stdin) > MAX_STDIN:
             raise KrError(f"That input is {len(stdin) // 1024} KB; the limit is {MAX_STDIN // 1024} KB. "

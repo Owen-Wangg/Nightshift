@@ -1,4 +1,4 @@
-"""Follow-ups: pip constraints for the image, malformed session ids in `kr stop`, shared say()."""
+"""Follow-ups: pip constraints for the image, malformed session ids in `ns stop`, shared say()."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def test_constraints_file_is_in_the_image_zip_and_the_build_context():
     assert "pip-constraints.txt" in names
 
 
-# ------------------------------------------------------------------ kr stop and malformed ids
+# ------------------------------------------------------------------ ns stop and malformed ids
 
 
 def _validation_errors():

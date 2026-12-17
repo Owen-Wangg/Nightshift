@@ -148,7 +148,7 @@ class Context:
         if preferred is None and fresh:
             preferred = self.state.session
         # A session running a job stays up without kr touching it, so kr's own idle time can't rule it out;
-        # only the 8 hour cap does (the same rule as `kr sessions`).
+        # only the 8 hour cap does (the same rule as `ns sessions`).
         if preferred and (preferred == self.state.session and fresh
                           or within_lifetime(self.state, preferred, time.time())):
             yield self.remote(preferred)
@@ -165,7 +165,7 @@ class Context:
             except Exception as error:  # noqa: BLE001 - a failed stop must not hide the lookup's result
                 sid = temporary.session_id
                 say(f"Couldn't end the short-lived session ...{sid[-6:]}: {error}\n"
-                    f"It ends after the idle timeout, or run: kr stop --session {sid}")
+                    f"It ends after the idle timeout, or run: ns stop --session {sid}")
             else:
                 self.state.forget_session(temporary.session_id)
                 with contextlib.suppress(Exception):  # only the local record is stale
@@ -384,9 +384,9 @@ def follow(remote: Remote, job_id: str, keep_following: bool = True, reader: Fra
         if reader.position == before and (stop := _hopeless(problem, offline=reader.position == 0)):
             raise stop from problem
         if failing_since is not None and time.monotonic() - failing_since > _RECONNECT_BUDGET:
-            raise problem or KrError(f"Lost the output of job {job_id}. Check it with `kr logs {job_id}`.")
+            raise problem or KrError(f"Lost the output of job {job_id}. Check it with `ns logs {job_id}`.")
         if failures > _MAX_RECONNECTS:
-            raise problem or KrError(f"Lost the output of job {job_id}. Check it with `kr logs {job_id}`.")
+            raise problem or KrError(f"Lost the output of job {job_id}. Check it with `ns logs {job_id}`.")
         if failures:
             _backoff(failures)
         reader.restart()
@@ -412,7 +412,7 @@ def follow_legacy(remote: Remote, job_id: str, keep_following: bool, start: int)
             continue
         flt.finish()
         if flt.exit is None:
-            raise KrError(f"Lost the output of job {job_id}. Check it with `kr logs {job_id}`.")
+            raise KrError(f"Lost the output of job {job_id}. Check it with `ns logs {job_id}`.")
         return flt.exit
 
 
@@ -431,7 +431,7 @@ def exit_status(state: str) -> int:
 
 
 def watch_hint(job_id: str) -> str:
-    return f"kr logs {job_id[-4:]}"
+    return f"ns logs {job_id[-4:]}"
 
 
 # ------------------------------------------------------------------ starting jobs
@@ -445,7 +445,7 @@ def _job_states(ctx: Context, remote: Remote, job_ids: list[str]) -> dict[str, s
     """Which of these jobs exist: "started", "absent" or "unknown", after a start call failed.
 
     Asks the session first (`kr-remote status`), which is authoritative. If that fails, looks for the
-    job folders in S3 like `kr status` does; a folder proves the job started, but its absence does not
+    job folders in S3 like `ns status` does; a folder proves the job started, but its absence does not
     prove anything because the copy lags, so it stays "unknown". If both fail everything is "unknown".
     """
     try:
@@ -497,8 +497,8 @@ def _recover_start(ctx: Context, remote: Remote, job_id: str, error: Exception) 
     if state == "absent":
         ctx.state.discard_job(job_id)
         raise error
-    raise KrError(f"{_why(ctx, error)}\nCouldn't tell whether job {job_id} started; it stays in `kr status` "
-                  f"and `kr logs {job_id[-4:]}` shows whether it exists.") from error
+    raise KrError(f"{_why(ctx, error)}\nCouldn't tell whether job {job_id} started; it stays in `ns status` "
+                  f"and `ns logs {job_id[-4:]}` shows whether it exists.") from error
 
 
 # ------------------------------------------------------------------ run / resume
@@ -759,7 +759,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     ids for the spread, which waits once for all groups in the main thread.
 
     Wakes the session once and starts every job in a single `kr-remote start-many` call. A runtime
-    image without that command gets one `kr run` per prompt instead.
+    image without that command gets one `ns run` per prompt instead.
 
     With stop_when_done, waits for the jobs it started (exit_code files in S3, no session needed) and
     then stops the session, unless another job of yours still runs on it.
@@ -787,7 +787,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
             + ("" if max_usd is not None else " (the stack's default cap, JobMaxUsd; lower it with --max-usd)") + ".")
     if not new_session and _session is None and len(entries) > FAN_JOBS_PER_VM:
         say(f"Hint: {len(entries)} jobs on one microVM share its CPUs and memory. --new-session spreads them "
-            f"(at most {FAN_JOBS_PER_VM} per VM); for one test suite, kr shard splits it over several microVMs.")
+            f"(at most {FAN_JOBS_PER_VM} per VM); for one test suite, ns shard splits it over several microVMs.")
     if new_session and _session is None:
         groups = fan_groups(ctx, len(entries), repo.slug)
         needed = -(-len(entries) // FAN_JOBS_PER_VM)
@@ -812,7 +812,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
     else:
         remote = ctx.work_session(new_session, "fan", repo.slug, hold=True)
     ids = [new_job_id() for _ in entries]
-    batch = f"fan {ids[0][-6:]}"  # kr office groups the jobs of one fan by this label
+    batch = f"fan {ids[0][-6:]}"  # ns office groups the jobs of one fan by this label
     jobs = [(job_id, {"mode": "run", "prompt": prompt, "repo": repo.to_json(), "base": base,
                       "model": model, "protect_tests": protect_tests, **({"role": job_role} if job_role else {}),
                       "batch": batch, **_engine_key(engine), **budget})
@@ -851,7 +851,7 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                     raise KrError(f"Nothing was started: {error}") from error
                 problem = KrError(f"The start call failed ({error}). {len(started)} job(s) are running; "
                                   f"{len(unconfirmed)} could not be confirmed (recorded as unconfirmed, check "
-                                  "`kr status`).")
+                                  "`ns status`).")
                 results = []
         if results is None and one_by_one:
             for job_id, spec in jobs:
@@ -893,25 +893,25 @@ def cmd_fan(ctx: Context, prompt_file: str, repo_arg: str | None, base: str | No
                 say(f"  {job_id}")
             for job_id in unconfirmed:
                 say(f"  {job_id} (unconfirmed)")
-            say("Watch them with: kr status, kr logs JOB")
+            say("Watch them with: ns status, ns logs JOB")
             if stop_when_done:
                 say("kr waits for these jobs and then stops the session (Ctrl+C stops waiting; the session keeps running).")
             else:
-                say("These jobs keep the session running (and billing). When they finish: kr stop")
+                say("These jobs keep the session running (and billing). When they finish: ns stop")
     if _ready is not None:
         _ready.set()
     if interrupted:
-        say("Jobs that did start keep running (check `kr status`). End the session with: "
-            f"kr stop --session {remote.session_id}")
+        say("Jobs that did start keep running (check `ns status`). End the session with: "
+            f"ns stop --session {remote.session_id}")
         return 130
     code = 0
     if stop_when_done:
         if not started and not unconfirmed:
             say(f"No job started, so there is nothing to wait for. If the session is not needed: "
-                f"kr stop --session {remote.session_id}")
+                f"ns stop --session {remote.session_id}")
         elif unconfirmed:
             say(f"Not stopping the session automatically: {len(unconfirmed)} job(s) could not be confirmed. "
-                f"When they have finished: kr stop --session {remote.session_id}")
+                f"When they have finished: ns stop --session {remote.session_id}")
         else:
             code = _stop_when_done(ctx, remote, started,
                                    FAN_TIMEOUT_MINUTES if timeout_minutes is None else timeout_minutes)
@@ -937,7 +937,7 @@ def _fan_fill(ctx: Context, groups: list[tuple[str, list[int]]], count: int, nee
     sessions = [session for session, _ in groups]
     sessions += [new_session_id(ctx.cfg.developer) for _ in range(needed - len(sessions))]
     say(f"{needed - len(groups)} of {needed} microVMs start cold (idle pool sessions: {len(groups)}); "
-        f"they start in parallel. `kr pool start {needed - len(groups)}` makes the next fan faster.")
+        f"they start in parallel. `ns pool start {needed - len(groups)}` makes the next fan faster.")
     result: list[tuple[str, list[int]]] = [(session, []) for session in sessions]
     for index in range(count):
         result[index % needed][1].append(index)
@@ -1059,13 +1059,13 @@ FAN_MAX_READ_ERRORS = 5  # consecutive polls that fail to read S3 before kr stop
 
 
 def _exit_code(ctx: Context, job_id: str) -> str | None:
-    """The job's exit_code from S3 (the same read `kr status` uses), or None while there is none. S3 errors are raised."""
+    """The job's exit_code from S3 (the same read `ns status` uses), or None while there is none. S3 errors are raised."""
     s3, bucket = ctx.s3(), ctx.cfg.bucket
     return read_exit_code(lambda key: (_s3_text(s3, bucket, key), None), job_prefix(ctx.cfg.developer, job_id))[0] or None
 
 
 def _heartbeat_stale(ctx: Context, job_id: str, started: float) -> bool:
-    """True when a job without exit_code has shown no heartbeat for FAN_DEAD_SECONDS (the `kr status` "stale"
+    """True when a job without exit_code has shown no heartbeat for FAN_DEAD_SECONDS (the `ns status` "stale"
     rule, with a longer limit because the S3 copy lags). started is when kr recorded the job; a job with no
     heartbeat yet counts from then. S3 errors are raised."""
     now = time.time()
@@ -1149,7 +1149,7 @@ def _grace_seconds(ctx: Context, job_ids: list[str]) -> float:
 
 
 def _leave_running(session_id: str, why: str) -> None:
-    say(f"{why} The session keeps running (and billing). Stop it with: kr stop --session {session_id}")
+    say(f"{why} The session keeps running (and billing). Stop it with: ns stop --session {session_id}")
 
 
 def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_minutes: float) -> int:
@@ -1230,7 +1230,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
             polls += 1
         if len(dead) < len(job_ids):
             time.sleep(_grace_seconds(ctx, [j for j in job_ids if j not in dead]))
-        # Other jobs on this session (an earlier kr run, kr exec ...) must not be killed with it.
+        # Other jobs on this session (an earlier ns run, ns exec ...) must not be killed with it.
         others = [job for job in State.load().jobs if job.session == sid and job.id not in job_ids]
         running = []
         other_states = SessionStates(remote)
@@ -1247,7 +1247,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
         if dead:
             hint_unavailable()
             _leave_running(sid, f"{len(dead)} job(s) look dead ({', '.join(job_id[-4:] for job_id in dead)}); "
-                           "check them with `kr logs JOB`.")
+                           "check them with `ns logs JOB`.")
             return 1
     except KeyboardInterrupt:
         say("")
@@ -1255,7 +1255,7 @@ def _stop_when_done(ctx: Context, remote: Remote, job_ids: list[str], timeout_mi
         _leave_running(sid, "Stopped waiting.")
         return 130
     say("All jobs finished." if not failed else f"All jobs finished; {len(failed)} failed: {', '.join(failed)}.")
-    hint_unavailable()  # kr fan never prompts
+    hint_unavailable()  # ns fan never prompts
     try:
         ended = remote.stop()
     except KeyboardInterrupt:
@@ -1410,7 +1410,7 @@ def state_marker(record: dict | None) -> str | None:
 
 
 def handoff_hint(job_id: str, record: dict) -> str:
-    return f"kr resume {job_id[-4:]} --engine {other_engine(record['engine'])}"
+    return f"ns resume {job_id[-4:]} --engine {other_engine(record['engine'])}"
 
 
 def print_handoff_hint(job_id: str, record: dict, cfg: Config | None = None) -> None:
@@ -1419,7 +1419,7 @@ def print_handoff_hint(job_id: str, record: dict, cfg: Config | None = None) -> 
     message = str(record.get("message") or record["reason"])[:100]
     other = other_engine(record["engine"])
     if cfg is not None and other not in developer_engines(cfg):
-        fix = "kr keys" if other == "kiro" else "kr onboard"
+        fix = "ns keys" if other == "kiro" else "ns onboard"
         say(f"Job {job_id[-4:]} stopped: {message}. The {other} engine isn't set up for you; `{fix}` adds it.")
         return
     say(f"Job {job_id[-4:]} stopped: {message}. Continue on {other}: {handoff_hint(job_id, record)}")
@@ -1461,21 +1461,21 @@ def _after_start(ctx: Context, remote: Remote, job_id: str, background: bool, fo
                  engine: str = "kiro", offer: bool = False) -> int:
     short = job_id[-4:]
     if background:
-        say(f"Running in the background. Watch it with: kr logs {short}")
-        say("When you're done with the session: kr stop")
+        say(f"Running in the background. Watch it with: ns logs {short}")
+        say("When you're done with the session: ns stop")
         return 0
     say("Ctrl+C stops watching; the job keeps running.\n")
     try:
         state = follow(remote, job_id)
     except KeyboardInterrupt:
-        say(f"\nStopped watching. The job is still running: kr logs {short}")
+        say(f"\nStopped watching. The job is still running: ns logs {short}")
         return 130
     ctx.state.touch_session(remote.session_id)
     ctx.state.save()
     say("")
     if follow_up and exit_status(state) == 0:
-        say(f'Follow up in the same conversation: kr resume {short} "<message>"')
-    say("Done with the session? kr stop")
+        say(f'Follow up in the same conversation: ns resume {short} "<message>"')
+    say("Done with the session? ns stop")
     if exit_status(state) != 0 and state not in ("running", "stopped"):
         handed = _offer_handoff(ctx, job_id) if offer else None
         if handed is not None:
@@ -1551,7 +1551,7 @@ def _upload_snapshot(ctx: Context, root: Path, key: str, kind: str):
 
 
 class SharedSnapshots:
-    """One snapshot of the working tree per kind, built, scanned and uploaded once for many imports (kr shard).
+    """One snapshot of the working tree per kind, built, scanned and uploaded once for many imports (ns shard).
 
     The key lives under the developer's exchange prefix, so every runtime may import it. Thread safe."""
 
@@ -1609,7 +1609,7 @@ def _stop_woken(ctx: Context, remote: Remote, waker: _BackgroundWake) -> None:
         remote.stop()
     except Exception as error:  # noqa: BLE001 - the original failure matters more
         say(f"Couldn't end session ...{remote.session_id[-6:]}: {error}\n"
-            f"It ends after the idle timeout, or run: kr stop --session {remote.session_id}")
+            f"It ends after the idle timeout, or run: ns stop --session {remote.session_id}")
 
 
 _ONESHELL: contextvars.ContextVar[_OneShell | None] = contextvars.ContextVar("kr_oneshell", default=None)
@@ -1863,18 +1863,18 @@ def cmd_exec(ctx: Context, command: str, background: bool, history: bool, fetch_
     if not shell.announced:
         say(f"Job {job_id}: {command}")
     if background:
-        say(f"Running in the background. Watch it with: kr logs {job_id[-4:]}")
+        say(f"Running in the background. Watch it with: ns logs {job_id[-4:]}")
         if fetch_paths:
-            say(f"Download files when it's done: kr fetch {' '.join(shlex.quote(p) for p in fetch_paths)} "
+            say(f"Download files when it's done: ns fetch {' '.join(shlex.quote(p) for p in fetch_paths)} "
                 f"--job {job_id[-4:]}")
         return 0
     if shell.interrupted and shell.reader.exit is None:
-        say(f"\nStopped watching. The command is still running: kr logs {job_id[-4:]}")
+        say(f"\nStopped watching. The command is still running: ns logs {job_id[-4:]}")
         return 130
     try:
         state = follow(remote, job_id, reader=shell.reader) if shell.recorded else follow(remote, job_id)
     except KeyboardInterrupt:
-        say(f"\nStopped watching. The command is still running: kr logs {job_id[-4:]}")
+        say(f"\nStopped watching. The command is still running: ns logs {job_id[-4:]}")
         return 130
     ctx.state.touch_session(remote.session_id)
     ctx.state.save()
@@ -2018,7 +2018,7 @@ def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
         say(f"\nThe log is capped: only the last {len(log.encode()) // 1024} KB of {final[1] // 1024} KB are shown.")
     if not settled:
         say(f"\nThe job just ended and its log was still being copied to S3, so the end may be missing. "
-            f"Run kr logs {job_id[-4:]} again in a minute.")
+            f"Run ns logs {job_id[-4:]} again in a minute.")
     with contextlib.suppress(Exception):  # these lines are a courtesy: they never change the log or the exit code
         result = read_job_result(s3, bucket, prefix)
         cost = cost_text(result)
@@ -2042,7 +2042,7 @@ def cmd_logs(ctx: Context, job_ref: str | None, keep_following: bool) -> int:
         if log:
             sys.stdout.write(log)
             sys.stdout.flush()
-        say("\nThis job stopped before it finished: its session ended (maximum lifetime or `kr stop`). "
+        say("\nThis job stopped before it finished: its session ended (maximum lifetime or `ns stop`). "
             "kr did not start a session to look." + ("" if log else " No log was saved in S3."))
         return STOPPED_EXIT
     with ctx.tool_session(job.session) as remote:
@@ -2052,9 +2052,9 @@ def cmd_logs(ctx: Context, job_ref: str | None, keep_following: bool) -> int:
             say("\nStopped watching.")
             return 130
     if state == "running":
-        say(f"\nStill running. Follow it with: kr logs {job.id[-4:]}")
+        say(f"\nStill running. Follow it with: ns logs {job.id[-4:]}")
     elif state == "stopped":
-        say("\nThis job stopped before it finished: its session ended (maximum lifetime or `kr stop`).")
+        say("\nThis job stopped before it finished: its session ended (maximum lifetime or `ns stop`).")
     return exit_status(state) if state not in ("running",) else 0
 
 
@@ -2326,7 +2326,7 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
             "started_at": _started_from_id(prefix) or (get("started_at") or "").strip(), "state": state}
 
 
-TIME_LIMIT_NOTE_SECONDS = 30 * 60  # kr status notes a running job this close to its time limit
+TIME_LIMIT_NOTE_SECONDS = 30 * 60  # ns status notes a running job this close to its time limit
 
 
 def _time_limit_end(text: str | None) -> int | None:
@@ -2381,7 +2381,7 @@ def _jobs_from_s3(ctx: Context, limit: int = 20) -> list[dict] | None:
 
 
 def _local_repo_slugs() -> list[str]:
-    """Lower-case owner/repo of the GitHub remotes of the repository kr office was started in (none outside one).
+    """Lower-case owner/repo of the GitHub remotes of the repository ns office was started in (none outside one).
     The page treats links to other repositories as unverified: job folders can be written by the job itself."""
     from . import gitlocal
     try:
@@ -2506,14 +2506,14 @@ def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: s
                 job["state"] = "stopped"
         if any(job["state"] == "stale" for job in jobs):
             say("stale: no exit code and no recent heartbeat in S3. The job stopped, or the copy is behind; "
-                "`kr logs <job>` checks it live.")
+                "`ns logs <job>` checks it live.")
     local_engine = {record.id: record.engine for record in ctx.state.jobs}
     for job in jobs:
         engine = job.get("engine") or local_engine.get(job["id"])
         job["engine"] = engine
         job["label"] = f"{job['mode']}/claude" if engine == "claude" and job.get("mode") else job.get("mode") or ""
     if not jobs:
-        say("No jobs yet. Start one with `kr run` or `kr exec`.")
+        say("No jobs yet. Start one with `ns run` or `ns exec`.")
     shown = jobs[:20]
     if select is not None:
         shown = [job for job in shown if select(job)]
@@ -2551,7 +2551,7 @@ def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: s
     if hinted:  # one line, for the newest job the engine stopped
         print_handoff_hint(hinted["id"], hinted["engine_unavailable"])
     if ctx.state.session_is_fresh(ctx.cfg.idle_timeout):
-        say(f"\nCurrent session ...{ctx.state.session[-6:]} is probably still running. End it with: kr stop")
+        say(f"\nCurrent session ...{ctx.state.session[-6:]} is probably still running. End it with: ns stop")
     return 0
 
 
@@ -2671,7 +2671,7 @@ _DRIVE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 
 
 def _normalize_fetch_path(path: str) -> str:
-    """Make one `kr fetch` argument usable on the runtime.
+    """Make one `ns fetch` argument usable on the runtime.
 
     Git Bash on Windows rewrites /mnt/s3files/x to C:/Program Files/Git/mnt/s3files/x; that is mapped back.
     Other drive-letter or UNC paths cannot exist on the runtime and are rejected. A relative path written
@@ -2735,7 +2735,7 @@ def cmd_attach(ctx: Context, job_ref: str | None, new_session: bool) -> int:
     remote.interactive(tmux)
     ctx.state.touch_session(remote.session_id)
     ctx.state.save()
-    say("Detached. Reattach with: kr attach" + (f" --job {job_ref}" if job_ref else ""))
+    say("Detached. Reattach with: ns attach" + (f" --job {job_ref}" if job_ref else ""))
     return 0
 
 
@@ -2765,8 +2765,8 @@ def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -
     if not target:
         say("No current session.")
         if ctx.state.sessions:
-            say(f"{len(ctx.state.sessions)} other tracked session(s) may still be running: see `kr sessions`, "
-                "or end them with `kr stop --all`.")
+            say(f"{len(ctx.state.sessions)} other tracked session(s) may still be running: see `ns sessions`, "
+                "or end them with `ns stop --all`.")
         return 0
     running = _unfinished_jobs(ctx, target)
     try:
@@ -2778,12 +2778,12 @@ def cmd_stop(ctx: Context, session_id: str | None, all_sessions: bool = False) -
             _save_after_stop(ctx, "Removed it from local state.")
             return 0
         say(f"Couldn't stop session ...{target[-6:]}: {_why(ctx, error)}\n"
-            f"It is still listed. It ends at the idle timeout, or retry: kr stop --session {target}")
+            f"It is still listed. It ends at the idle timeout, or retry: ns stop --session {target}")
         return 1
     say(f"Stopped session ...{target[-6:]}." if stopped else f"Session ...{target[-6:]} had already ended.")
     if stopped and running:
         say(f"{len(running)} job(s) had not finished and were stopped with it: "
-            f"{', '.join(job_id[-4:] for job_id in running)}. Their logs are kept; resume with `kr resume`.")
+            f"{', '.join(job_id[-4:] for job_id in running)}. Their logs are kept; resume with `ns resume`.")
     say("Job logs and pushed branches are kept; workspaces on that session's disk are gone.")
     ctx.state.forget_session(target)
     _save_after_stop(ctx)
@@ -2795,7 +2795,7 @@ def _save_after_stop(ctx: Context, done: str | None = None) -> None:
     try:
         ctx.state.save()
     except Exception as error:  # noqa: BLE001
-        say(f"Couldn't update the local state: {error}\nThe session is gone; it may still be listed in `kr sessions`.")
+        say(f"Couldn't update the local state: {error}\nThe session is gone; it may still be listed in `ns sessions`.")
     else:
         if done:
             say(done)

@@ -124,4 +124,4 @@ def test_failed_pr_merge_says_use_a_new_into_and_names_the_branch(monkeypatch, c
     cap = capsys.readouterr()
     out = cap.out + cap.err
     assert "use a new --into" in out and "git push origin --delete agent/integration-x" in out
-    assert "run kr ship again" not in out
+    assert "run ns ship again" not in out

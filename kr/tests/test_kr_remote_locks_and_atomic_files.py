@@ -77,7 +77,7 @@ def _fake_token_vault(keys):
 
 def test_doctor_reads_the_github_token_from_token_vault_not_the_scoped_helper(kr_remote, monkeypatch, capsys):
     # The helper answers only for job repositories (useHttpPath); a request without a path gets nothing,
-    # which made `kr doctor` report a missing token on build-52. The doctor must not call it.
+    # which made `ns doctor` report a missing token on build-52. The doctor must not call it.
     calls = []
 
     def run(cmd, **kwargs):

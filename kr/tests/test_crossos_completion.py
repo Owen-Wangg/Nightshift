@@ -1,4 +1,4 @@
-"""Cross-OS output of `kr completion`: LF line endings on Windows and a zsh script that loads compinit."""
+"""Cross-OS output of `ns completion`: LF line endings on Windows and a zsh script that loads compinit."""
 
 import io
 import shutil

@@ -1,4 +1,4 @@
-"""Durable results: the safety branch and result.json at the end of a job, and conversation state for kr resume."""
+"""Durable results: the safety branch and result.json at the end of a job, and conversation state for ns resume."""
 
 from __future__ import annotations
 
@@ -302,7 +302,7 @@ def test_conversation_files_written_by_the_job_are_saved_to_the_job_folder(kr_re
     job, _, log, _ = _job(kr_remote, tmp_path, monkeypatch, "job-s1", work, agent)
     saved = sorted(str(p.relative_to(job / "kiro-state")) for p in (job / "kiro-state").rglob("*") if p.is_file())
     assert saved == ["session-index/idx.json", "sessions/s1/history.json", "state-complete"]
-    assert "saved 2 Kiro conversation files for kr resume" in log
+    assert "saved 2 Kiro conversation files for ns resume" in log
 
 
 def test_exec_jobs_do_not_save_conversation_state(kr_remote, tmp_path, monkeypatch):

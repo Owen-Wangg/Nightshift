@@ -111,7 +111,7 @@ def test_say_writes_to_stderr(capsys):
 
 
 def test_watch_hint_uses_the_short_id():
-    assert c.watch_hint(JOB) == "kr logs abcd"
+    assert c.watch_hint(JOB) == "ns logs abcd"
 
 
 def test_age_formats_minutes_hours_and_days():
@@ -172,7 +172,7 @@ def test_tool_session_warns_when_the_short_lived_one_cannot_be_stopped(ctx, monk
     with ctx.tool_session():
         pass
     err = capsys.readouterr().err
-    assert "denied" in err and "kr stop --session sess-temp-123456" in err
+    assert "denied" in err and "ns stop --session sess-temp-123456" in err
 
 
 def test_tool_session_skips_stop_and_says_nothing_when_the_session_never_started(ctx, monkeypatch, capsys):
@@ -311,7 +311,7 @@ def test_follow_without_a_remote_error_says_where_to_look(monkeypatch):
             return 0, ""
 
     monkeypatch.setattr(c, "_MAX_RECONNECTS", 1)
-    with pytest.raises(KrError, match="kr logs job-1"):
+    with pytest.raises(KrError, match="ns logs job-1"):
         c.follow(Silent(), "job-1", keep_following=False)
 
 
@@ -361,14 +361,14 @@ def test_run_follows_the_job_and_returns_its_exit_code(ctx, monkeypatch, capsys)
     use_remote(ctx, monkeypatch, FakeRemote())
     monkeypatch.setattr(c, "follow", lambda remote, job_id: "0")
     assert c.cmd_run(ctx, "Fix it", "o/r", None, None, False, False) == 0
-    assert "kr resume" in capsys.readouterr().err
+    assert "ns resume" in capsys.readouterr().err
 
 
 def test_a_failed_job_does_not_suggest_a_follow_up(ctx, monkeypatch, capsys):
     use_remote(ctx, monkeypatch, FakeRemote())
     monkeypatch.setattr(c, "follow", lambda remote, job_id: "2")
     assert c.cmd_run(ctx, "Fix it", "o/r", None, None, False, False) == 2
-    assert "kr resume" not in capsys.readouterr().err
+    assert "ns resume" not in capsys.readouterr().err
 
 
 def test_ctrl_c_while_watching_leaves_the_job_running(ctx, monkeypatch, capsys):
@@ -573,7 +573,7 @@ def test_exec_rejects_an_empty_command(ctx):
 def test_exec_in_the_background_prints_how_to_fetch_files(ctx, exec_setup, capsys):
     assert c.cmd_exec(ctx, "make", True, False, ["out/a.txt"], False) == 0
     err = capsys.readouterr().err
-    assert "kr logs" in err and "kr fetch out/a.txt" in err
+    assert "ns logs" in err and "ns fetch out/a.txt" in err
     assert json.loads(exec_setup.stdin[-1])["mode"] == "exec"
 
 
@@ -827,7 +827,7 @@ def test_status_without_a_session_reads_s3_and_derives_states(ctx, monkeypatch, 
     assert "exit 0" in rows["aaaa"] and "running" in rows["bbbb"]
     # S3 alone cannot tell a stopped job from a lagging copy, so an old heartbeat reads "stale".
     assert "stale" in rows["cccc"] and "stale" in rows["dddd"]
-    assert "S3 copy" in out.err and "short time" in out.err and "kr logs <job>" in out.err
+    assert "S3 copy" in out.err and "short time" in out.err and "ns logs <job>" in out.err
 
 
 def test_status_from_s3_lists_the_newest_twenty_first(ctx, monkeypatch, capsys):
@@ -953,14 +953,14 @@ def test_attach_to_a_job_opens_tmux_in_its_workspace(ctx, monkeypatch, capsys):
     remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/my job\n")]))
     assert c.cmd_attach(ctx, "abcd", False) == 0
     assert "attach-abcd" in remote.interactive_command and "'/work/my job'" in remote.interactive_command
-    assert "kr attach --job abcd" in capsys.readouterr().err
+    assert "ns attach --job abcd" in capsys.readouterr().err
 
 
 def test_attach_without_a_job_uses_the_work_session(ctx, monkeypatch, capsys):
     remote = use_remote(ctx, monkeypatch, FakeRemote())
     assert c.cmd_attach(ctx, None, True) == 0
     assert remote.interactive_command == "tmux new-session -A -s kiro /app/run.sh"
-    assert capsys.readouterr().err.rstrip().endswith("kr attach")
+    assert capsys.readouterr().err.rstrip().endswith("ns attach")
 
 
 def test_stop_without_a_session_says_so(ctx, capsys):
@@ -985,7 +985,7 @@ def test_stop_reports_a_failed_stop_and_forgets_nothing(ctx, monkeypatch, capsys
         remote.stop = MagicMock(side_effect=error)
         assert c.cmd_stop(ctx, None) == 1
         err = capsys.readouterr().err
-        assert "Couldn't stop session ...rent-1" in err and "kr stop --session sess-current-1" in err
+        assert "Couldn't stop session ...rent-1" in err and "ns stop --session sess-current-1" in err
         state = State.load()
         assert state.session == "sess-current-1" and [r.id for r in state.sessions] == ["sess-current-1"]
         assert "sess-current-1" not in state.stopped
@@ -1077,7 +1077,7 @@ def test_fan_starts_one_background_job_per_line_and_lists_ids(ctx, monkeypatch, 
     assert remote.commands == [f"{c.KR_REMOTE} start-many"] and remote.woken == 1
     jobs = State.load().jobs
     err = capsys.readouterr().err
-    assert len(jobs) == 2 and all(j.id in err for j in jobs) and "kr stop" in err
+    assert len(jobs) == 2 and all(j.id in err for j in jobs) and "ns stop" in err
 
 
 def test_fan_refuses_an_empty_file_and_blank_lines_before_starting_anything(ctx, monkeypatch, tmp_path):
@@ -1573,7 +1573,7 @@ def test_no_handoff_offer_for_an_engine_not_set_up(ctx, monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("must not ask"))
     assert c._offer_handoff(ctx, JOB) is None
     err = capsys.readouterr().err
-    assert "kr keys" in err and "kr resume" not in err
+    assert "ns keys" in err and "ns resume" not in err
 
 
 def test_handoff_keeps_protect_tests_and_role_of_the_old_job(ctx, monkeypatch, capsys):

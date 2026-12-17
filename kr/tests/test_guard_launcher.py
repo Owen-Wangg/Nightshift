@@ -128,7 +128,7 @@ def test_dockerfile_team_steering_step_keeps_agent_md_always_on() -> None:
 
 
 def test_install_guard_survives_parallel_launches(launcher: dict) -> None:
-    """kr fan starts jobs together; every concurrent install must succeed and leave valid files."""
+    """ns fan starts jobs together; every concurrent install must succeed and leave valid files."""
     procs = [launcher["popen"]() for _ in range(12)]
     results = [p.wait(timeout=60) for p in procs]
     assert results == [0] * 12

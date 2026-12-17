@@ -1,6 +1,6 @@
 // kr-order: 180
 'use strict';
-// kr office module "clutter": desk clutter shows effort, plus two plants and a sleeping cat as static props.
+// ns office module "clutter": desk clutter shows effort, plus two plants and a sleeping cat as static props.
 //   - A desk whose job is running (or blocked) collects coffee cups the longer the job has run (one from 3 minutes, a
 //     second from 10) and sheets of paper the more tool calls it made (one sheet per 4 calls, at most 8, in two stacks).
 //   - The clutter is cleared when the job ends (finished, failed or stale), and a desk with no job is bare.

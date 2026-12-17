@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""Regions, camera and the panel of kr office in Chromium: mouse and keyboard. (opt in with KR_BROWSER_TESTS=1)."""
+"""Regions, camera and the panel of ns office in Chromium: mouse and keyboard. (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

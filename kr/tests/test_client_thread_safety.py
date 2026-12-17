@@ -38,7 +38,7 @@ class OverlapDetectingSession:
 
 
 def test_http_clients_are_not_created_by_two_threads_at_once():
-    """boto3 sessions are not thread safe; kr stop --all builds one client per thread from one session."""
+    """boto3 sessions are not thread safe; ns stop --all builds one client per thread from one session."""
     session = OverlapDetectingSession()
     remotes = [remote_mod.Remote(session, "arn", f"s{i}") for i in range(6)]
     threads = [threading.Thread(target=r._http_client) for r in remotes]

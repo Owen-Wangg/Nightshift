@@ -1,4 +1,4 @@
-"""Regression tests for kr flow state machine bugs found in an audit."""
+"""Regression tests for ns flow state machine bugs found in an audit."""
 
 from __future__ import annotations
 

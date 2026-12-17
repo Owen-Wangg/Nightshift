@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""The hover cards of kr office in Chromium (opt in with KR_BROWSER_TESTS=1)."""
+"""The hover cards of ns office in Chromium (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

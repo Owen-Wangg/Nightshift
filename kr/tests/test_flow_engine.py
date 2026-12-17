@@ -1,4 +1,4 @@
-"""kr flow: the optional engine keys of the manifest."""
+"""ns flow: the optional engine keys of the manifest."""
 
 from __future__ import annotations
 

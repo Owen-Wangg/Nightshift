@@ -1,4 +1,4 @@
-"""User-facing message fixes: EOF hint and stdout cleanliness of filtered kr status."""
+"""User-facing message fixes: EOF hint and stdout cleanliness of filtered ns status."""
 
 from __future__ import annotations
 

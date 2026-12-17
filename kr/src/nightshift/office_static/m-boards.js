@@ -1,6 +1,6 @@
 // kr-order: 10
 'use strict';
-// kr office module "boards": the pull request corkboard (the newest branches) is a wall-mounted prop on the back wall of the
+// ns office module "boards": the pull request corkboard (the newest branches) is a wall-mounted prop on the back wall of the
 // QA lab. A click, or Enter on the hidden button, zooms the camera into the board and opens an expanded version in a dialog:
 // every branch, the page's filters kept, a click on a card's job id opens the job panel. Hover or focus draws the highlight
 // and the tooltip of the clickable area. All job text is untrusted: canvas text and textContent only.

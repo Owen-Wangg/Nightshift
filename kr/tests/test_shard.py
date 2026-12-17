@@ -1,4 +1,4 @@
-"""kr shard: the split, the command rewrite, result parsing, and the command with mocked job starts."""
+"""ns shard: the split, the command rewrite, result parsing, and the command with mocked job starts."""
 
 from __future__ import annotations
 
@@ -522,7 +522,7 @@ def test_handoff_hints_only_for_failed_jobs_whose_engine_stopped_them(monkeypatc
                shard.ShardResult(2, [], state="passed", code=0, job_id="j20261210-000000-cccc")]
     shard._print_handoff_hints(None, results)
     err = capsys.readouterr().err
-    assert err.count("kr resume") == 1 and "kr resume aaaa --engine kiro" in err
+    assert err.count("ns resume") == 1 and "ns resume aaaa --engine kiro" in err
 
 
 def test_locate_pytest_only_in_command_position():

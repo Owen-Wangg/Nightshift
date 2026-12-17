@@ -1,4 +1,4 @@
-"""Tests for kr office (office.py): a stub S3, the HTTP rules, and a real server on a random port."""
+"""Tests for ns office (office.py): a stub S3, the HTTP rules, and a real server on a random port."""
 
 from __future__ import annotations
 

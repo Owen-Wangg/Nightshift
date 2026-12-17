@@ -1,4 +1,4 @@
-"""kr whoami, cancel, status filters, completion and the local-change preflight."""
+"""ns whoami, cancel, status filters, completion and the local-change preflight."""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 'use strict';
-// Demo data for kr office (open the page with ?demo=1). Loaded only in demo mode.
+// Demo data for ns office (open the page with ?demo=1). Loaded only in demo mode.
 (function () {
 /* ------------------------------------------------------------ demo data */
 const demoStart = Date.now() / 1000;

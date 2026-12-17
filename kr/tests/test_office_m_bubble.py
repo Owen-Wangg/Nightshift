@@ -1,4 +1,4 @@
-"""kr office module "bubble": the file is served and registers; the pure helpers and the drawing run in node."""
+"""ns office module "bubble": the file is served and registers; the pure helpers and the drawing run in node."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""kr ship pre-flight: checks run concurrently, the session wakes meanwhile, a failure stops a woken session."""
+"""ns ship pre-flight: checks run concurrently, the session wakes meanwhile, a failure stops a woken session."""
 
 from __future__ import annotations
 

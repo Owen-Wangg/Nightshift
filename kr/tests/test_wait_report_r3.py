@@ -1,4 +1,4 @@
-"""kr wait --report: push branch, settle retry of a late output-final.log, escape sequences in the log."""
+"""ns wait --report: push branch, settle retry of a late output-final.log, escape sequences in the log."""
 
 from __future__ import annotations
 

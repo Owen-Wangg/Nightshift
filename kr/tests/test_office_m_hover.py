@@ -1,4 +1,4 @@
-"""kr office module "hover": the file is served and registers; the card rows, hit box and placement run in node."""
+"""ns office module "hover": the file is served and registers; the card rows, hit box and placement run in node."""
 
 from __future__ import annotations
 

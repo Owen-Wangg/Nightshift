@@ -1,4 +1,4 @@
-"""kr office: a read-only local web server that shows your jobs, read from the S3 copy of the job folders.
+"""ns office: a read-only local web server that shows your jobs, read from the S3 copy of the job folders.
 
 Standard library only. It binds 127.0.0.1, needs a random token, checks the Host header (DNS rebinding)
 and never starts an AgentCore session: every byte comes from s3://<bucket>/agents/users/<developer>/jobs/.
@@ -33,7 +33,7 @@ from .commands import ROLES, _s3_text, say
 from .config import KrError
 
 MAX_JOBS = 30
-MAX_JOBS_LIMIT = 100  # the most `kr office --limit` accepts: every job costs several S3 reads per poll
+MAX_JOBS_LIMIT = 100  # the most `ns office --limit` accepts: every job costs several S3 reads per poll
 TAIL_BYTES = 16 * 1024
 HEAD_BYTES = 8 * 1024  # the start of a long log, read once per job for a branch or link printed early
 MAX_LOG_BYTES = 64 * 1024

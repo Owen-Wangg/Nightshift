@@ -1,4 +1,4 @@
-"""Red-team regressions for the kr exec snapshot secret filter (r5b)."""
+"""Red-team regressions for the ns exec snapshot secret filter (r5b)."""
 
 from __future__ import annotations
 

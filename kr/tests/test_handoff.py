@@ -305,7 +305,7 @@ def test_status_shows_a_marker_and_one_hint(ctx, monkeypatch, capsys):
     assert c.cmd_status(ctx) == 0
     captured = capsys.readouterr()
     assert "no credits" in captured.out and "exit 1" not in captured.out
-    assert captured.err.count("kr resume abcd --engine claude") == 1
+    assert captured.err.count("ns resume abcd --engine claude") == 1
 
 
 @pytest.mark.parametrize("reason,marker", [("kiro-throttle", "throttled"), ("bedrock-quota", "no quota"),
@@ -341,7 +341,7 @@ def test_wait_prints_the_hint_for_a_job_the_engine_stopped(capsys):
     s3 = WaitS3({key(J1, "exit_code-live"): "1", key(J1, "engine-unavailable-live"): json.dumps(
         {"reason": "bedrock-throttle", "engine": "claude", "message": "Bedrock is throttling requests"})})
     assert run(ctx_for(s3, ids=(J1,)), ["aa11"]) == 1
-    assert "kr resume aa11 --engine kiro" in capsys.readouterr().err
+    assert "ns resume aa11 --engine kiro" in capsys.readouterr().err
 
 
 def test_wait_prints_no_hint_for_success_or_ordinary_failure(capsys):
@@ -386,14 +386,14 @@ def test_tty_no_prints_the_hint_only(ctx, monkeypatch, capsys):
     remote, asked = foreground(ctx, monkeypatch, True, "")
     assert c.cmd_resume(ctx, "abcd", "more", None, False) == 1
     assert len(asked) == 1 and len([s for s in remote.stdin if s]) == 1
-    assert "kr resume ef01 --engine claude" in capsys.readouterr().err
+    assert "ns resume ef01 --engine claude" in capsys.readouterr().err
 
 
 def test_no_prompt_when_not_a_tty(ctx, monkeypatch, capsys):
     _remote, asked = foreground(ctx, monkeypatch, False, "y")
     assert c.cmd_resume(ctx, "abcd", "more", None, False) == 1
     assert asked == []
-    assert "kr resume ef01 --engine claude" in capsys.readouterr().err
+    assert "ns resume ef01 --engine claude" in capsys.readouterr().err
 
 
 def test_no_prompt_for_an_ordinary_failure_on_a_tty(ctx, monkeypatch, capsys):
@@ -453,7 +453,7 @@ def test_not_logged_into_github_is_not_a_kiro_login_problem():
 
 @linux_only
 def test_a_missing_kiro_key_from_the_token_vault_is_kiro_auth():
-    text = "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: kr keys (then kr doctor).\n"
+    text = "[auth] ERROR: Could not retrieve KIRO_API_KEY from Token Vault. Run: ns keys (then ns doctor).\n"
     assert load().classify_engine_unavailable("kiro", 3, text)["reason"] == "kiro-auth"
 
 

@@ -184,7 +184,7 @@ linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="re
 
 @linux_only
 def test_job_child_does_not_inherit_blocked_termination_signals(rem, tmp_path):
-    """Regression (build-32): jobs ran with SIGTERM, SIGINT and SIGHUP blocked, so kr cancel, `timeout`
+    """Regression (build-32): jobs ran with SIGTERM, SIGINT and SIGHUP blocked, so ns cancel, `timeout`
     and Ctrl-C inside a job had no effect until the SIGKILL fallback."""
     out = tmp_path / "status"
     saved = signal.pthread_sigmask(signal.SIG_SETMASK, [])  # a normal parent, whatever ran this test

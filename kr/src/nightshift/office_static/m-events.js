@@ -1,6 +1,6 @@
 // kr-order: 40
 'use strict';
-// kr office module "events": visible events and character moods, driven by the event bus.
+// ns office module "events": visible events and character moods, driven by the event bus.
 //   job:failed    a flashing red lamp, a coworker brings coffee      job:blocked  a stop sign at the desk
 //   job:resumed   a small wave and "Hi!"
 //   late heartbeat (a running job 60 to 90 s without one): a sweat drop      stale job: hood up, closed eyes, floating z

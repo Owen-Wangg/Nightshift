@@ -1,4 +1,4 @@
-"""kr wait --report: the branch fallback must not read the VM workspace path as a branch."""
+"""ns wait --report: the branch fallback must not read the VM workspace path as a branch."""
 
 from nightshift.wait import log_branch
 

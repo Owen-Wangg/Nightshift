@@ -1,4 +1,4 @@
-"""kr wait --report and kr fan --wait."""
+"""ns wait --report and ns fan --wait."""
 
 from __future__ import annotations
 

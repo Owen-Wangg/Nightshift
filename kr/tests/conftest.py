@@ -11,7 +11,7 @@ import pytest
 
 # Tests must never write to the developer's real job bucket. An AgentCore microVM always sets KR_BUCKET, and
 # kiro/kr-remote then puts its *-live files (heartbeat, result, exit code) to S3 through the API, so tests that
-# ran there with fake job ids (pt2, job-r10a, ...) showed up in kr status and kr office. It is removed for the
+# ran there with fake job ids (pt2, job-r10a, ...) showed up in ns status and ns office. It is removed for the
 # whole session, not per test: a heartbeat thread can outlive its test and put again after monkeypatch has put
 # the variable back. A test that needs a bucket sets KR_BUCKET itself, with a stub client. CI has no KR_BUCKET.
 os.environ.pop("KR_BUCKET", None)
@@ -51,7 +51,7 @@ def browser_guard_message(paths, env) -> str:
     return (
         f"{len(files)} Chromium test files selected in a kr job; an all-file run takes about 18 min serially. "
         "Run only the files you touched (pytest tests/test_office_browser_x.py -n 6) or split the work with "
-        "`kr shard`. To run them all on purpose, set KR_ALLOW_ALL_BROWSER=1."
+        "`ns shard`. To run them all on purpose, set KR_ALLOW_ALL_BROWSER=1."
     )
 
 
@@ -91,7 +91,7 @@ def pytest_collection_modifyitems(config, items):
 
 @pytest.fixture(autouse=True)
 def clean_tree_fast_path_off(monkeypatch):
-    """kr exec's clean-tree shortcut (commit id, no bundle) reads the real git state of the directory the test
+    """ns exec's clean-tree shortcut (commit id, no bundle) reads the real git state of the directory the test
     runs in, so switch it off; tests/test_git_calls.py puts the real function back. Also forget the per-process
     git caches between tests."""
     from nightshift import commands, gitlocal
@@ -138,7 +138,7 @@ def _no_leaked_threads():
 @pytest.fixture(autouse=True)
 def _reset_module_state():
     """Forget module-level state before and after every test, so no test sees what an earlier one left in the
-    same worker: pool holds (each keeps a heartbeat thread), the older-image fallback sets of kr exec, the
+    same worker: pool holds (each keeps a heartbeat thread), the older-image fallback sets of ns exec, the
     git probe cache and the doctor failure count. aws._sdk_loaded is kept on purpose: it only records that
     boto3 is imported, and resetting it would make the suite slower."""
     from nightshift import commands, doctor, gitlocal, pool

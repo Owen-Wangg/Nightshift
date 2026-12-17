@@ -1,4 +1,4 @@
-"""kr-remote: the diff summary in result.json (what the job committed), read by kr office."""
+"""kr-remote: the diff summary in result.json (what the job committed), read by ns office."""
 
 from __future__ import annotations
 

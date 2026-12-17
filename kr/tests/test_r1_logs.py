@@ -1,4 +1,4 @@
-"""r1-logs: kr cancel skips the shell when S3 has the exit code; kr logs settles in 0.5 s rounds."""
+"""r1-logs: ns cancel skips the shell when S3 has the exit code; ns logs settles in 0.5 s rounds."""
 
 from __future__ import annotations
 

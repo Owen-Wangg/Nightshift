@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""The phone layout of kr office in a narrow Chromium window (opt in with KR_BROWSER_TESTS=1)."""
+"""The phone layout of ns office in a narrow Chromium window (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

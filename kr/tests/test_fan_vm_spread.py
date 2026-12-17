@@ -1,4 +1,4 @@
-"""kr fan --new-session: one microVM per group (new session ids for missing pool sessions), groups in parallel."""
+"""ns fan --new-session: one microVM per group (new session ids for missing pool sessions), groups in parallel."""
 
 from __future__ import annotations
 

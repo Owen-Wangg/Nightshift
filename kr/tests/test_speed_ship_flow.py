@@ -1,4 +1,4 @@
-"""Speed fixes: batched branch deletion in kr ship, adaptive flow polling, full final-log fast path."""
+"""Speed fixes: batched branch deletion in ns ship, adaptive flow polling, full final-log fast path."""
 
 from __future__ import annotations
 

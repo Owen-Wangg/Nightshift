@@ -1,4 +1,4 @@
-"""kr wait: block until jobs end, reading the S3 objects `kr status` reads (no microVM is started)."""
+"""ns wait: block until jobs end, reading the S3 objects `ns status` reads (no microVM is started)."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def job_age(job_id: str, now: float) -> float | None:
 
 def job_state(s3, bucket: str, prefix: str, now: float, age: float | None = None) -> str:
     """"finished:N", "running", "stale" (no exit code, old heartbeat: stopped, or the S3 copy is behind) or
-    "stopped" (no exit code, and the last heartbeat is older than FAN_DEAD_SECONDS, the limit `kr fan` uses)."""
+    "stopped" (no exit code, and the last heartbeat is older than FAN_DEAD_SECONDS, the limit `ns fan` uses)."""
     from .commands import FAN_DEAD_SECONDS, _s3_get, _s3_text
 
     # The exit code and the heartbeat are read in the same round: a running job costs one round trip, not two.

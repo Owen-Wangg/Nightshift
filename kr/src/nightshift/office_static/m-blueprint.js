@@ -1,6 +1,6 @@
 // kr-order: 30
 'use strict';
-// kr office module "blueprint": a ns flow drawn as a blueprint on the boardroom wall.
+// ns office module "blueprint": a ns flow drawn as a blueprint on the boardroom wall.
 // Plan, work (one box per task), test, fix rounds, review and integrate are connected boxes coloured by the state of
 // their job. A click on the sheet opens a larger blueprint in a panel; each box there opens its job.
 // A job that carries flow data (flow, step, task, round, depends_on: written by ns flow into the job spec) gives the

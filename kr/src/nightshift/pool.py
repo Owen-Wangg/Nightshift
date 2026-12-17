@@ -1,11 +1,11 @@
-"""Warm session pool: `kr pool start N`, `kr pool status`, `kr pool stop`.
+"""Warm session pool: `ns pool start N`, `ns pool status`, `ns pool stop`.
 
 A pool session is a microVM that already booted and holds the exec workspace of this repository with its
-kr/.venv synced. kr shard and every new work session (kr exec, run, merge) take an idle one before starting a cold one.
+kr/.venv synced. ns shard and every new work session (ns exec, run, merge) take an idle one before starting a cold one.
 
 Pool membership lives in pool.json next to state.json (the ids only; ages and idle times come from the
 session records in state.json). A session is busy while it runs a job kr started (a recorded job without an
-exit code in S3). Idle pool sessions bill until the idle timeout or `kr pool stop`.
+exit code in S3). Idle pool sessions bill until the idle timeout or `ns pool stop`.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def _size_path():
 
 
 def pool_size() -> int:
-    """The size the pool is refilled to after a claim (set by `kr pool start`); 0 when unknown."""
+    """The size the pool is refilled to after a claim (set by `ns pool start`); 0 when unknown."""
     try:
         return max(int(json.loads(_size_path().read_text(encoding="utf-8-sig"))["size"]), 0)
     except (OSError, ValueError, KeyError, TypeError):
@@ -224,7 +224,7 @@ def claim_many(ctx: Context, count: int, mode: str = "exec", repo: str | None = 
     return sessions
 
 
-FAN_JOBS_PER_VM = 3  # kr fan --new-session puts at most this many jobs on one pool session
+FAN_JOBS_PER_VM = 3  # ns fan --new-session puts at most this many jobs on one pool session
 
 
 def fan_groups(ctx: Context, count: int, repo: str | None = None) -> list[tuple[str, list[int]]]:
@@ -290,11 +290,11 @@ def claim(ctx: Context, mode: str = "exec", repo: str | None = None, keep: bool 
 
 TOPUP_WINDOW = 300  # seconds a requested top-up counts as still warming
 TOPUP_LOG_MAX = 1_000_000  # bytes; pool-topup.log is emptied before an append past this size
-TOPUP_ENV = "KR_POOL_TOPUP_CHILD"  # set on the detached `kr pool start`: it must not change the pool size
+TOPUP_ENV = "KR_POOL_TOPUP_CHILD"  # set on the detached `ns pool start`: it must not change the pool size
 
 
 def _spawn_topup(ctx: Context, count: int) -> None:
-    """Start `kr pool start count` detached, so the sessions warm while the claimed job runs."""
+    """Start `ns pool start count` detached, so the sessions warm while the claimed job runs."""
     # --profile and --region are options of each subcommand, so they go after `pool start N` (seen live: before
     # the subcommand the child failed with `invalid choice: 'dev'` and the pool was never refilled).
     argv = [sys.executable, "-m", "nightshift.cli", "pool", "start", str(count)]
@@ -368,7 +368,7 @@ def is_pooled(session_id: str) -> bool:
 def _warm(ctx: Context, session_id: str, root, repo: dict, subdir, shared=None) -> None:
     """Run a trivial job that creates the exec workspace and syncs kr/.venv, and wait for it.
     The microVM boots in the background while the snapshot is built and uploaded (shared: one snapshot for
-    all the sessions of one `kr pool start`)."""
+    all the sessions of one `ns pool start`)."""
     from . import commands as c
 
     remote = ctx.remote(session_id)
@@ -389,7 +389,7 @@ def _warm(ctx: Context, session_id: str, root, repo: dict, subdir, shared=None) 
 
 def _live_members(ctx: Context) -> list[str]:
     """Pool sessions that may still be running. An entry leaves pool.json only when its session is stopped or
-    unknown to state.json (a probably-ended or busy one stays: it may run a long job and `kr pool stop` must find it).
+    unknown to state.json (a probably-ended or busy one stays: it may run a long job and `ns pool stop` must find it).
     The result is what counts against the pool limit."""
     state = State.load()
     _refuse_unreadable(state)
@@ -470,7 +470,7 @@ def cmd_pool_start(ctx: Context, count: int) -> int:
         say(f"...{session_id[-6:]}: FAILED: {error}")
         if stop_error is None or rejected_session_id(stop_error, session_id):
             ctx.state.forget_session(session_id)
-        else:  # still running and billing: keep the record so kr sessions and kr stop --all find it
+        else:  # still running and billing: keep the record so ns sessions and ns stop --all find it
             say(f"Couldn't stop ...{session_id[-6:]}: {stop_error}\nRun: ns stop --session {session_id}")
     ctx.state.save()
     say(f"{count - failed} warm session(s) in the pool. Idle pool sessions bill until the idle timeout "

@@ -1,4 +1,4 @@
-"""kr wait (r4): report at once without a final log, capped means > 8 MiB, stopped tail, summary line, poll pace,
+"""ns wait (r4): report at once without a final log, capped means > 8 MiB, stopped tail, summary line, poll pace,
 heartbeat in the exit-code round, session answers kept across polls, logs read in parallel."""
 
 from __future__ import annotations

@@ -1,6 +1,6 @@
 // kr-order: 150
 'use strict';
-// kr office module "bubble": the latest log line of a running job as a small speech bubble ABOVE the seated character's
+// ns office module "bubble": the latest log line of a running job as a small speech bubble ABOVE the seated character's
 // head, with its tail on the head. The text is the `last_line` field the job list already carries (one poll for every job,
 // cached 5 s by the server), so the module makes no request of its own. It keeps a clipped, cleaned copy per job, shows at
 // most 3 bubbles at once and rotates through the running jobs every 7 s.

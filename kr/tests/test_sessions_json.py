@@ -1,4 +1,4 @@
-"""kr status/sessions --json, structured status filters, parallel stop --all, shared say()."""
+"""ns status/sessions --json, structured status filters, parallel stop --all, shared say()."""
 
 from __future__ import annotations
 

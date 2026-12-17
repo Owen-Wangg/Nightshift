@@ -1,4 +1,4 @@
-"""kr office sharp zoom (office.js camera and render scale): the bitmap quality rule runs in node, the wiring is read from the source."""
+"""ns office sharp zoom (office.js camera and render scale): the bitmap quality rule runs in node, the wiring is read from the source."""
 
 from __future__ import annotations
 

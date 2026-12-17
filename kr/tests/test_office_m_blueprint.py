@@ -1,4 +1,4 @@
-"""kr office module "blueprint": the flow data kr flow writes into job specs, how read_job exposes it, and the
+"""ns office module "blueprint": the flow data ns flow writes into job specs, how read_job exposes it, and the
 module's model (flows, columns, edges) run in Node. The browser checks are in test_office_browser_m_blueprint.py."""
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ def test_m_blueprint_is_served_and_registers():
     check_module_is_served_and_registers("blueprint")
 
 
-# ------------------------------------------------------------------ kr flow writes the structure
+# ------------------------------------------------------------------ ns flow writes the structure
 
 
 def test_request_round_reads_the_fix_round_from_the_key():

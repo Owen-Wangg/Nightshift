@@ -1,4 +1,4 @@
-"""Static checks for the kr office page (office_static/index.html, office.js and demo.js)."""
+"""Static checks for the ns office page (office_static/index.html, office.js and demo.js)."""
 
 import itertools
 import json
@@ -237,7 +237,7 @@ def test_tab_title_counts_and_exit_code_meanings():
 
 
 def test_an_exec_job_exit_code_is_the_command_code_not_a_kr_meaning():
-    """kr exec returns the command's own exit code: exit 3 is not 'no API key' there, but 143 is still a cancel."""
+    """ns exec returns the command's own exit code: exit 3 is not 'no API key' there, but 143 is still a cancel."""
     node = shutil.which("node")
     if not node:
         pytest.skip("node is not installed")
@@ -249,7 +249,7 @@ def test_an_exec_job_exit_code_is_the_command_code_not_a_kr_meaning():
     assert done.returncode == 0, done.stderr
     out = json.loads(done.stdout)
     assert out["three"][:3] == ["exit 3", "the command exited with 3", "read the end of the log (ns logs); the command failed"]
-    assert out["three"][3:] == ["no key", "no API key for the engine (for kiro, run ns keys)"]  # a kr run job keeps the kr meaning
+    assert out["three"][3:] == ["no key", "no API key for the engine (for kiro, run ns keys)"]  # a ns run job keeps the kr meaning
     assert out["cancel"][0] == "cancelled" and out["cancel"][1].startswith("cancelled")
     assert out["zero"] == "finished"
 

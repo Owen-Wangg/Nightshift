@@ -1,7 +1,7 @@
 """How many git processes kr starts on the client (each costs 0.2 to 0.5 s on Windows) and what they send.
 
 Clean tree whose HEAD is on GitHub: the commit id alone, no bundle. Dirty tree: the same bundle as before, built
-with fewer commands. kr run start: one git call.
+with fewer commands. ns run start: one git call.
 """
 
 from __future__ import annotations

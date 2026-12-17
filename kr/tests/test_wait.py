@@ -1,4 +1,4 @@
-"""kr wait."""
+"""ns wait."""
 
 from __future__ import annotations
 

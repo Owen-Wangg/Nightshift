@@ -20,7 +20,7 @@ def test_quick_poll_sequence_starts_at_one_second_and_stops_at_the_cap():
     assert [aws.poll_delay(n, 12, quick) for n in range(6)] == [1.0, 1.0, 2.0, 4.0, 8.0, 12]
     assert [aws.poll_delay(n, 10, quick) for n in range(6)] == [1.0, 1.0, 2.0, 4.0, 8.0, 10]
     assert aws.poll_delay(0, 0.5, quick) == 0.5
-    assert [aws.poll_delay(n, 15) for n in range(4)] == [3.0, 3.0, 6.0, 12.0]  # kr fan keeps its pace
+    assert [aws.poll_delay(n, 15) for n in range(4)] == [3.0, 3.0, 6.0, 12.0]  # ns fan keeps its pace
 
 
 def test_read_exit_code_fetches_both_objects_at_the_same_time():
@@ -155,7 +155,7 @@ def test_the_state_is_unwrapped_after_the_start(ctx, monkeypatch):
     assert "save" not in vars(ctx.state) and "add_job" not in vars(ctx.state)
 
 
-# ------------------------------------------------------------------ kr shard wakes before the snapshot
+# ------------------------------------------------------------------ ns shard wakes before the snapshot
 
 
 def test_shard_starts_the_wake_before_the_snapshot_and_joins_before_the_start(monkeypatch):

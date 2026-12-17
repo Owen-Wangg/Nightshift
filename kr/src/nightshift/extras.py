@@ -1,4 +1,4 @@
-"""Small extra commands: kr whoami, kr cancel, kr status filters, kr completion, local-change preflight."""
+"""Small extra commands: ns whoami, ns cancel, ns status filters, ns completion, local-change preflight."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ JOB_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}\Z")  # same rule as kiro/kr-r
 JOBS_DIR = "/mnt/s3files/jobs"
 
 
-# ------------------------------------------------------------------ kr whoami
+# ------------------------------------------------------------------ ns whoami
 
 
 def cmd_whoami(ctx) -> int:
@@ -35,7 +35,7 @@ def cmd_whoami(ctx) -> int:
     return 0
 
 
-# ------------------------------------------------------------------ kr cancel
+# ------------------------------------------------------------------ ns cancel
 
 
 def cancel_script(job_id: str, jobs_dir: str = JOBS_DIR) -> str:
@@ -100,7 +100,7 @@ def cmd_cancel(ctx, job_ref: str | None) -> int:
     raise KrError(f"Couldn't tell whether job {job.id[-4:]} was cancelled. Output:\n{out.strip()[-500:]}")
 
 
-# ------------------------------------------------------------------ kr status --running / --failed
+# ------------------------------------------------------------------ ns status --running / --failed
 
 def job_matches(job: dict, running: bool, failed: bool) -> bool:
     """True when a job record is wanted by --running / --failed. Works on the structured record."""
@@ -112,7 +112,7 @@ def job_matches(job: dict, running: bool, failed: bool) -> bool:
 
 
 def cmd_status(ctx, running: bool = False, failed: bool = False, as_json: bool = False) -> int:
-    """kr status, narrowed to running and/or failed jobs among the ones it lists."""
+    """ns status, narrowed to running and/or failed jobs among the ones it lists."""
     from . import commands as c
 
     if not (running or failed):
@@ -135,7 +135,7 @@ def cmd_status(ctx, running: bool = False, failed: bool = False, as_json: bool =
     return code
 
 
-# ------------------------------------------------------------------ kr completion
+# ------------------------------------------------------------------ ns completion
 
 
 def completion_script(shell: str, commands: dict[str, list[str]], values: dict[str, list[str]] | None = None) -> str:
@@ -195,11 +195,11 @@ def completion_script(shell: str, commands: dict[str, list[str]], values: dict[s
     return script
 
 
-# ------------------------------------------------------------------ preflight for kr run / kr fan
+# ------------------------------------------------------------------ preflight for ns run / ns fan
 
 
 def local_changes_warning(cwd=None) -> str | None:
-    """One line when the current checkout has uncommitted or unpushed work, which `kr run` can't see
+    """One line when the current checkout has uncommitted or unpushed work, which `ns run` can't see
     (it clones from GitHub). None when clean, when there is no upstream branch, or when git fails."""
     from .gitlocal import _git
 

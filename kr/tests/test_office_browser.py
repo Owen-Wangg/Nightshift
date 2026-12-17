@@ -1,7 +1,7 @@
-"""kr office in a real browser (Chromium through playwright-cli), against a real server on a random port.
+"""ns office in a real browser (Chromium through playwright-cli), against a real server on a random port.
 
 Opt in with KR_BROWSER_TESTS=1. The AgentCore image has playwright-cli and Chromium, so run it there:
-    kr exec "cd kr && KR_BROWSER_TESTS=1 uv run pytest -q tests/test_office_browser*.py"
+    ns exec "cd kr && KR_BROWSER_TESTS=1 uv run pytest -q tests/test_office_browser*.py"
 It checks what the string tests in test_office_static.py cannot: the scripts load under the page's
 Content-Security-Policy, nothing logs a console error, the boards do not overlap, and the filters, the
 panel and the log buttons work.

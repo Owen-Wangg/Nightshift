@@ -1,4 +1,4 @@
-"""The docs must state the wait `kr fan --stop-when-done` really uses after the last exit_code."""
+"""The docs must state the wait `ns fan --stop-when-done` really uses after the last exit_code."""
 import re
 from pathlib import Path
 

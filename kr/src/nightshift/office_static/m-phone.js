@@ -1,6 +1,6 @@
 // kr-order: 280
 'use strict';
-// kr office module "phone": below about 700 px of width the tiny canvas is replaced by a list of the jobs (state, role, short id,
+// ns office module "phone": below about 700 px of width the tiny canvas is replaced by a list of the jobs (state, role, short id,
 // summary, run time). A tap or Enter opens the job panel. The filters are collapsed behind one "filters" button, and an
 // "office" button shows the canvas anyway ("list" brings the list back). The list is read-only: it never runs a command.
 // `#phone=1` forces the phone layout on a wide window (for pictures and tests), the pref "phone" set to false switches it off.

@@ -1,4 +1,4 @@
-"""kr-remote: the end-of-job protected-path audit in result.json (detect only), and its `kr logs` line."""
+"""kr-remote: the end-of-job protected-path audit in result.json (detect only), and its `ns logs` line."""
 
 from __future__ import annotations
 
@@ -268,7 +268,7 @@ def test_kind_agrees_with_the_guards_own_predicates(rem, path):
     assert (kind == "workflow") == guard.is_workflow_path(path)
 
 
-# --- the line `kr logs` prints ----------------------------------------------------------------------------
+# --- the line `ns logs` prints ----------------------------------------------------------------------------
 
 
 class _S3:

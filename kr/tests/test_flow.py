@@ -1,4 +1,4 @@
-"""Tests for kr flow: manifest checks, the pure state machine, the orchestrator loop and the command."""
+"""Tests for ns flow: manifest checks, the pure state machine, the orchestrator loop and the command."""
 
 from __future__ import annotations
 

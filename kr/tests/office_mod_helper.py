@@ -1,4 +1,4 @@
-"""Shared check for the office module stubs: the file is served by kr office and registers itself under its name."""
+"""Shared check for the office module stubs: the file is served by ns office and registers itself under its name."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ STATIC = resources.files("nightshift").joinpath("office_static")
 
 
 def check_module_is_served_and_registers(name: str) -> None:
-    """Serve m-NAME.js through a real kr office server, then run it against a fake krOffice and read what it registered."""
+    """Serve m-NAME.js through a real ns office server, then run it against a fake krOffice and read what it registered."""
     srv = office.make_server(StubS3(), BUCKET, DEV, port=0, token="tok")
     thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()

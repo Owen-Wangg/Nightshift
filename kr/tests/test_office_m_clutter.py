@@ -1,4 +1,4 @@
-"""kr office module "clutter": served, registers, follows the module rules and its level function is right."""
+"""ns office module "clutter": served, registers, follows the module rules and its level function is right."""
 
 from __future__ import annotations
 

@@ -10,7 +10,7 @@ MANY = [f"tests/test_office_browser_{n}.py" for n in "abcde"]
 
 def test_many_browser_files_in_a_job_are_refused():
     message = conftest.browser_guard_message(MANY, JOB)
-    assert "kr shard" in message and "KR_ALLOW_ALL_BROWSER=1" in message
+    assert "ns shard" in message and "KR_ALLOW_ALL_BROWSER=1" in message
 
 
 def test_few_files_pass():

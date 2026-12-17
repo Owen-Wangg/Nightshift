@@ -1,8 +1,8 @@
-"""kr ship: kr merge, then PR, squash-merge, fast-forward main, push main and clean up branches.
+"""ns ship: ns merge, then PR, squash-merge, fast-forward main, push main and clean up branches.
 
 The merge itself is `merge.cmd_merge`. Only when it exits 0 does this module run gh and git on the local clone.
 Nothing is forced: main moves by fast-forward only, and a branch is deleted on the fork only after
-`git merge-base --is-ancestor` says it is in the tested head that was squash-merged. Only branches kr merge reported as merged, and the
+`git merge-base --is-ancestor` says it is in the tested head that was squash-merged. Only branches ns merge reported as merged, and the
 integration branch, are candidates.
 """
 
@@ -102,7 +102,7 @@ def detect(root: Path, upstream_arg: str | None) -> dict:
     if not fork or not upstream:
         raise KrError("Cannot tell the upstream repository. Pass --upstream OWNER/NAME.")
     if fork.lower() == upstream.lower():
-        raise KrError(f"{fork} is the upstream itself; kr ship needs a fork to ship from.")
+        raise KrError(f"{fork} is the upstream itself; ns ship needs a fork to ship from.")
     fork_remote, up_remote = remote_for(found, fork), remote_for(found, upstream)
     if not fork_remote:
         raise KrError(f"No git remote points at the fork {fork}.")
@@ -117,7 +117,7 @@ def detect(root: Path, upstream_arg: str | None) -> dict:
 
 def check_clean(root: Path) -> None:
     if git(root, "status", "--porcelain"):
-        raise KrError("The worktree is dirty. Commit or stash your changes before kr ship.")
+        raise KrError("The worktree is dirty. Commit or stash your changes before ns ship.")
 
 
 def check_main(root: Path, det: dict) -> None:
@@ -143,13 +143,13 @@ def check_main(root: Path, det: dict) -> None:
         if run(["git", "merge-base", "--is-ancestor", f"refs/heads/{MAIN}", ref], cwd=root, check=False).returncode != 0:
             ahead = git(root, "rev-list", "--count", f"{ref}..refs/heads/{MAIN}")
             raise KrError(f"Local {MAIN} has {ahead} commit(s) that {remote}/{MAIN} lacks (unpushed or diverged). "
-                          "Sort that out first; kr ship never rewrites main.")
+                          "Sort that out first; ns ship never rewrites main.")
     fork_ref, up_ref = f"refs/remotes/{fr}/{MAIN}", f"refs/remotes/{ur}/{MAIN}"
     if git(root, "rev-parse", fork_ref) == git(root, "rev-parse", up_ref):
         return
     if run(["git", "merge-base", "--is-ancestor", fork_ref, up_ref], cwd=root, check=False).returncode != 0:
         raise KrError(f"{fr}/{MAIN} has commits that {ur}/{MAIN} lacks, so the fork's {MAIN} cannot be "
-                      "fast-forwarded. Sort that out first; kr ship never rewrites main.")
+                      "fast-forwarded. Sort that out first; ns ship never rewrites main.")
     say(f"{fr}/{MAIN} is behind {ur}/{MAIN}; fast-forwarding it (no force).")
     git(root, "push", fr, f"{up_ref}:refs/heads/{MAIN}")
     # A push through a remote with a fetch refspec already moves refs/remotes/<fr>/main; refetch only if not.
@@ -167,21 +167,21 @@ def plan_steps(det: dict, patterns: list[str], into: str, test: str | None, titl
     return [
         (f"check: worktree clean; local {MAIN} not ahead of or diverged from {fr}/{MAIN} and {ur}/{MAIN}; "
          f"fast-forward {fr}/{MAIN} to {ur}/{MAIN} (no force) when it is behind"),
-        f"kr merge {' '.join(patterns)} --into {into}" + (f" --test {test!r}" if test else "") + f" (fork {det['fork']})",
+        f"ns merge {' '.join(patterns)} --into {into}" + (f" --test {test!r}" if test else "") + f" (fork {det['fork']})",
         f"only if the merge exited 0: gh pr create --repo {det['upstream']} --head {into} --base {MAIN} --title {title!r}",
         "refuse if the PR (new or reused) does not target main or its head is not the tested sha",
         ("gh pr merge <PR> --squash --match-head-commit <tested head sha> --subject <PR title> --body <summary> "
          "(an open PR for the same head is reused; main gets one commit, no merge commit)"),
         f"update local {MAIN} from {ur}/{MAIN} (fast-forward only)",
         f"git push {fr} {MAIN}:{MAIN} (no force)",
-        (f"for each branch kr merge reported as merged and {into}: delete on {fr} only if git merge-base "
+        (f"for each branch ns merge reported as merged and {into}: delete on {fr} only if git merge-base "
          f"--is-ancestor says it is in the tested head that was squash-merged"),
         "print a summary",
     ]
 
 
 def tested_head(root: Path, det: dict, into: str, result: dict) -> str:
-    """The commit kr merge tested: the merge result's head, else the fork's current tip of the branch."""
+    """The commit ns merge tested: the merge result's head, else the fork's current tip of the branch."""
     head = str(result.get("head") or "")
     if not head:
         out = git(root, "ls-remote", det["fork_remote"], f"refs/heads/{into}")
@@ -201,7 +201,7 @@ def open_prs(root: Path, det: dict, into: str) -> list[dict]:
 
 
 def check_base(root: Path, det: dict) -> None:
-    """Refuse unless the upstream's default branch is the base kr ship targets (MAIN)."""
+    """Refuse unless the upstream's default branch is the base ns ship targets (MAIN)."""
     if "upstream_default" in det:  # detect already asked gh
         default = det["upstream_default"]
     else:
@@ -209,7 +209,7 @@ def check_base(root: Path, det: dict) -> None:
         default = ((json.loads(out).get("defaultBranchRef") or {}).get("name") or "")
     if default != MAIN:
         raise KrError(f"The default branch of {det['upstream']} is {default or 'unknown'}, not {MAIN}. "
-                      f"kr ship only targets {MAIN}; nothing was shipped.")
+                      f"ns ship only targets {MAIN}; nothing was shipped.")
 
 
 def check_pr(root: Path, det: dict, url: str) -> str:
@@ -272,9 +272,9 @@ def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str, t
     owner = det["fork"].split("/")[0]
     if not no_test and test_exit != 0:
         raise KrError(f"The tests did not pass (exit {test_exit}); not opening or merging a PR.")
-    body = (f"Integration branch {into} from {det['fork']}, merged by kr ship. WARNING: shipped with --no-test; "
+    body = (f"Integration branch {into} from {det['fork']}, merged by ns ship. WARNING: shipped with --no-test; "
             "the tests were NOT run." if no_test else
-            f"Integration branch {into} from {det['fork']}, merged and tested by kr ship.")
+            f"Integration branch {into} from {det['fork']}, merged and tested by ns ship.")
     existing = open_prs(root, det, into)
     wrong = [pr for pr in existing if pr.get("baseRefName") != MAIN]
     if wrong:
@@ -491,7 +491,7 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
     mg.check_patterns(patterns)
     into = mg.check_into(into)
     if bool(test) == bool(no_test):
-        raise KrError("kr ship needs --test CMD, or --no-test to ship without running tests (not both).")
+        raise KrError("ns ship needs --test CMD, or --no-test to ship without running tests (not both).")
     if no_test:
         say("WARNING: --no-test: nothing is tested before this ships; the PR body will say so.")
     if upstream:
@@ -500,7 +500,7 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
     title = title or f"Merge {into}"
     if dry_run:
         det = detect(root, upstream)
-        say(f"kr ship (dry run): {det['fork']} ({det['fork_remote']}) -> {det['upstream']} ({det['upstream_remote']})")
+        say(f"ns ship (dry run): {det['fork']} ({det['fork_remote']}) -> {det['upstream']} ({det['upstream_remote']})")
         for number, step in enumerate(plan_steps(det, patterns, into, test, title), 1):
             say(f"{number}. {step}")
         return 0
@@ -538,7 +538,7 @@ def _ship(ctx, root: Path, det: dict, patterns: list[str], into: str, test: str 
     extra = {"remote": remote} if remote is not None else {}
     code = mg.cmd_merge(ctx, patterns, MAIN, into, test, False, det["fork"], new_session, result, **extra)
     if code != 0:
-        say(f"kr merge exited {code}; nothing was shipped.")
+        say(f"ns merge exited {code}; nothing was shipped.")
         return code
     head = tested_head(root, det, into, result)
     fr, ur = det["fork_remote"], det["upstream_remote"]
