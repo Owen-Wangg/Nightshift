@@ -123,7 +123,7 @@ def test_runtime_wait_gives_a_hint_after_the_cap(capsys):
     control = FakeControl([("UPDATING", "old:build-4")])
     assert provisioning._wait_runtime_image(FakeSession(control), RUNTIME_ARN, IMAGE, sleeps.append) is False
     assert sum(sleeps) == 58 and control.calls == provisioning.RUNTIME_READY_POLLS
-    assert "kr doctor" in capsys.readouterr().err
+    assert "ns doctor" in capsys.readouterr().err
 
 
 def test_runtime_wait_ignores_unreadable_runtime(capsys):
@@ -214,7 +214,7 @@ def test_failures_in_threads_are_counted_and_printed_in_order(cfg, capsys):
     doctor._run_checks(session, cfg, "dev", result)
     out = capsys.readouterr().out
     assert result.failures == 1
-    assert out.index("Image:") < out.index("[FAIL] Upload access for kr exec") < out.index("Read access")
+    assert out.index("Image:") < out.index("[FAIL] Upload access for ns exec") < out.index("Read access")
 
 
 def test_internal_error_in_one_check_does_not_hide_the_others(cfg, capsys, monkeypatch):

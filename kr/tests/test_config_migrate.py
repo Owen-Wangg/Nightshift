@@ -1,4 +1,4 @@
-"""Settings folder resolution, kr migrate and the kr doctor line."""
+"""Settings folder resolution, ns migrate and the ns doctor line."""
 
 from __future__ import annotations
 
@@ -34,7 +34,9 @@ def test_resolution_order(home, monkeypatch, tmp_path):
     old = _legacy(home)
     assert config_dir() == old  # legacy only
     (home / ".nightshift").mkdir()
-    assert config_dir() == home / ".nightshift"  # new wins
+    assert config_dir() == old  # an empty new folder doesn't hide the legacy config
+    (home / ".nightshift" / "config.json").write_text("{}", encoding="utf-8")
+    assert config_dir() == home / ".nightshift"  # new wins once it has a config
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "x"))
     assert config_dir() == tmp_path / "x"
 
@@ -109,8 +111,9 @@ def test_doctor_line(home, monkeypatch, tmp_path):
     assert "Settings folder:" in settings_folder_line() and "migrate" not in settings_folder_line()
     _legacy(home)
     line = settings_folder_line()
-    assert str(home / ".kiro-remote") in line and "kr migrate" in line
+    assert str(home / ".kiro-remote") in line and "ns migrate" in line
     (home / ".nightshift").mkdir()
+    (home / ".nightshift" / "config.json").write_text("{}", encoding="utf-8")
     assert "migrate" not in settings_folder_line()
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "x"))
     assert "migrate" not in settings_folder_line()

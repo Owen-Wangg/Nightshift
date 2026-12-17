@@ -42,9 +42,12 @@ def poll_wait(elapsed: float) -> float:
 
 
 def job_age(job_id: str, now: float) -> float | None:
-    """Seconds since the job's id timestamp (`20260101T000000Z-xxxxxx`), or None when the id has none."""
+    """Seconds since the job's id timestamp (`j20260101-000000-xxxxxx`, UTC), or None when the id has none."""
+    match = re.fullmatch(r"j(\d{8}-\d{6})-[0-9a-f]{6}", job_id)
+    if not match:
+        return None
     try:
-        started = datetime.strptime(job_id[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        started = datetime.strptime(match.group(1), "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
     return now - started.timestamp()
@@ -166,7 +169,7 @@ def cmd_wait(ctx, refs: list[str], timeout_min: float | None = None, any_job: bo
     if timeout_min is not None and timeout_min <= 0:
         raise KrError("--timeout must be more than 0 minutes.")
     if not refs and not all_running:
-        raise KrError("Name at least one job (its last 4 characters, as in `kr logs`) or use --all-running.")
+        raise KrError("Name at least one job (its last 4 characters, as in `ns logs`) or use --all-running.")
     ids = [ctx.state.find_job(ref).id for ref in refs]
     s3, bucket = ctx.s3(), ctx.cfg.bucket
     if all_running:
@@ -393,8 +396,19 @@ def _report_new(ctx, s3, bucket: str, ids: list[str], states: dict[str, str], re
             lines.pop()  # the text's final newline
         print(f"== {job_id}  exit {code}  branch {log_branch(lines)}")
         print(f"   summary: {log_summary(lines) if lines else '(' + note + ')'}")
+        print(f"   cost: {_cost_text(s3, bucket, job_prefix(ctx.cfg.developer, job_id))}")
         for line in lines[-tail:] if tail > 0 else []:
             print(f"   | {line}")
+
+
+def _cost_text(s3, bucket: str, prefix: str) -> str:
+    """The job's cost for a report line: `~$0.42`, or `-` when unknown (Kiro, or no result line)."""
+    from .commands import cost_text, read_job_result
+
+    try:
+        return cost_text(read_job_result(s3, bucket, prefix))
+    except Exception:  # noqa: BLE001 - a courtesy line: never changes the report
+        return "-"
 
 
 def _print(ids: list[str], states: dict[str, str]) -> None:

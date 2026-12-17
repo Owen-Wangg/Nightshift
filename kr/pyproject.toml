@@ -17,7 +17,7 @@ ns = "nightshift.cli:main"
 night = "nightshift.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pyyaml>=6", "pytest-cov==7.1.0", "pytest-xdist>=3.6", "ruff==0.17.6"]
+dev = ["pytest>=8", "pyyaml>=6", "pytest-cov==7.1.0", "pytest-xdist>=3.6", "pytest-timeout>=2.3", "ruff==0.17.6"]
 
 [build-system]
 requires = ["hatchling>=1.27,<2"]
@@ -30,6 +30,9 @@ packages = ["src/nightshift"]
 testpaths = ["tests"]
 # Parallel by default. Opt out with `-n0` (one process, for a debugger or `-s`); `-n 4` sets the count.
 addopts = "-n auto --dist worksteal"
+# A hung test fails with its name after 120 s. The thread method works on Windows (no SIGALRM).
+timeout = 120
+timeout_method = "thread"
 # Our own deprecations and leaked files/sockets fail the run; third-party warnings (pydantic) do not.
 filterwarnings = [
     "error::ResourceWarning",

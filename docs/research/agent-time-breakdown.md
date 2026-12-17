@@ -1,6 +1,6 @@
-# Where the time goes in kr run jobs
+# Where the time goes in ns run jobs
 
-Read-only analysis of the 25 most recent finished `kr run` jobs (mode `run`, with `result.json`, all from 2026-12-08; exec jobs and the jobs still running at analysis time are excluded). Ids below drop the `j20261208-` prefix.
+Read-only analysis of the 25 most recent finished `ns run` jobs (mode `run`, with `result.json`, all from 2026-12-08; exec jobs and the jobs still running at analysis time are excluded). Ids below drop the `j20261208-` prefix.
 
 ## Method and limits
 
@@ -61,8 +61,8 @@ Tests split by command type: Chromium commands 19,258 s (95 commands), unit `pyt
 
 ## Top 5 time sinks
 
-1. **Chromium suite in the agent loop: 19,258 s of command time (46% of all time).** 33 all-file runs in 17 jobs, 10 of them in 834538 (integration/office5, 5,808 s, 5,583 s in tests). Only 20 of the 95 Chromium commands used `-n`, so most ran serially: 1,040 to 1,234 s per run in b462b5, 97fce4, 01fe35, b799e3 against about 180 s with `kr shard --jobs 8`. Fix: add to steering that agents run only their own `test_office_browser_m_<name>.py` plus `test_every_stub_module_registers`, and leave the all-file run to `kr shard` or CI. If the full run is needed, require `kr shard` or `-n 6`. Land `agent/split-browser-tests` (360 s file into 4 to 6).
-2. **Sleep polling of background runs: 11,380 s (27%), 52 calls.** Examples: 834538 with 4,908 s in 15 polls, 016192 1,860 s, 3213d9 1,500 s, f87866 1,150 s, 9651f3 979 s. The agent starts a test with `nohup ... &`, then repeats `sleep 100; tail log`. Each poll adds a model turn, and the wait is mostly the same serial Chromium run as sink 1. Fix: one foreground command with `timeout` and `-n`, or `kr shard`, and a steering rule against `sleep N; tail` loops. The poll is cheap in tokens, but it hides how long the run takes and invites starting a second run.
+1. **Chromium suite in the agent loop: 19,258 s of command time (46% of all time).** 33 all-file runs in 17 jobs, 10 of them in 834538 (integration/office5, 5,808 s, 5,583 s in tests). Only 20 of the 95 Chromium commands used `-n`, so most ran serially: 1,040 to 1,234 s per run in b462b5, 97fce4, 01fe35, b799e3 against about 180 s with `ns shard --jobs 8`. Fix: add to steering that agents run only their own `test_office_browser_m_<name>.py` plus `test_every_stub_module_registers`, and leave the all-file run to `ns shard` or CI. If the full run is needed, require `ns shard` or `-n 6`. Land `agent/split-browser-tests` (360 s file into 4 to 6).
+2. **Sleep polling of background runs: 11,380 s (27%), 52 calls.** Examples: 834538 with 4,908 s in 15 polls, 016192 1,860 s, 3213d9 1,500 s, f87866 1,150 s, 9651f3 979 s. The agent starts a test with `nohup ... &`, then repeats `sleep 100; tail log`. Each poll adds a model turn, and the wait is mostly the same serial Chromium run as sink 1. Fix: one foreground command with `timeout` and `-n`, or `ns shard`, and a steering rule against `sleep N; tail` loops. The poll is cheap in tokens, but it hides how long the run takes and invites starting a second run.
 3. **Re-running the whole Chromium suite after a one-line edit to a shared test file: about 4,400 s.** Four jobs edited the same lines of `test_office_browser.py` or `test_office_browser_m_ambience.py` (`sed -i '379s/"wall"\]/"wall", "NAME"]'`, `sed -i '43s/13/14/'`) and then re-ran all files: 97fce4 (1,049 s and 1,046 s), 01fe35 (1,234 s), b799e3 (1,065 s). Fix: make the stub-name list and the module count derive from `STUBS` (the m_ambience assert was already changed to `len(STUBS)` in b272ff), so no agent edits them. Then only the owned file needs a run.
 4. **Unit suite: 5,957 s (14%).** 99 pytest commands, 47 full runs, mean 60 s per command. Only 19 used `-n`. kr-merge (3e9f83) ran 7 full runs (518 s). Py3.10 runs: 16. Examples: ade7c1 472 s for 3.12 plus 3.10 plus ruff in one command, 69f636 371 s, 4f868c 333 s. Measured target is 40 s with `-n auto`. Main already has `addopts = "-n auto"` in `kr/pyproject.toml` (commit c537d86, after these jobs), so the serial runs are fixed for new jobs. What remains is the repeated full runs: the pending `agent/fast-agent-steering` rule (targeted tests while iterating, one full run before push, py3.10 once) covers it.
 5. **Model turns: 4,403 s (10.5%), 768 calls.** Heaviest: 3e9f83 531 s over 60 calls (8.6 s per gap), d2f523 279 s over 28 calls (9.6 s), 1e867a 248 s over 28 calls, research jobs (4f466d, 217d45, 170110) about 55 to 67 s each. Large heredoc edits and long reasoning before a push account for the long gaps. Fix: tell agents to batch related edits into one call, and keep the three steering files short (agent.md plus the two ubc-cic files are loaded each turn, see `steering_inclusion` in messages.jsonl).
@@ -74,8 +74,8 @@ Sinks 1 to 3 are the same cost viewed three ways (a serial, repeated, polled Chr
 | layer | change | expected effect (inferred from the numbers above) |
 |---|---|---|
 | prompt | name the owned test file and forbid the all-file run | removes most of the 19,258 s of Chromium command time |
-| steering (`kiro/steering/agent.md`) | targeted tests, one full run, no `sleep` loops, py3.10 once. Needs `kr admin build-image` and `kr upgrade` | part of the 5,957 s unit time plus the polling turns |
-| tooling | `kr shard` for all-file Chromium, `kr wait` instead of sleep polls | all-file run from about 1,100 s to about 180 s |
+| steering (`kiro/steering/agent.md`) | targeted tests, one full run, no `sleep` loops, py3.10 once. Needs `ns admin build-image` and `ns upgrade` | part of the 5,957 s unit time plus the polling turns |
+| tooling | `ns shard` for all-file Chromium, `ns wait` instead of sleep polls | all-file run from about 1,100 s to about 180 s |
 | tests | derive stub list and module count from `STUBS`, split `test_office_browser.py` | agents stop editing shared lines |
 | image | pre-warm uv cache and Chromium (`agent/image-warm-cache`) | start is already 13 s, so only about 1% gain. Low priority |
 

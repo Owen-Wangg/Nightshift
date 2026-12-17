@@ -37,7 +37,7 @@ def test_network_errors_get_a_plain_hint():
     assert hint and "internet connection" in hint
     assert "internet connection" in login_hint(be.ProxyConnectionError(proxy_url="http://p", error="x"), None)
     read_hint = login_hint(be.ReadTimeoutError(endpoint_url="https://example"), None)
-    assert "internet connection" not in read_hint and "kr doctor" in read_hint
+    assert "internet connection" not in read_hint and "ns doctor" in read_hint
     assert login_hint(ValueError("other"), None) is None
 
 

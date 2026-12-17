@@ -98,7 +98,7 @@ def test_aws_error_prints_code_once_with_hint(monkeypatch, capsys):
     monkeypatch.setattr(cli.Config, "load", classmethod(lambda cls: type("C", (), {"profile": None})()))
     assert _run(monkeypatch, ["sessions"], boom) == 2
     out = capsys.readouterr().err
-    assert out.count("ResourceNotFoundException") == 1 and "kr doctor" in out
+    assert out.count("ResourceNotFoundException") == 1 and "ns doctor" in out
 
 
 def test_max_usd_must_be_a_positive_number(capsys):

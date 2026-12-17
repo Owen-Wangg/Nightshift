@@ -14,7 +14,7 @@ PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 @pytest.mark.parametrize("argv0,expected", [
     ("ns", "ns"), ("night", "night"), ("kr", "kr"),
     ("C:\\Users\\a\\.local\\bin\\ns.exe", "ns"), ("/home/a/.local/bin/NIGHT", "night"),
-    ("pytest", "kr"), ("", "kr"), ("/x/cli.py", "kr"),
+    ("pytest", "ns"), ("", "ns"), ("/x/cli.py", "ns"),
 ])
 def test_prog_follows_the_name_it_was_started_as(monkeypatch, argv0, expected):
     monkeypatch.setattr(sys, "argv", [argv0])
@@ -27,7 +27,7 @@ def test_version_and_usage_show_the_typed_name(monkeypatch, capsys):
         cli.main(["--version"])
     assert capsys.readouterr().out.startswith("ns ")
     with pytest.raises(SystemExit):
-        cli.main([])
+        cli.main(["nonsense-command"])
     assert "usage: ns" in capsys.readouterr().err
 
 

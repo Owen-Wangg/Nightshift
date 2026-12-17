@@ -72,7 +72,7 @@ def test_unknown_engines_are_listed_with_the_other_problems():
     text = str(error.value)
     for where in ("engine: 'gpt'", "planner.engine: 3", "reviewer.engine: ''", "tasks[2].engine: ['kiro']", "goal:"):
         assert where in text
-    assert "kiro, claude" in text
+    assert "claude, kiro" in text
 
 
 def test_engine_is_allowed_in_planner_reviewer_and_tasks_only():
@@ -169,7 +169,7 @@ class Remote:
         pass
 
 
-@pytest.mark.parametrize("default", ["kiro", "claude"])
+@pytest.mark.parametrize("default", ["claude", "kiro"])
 def test_starter_puts_each_request_engine_in_its_spec_and_job_record(ctx, monkeypatch, default):
     monkeypatch.setenv("KR_ENGINE", default)
     calls = []

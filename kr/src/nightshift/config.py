@@ -1,4 +1,4 @@
-"""Developer configuration and local state, kept in ~/.kiro-remote/."""
+"""Developer configuration and local state, kept in ~/.nightshift/."""
 
 from __future__ import annotations
 
@@ -47,12 +47,16 @@ def legacy_config_dir() -> Path:
 
 
 def config_dir() -> Path:
-    """KR_CONFIG_DIR, else ~/.nightshift if present, else the legacy ~/.kiro-remote if present, else ~/.nightshift."""
+    """KR_CONFIG_DIR, else ~/.nightshift if it has config.json, else the legacy ~/.kiro-remote (when it has
+    config.json or ~/.nightshift is absent), else ~/.nightshift."""
     override = os.environ.get("KR_CONFIG_DIR")
     if override:
         return Path(override)
     new, old = new_config_dir(), legacy_config_dir()
-    if not new.exists() and old.exists():
+    if (new / "config.json").exists():
+        return new
+    # An empty ~/.nightshift (a stray mkdir) must not hide a legacy config.
+    if old.exists() and ((old / "config.json").exists() or not new.exists()):
         return old
     return new
 
@@ -74,9 +78,9 @@ def _check_config_types(path: Path, data: dict) -> None:
         bad.append("engines")
     empty = [key for key in ("region", "bucket", "runtime_arn") if isinstance(data.get(key), str) and not data[key].strip()]
     if empty:
-        raise KrError(f"{path} has an empty value for {', '.join(empty)}, so it looks corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
+        raise KrError(f"{path} has an empty value for {', '.join(empty)}, so it looks corrupt. Move it aside (for example to config.json.bad) and run `ns onboard` again; if the stack still exists, add --takeover.")
     if bad:
-        raise KrError(f"{path} has a wrong value for {', '.join(bad)}. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
+        raise KrError(f"{path} has a wrong value for {', '.join(bad)}. Move it aside (for example to config.json.bad) and run `ns onboard` again; if the stack still exists, add --takeover.")
 
 
 @dataclass
@@ -90,7 +94,7 @@ class Config:
     runtime_arn: str
     stack: str
     idle_timeout: int = 3600
-    engine: str | None = None  # saved default agent engine (kr engine); None means the built-in default (claude)
+    engine: str | None = None  # saved default agent engine (ns engine); None means the built-in default (claude)
     engines: list[str] | None = None  # engines this developer set up at onboard; None (older config) means all
     engine_notice_shown: bool = False  # the one-time "default engine changed to claude" notice was printed
 
@@ -98,18 +102,18 @@ class Config:
     def load(cls) -> Config:
         path = config_dir() / "config.json"
         if not path.exists():
-            raise KrError("kr isn't set up on this machine yet. Run `kr onboard` (see the README).")
+            raise KrError("ns isn't set up on this machine yet. Run `ns onboard` (see the README).")
         try:
             # utf-8-sig: Windows editors and PowerShell 5.1 add a byte order mark to files they save.
             data = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError, RecursionError):
-            raise KrError(f"{path} is unreadable or corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.") from None
+            raise KrError(f"{path} is unreadable or corrupt. Move it aside (for example to config.json.bad) and run `ns onboard` again; if the stack still exists, add --takeover.") from None
         if not isinstance(data, dict):
-            raise KrError(f"{path} is corrupt. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
+            raise KrError(f"{path} is corrupt. Move it aside (for example to config.json.bad) and run `ns onboard` again; if the stack still exists, add --takeover.")
         known = {f.name for f in fields(cls)}
         missing = [f.name for f in fields(cls) if f.default is MISSING and f.name not in data]
         if missing:
-            raise KrError(f"{path} is missing {', '.join(missing)}. Move it aside (for example to config.json.bad) and run `kr onboard` again; if the stack still exists, add --takeover.")
+            raise KrError(f"{path} is missing {', '.join(missing)}. Move it aside (for example to config.json.bad) and run `ns onboard` again; if the stack still exists, add --takeover.")
         _check_config_types(path, data)
         return cls(**{k: v for k, v in data.items() if k in known})
 
@@ -120,7 +124,7 @@ class Config:
         return path
 
 
-ENGINES = ("kiro", "claude")
+ENGINES = ("claude", "kiro")
 DEFAULT_ENGINE = "claude"
 CLAUDE_MODELS = {"sonnet": "us.anthropic.claude-sonnet-5-5", "haiku": "us.anthropic.claude-haiku-5-5",
                  "opus": "us.anthropic.claude-opus-5-5"}
@@ -140,7 +144,7 @@ def claude_model(model: str | None) -> str | None:
                   f"({', '.join(CLAUDE_MODELS.values())}).")
 
 
-STOPPED_EXIT = 125  # kr logs, kr wait and kr run: no job failed but the job's session ended before it finished (failed: 1)
+STOPPED_EXIT = 125  # ns logs, ns wait and ns run: no job failed but the job's session ended before it finished (failed: 1)
 
 
 def _check_engine(value: object, where: str) -> str:
@@ -150,7 +154,7 @@ def _check_engine(value: object, where: str) -> str:
 
 
 def saved_engine() -> str | None:
-    """The engine saved by `kr engine` in config.json, or None when none is saved or the file is unreadable."""
+    """The engine saved by `ns engine` in config.json, or None when none is saved or the file is unreadable."""
     try:
         data = json.loads((config_dir() / "config.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, RecursionError):
@@ -182,7 +186,7 @@ def default_engine() -> tuple[str, str]:
         return saved, f"saved in {config_dir() / 'config.json'}"
     only = _only_engine()
     if only:
-        return only, "the only engine set up by kr onboard"
+        return only, "the only engine set up by ns onboard"
     return DEFAULT_ENGINE, "built-in default"
 
 
@@ -196,8 +200,8 @@ def resolve_engine(flag: str | None) -> str:
     return engine
 
 
-DEFAULT_CHANGED_NOTICE = ("kr: the default engine is now claude (Claude Code on Amazon Bedrock). "
-                          "Run `kr engine kiro` to switch back to Kiro. This notice is shown once.")
+DEFAULT_CHANGED_NOTICE = ("ns: the default engine is now claude (Claude Code on Amazon Bedrock). "
+                          "Run `ns engine kiro` to switch back to Kiro. This notice is shown once.")
 
 
 def _default_changed_notice() -> None:
@@ -230,7 +234,7 @@ def strip_urls(text: str) -> str:
 
 def engine_not_set_up(engine: str) -> KrError:
     """The error for an engine the developer did not set up at onboard, with the command that adds it."""
-    fix = "kr keys" if engine == "kiro" else "kr onboard"
+    fix = "ns keys" if engine == "kiro" else "ns onboard"
     return KrError(f"The {engine} engine isn't set up for you. Run `{fix}` to add it, "
                    f"or use the other engine.")
 
@@ -247,12 +251,12 @@ def save_engine(engine: str) -> Path:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
-        raise KrError("kr isn't set up on this machine yet. Run `kr onboard` first; then `kr engine` can save "
+        raise KrError("ns isn't set up on this machine yet. Run `ns onboard` first; then `ns engine` can save "
                       "the default.") from None
     except (OSError, ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
-        raise KrError(f"{path} is unreadable or corrupt, so kr won't change it. See `kr doctor`.")
+        raise KrError(f"{path} is unreadable or corrupt, so kr won't change it. See `ns doctor`.")
     data["engine"] = engine
     atomic_write(path, json.dumps(data, indent=2) + "\n")
     return path
@@ -349,7 +353,7 @@ def _dir_writable(directory: Path) -> bool:
 
 
 @contextmanager
-def file_lock(path: Path, timeout: float = 10.0, stale: float = 30.0) -> Iterator[None]:
+def file_lock(path: Path, timeout: float = 10.0, stale: float = 5.0) -> Iterator[None]:
     """Cross-process lock using an exclusively created lock file (works on Windows and POSIX).
 
     The file holds a random token. A holder removes the file only if the token is still its own, and a
@@ -384,7 +388,7 @@ def file_lock(path: Path, timeout: float = 10.0, stale: float = 30.0) -> Iterato
             if time.monotonic() > deadline:
                 if isinstance(error, PermissionError) and not path.exists():
                     raise  # a real permission problem, not a held lock
-                raise KrError(f"Another kr command is holding {path}. Try again in a moment.") from None
+                raise KrError(f"Another ns command is holding {path}. Try again in a moment.") from None
             time.sleep(0.05)
     try:
         yield
@@ -405,7 +409,7 @@ class JobRecord:
 
 MAX_JOBS = 100
 MAX_SESSIONS = 100
-MAX_STOPPED = 200  # more than MAX_SESSIONS, so a session forgotten by `kr stop --all` is never brought back
+MAX_STOPPED = 200  # more than MAX_SESSIONS, so a session forgotten by `ns stop --all` is never brought back
 SESSION_MAX_SECONDS = 8 * 3600  # sessions.py imports this
 SESSION_MODES = ("run", "exec", "fan", "other")
 
@@ -533,7 +537,7 @@ class State:
             else:
                 dropped += 1
         if dropped:
-            print(f"kr: ignored {dropped} damaged job record(s) in {path}", file=progress_stream())
+            print(f"ns: ignored {dropped} damaged job record(s) in {path}", file=progress_stream())
         raw_stopped = data.get("stopped")
         stopped = [s for s in raw_stopped if isinstance(s, str)] if isinstance(raw_stopped, list) else []
         session = data.get("session") if isinstance(data.get("session"), str) else None
@@ -555,7 +559,7 @@ class State:
         return cls(session=session, session_used=session_used, jobs=jobs, stopped=stopped, sessions=sessions)
 
     def malformed_sessions(self) -> list[str]:
-        """Tracked session ids AWS would reject. They are kept (not dropped) so `kr stop` can remove them."""
+        """Tracked session ids AWS would reject. They are kept (not dropped) so `ns stop` can remove them."""
         return [r.id for r in self.sessions if not valid_session_id(r.id)]
 
     def _payload(self) -> dict:
@@ -574,7 +578,7 @@ class State:
         except OSError:
             raise KrError(f"{path} can't be read, so kr won't overwrite it. Close whatever has it open "
                           "and try again.") from None
-        print(f"kr: {path} couldn't be read; moved it to {path.with_suffix('.json.bad').name}", file=progress_stream())
+        print(f"ns: {path} couldn't be read; moved it to {path.with_suffix('.json.bad').name}", file=progress_stream())
 
     def save(self) -> None:
         path = self._path()
@@ -679,6 +683,6 @@ class State:
             if modes and other:
                 allowed = "/".join(modes)
                 raise KrError(f"Job {job_id!r} is a `kr {other[-1].mode}` job; this command only works "
-                              f"on {allowed} jobs. Exec jobs can't be resumed; start a new `kr run`.")
-            raise KrError(f"No job {job_id!r} started from this machine. `kr status` lists recent jobs.")
+                              f"on {allowed} jobs. Exec jobs can't be resumed; start a new `ns run`.")
+            raise KrError(f"No job {job_id!r} started from this machine. `ns status` lists recent jobs.")
         return matches[0]

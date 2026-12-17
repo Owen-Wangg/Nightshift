@@ -71,7 +71,7 @@ def test_github_401_names_command(monkeypatch):
     monkeypatch.setattr(provisioning.urllib.request, "urlopen", boom)
     with pytest.raises(provisioning.KrError) as caught:
         provisioning.check_github_token("t")
-    assert "kr keys" in str(caught.value)
+    assert "ns keys" in str(caught.value)
 
 
 def _lines(fn):
@@ -84,7 +84,7 @@ def test_doctor_kiro_key_missing_names_key_and_command():
     (level, what, fix), = _lines(lambda r: doctor._report_kiro_key(
         {"kiro_key": False, "kiro_key_error": "ResourceNotFoundException"}, ("kiro",), r))
     assert level == "FAIL" and "Kiro API key" in what and "ResourceNotFoundException" in what
-    assert "kr keys" in fix
+    assert "ns keys" in fix
 
 
 def test_doctor_failures_always_end_with_a_command(monkeypatch):
@@ -92,4 +92,4 @@ def test_doctor_failures_always_end_with_a_command(monkeypatch):
     monkeypatch.setattr(doctor, "_report", lambda level, what, fix=None, result=None: seen.append((level, what, fix)))
     doctor._check_results_read(type("S", (), {"client": lambda self, n: (_ for _ in ()).throw(
         RuntimeError("boom"))})(), type("C", (), {"developer": "d", "bucket": "b", "profile": "dev"})(), doctor._report)
-    assert any("kr doctor" in (fix or "") for _, _, fix in seen)
+    assert any("ns doctor" in (fix or "") for _, _, fix in seen)

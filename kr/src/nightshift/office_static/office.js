@@ -13,7 +13,7 @@ if (params.has('token')) {
   history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + location.hash);
 }
 const DEMO = params.get('demo') === '1';
-if (DEMO) document.title = 'kr office (DEMO data)';
+if (DEMO) document.title = 'Nightshift office (DEMO data)';
 const TTL = (DEMO && Number(params.get('ttl'))) || 600; // seconds a finished job stays
 const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
 let REDUCED = motionQuery.matches;
@@ -29,12 +29,15 @@ const cv = $('cv');
 const ctx = cv.getContext('2d');
 
 /* ------------------------------------------------------------ API */
+let authLost = false;   // a 403: stop polling
+const LINK_GONE = 'This link is not valid any more. Run `ns office` again and use the new link.';
 function api(path, etag) {   // etag: the last ETag of this path; an unchanged reply (304) resolves to null
   if (DEMO) return window.krDemo.api(path);
   const headers = { 'X-Kr-Token': TOKEN };
   if (etag) headers['If-None-Match'] = etag;
   return fetch(path, { headers, cache: 'no-store', signal: AbortSignal.timeout(20000) }).then(r => {
     if (r.status === 304) return null;
+    if (r.status === 403) { authLost = true; throw new Error(LINK_GONE); }   // the server was restarted or the link is wrong: polling again cannot help
     if (!r.ok) {   // the server's one-line message (for example how to renew an AWS login) says more than the status
       return r.json().catch(() => ({})).then(body => {
         throw new Error(body && typeof body.error === 'string' && body.error ? body.error.slice(0, 300)
@@ -99,7 +102,7 @@ function sign(str, x, y, size, align) {
 function normRole(r) { return r === 'judge' ? 'board' : (ROLES.indexOf(r) >= 0 ? r : 'dev'); }
 // What an exit code means (docs/troubleshooting.md has the full table). Short form for pins, long form for the panel.
 const EXIT_SHORT = { 1: 'error', 2: 'not run', 3: 'no key', 4: 'setup', 5: 'not pushed', 6: 'guard', 124: 'timeout', 130: 'interrupted', 137: 'killed', 143: 'cancelled' };
-const EXIT_LONG = { 0: 'finished', 1: 'the agent or the command returned an error', 2: 'kr-remote could not run it (see the log)', 3: 'no API key for the engine (for kiro, run kr keys)',
+const EXIT_LONG = { 0: 'finished', 1: 'the agent or the command returned an error', 2: 'kr-remote could not run it (see the log)', 3: 'no API key for the engine (for kiro, run ns keys)',
   4: 'workspace gone, guard agent missing or GitHub token problem', 5: 'commits were not pushed to your fork', 6: 'the guard did not start',
   124: 'the time limit was reached', 130: 'interrupted', 137: 'killed', 143: 'cancelled or stopped (SIGTERM)' };
 // An exec job's exit code is its command's own code: only the time limit, cancel and signal codes come from kr-remote.
@@ -108,11 +111,11 @@ const krMeaning = (code, mode) => mode !== 'exec' || EXEC_KR_CODES.has(code);
 function exitShort(code, mode) { return code === null || code === undefined ? '' : !krMeaning(code, mode) ? 'exit ' + code : (EXIT_SHORT[code] || (code > 128 && code < 160 ? 'signal ' + (code - 128) : '')); }
 function exitLong(code, mode) { return code === null || code === undefined ? '' : !krMeaning(code, mode) ? (code === 0 ? 'finished' : 'the command exited with ' + code) : (EXIT_LONG[code] || (code > 128 && code < 160 ? 'got signal ' + (code - 128) : 'the agent or command exited with ' + code)); }
 // What to do next for a failed job (docs/troubleshooting.md, "Job exit codes"). Plain text, no links.
-const EXIT_NEXT = { 1: 'read the end of the log (kr logs); the agent or the command failed', 2: 'the error: line in kr logs says why kr-remote could not run it',
-  3: 'run kr keys, then kr doctor', 4: 'kr logs tells the cause: a gone workspace (start a new kr run), a missing kr-guard agent (kr admin build-image, kr upgrade) or the GitHub token (kr keys, kr doctor)',
-  5: 'the work is not on your fork: kr resume this job and ask the agent to push, or kr fetch it; see the saved work row', 6: 'run.sh refused to start the guard: see the [guard] ERROR line in kr logs; kr admin build-image, kr upgrade',
-  124: 'the time limit was reached: split the task, or kr resume and continue' };
-function exitNext(code, mode) { return code === null || code === undefined || code === 0 ? '' : !krMeaning(code, mode) ? 'read the end of the log (kr logs); the command failed' : (EXIT_NEXT[code] || (code > 128 && code < 160 ? 'the job got signal ' + (code - 128) + '; kr logs shows the end of the log' : '')); }
+const EXIT_NEXT = { 1: 'read the end of the log (ns logs); the agent or the command failed', 2: 'the error: line in ns logs says why kr-remote could not run it',
+  3: 'run ns keys, then ns doctor', 4: 'ns logs tells the cause: a gone workspace (start a new ns run), a missing kr-guard agent (ns admin build-image, ns upgrade) or the GitHub token (ns keys, ns doctor)',
+  5: 'the work is not on your fork: ns resume this job and ask the agent to push, or ns fetch it; see the saved work row', 6: 'run.sh refused to start the guard: see the [guard] ERROR line in ns logs; ns admin build-image, ns upgrade',
+  124: 'the time limit was reached: split the task, or ns resume and continue' };
+function exitNext(code, mode) { return code === null || code === undefined || code === 0 ? '' : !krMeaning(code, mode) ? 'read the end of the log (ns logs); the command failed' : (EXIT_NEXT[code] || (code > 128 && code < 160 ? 'the job got signal ' + (code - 128) + '; ns logs shows the end of the log' : '')); }
 function stateKey(j) {   // running, blocked, done, failed or stale: what the filter and the notifications use
   if (j.state === 'finished') return j.exit_code === 0 ? 'done' : 'failed';
   if (j.state === 'stale') return 'stale';
@@ -829,12 +832,14 @@ function updateHeader() {
   });
   const hv = hidden ? '+' + hidden + ' not shown (no free desk)' : '';
   if (hiddenChip.textContent !== hv) hiddenChip.textContent = hv;
+  const dt = dayTotal(), dc = $('dayCost'), dtxt = dt === null ? '' : 'today ' + money(dt);
+  if (dc.textContent !== dtxt) dc.textContent = dtxt;
   const a = $('age');
   a.textContent = lastOk ? 'updated ' + Math.max(0, Math.floor((Date.now() - lastOk) / 1000)) + 's ago' : 'waiting for data';
   const b = $('banner');
   jobsStale = !!(apiError && lastOk && Date.now() - lastOk > 3 * pollMs);   // the jobs on screen are old, not current
   const mins = Math.floor((Date.now() - lastOk) / 60000);
-  const msg = apiError ? 'API error: ' + apiError + (jobsStale ? ' (the jobs shown are from ' + (mins ? mins + ' min' : 'under 1 min') + ' ago)' : '') : '';   // rewriting a role=alert node makes screen readers repeat it
+  const msg = authLost ? LINK_GONE : apiError ? 'API error: ' + apiError + (jobsStale ? ' (the jobs shown are from ' + (mins ? mins + ' min' : 'under 1 min') + ' ago)' : '') : '';   // rewriting a role=alert node makes screen readers repeat it
   document.querySelector('main').classList.toggle('stale', jobsStale);
   document.body.classList.toggle('api-stale', jobsStale);   // the strip and the count chips are outside main
   if (b.textContent !== msg) b.textContent = msg;
@@ -846,7 +851,7 @@ function updateHeader() {
 function updateTitle() {
   const c = stateCounts(), parts = [];
   ['running', 'blocked', 'failed', 'stale'].forEach(k => { if (c[k]) parts.push(c[k] + ' ' + k); });
-  const title = (jobsStale ? '(stale) ' : '') + (parts.length ? '(' + parts.join(', ') + ') ' : '') + (DEMO ? 'kr office (DEMO data)' : 'kr office');
+  const title = (jobsStale ? '(stale) ' : '') + (parts.length ? '(' + parts.join(', ') + ') ' : '') + (DEMO ? 'Nightshift office (DEMO data)' : 'Nightshift office');
   if (document.title !== title) document.title = title;
 }
 // The sessions kr recorded on this machine (the server reads state.json; AWS is not asked). They feed the session events and
@@ -856,7 +861,7 @@ let trustedRepos = [];   // owner/repo of the remotes of the repository kr offic
 function pollSession() {
   let p;
   try { p = api('/api/session'); } catch (e) { return; }
-  p.then(d => { sessionInfo = d && Array.isArray(d.sessions) ? d : null; if (sessionInfo) { try { diffSessions(sessionInfo); } catch (e) { console.error('kr office: the session diff failed: ' + (e && e.message)); } } trustedRepos = d && Array.isArray(d.trusted_repos) ? d.trusted_repos.filter(x => typeof x === 'string') : []; }).catch(() => { sessionInfo = null; });
+  p.then(d => { sessionInfo = d && Array.isArray(d.sessions) ? d : null; if (sessionInfo) { try { diffSessions(sessionInfo); } catch (e) { console.error('Nightshift office: the session diff failed: ' + (e && e.message)); } } trustedRepos = d && Array.isArray(d.trusted_repos) ? d.trusted_repos.filter(x => typeof x === 'string') : []; }).catch(() => { sessionInfo = null; });
 }
 let jobsBusy = false, polledAt = 0, lastPollAt = 0, pollTimer = 0, pollMs = JOBS_POLL_MS, jobsEtag = '', jobsEtagFor = null, forceFresh = false;
 const HIDDEN_POLL_MS = 30000;   // a hidden tab polls this slowly, and only while notifications are on
@@ -892,7 +897,7 @@ function pollJobs() {
     else if (selected) fillPanel();
     emitPoll(list, askedFor);   // the events of this poll, after the page is up to date
   }).catch(e => { apiError = String(e && e.message || e); }).then(() => {
-    jobsBusy = false; pollMs = nextPollMs(); pollTimer = setTimeout(pollJobs, pollMs); updateHeader();
+    jobsBusy = false; pollMs = nextPollMs(); if (!authLost) pollTimer = setTimeout(pollJobs, pollMs); updateHeader();
   });
 }
 
@@ -932,7 +937,7 @@ function stateLine(j) {   // [what is wrong, in one line; what to do] for the st
     const g = j.result && j.result.counts && j.result.counts.guard && j.result.counts.guard.length ? j.result.counts.guard[j.result.counts.guard.length - 1] : null;
     return [reasonOf(j), g && g.hint ? String(g.hint) : 'the guard refused a command: the kr-guard BLOCKED line in the log says which'];
   }
-  if (k === 'stale') return [reasonOf(j), 'the job has probably stopped (its session may have ended): kr logs shows the end of the log'];
+  if (k === 'stale') return [reasonOf(j), 'the job has probably stopped (its session may have ended): ns logs shows the end of the log'];
   if (k === 'done') return ['finished, exit code 0', ''];
   const now = String(j.last_tool || j.last_line || '').replace(/\s+/g, ' ').trim().slice(0, 160);   // what it is doing right now
   return [String(j.activity || 'working'), now ? 'latest: ' + now : ''];
@@ -986,16 +991,17 @@ function fillPanel() {
   row(dl, 'blocked', String(j.blocked) + (j.blocked_last ? ': ' + j.blocked_last : ''));
   if (cnt && cnt.guard) cnt.guard.forEach(g => row(dl, 'guard block x' + g.count, g.msg + (g.hint ? ' (hint: ' + g.hint + ')' : '')));
   if (cnt && cnt.truncated) row(dl, 'counts', 'at least these numbers: only the first 64 MB of the log was counted');
+  const cost = costText(j.result && j.result.usage); if (cost) row(dl, 'cost', cost);
   if (j.error_line) row(dl, 'last error', String(j.error_line));
   $('pNote').textContent = cnt ? 'The tool, sub-agent and block counts cover the whole log.'
     : 'The tool, sub-agent and block counts come from the last 16 KB of the log' + (j.state === 'finished' ? '.' : ' so far.');
   tickPanel();
   // only the commands that fit the state: a live job is attached to or cancelled; one that ended is read or resumed
   const live = j.state === 'running';
-  $('bAttach').textContent = 'kr attach'; $('bAttach').title = 'Copy: kr attach --job ' + shortOf(j); $('bAttach').hidden = !live;
-  $('bCancel').textContent = 'kr cancel'; $('bCancel').title = 'Copy: kr cancel ' + shortOf(j); $('bCancel').hidden = !live;
-  $('bLogs').textContent = 'kr logs'; $('bLogs').title = 'Copy: kr logs ' + shortOf(j); $('bLogs').hidden = live;
-  $('bResume').textContent = 'kr resume'; $('bResume').title = 'Copy: kr resume ' + shortOf(j); $('bResume').hidden = live || j.mode === 'exec';
+  $('bAttach').textContent = 'ns attach'; $('bAttach').title = 'Copy: ns attach --job ' + shortOf(j); $('bAttach').hidden = !live;
+  $('bCancel').textContent = 'ns cancel'; $('bCancel').title = 'Copy: ns cancel ' + shortOf(j); $('bCancel').hidden = !live;
+  $('bLogs').textContent = 'ns logs'; $('bLogs').title = 'Copy: ns logs ' + shortOf(j); $('bLogs').hidden = live;
+  $('bResume').textContent = 'ns resume'; $('bResume').title = 'Copy: ns resume ' + shortOf(j); $('bResume').hidden = live || j.mode === 'exec';
 }
 function parentRow(dl, pid) {   // the job this one continues: a button that opens it when it is in the loaded list
   const dd = row(dl, 'continues job', '');
@@ -1107,6 +1113,7 @@ $('lTools').addEventListener('click', () => {
 });
 $('lCopy').addEventListener('click', () => { if (logRaw) copy(logRaw, 'the log (' + logRaw.length + ' characters)'); });
 function pollLog(gen) {
+  if (authLost) return;
   if (gen !== logGen || !logFor) return;
   if (logBusy === gen) return;   // a request for this log is still in flight; its reply schedules the next poll
   if (document.hidden) { logTimer = setTimeout(() => pollLog(gen), 2000); return; }
@@ -1163,10 +1170,10 @@ function summaryText(j) {   // Markdown for a PR or a chat: the 120 character su
   return lines.join('\n');
 }
 $('bSummary').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy(summaryText(j), 'the summary of ' + shortOf(j)); });
-$('bAttach').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr attach --job ' + shortOf(j)); });
-$('bLogs').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr logs ' + shortOf(j)); });
-$('bCancel').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr cancel ' + shortOf(j)); });
-$('bResume').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('kr resume ' + shortOf(j) + ' \"what to do next\"'); });
+$('bAttach').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('ns attach --job ' + shortOf(j)); });
+$('bLogs').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('ns logs ' + shortOf(j)); });
+$('bCancel').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('ns cancel ' + shortOf(j)); });
+$('bResume').addEventListener('click', () => { const j = jobsById.get(selected); if (j) copy('ns resume ' + shortOf(j) + ' \"what to do next\"'); });
 $('pClose').addEventListener('click', closePanel);
 
 /* ------------------------------------------------------------ pull request pins: state and link helpers (the wall board is m-boards.js) */
@@ -1225,6 +1232,19 @@ function refreshFilterOptions() {
   const showRepo = repos.size > 1 || !!filters.repo;   // a filter with one choice is noise
   if ($('lRepo').hidden === showRepo) $('lRepo').hidden = !showRepo;
 }
+function renderEmptyCard(em) {   // 3 steps for a developer who has no job yet
+  const key = 'card:' + developer;
+  if (em.dataset.key === key) return;
+  em.dataset.key = key; em.textContent = '';
+  const h = document.createElement('div'); h.textContent = 'No jobs for developer ' + developer + ' yet. Three steps to the first one:'; h.style.fontWeight = '700';
+  const ol = document.createElement('ol'); ol.style.cssText = 'text-align:left;margin:6px 0 4px;padding-left:22px';
+  [['Check your setup: ', 'ns doctor'], ['Start a job: ', 'ns run "your task"'], ['Keep this tab open: ', 'the job appears here within seconds']].forEach(([lead, tail], i) => {
+    const li = document.createElement('li'); li.appendChild(document.createTextNode(lead));
+    if (i < 2) { const c = document.createElement('code'); c.textContent = tail; li.appendChild(c); } else li.appendChild(document.createTextNode(tail));
+    ol.appendChild(li);
+  });
+  em.appendChild(h); em.appendChild(ol);
+}
 function updateFilterInfo() {
   let n = 0; jobsById.forEach(j => { if (jobMatches(j)) n++; });
   const msg = filterActive() ? n + ' of ' + jobsById.size + ' jobs match' : '';
@@ -1232,7 +1252,7 @@ function updateFilterInfo() {
   $('bClear').hidden = !filterActive();
   const nothing = !!lastOk && !jobsById.size, em = $('emptyMsg');
   if (em.hidden === nothing) em.hidden = !nothing;
-  if (nothing) { const t = 'No jobs for developer ' + developer + ' yet. Start one with kr run.'; if (em.textContent !== t) em.textContent = t; }
+  if (nothing) renderEmptyCard(em);
   const cnt = jobsById.size + ' of ' + jobTotal + ' jobs';   // the server lists the newest ones only
   const more = jobTotal > jobsById.size && (jobLimit || jobsById.size) < JOBS_LIMIT_MAX;
   const jc = $('jobCount'); const ct = lastOk && jobTotal > jobsById.size ? 'showing ' + cnt : '';
@@ -1285,9 +1305,9 @@ function writeHash() {
 });
 $('fText').addEventListener('input', () => { filters.text = $('fText').value.trim(); applyFilters(); });
 
-/* ------------------------------------------------------------ batches: one chip per kr fan or kr flow, with progress */
+/* ------------------------------------------------------------ batches: one chip per ns fan or ns flow, with progress */
 let batchKey = '';
-const BATCH_REUSE_SECONDS = 8 * 3600;   // a kr fan or kr flow run cannot last longer than a session
+const BATCH_REUSE_SECONDS = 8 * 3600;   // a ns fan or ns flow run cannot last longer than a session
 function idSpanSeconds(a, b) {   // job ids start with a UTC timestamp (YYYYMMDD-HHMMSS)
   const t = id => { const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(id); return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 : null; };
   const x = t(a), y = t(b); return x === null || y === null ? 0 : Math.abs(y - x);
@@ -1350,7 +1370,7 @@ function renderTimeline() {
   if (key !== tlKey) {   // the rows are rebuilt only when the set of jobs changes, so focus and hover survive the clock
     const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
     tlKey = key; tlRows.clear(); tlAxis.length = 0; box.textContent = '';
-    if (!jobs.length) { const e = document.createElement('div'); e.className = 'tl-empty'; e.textContent = !jobsById.size ? (lastOk ? 'No jobs yet. Start one with kr run.' : 'waiting for data') : (filterActive() && !matching.length ? 'no job matches the filters' : 'no job has a start time yet') + (hiddenNote ? ' (' + hiddenNote + ')' : ''); box.appendChild(e); return; }
+    if (!jobs.length) { const e = document.createElement('div'); e.className = 'tl-empty'; e.textContent = !jobsById.size ? (lastOk ? 'No jobs yet. Run ns doctor, then ns run "your task".' : 'waiting for data') : (filterActive() && !matching.length ? 'no job matches the filters' : 'no job has a start time yet') + (hiddenNote ? ' (' + hiddenNote + ')' : ''); box.appendChild(e); return; }
     const axis = document.createElement('div'); axis.className = 'tl-axis';
     for (let i = 0; i < 5; i++) { const t = document.createElement('span'); axis.appendChild(t); tlAxis.push(t); }
     box.appendChild(axis);
@@ -1432,14 +1452,30 @@ function notifyChanges(list) {   // compares each job's state with the last poll
   prevKeys = now;
 }
 
-function boardLink(j) {   // the pull request or compare link of a job: { kind, href, repo, trusted } or null (trusted: a remote of this folder, or no remotes known)
+function money(v) { return '$' + (v < 0.01 && v > 0 ? v.toFixed(4) : v.toFixed(2)); }
+function costText(u) {   // "$0.42 (reported), 12 turns, 3 min", or '' when the job has no usage numbers
+  if (!u || typeof u !== 'object') return '';
+  const bits = [];
+  if (typeof u.cost_usd === 'number') bits.push(money(u.cost_usd) + (u.cost_source === 'reported' ? ' (reported)' : ''));
+  if (typeof u.turns === 'number') bits.push(u.turns + ' turns');
+  if (typeof u.duration_ms === 'number') bits.push(Math.max(1, Math.round(u.duration_ms / 60000)) + ' min of model time');
+  return bits.join(', ');
+}
+function dayTotal() {   // the reported cost of the jobs that ended today (local time); null when none reported a cost
+  const start = new Date(); start.setHours(0, 0, 0, 0);
+  let sum = 0, n = 0;
+  jobsById.forEach(j => { const u = j.result && j.result.usage, at = j.result && j.result.ended_at;
+    if (u && typeof u.cost_usd === 'number' && typeof at === 'number' && at * 1000 >= start.getTime()) { sum += u.cost_usd; n++; } });
+  return n ? sum : null;
+}
+function boardLink(j) {   // the pull request or compare link of a job: { kind, href, repo, trusted } or null (trusted: a remote of this folder; with no remotes known no link is clickable)
   const links = j.links && typeof j.links === 'object' ? j.links : {};
   const kind = safeGithubUrl(links.pr) ? 'pr' : (safeGithubUrl(links.compare) ? 'compare' : null);
   if (!kind) return null;
   const href = safeGithubUrl(links[kind]), repo = linkRepo(href);
-  return { kind, href, repo, trusted: !(trustedRepos.length && !trustedRepos.includes(repo)) };
+  return { kind, href, repo, trusted: trustedRepos.length > 0 && trustedRepos.includes(repo) };
 }
-function linkEl(lk, cls) {   // an <a> for a link into a remote of this folder; a link to another repository is plain text: the job wrote it
+function linkEl(lk, cls) {   // an <a> for a link into a remote of this folder; a link to another or an unknown repository is plain text: the job wrote it
   const a = document.createElement(lk.trusted ? 'a' : 'span'); a.className = cls;
   if (a.tagName === 'A') {
     a.textContent = 'Open ' + lk.repo + ' ' + lk.kind; a.href = lk.href;
@@ -1683,7 +1719,7 @@ let modulesBooted = false, hoverRegion = null, focusRegion = null, openModal = n
 function fail(mod, where, err) {
   if (mod.state === 'error') return;   // report once
   mod.state = 'error'; mod.error = String(err && err.message || err);
-  try { console.error('kr office: module "' + mod.name + '" is switched off after an error in ' + where + ': ' + mod.error); } catch (e) { /* no console */ }
+  try { console.error('Nightshift office: module "' + mod.name + '" is switched off after an error in ' + where + ': ' + mod.error); } catch (e) { /* no console */ }
   releaseModule(mod);
 }
 function releaseModule(mod) {
@@ -1751,7 +1787,7 @@ function diffSessions(d) {
   prevAlive = alive;
 }
 function emitPoll(list, askedFor) {   // after a jobs poll has been applied: the events, then the tick
-  try { diffJobs(list, askedFor); } catch (e) { console.error('kr office: the event diff failed: ' + (e && e.message)); }
+  try { diffJobs(list, askedFor); } catch (e) { console.error('Nightshift office: the event diff failed: ' + (e && e.message)); }
   emitTick(true);
 }
 function emitTick(changed) {
@@ -2060,8 +2096,8 @@ function runInit(mod) {
 window.krOffice = Object.freeze({
   version: 1,
   register(def) {
-    if (!def || typeof def.name !== 'string' || !MODULE_NAME.test(def.name)) { console.error('kr office: register needs a name like "my-module"'); return false; }
-    if (modules.some(m => m.name === def.name)) { console.error('kr office: the module "' + def.name + '" is already registered'); return false; }
+    if (!def || typeof def.name !== 'string' || !MODULE_NAME.test(def.name)) { console.error('Nightshift office: register needs a name like "my-module"'); return false; }
+    if (modules.some(m => m.name === def.name)) { console.error('Nightshift office: the module "' + def.name + '" is already registered'); return false; }
     const mod = { name: def.name, def, state: 'new', error: null, styles: [] };
     modules.push(mod);
     if (modulesBooted) runInit(mod);   // a script that loads after the first poll started

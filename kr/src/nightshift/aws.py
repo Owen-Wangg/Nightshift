@@ -192,8 +192,29 @@ def job_prefix(developer: str, job_id: str | None = None) -> str:
 
 
 NETWORK_HINT = ("AWS could not be reached ({error}). You may be offline: check your internet connection or VPN and try again. "
-                "Jobs that already started keep running; check them with `kr status`.")
-ONBOARD_HINT = "The kr stack or runtime was not found in this account and region. Run: kr onboard"
+                "Jobs that already started keep running; check them with `ns status`.")
+ONBOARD_HINT = "The ns stack or runtime was not found in this account and region. Run: ns onboard"
+
+
+def _profile_is_sso(profile: str) -> bool:
+    """False only when ~/.aws/config has this profile and it uses access keys; an SSO or unknown profile gets
+    the SSO hint (sso_session or sso_start_url in the profile)."""
+    import botocore.session
+
+    try:
+        found = botocore.session.Session().full_config.get("profiles", {}).get(profile) or {}
+    except Exception:  # noqa: BLE001 - only a hint
+        return True
+    return not found or "sso_session" in found or "sso_start_url" in found
+
+
+def _available_profiles() -> list[str]:
+    import botocore.session
+
+    try:
+        return sorted(botocore.session.Session().available_profiles)
+    except Exception:  # noqa: BLE001 - only a hint
+        return []
 
 
 def login_hint(error: BaseException, profile: str | None) -> str | None:
@@ -202,10 +223,13 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
 
     profile = os.environ.get("AWS_PROFILE") or profile or "default"
     if isinstance(error, be.ProfileNotFound):
-        return f"AWS profile '{profile}' not found. Set it with `kr onboard --profile` or $AWS_PROFILE."
+        known = _available_profiles()
+        listed = f" Profiles in ~/.aws/config: {', '.join(known)}." if known else " No profiles are set up: run `aws configure`."
+        return f"AWS profile '{profile}' not found.{listed} Pick one with `ns onboard --profile NAME` or $AWS_PROFILE."
     if isinstance(error, be.NoRegionError):
-        return "No AWS region is set. Set it with `kr onboard --region` or $AWS_DEFAULT_REGION."
-    login_cmd = f"aws sso login --profile {profile}"
+        return "No AWS region is set. Set it with `ns onboard --region` or $AWS_DEFAULT_REGION."
+    sso = _profile_is_sso(profile)
+    login_cmd = f"aws sso login --profile {profile}" if sso else f"aws configure --profile {profile}"
     login_errors = (be.TokenRetrievalError, be.SSOTokenLoadError, be.UnauthorizedSSOTokenError,
                     be.SSOError, be.NoCredentialsError, be.LoginError)
     text = str(error).lower()
@@ -213,11 +237,13 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
     if code in ("UnrecognizedClientException", "InvalidClientTokenId", "RequestExpired", "InvalidAccessKeyId",
                 "SignatureDoesNotMatch", "InvalidSignatureException", "AuthFailure") or isinstance(
             error, (be.PartialCredentialsError, be.CredentialRetrievalError)):
-        return f"AWS rejected your credentials (profile '{profile}'). Sign in again: {login_cmd}"
+        action = "Sign in again" if sso else "Check the access key and secret (or refresh the session token)"
+        return f"AWS rejected your credentials (profile '{profile}'). {action}: {login_cmd}"
     if isinstance(error, login_errors) or "token has expired" in text or "expiredtoken" in text:
-        return f"Your AWS login has expired or is missing (profile '{profile}'). Run: {login_cmd}"
+        what = "login has expired or is missing" if sso else "credentials have expired or are missing"
+        return f"Your AWS {what} (profile '{profile}'). Run: {login_cmd}"
     if isinstance(error, (be.InvalidRegionError, be.EndpointResolutionError, be.UnknownEndpointError)):
-        return (f"AWS region looks wrong ({error}). Set it with `kr onboard --region` or $AWS_DEFAULT_REGION.")
+        return (f"AWS region looks wrong ({error}). Set it with `ns onboard --region` or $AWS_DEFAULT_REGION.")
     message = ((getattr(error, "response", None) or {}).get("Error") or {}).get("Message", "").lower()
     if code == "ResourceNotFoundException" and "runtime" in message:
         return ONBOARD_HINT
@@ -225,7 +251,7 @@ def login_hint(error: BaseException, profile: str | None) -> str | None:
         return ONBOARD_HINT
     if isinstance(error, be.ReadTimeoutError):
         return (f"AWS answered slowly or the runtime is still starting: {error}. "
-                "Retry in a minute, then run `kr doctor`.")
+                "Retry in a minute, then run `ns doctor`.")
     # Base classes of every timeout, refused connection, proxy and DNS failure.
     network_errors = (be.ConnectionError, be.HTTPClientError)
     if isinstance(error, network_errors):

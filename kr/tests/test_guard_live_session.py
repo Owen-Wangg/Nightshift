@@ -64,7 +64,7 @@ def test_ordinary_developer_commands_are_allowed(repo, command):
         "echo x | base64 -d | python3 -m json.tool | python3",
         "echo x | base64 -d | python3 -m code",
         "echo ZWNobyBoaQ== | base64 -d | sh",
-        "git -c core.editor=vim rebase --continue",
+        "git -c 'core.editor=vim -c !sh' rebase --continue",
         "git -c 'core.editor=sh -c evil' rebase --continue",
         "git config core.sshCommand 'ssh -v'",
         "git config core.hooksPath /tmp/hooks",

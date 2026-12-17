@@ -17,6 +17,10 @@ Start with `ns doctor`. It prints one line per check, `[ok  ]`, `[warn]`, `[FAIL
 | `[FAIL] Settings not found` | `ns onboard` has not run on this machine, or the settings file was removed (`ns offboard` removes it). | Run `ns onboard`. |
 | `[FAIL] AWS login` | The saved profile cannot call AWS, usually because the SSO login expired. | `aws sso login --profile <PROFILE>`, then `ns doctor`. |
 | `[FAIL] git installed` | `git` is not on your `PATH`. | Install git. `ns exec` and repository detection need it. |
+| `[warn] Owner cost tag inactive` | The budget reads 0 until the `Owner` cost allocation tag is active. | A lead runs `ns admin deploy-base` again, or activates `Owner` in the Billing console (Cost allocation tags). |
+| `[warn] Budget email not confirmed` | The SNS subscription is pending, so no alert is delivered. | Open the AWS confirmation email and accept it. |
+| `[warn] using legacy ~/.kiro-remote` | Your settings still live in the old folder. | `ns migrate`. |
+| `Next: ns onboard` (before onboarding) | `ns doctor` found no settings yet. | Run `ns onboard`; in a new account run the lead steps in [Getting started](getting-started.md) first. |
 | `[warn] Runtime ...: CREATING` or `UPDATING` | A change is under way, usually right after `ns upgrade`. | Wait a minute or two and run `ns doctor` again. |
 | `[FAIL] Runtime ...` with a status other than `READY` | The runtime is in a failed state. | Run `ns upgrade`. If it keeps failing, run `ns onboard` again. |
 | `[FAIL] Runtime` followed by an error | `ns` could not read the runtime, for example because it was deleted or your role lacks access. | Run `ns onboard` again. |

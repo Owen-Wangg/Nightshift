@@ -24,7 +24,7 @@ def world(monkeypatch, tmp_path):
     with ExitStack() as stack:
         for name, value in [("make_session", session), ("stack_outputs", {"BucketName": "bkt"}),
                             ("check_name_is_yours", None), ("_prompt_keys", ("kiro", "gh", "jane", None)),
-                            ("store_keys", None), ("_git_config", None), ("ensure_log_retention", True),
+                            ("store_keys", None), ("check_key_providers", None), ("_git_config", None), ("ensure_log_retention", True),
                             ("deploy_stack", {"RuntimeArn": "arn:x:runtime/rt-9"})]:
             mocks[name] = stack.enter_context(patch.object(p, name, autospec=True, return_value=value))
         yield mocks
@@ -41,7 +41,7 @@ def test_onboard_passes_every_stack_parameter(world):
         "GitUserName": "jane", "GitUserEmail": "jane@users.noreply.github.com", "ImageUri": "img:build-3",
         "MemoryMiB": "2048", "IdleTimeoutSeconds": "900", "AwsAccess": "view",
         # None keeps an existing stack's values on a re-onboard
-        "MaxLifetimeSeconds": None, "MonthlyBudgetUsd": None, "BudgetAlertEmail": None,
+        "MaxLifetimeSeconds": None, "MonthlyBudgetUsd": None, "BedrockBudgetUsd": None, "BudgetAlertEmail": None,
         "ActivityAlarmGbHours": None, "ActivityAlarmHourlyGbHours": None, "JobTimeoutSeconds": None,
         "BedrockRegion": None, "BedrockProfilePrefix": None, "JobMaxUsd": None,
     }

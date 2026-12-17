@@ -23,7 +23,7 @@ from .output import say
 
 DEFAULT_BASE = "main"
 
-# What `kr merge` exits with. 0 and 1 are kr's usual ones; 7, 8 and 9 come from the merge script.
+# What `kr merge` exits with. 0 and 1 are kr's usual ones (1 also when the merge could not run: existing --into, no match, rejected push); 7, 8 and 9 come from the merge script.
 EXIT_CONFLICTS = mr.EXIT_CONFLICTS  # 7: branches were left in conflict
 EXIT_REFUSED = mr.EXIT_REFUSED      # 8: a merge would have committed conflict markers
 EXIT_TESTS = mr.EXIT_TESTS          # 9: the tests failed on the integration branch, nothing was pushed
@@ -253,6 +253,8 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
     ctx.state.touch_session(remote.session_id)
     ctx.state.save()
     code = c.exit_status(state)
+    if code == mr.EXIT_ERROR:
+        code = 1  # 2 is argparse's usage error; "the merge could not run" is a plain failure
     result = parse_result("".join(tee.text))
     if result is None:
         say(f"\nNo {mr.RESULT_MARKER} line in the log (exit {code}). Check it with: kr logs {job_id[-4:]}")

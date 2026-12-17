@@ -50,7 +50,7 @@ def test_errors_stay_on_stderr_even_when_progress_is_stdout(monkeypatch, capsys)
     monkeypatch.setattr(cli, "_dispatch", lambda args: (_ for _ in ()).throw(KrError("boom")))
     assert cli.main(["status"]) == 2
     captured = capsys.readouterr()
-    assert captured.err == "kr: boom\n" and captured.out == ""
+    assert captured.err == "ns: boom\n" and captured.out == ""
 
 
 def test_main_makes_output_utf8_for_legacy_code_pages(monkeypatch):

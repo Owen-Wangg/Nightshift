@@ -36,7 +36,7 @@ class _WindowsRawConsole:
         k32, ct = self._k32, self._ctypes
         if not (k32.GetConsoleMode(self._hin, ct.byref(self._in_mode))
                 and k32.GetConsoleMode(self._hout, ct.byref(self._out_mode))):
-            raise KrError("kr attach needs a real console window (Windows Terminal or PowerShell).")
+            raise KrError("ns attach needs a real console window (Windows Terminal or PowerShell).")
         self._in_cp, self._out_cp = k32.GetConsoleCP(), k32.GetConsoleOutputCP()
         raw_in = (self._in_mode.value & ~(self.ENABLE_PROCESSED_INPUT | self.ENABLE_LINE_INPUT
                                           | self.ENABLE_ECHO_INPUT)) | self.ENABLE_VIRTUAL_TERMINAL_INPUT
@@ -79,7 +79,7 @@ class _PosixRawConsole:
         import tty
 
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            raise KrError("kr attach needs an interactive terminal (stdin and stdout must both be a terminal).")
+            raise KrError("ns attach needs an interactive terminal (stdin and stdout must both be a terminal).")
         self._fd = sys.stdin.fileno()
         self._old = termios.tcgetattr(self._fd)
         tty.setraw(self._fd)

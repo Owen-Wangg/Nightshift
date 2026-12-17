@@ -202,7 +202,7 @@ The `MonthlyBudgetUsd` and `BudgetAlertEmail` parameters of `developer.yaml` (`n
 **Implemented**
 - Off in the template (`MonthlyBudgetUsd` 0, no email). Existing stacks get no new resources until a developer opts in; `ns onboard` asks new developers. Both values are needed; `ns` rejects one without the other.
 - `CostBudget` (`AWS::Budgets::Budget`) filters on the `Owner` cost allocation tag, with email alerts at 80% actual, 100% actual and 100% forecast.
-- `BedrockBudget`, a second budget of the same amount filtered on the service Amazon Bedrock for the whole account, because Bedrock spend through inference profiles carries no `Owner` tag. Alerts at 80% and 100% actual.
+- `BedrockBudget`, created only when `BedrockBudgetUsd` is above 0 (`--bedrock-budget`; `--monthly-budget` does not create it), filtered on the service Amazon Bedrock for the whole account, because Bedrock spend through inference profiles carries no `Owner` tag. Alerts at 80% and 100% actual.
 - `RuntimeActivityAlarm` (`AWS::CloudWatch::Alarm`) on `MemoryUsed-GBHours` of the developer's runtime over 24 hours (`ActivityAlarmGbHours`, default 128, at or above the threshold), published to the SNS topic `CostAlertTopic`, which has one email subscription (`BudgetAlertEmail`).
 - `RuntimeActivityHourlyAlarm`, the same metric over one hour (`ActivityAlarmHourlyGbHours`, default 12; missing data is kept visible), so a runaway session is reported within about an hour. Both thresholds assume an 8 GB session; with a smaller `MemoryMiB` they fire later, so lower them. New stacks get these defaults; `ns upgrade` keeps an existing stack's values, except when `--monthly-budget` turns the guardrails on, which fits both thresholds to the stack's `MemoryMiB`.
 - `ns onboard` asks for the amount (suggested 100 USD) and the email when none is set, and never resets an existing budget. With no terminal it asks nothing and `ns doctor` shows the missing budget.
@@ -210,8 +210,8 @@ The `MonthlyBudgetUsd` and `BudgetAlertEmail` parameters of `developer.yaml` (`n
 - Both only notify. Neither stops a runtime or changes permissions, and the runtime role gets no new access.
 
 **Limits**
-- The budget covers only resources tagged `Owner` (the developer's runtime and stack resources). The shared NAT gateway, ECR repository, bucket and S3 Files file system carry no `Owner` tag, so they are in no developer's budget. `ns doctor` does not check that the tag is active.
-- The budget sees no spend until the `Owner` tag is activated as a cost allocation tag. Budget data lags by up to a day, so it is not a hard cap.
+- The budget covers only resources tagged `Owner` (the developer's runtime and stack resources). The shared NAT gateway, ECR repository, bucket and S3 Files file system carry no `Owner` tag, so they are in no developer's budget. `ns doctor` warns when the tag is inactive.
+- The budget sees no spend until the `Owner` tag is activated as a cost allocation tag; `ns admin deploy-base` activates `Owner` and `Project`. Kiro credits are billed and capped in the Kiro account, outside AWS, so no budget here sees them. There is no hard spend cap. Budget data lags by up to a day, so it is not a hard cap.
 - The SNS topic has no customer KMS key: CloudWatch can't publish to a topic that uses the AWS managed key. It carries only the alarm name and the metric. The template skips Checkov `CKV_AWS_26` for it, with a comment.
 
 ## Recommended, not configured by ns

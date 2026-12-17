@@ -1,4 +1,4 @@
-"""Claude is the default engine; kiro is optional at onboard, in kr keys and in kr doctor."""
+"""Claude is the default engine; kiro is optional at onboard, in ns keys and in ns doctor."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def test_notice_is_shown_once_on_stderr_and_remembered(cfgdir, capsys):
     write_config(cfgdir)
     assert config.resolve_engine(None) == "claude"
     err = capsys.readouterr().err
-    assert "default engine is now claude" in err and "kr engine kiro" in err
+    assert "default engine is now claude" in err and "ns engine kiro" in err
     assert json.loads((cfgdir / "config.json").read_text())["engine_notice_shown"] is True
     assert config.resolve_engine(None) == "claude"
     assert capsys.readouterr().err == ""
@@ -74,7 +74,7 @@ def test_old_job_records_without_an_engine_stay_kiro(cfgdir):
 
 def test_developer_engines_of_an_old_config_is_both():
     cfg = Config(None, "r", "kr", "d", "g", "b", "arn", "s")
-    assert config.developer_engines(cfg) == ("kiro", "claude")
+    assert config.developer_engines(cfg) == ("claude", "kiro")
     cfg.engines = ["claude"]
     assert config.developer_engines(cfg) == ("claude",)
 
@@ -89,7 +89,7 @@ def answers(monkeypatch, *given):
 
 
 @pytest.mark.parametrize("typed, expected", [("", ["claude"]), ("claude", ["claude"]), ("kiro", ["kiro"]),
-                                             ("both", ["kiro", "claude"]), ("kiro, claude", ["kiro", "claude"])])
+                                             ("both", ["claude", "kiro"]), ("kiro, claude", ["claude", "kiro"])])
 def test_choose_engines_prompt(monkeypatch, typed, expected):
     monkeypatch.delenv("KR_ENGINES", raising=False)
     monkeypatch.delenv("KR_KIRO_API_KEY", raising=False)
@@ -101,7 +101,7 @@ def test_choose_engines_default_is_the_previous_choice_and_bad_input_fails(monke
     monkeypatch.delenv("KR_ENGINES", raising=False)
     monkeypatch.delenv("KR_KIRO_API_KEY", raising=False)
     answers(monkeypatch, "")
-    assert p._choose_engines(["kiro", "claude"]) == ["kiro", "claude"]
+    assert p._choose_engines(["claude", "kiro"]) == ["claude", "kiro"]
     answers(monkeypatch, "gpt")
     with pytest.raises(KrError, match="claude, kiro or both"):
         p._choose_engines(None)
@@ -113,7 +113,7 @@ def test_env_key_or_env_engines_skip_the_question(monkeypatch):
     monkeypatch.delenv("KR_KIRO_API_KEY", raising=False)
     assert p._choose_engines(None) == ["claude"]
     monkeypatch.setenv("KR_KIRO_API_KEY", "k")
-    assert p._choose_engines(None) == ["kiro", "claude"]
+    assert p._choose_engines(None) == ["claude", "kiro"]
     monkeypatch.setenv("KR_ENGINES", "gpt")
     with pytest.raises(KrError, match="KR_ENGINES"):
         p._choose_engines(None)
@@ -123,7 +123,7 @@ def test_env_key_or_env_engines_skip_the_question(monkeypatch):
 def secrets(monkeypatch):
     asked = []
     monkeypatch.setattr(p.getpass, "getpass", lambda prompt="": asked.append(prompt) or "")
-    monkeypatch.setattr(p, "check_github_token", lambda token: ("jane", None))
+    monkeypatch.setattr(p, "check_github_token", lambda token, retry="": ("jane", None))
     monkeypatch.setenv("KR_GITHUB_TOKEN", "ghp")
     monkeypatch.delenv("KR_KIRO_API_KEY", raising=False)
     return asked
@@ -164,7 +164,7 @@ def prompts(monkeypatch, onboarding):  # noqa: F811
     seen = []
     monkeypatch.delenv("KR_ENGINES", raising=False)
     monkeypatch.delenv("KR_KIRO_API_KEY", raising=False)
-    monkeypatch.setattr(p, "_prompt_keys", lambda hint, kiro="ask": seen.append(kiro) or (
+    monkeypatch.setattr(p, "_prompt_keys", lambda hint, kiro="ask", retry="": seen.append(kiro) or (
         None if kiro in ("skip", "optional") else "kk", "gh", "jane", None))
     onboarding["seen"] = seen
     return onboarding
@@ -182,16 +182,16 @@ def test_onboard_with_kiro_asks_for_the_key(prompts, monkeypatch):
     answers(monkeypatch, "both")
     p.cmd_onboard(None, None, "kr", None, None, None, False)
     assert prompts["seen"] == ["ask"] and prompts["stored"] == [("kk", "gh")]
-    assert Config.load().engines == ["kiro", "claude"]
+    assert Config.load().engines == ["claude", "kiro"]
 
 
 def test_reonboard_keeps_engines_kiro_key_and_saved_engine(prompts, monkeypatch, tmp_path):
-    saved_config(engines=["kiro", "claude"], engine="kiro", idle_timeout=1200).save()
+    saved_config(engines=["claude", "kiro"], engine="kiro", idle_timeout=1200).save()
     answers(monkeypatch, "")
     p.cmd_onboard(None, None, "kr", None, None, None, False)
     assert prompts["seen"] == ["optional"] and prompts["stored"] == [(None, "gh")]
     cfg = Config.load()
-    assert cfg.engines == ["kiro", "claude"] and cfg.engine == "kiro"
+    assert cfg.engines == ["claude", "kiro"] and cfg.engine == "kiro"
 
 
 def test_reonboard_of_an_old_config_keeps_the_kiro_key(prompts, monkeypatch):
@@ -199,10 +199,10 @@ def test_reonboard_of_an_old_config_keeps_the_kiro_key(prompts, monkeypatch):
     answers(monkeypatch, "")
     p.cmd_onboard(None, None, "kr", None, None, None, False)
     assert prompts["seen"] == ["optional"]
-    assert Config.load().engines == ["kiro", "claude"]
+    assert Config.load().engines == ["claude", "kiro"]
 
 
-# ------------------------------------------------------------------ kr keys
+# ------------------------------------------------------------------ ns keys
 
 
 @pytest.fixture
@@ -210,7 +210,7 @@ def keys(monkeypatch, cfgdir):
     calls = {"modes": [], "stored": []}
     monkeypatch.delenv("KR_KIRO_API_KEY", raising=False)
     monkeypatch.setattr(p, "make_session", lambda *a: session_with())
-    monkeypatch.setattr(p, "_prompt_keys", lambda hint, kiro="ask": calls["modes"].append(kiro) or (
+    monkeypatch.setattr(p, "_prompt_keys", lambda hint, kiro="ask", retry="": calls["modes"].append(kiro) or (
         "kk" if kiro == "ask" else None, "t", "jane", None))
     monkeypatch.setattr(p, "store_keys", lambda *a: calls["stored"].append(a[2:]))
     return calls
@@ -229,7 +229,7 @@ def test_keys_can_add_kiro_later(keys, monkeypatch):
     answers(monkeypatch, "y")
     p.cmd_keys(None, None)
     assert keys["modes"] == ["ask"] and keys["stored"] == [("kk", "t")]
-    assert Config.load().engines == ["kiro", "claude"]
+    assert Config.load().engines == ["claude", "kiro"]
 
 
 def test_keys_for_a_kiro_developer_keeps_the_key_on_enter(keys, monkeypatch):
@@ -256,12 +256,12 @@ def test_doctor_claude_only_is_healthy_without_a_kiro_key(env, remote, capsys): 
     assert code == 0
     assert "[ok  ] Claude engine: Claude Code 2.1.0" in out
     assert "[ok  ] Claude engine access: Bedrock profile us.anthropic.claude-sonnet-5-5" in out
-    assert "[info] Kiro engine: not set up" in out and "kr keys" in out
+    assert "[info] Kiro engine: not set up" in out and "ns keys" in out
     assert "FAIL" not in out
 
 
 def test_doctor_kiro_engine_without_key_fails_naming_the_engine(env, remote, capsys):  # noqa: F811
-    code, out = doctor_out(env, remote, capsys, ["kiro", "claude"], kiro_key=False, kiro_key_error="No key.")
+    code, out = doctor_out(env, remote, capsys, ["claude", "kiro"], kiro_key=False, kiro_key_error="No key.")
     assert code == 1
     assert "[FAIL] Kiro API key (kiro-api-key in Token Vault) is missing" in out and "No key." in out
 
@@ -270,7 +270,7 @@ def test_doctor_claude_access_denied_fails_and_names_the_engine(env, remote, cap
     code, out = doctor_out(env, remote, capsys, ["claude"], claude_access=False, claude_access_error="AccessDeniedException")
     assert code == 1
     assert "[FAIL] Claude engine access: Bedrock profile us.anthropic.claude-sonnet-5-5 in ca-central-1 not usable (AccessDeniedException)" in out
-    assert "enable the Anthropic model" in out and "Kiro jobs are not affected" in out
+    assert "Bedrock > Model access" in out and "Kiro jobs are not affected" not in out  # Kiro is not set up
 
 
 def test_doctor_kiro_only_developer_gets_info_for_a_missing_claude(env, remote, capsys):  # noqa: F811
@@ -302,7 +302,7 @@ def test_the_only_engine_set_up_is_the_default(cfgdir, capsys):
     write_config(cfgdir, engines=["kiro"], engine_notice_shown=True)
     assert config.resolve_engine(None) == "kiro"
     assert config.default_engine()[0] == "kiro"
-    write_config(cfgdir, engines=["kiro", "claude"])
+    write_config(cfgdir, engines=["claude", "kiro"])
     assert config.default_engine() == ("claude", "built-in default")
     write_config(cfgdir, engines=["kiro"], engine="claude")
     assert config.default_engine()[0] == "claude"  # a saved choice still wins

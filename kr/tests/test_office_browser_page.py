@@ -119,7 +119,7 @@ def test_panel_order_is_title_state_branch_run_copy_log_then_collapsed_details(b
     assert browser.js("document.getElementById('pInfo').textContent.includes('16 KB')") is False
     assert browser.js("document.getElementById('pNote').textContent.includes('16 KB')") is True
     labels = browser.js("Array.from(document.querySelectorAll('#pBtns button')).filter(b => !b.hidden).map(b => b.textContent)")
-    assert "kr logs" in labels and "summary" in labels
+    assert "ns logs" in labels and "summary" in labels
     assert browser.js("document.getElementById('pState').className") == "failed"
     assert console_errors(browser) == 0
 

@@ -17,6 +17,7 @@ import contextlib
 import dataclasses
 import fnmatch
 import json
+import os
 import posixpath
 import re
 import secrets
@@ -1785,7 +1786,8 @@ def existing_branches(manifest: Manifest, fetch_from: str) -> list[str] | None:
     try:
         result = subprocess.run([git, "ls-remote", "--heads", fetch_from, *[f"refs/heads/{b}" for b in wanted]],
                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                timeout=60, check=False)
+                                timeout=60, check=False, stdin=subprocess.DEVNULL,
+                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})  # no credential prompt, no hang
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode != 0:
@@ -1845,7 +1847,8 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
                       + ". They may hold work from an earlier run and would pass the checks. Delete them, or "
                       "pick other branch names or another flow name, then run the flow again.")
     if leftovers is None:
-        c.say("Couldn't check the fork for branches left over from an earlier run; continuing.")
+        c.say("Couldn't check the fork for branches left over from an earlier run (git could not reach it; "
+              "run `gh auth login` if it asks for a login); continuing.")
     c.say(format_plan(manifest, limit, repo.slug))
     reader = S3Reader(ctx.s3(), ctx.cfg.bucket, ctx.cfg.developer)  # before the session: a failure here leaks none
     reused = ctx.state.session_is_fresh(ctx.cfg.idle_timeout)

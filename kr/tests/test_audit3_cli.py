@@ -15,15 +15,15 @@ from nightshift.config import KrError
 # (argv, module, handler name, expected call args)
 ROUTES = [
     (["onboard"], p, "cmd_onboard",
-     (None, None, "kr", None, 8192, 3600, True, False, "none", None, None)),
+     (None, None, "kr", None, 8192, 3600, True, False, "none", None, None, None, False)),
     (["onboard", "--profile", "w", "--region", "r", "--prefix", "x", "--name", "n", "--memory", "2048",
       "--idle-timeout", "900", "--aws-access", "view", "--monthly-budget", "5", "--budget-email", "a@b.ca",
       "--no-smoke-test", "--takeover"], p, "cmd_onboard",
-     ("w", "r", "x", "n", 2048, 900, False, True, "view", 5.0, "a@b.ca")),
+     ("w", "r", "x", "n", 2048, 900, False, True, "view", 5.0, "a@b.ca", None, False)),
     (["keys", "--profile", "w"], p, "cmd_keys", ("w", None)),
-    (["upgrade"], p, "cmd_upgrade", (None, None, None, None, None, None, True)),
+    (["upgrade"], p, "cmd_upgrade", (None, None, None, None, None, None, True, None)),
     (["upgrade", "--aws-access", "view", "--monthly-budget", "0", "--budget-email", "a@b.ca", "--image",
-      "build-7", "--no-wait"], p, "cmd_upgrade", (None, None, "view", 0.0, "a@b.ca", "build-7", False)),
+      "build-7", "--no-wait"], p, "cmd_upgrade", (None, None, "view", 0.0, "a@b.ca", "build-7", False, None)),
     (["offboard"], p, "cmd_offboard", (None, None, False, False)),
     (["offboard", "--delete-files", "--yes"], p, "cmd_offboard", (None, None, True, True)),
     (["admin", "deploy-base", "--prefix", "z"], p, "admin_deploy_base", (None, None, "z")),
@@ -107,7 +107,7 @@ def test_resume_usage_errors(capsys):
     with patch.object(c, "Context", autospec=True):
         assert cli.main(["resume"]) == 2
         assert cli.main(["resume", "a", "b", "c"]) == 2
-    assert "Usage: kr resume" in capsys.readouterr().err
+    assert "Usage: ns resume" in capsys.readouterr().err
 
 
 def test_resume_prompt_after_double_dash_and_unknown_options(capsys):
@@ -134,7 +134,7 @@ def raiser(error):
 def test_krerror_exits_2_with_its_message(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_dispatch", raiser(KrError("bad")))
     assert cli.main(["status"]) == 2
-    assert capsys.readouterr().err == "kr: bad\n"
+    assert capsys.readouterr().err == "ns: bad\n"
 
 
 def test_keyboard_interrupt_exits_130(monkeypatch, capsys):
@@ -168,7 +168,7 @@ def test_aws_errors_are_one_line_unless_kr_debug(monkeypatch, capsys, error):
     monkeypatch.delenv("KR_DEBUG", raising=False)
     monkeypatch.setattr(cli, "_dispatch", raiser(error))
     assert cli.main(["status", "--profile", "x"]) == 2
-    assert capsys.readouterr().err.startswith("kr: ")
+    assert capsys.readouterr().err.startswith("ns: ")
     monkeypatch.setenv("KR_DEBUG", "1")
     with pytest.raises(type(error)):
         cli.main(["status", "--profile", "x"])

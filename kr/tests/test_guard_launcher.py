@@ -396,7 +396,7 @@ HARDENED_BLOCKED = [
         "url.x.insteadOf", "diff.external", "filter.x.clean", "sequence.editor", "gpg.program",
         "remote.pushDefault", "branch.x.pushRemote", "core.worktree", "remote.origin.url")],
     "git config -t bool core.pager x", "git config --type=bool core.editor x",
-    "git remote set-url origin http://example.com/x.git", "git remote add evil http://example.com/x.git",
+    "git remote set-url origin http://example.com/x.git", "git remote add origin http://example.com/x.git",
     # mutators: long options with =, .github itself, interpreter versions
     "cp --target-directory=.github/workflows x.yml", "cp -t .github/workflows x.yml", "rm -rf .github",
     "mv .github x", "python3.11 -c \"open('.github/workflows/x.yml','w')\"",

@@ -46,13 +46,13 @@ def repo(tmp_path):
     (root / "kiro" / "guard" / "test-guard.sh").write_text(
         'echo "guard-jobs ${KR_GUARD_TEST_JOBS}" >>"$FAKE_LOG"\n', encoding="utf-8", newline="\n")
     shutil.copy(SCRIPT, root / "tools" / "check.sh")
-    (root / "kr" / "src" / "nightshift" / "m.py").write_text("X = 1\n", encoding="utf-8", newline="\n")
-    (root / "kiro" / "steering" / "agent.md").write_text("a\n", encoding="utf-8", newline="\n")
-    (root / "docs" / "changes" / "x.md").write_text("### x\n", encoding="utf-8", newline="\n")
+    (root / "kr" / "src" / "nightshift" / "m.py").write_bytes(b"X = 1\n")
+    (root / "kiro" / "steering" / "agent.md").write_bytes(b"a\n")
+    (root / "docs" / "changes" / "x.md").write_bytes(b"### x\n")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name in ("uv", "uvx"):
-        (bin_dir / name).write_text(FAKE_UV, encoding="utf-8", newline="\n")
+        (bin_dir / name).write_bytes((FAKE_UV).encode("utf-8"))
         (bin_dir / name).chmod(0o755)
     git(root, "init", "-q", "-b", "main")
     git(root, "add", "-A")
@@ -77,7 +77,7 @@ def ran_pytest(calls):
 
 
 def test_docs_changes_only_skips_pytest_default(repo):
-    (repo.root / "docs" / "changes" / "x.md").write_text("### y\n", encoding="utf-8", newline="\n")
+    (repo.root / "docs" / "changes" / "x.md").write_bytes(b"### y\n")
     r, calls = run_check(repo)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "skipped pytest-default" in r.stdout
@@ -88,7 +88,7 @@ def test_docs_changes_only_skips_pytest_default(repo):
 def test_other_markdown_keeps_pytest_default(repo, path):
     target = repo.root / path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text("changed\n", encoding="utf-8", newline="\n")
+    target.write_bytes(b"changed\n")
     r, calls = run_check(repo)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "skipped pytest-default" not in r.stdout
@@ -96,7 +96,7 @@ def test_other_markdown_keeps_pytest_default(repo, path):
 
 
 def test_src_change_runs_the_py310_import_step(repo):
-    (repo.root / "kr" / "src" / "nightshift" / "m.py").write_text("import tomllib\n", encoding="utf-8", newline="\n")
+    (repo.root / "kr" / "src" / "nightshift" / "m.py").write_bytes(b"import tomllib\n")
     r, calls = run_check(repo)
     assert "py310-import" in r.stdout and "pass" in r.stdout
     assert any("--python 3.10 python -c" in c and "walk_packages" in c for c in calls)
@@ -105,13 +105,13 @@ def test_src_change_runs_the_py310_import_step(repo):
 
 
 def test_no_py310_import_step_without_src_change(repo):
-    (repo.root / "kiro" / "steering" / "agent.md").write_text("b\n", encoding="utf-8", newline="\n")
+    (repo.root / "kiro" / "steering" / "agent.md").write_bytes(b"b\n")
     _, calls = run_check(repo)
     assert not any("walk_packages" in c for c in calls)
 
 
 def test_lint_failure_exits_before_any_test_step_starts(repo):
-    (repo.root / "kr" / "src" / "nightshift" / "m.py").write_text("import os\n", encoding="utf-8", newline="\n")
+    (repo.root / "kr" / "src" / "nightshift" / "m.py").write_bytes(b"import os\n")
     r, calls = run_check(repo, fail="ruff check .")
     assert r.returncode == 1, r.stdout
     assert "ruff-kr" in r.stdout and "FAIL" in r.stdout and "test steps not started" in r.stdout
@@ -133,7 +133,7 @@ def test_ci_env_runs_every_step(repo):
 @pytest.mark.parametrize(("cores", "expected"), [("8", "-n 5"), ("16", "-n 10"), ("2", "-n 1")])
 def test_all_splits_cores_five_eighths(repo, cores, expected):
     nproc = repo.bin / "nproc"
-    nproc.write_text(f"#!/usr/bin/env bash\necho {cores}\n", encoding="utf-8", newline="\n")
+    nproc.write_bytes((f"#!/usr/bin/env bash\necho {cores}\n").encode())
     nproc.chmod(0o755)
     r, calls = run_check(repo, "--all")
     assert r.returncode == 0, r.stdout + r.stderr

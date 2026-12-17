@@ -1,6 +1,6 @@
 // kr-order: 220
 'use strict';
-// kr office module "helpdesk": one status chip in the page header with kr doctor style health. It shows ALL OK, or the
+// kr office module "helpdesk": one status chip in the page header with ns doctor style health. It shows ALL OK, or the
 // worst problem, named in words ("session billed, no jobs running"), not as a command. One click opens the dialog with every
 // check, its detail and the command that fixes it (this replaces the idle-session bar and the session-health bar of the page).
 //   - The checks come from /api/health (cheap, cached 60 s by the server, no new AWS call): the AWS login, a session
@@ -12,7 +12,7 @@
 (function () {
   const NAME = 'helpdesk', POLL_MS = 60000, STALE_MS = 30000;
   // A command is only ever copied when it looks exactly like one of these.
-  const SAFE_CMD = /^(?:aws sso login --profile [A-Za-z0-9_.-]{1,64}|aws login|kr stop|kr upgrade|kr doctor)$/;
+  const SAFE_CMD = /^(?:aws sso login --profile [A-Za-z0-9_.-]{1,64}|aws login|(?:ns|night|kr) (?:stop|upgrade|doctor))$/;
   const WORDS = { aws: 'AWS login needed', session: 'session still running', jobs: 'job data is old' };   // when the server sends no `problem`
   const RANK = { ok: 0, warn: 1, bad: 2 };
 

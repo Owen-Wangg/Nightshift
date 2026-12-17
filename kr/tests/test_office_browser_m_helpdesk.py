@@ -32,7 +32,7 @@ def test_click_opens_the_panel_with_copy_only_commands_and_escape_closes(browser
     browser.wait(f"{CHIP} && {CHIP}.textContent.startsWith('session')")
     browser.js(f"(() => {{ {CHIP}.click(); return 1; }})()")
     text = browser.wait("(() => { const d = document.querySelector('.kro-dialog'); return d && d.textContent; })()")
-    for part in ("AWS login", "Session", "Job data", "kr version", "kr stop", "kr upgrade", "WARNING", "read-only"):
+    for part in ("AWS login", "Session", "Job data", "Nightshift version", "ns stop", "ns upgrade", "WARNING", "read-only"):
         assert part in text, part
     assert browser.js("document.querySelectorAll('.kro-dialog button[aria-label^=\"Copy the command\"]').length") == 2
     keep_shot(browser, "helpdesk-panel.png")

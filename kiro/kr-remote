@@ -481,6 +481,23 @@ def checked_out_branches(cache: Path) -> set:
     return {line[len("branch refs/heads/"):] for line in out.splitlines() if line.startswith("branch refs/heads/")}
 
 
+def release_branch_holders(cache: Path, branch: str, log) -> None:
+    """Detach a finished job's kept worktree that still has `branch` checked out, so a new job can check it
+    out (git allows a branch in one worktree only). A running job's worktree and any folder that is not a job
+    workspace are left alone."""
+    out = git("worktree", "list", "--porcelain", cwd=cache, check=False).stdout
+    path = ""
+    for line in out.splitlines() + [""]:
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line == f"branch refs/heads/{branch}" and path:
+            holder = Path(path)
+            if holder.parent != WORK_ROOT or not holder.is_dir() or job_state(holder.name) == "running":
+                continue
+            if git("checkout", "--detach", cwd=holder, check=False).returncode == 0:
+                log(f"detached {branch} in the kept workspace {holder}, which belongs to a finished job")
+
+
 def drop_stale_branches(cache: Path, log) -> None:
     """Delete local branches that an earlier job left in the shared cache and that origin no longer has.
 
@@ -520,11 +537,13 @@ def _drop_stale_branches_locked(cache: Path, log) -> None:
             continue
         if git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{name}", cwd=cache, check=False).returncode == 0:
             continue  # still on origin: a normal continuation of earlier work
+        unpushed = git("rev-list", "--count", sha, "--not", "--remotes", cwd=cache, check=False).stdout.strip()
         if recent is None:
             recent = _recent_job_results()
-        if json.dumps(name) in recent:
+        # A recent job's branch is kept for `ns resume` only while it holds commits that exist nowhere else: a
+        # branch the fork no longer has and with nothing unpushed (shipped and deleted) would only block a re-run.
+        if json.dumps(name) in recent and unpushed not in ("", "0"):
             continue
-        unpushed = git("rev-list", "--count", sha, "--not", "--remotes", cwd=cache, check=False).stdout.strip()
         if unpushed not in ("", "0"):
             saved = f"refs/kr/saved/{name}-{sha[:12]}"
             if git("update-ref", saved, sha, cwd=cache, check=False).returncode != 0:
@@ -610,7 +629,11 @@ def s3_client():
     if client is None:
         import boto3  # imported lazily so `status` and `logs` stay fast
 
-        client = _S3_CLIENTS[region] = boto3.client("s3", region_name=region)
+        from botocore.config import Config
+
+        # Short timeouts: a blackholed call must not hold up the exit code (boto's default is 60 s plus retries).
+        config = Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2})
+        client = _S3_CLIENTS[region] = boto3.client("s3", region_name=region, config=config)
     return client
 
 
@@ -1223,6 +1246,11 @@ def validate_engine(spec: dict) -> None:
                            f"({', '.join(allowed.values())})")
 
 
+PROMPT_TOTAL_MAX_BYTES = 100_000  # prompt + task context + project notes in one argv element (the OS limit is 128 KiB)
+CONTEXT_RESERVE_BYTES = 4_000  # room for the "Context for this task" block
+NOTES_RESERVE_BYTES = 20_000  # run.sh appends up to KR_CLAUDE_NOTES_MAX bytes of CLAUDE.md / AGENTS.md
+
+
 def validate_spec(spec: dict) -> None:
     """Reject a spec that would only fail later, asynchronously, inside the job."""
     mode = spec["mode"]
@@ -1246,6 +1274,20 @@ def validate_spec(spec: dict) -> None:
         raise JobError(f"a {mode} job needs a prompt")
     if mode == "exec" and not (isinstance(spec.get("command"), str) and spec["command"]):
         raise JobError("an exec job needs a command")
+    # One argv element carries the prompt, the task context and the project notes; Linux caps it at 128 KiB.
+    if mode in ("run", "resume") and isinstance(spec.get("prompt"), str):
+        size = len(spec["prompt"].encode("utf-8", "replace"))
+        allowed = PROMPT_TOTAL_MAX_BYTES - CONTEXT_RESERVE_BYTES - NOTES_RESERVE_BYTES
+        if size > allowed:
+            raise JobError(f"the prompt is {size // 1024} KB, over the limit of about {allowed // 1024} KB (the "
+                           f"{PROMPT_TOTAL_MAX_BYTES // 1000} KB total also holds the task context and up to "
+                           f"{NOTES_RESERVE_BYTES // 1000} KB of project notes). Put the long text in a file in "
+                           "the repository and tell the agent to read it.")
+    if mode == "exec" and isinstance(spec.get("command"), str):
+        size = len(spec["command"].encode("utf-8", "replace"))
+        if size > PROMPT_TOTAL_MAX_BYTES:
+            raise JobError(f"the command is {size // 1024} KB, over the limit of about "
+                           f"{PROMPT_TOTAL_MAX_BYTES // 1000} KB. Put it in a script file and run that.")
     if mode == "resume":
         previous = spec.get("resume_job")
         if not isinstance(previous, str) or not JOB_ID_PATTERN.match(previous):
@@ -1414,12 +1456,18 @@ def prepare(job_id: str, spec: dict, log):
         if job_state(previous) == "running":
             raise JobError(f"job {previous} is still running. Wait for it to finish, or stop it, then resume.",
                            reason="job-running")
-        workdir = Path(read_text(JOBS_DIR / previous / "workdir"))
+        if not (JOBS_DIR / previous).is_dir():
+            raise JobError(f"no such job: {previous}. Check the id with `ns jobs`.", code=4, reason="no-such-job")
+        recorded = read_text(JOBS_DIR / previous / "workdir").strip()
+        if not recorded:
+            raise JobError(f"job {previous} never started a workspace, so there is nothing to resume. Start a new "
+                           "`ns run`.", code=4, reason="job-never-started")
+        workdir = Path(recorded)
         # Compare path components: a plain string prefix would also accept /home/agent/work-other.
         inside = workdir.is_absolute() and WORK_ROOT.resolve() in workdir.resolve().parents
         if not inside:
             raise JobError(f"job {previous}'s workspace is gone: its session ended. Start a new "
-                           "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
+                           "`ns run` that names the branch to continue on.", code=4, reason="workspace-gone")
         # Two resumes would share one worktree: one lock per worktree (not per resumed job: resuming job A and
         # resuming job B, which itself resumed A, use the same one), held until the resuming job ends (the
         # caller closes it). The lock file is on local disk, next to the workspaces.
@@ -1474,6 +1522,7 @@ def prepare(job_id: str, spec: dict, log):
                            "--base out to start from the default branch.", reason="no-such-branch")
         commit = found.stdout.strip()
         workdir = WORK_ROOT / job_id
+        release_branch_holders(cache, base, log)  # a fix round continues on a branch a finished job still holds
         add_worktree(cache, workdir, commit)
         phase_mark("worktree_add")
         spec["_context"] = run_context(spec, workdir, base, commit, source)
@@ -1523,6 +1572,12 @@ def prepare(job_id: str, spec: dict, log):
 
 
 _shutdown_deadline: Optional[float] = None  # time.monotonic() value; set by save_results for its whole run
+
+
+def set_shutdown_deadline(seconds: Optional[float]) -> None:
+    """Start (a number of seconds) or end (None) the shutdown budget for the whole end of a job."""
+    global _shutdown_deadline
+    _shutdown_deadline = None if seconds is None else time.monotonic() + seconds
 
 
 def shutdown_time_left() -> Optional[float]:
@@ -1613,6 +1668,31 @@ def safety_skip_reason(path: str, workdir: Path) -> str:
     return ""
 
 
+def head_entry_back(workdir: Path, head: str, env: dict, path: str) -> None:
+    """Put `path` in the private index back to its HEAD blob (or remove it when HEAD has none)."""
+    entry = git_safe("ls-tree", "-z", head, "--", path, cwd=workdir, env=env).stdout
+    meta, _, name = entry.rstrip("\0").partition("\t")
+    fields = meta.split()
+    if name != path or len(fields) != 3:
+        step = git_safe("update-index", "--force-remove", "--", path, cwd=workdir, env=env)  # new in the index only
+    else:
+        step = git_safe("update-index", "--add", "--cacheinfo", f"{fields[0]},{fields[2]},{path}", cwd=workdir, env=env)
+    if step.returncode != 0:
+        raise JobError(f"git update-index failed: {step.stderr.strip()}")
+
+
+def restore_skip_worktree(workdir: Path, head: str, env: dict) -> None:
+    """Files marked skip-worktree in the real index (run.sh moves the repository's Kiro settings, hooks and
+    agents away that way) look deleted to `add -u`. Put them back to their HEAD blob in the private index, so
+    the safety branch does not delete the repository's own config."""
+    listed = git_safe("ls-files", "-v", "-z", cwd=workdir)  # the real index: no GIT_INDEX_FILE
+    if listed.returncode != 0:
+        return
+    for entry in filter(None, listed.stdout.split("\0")):
+        if entry.startswith("S "):
+            head_entry_back(workdir, head, env, entry[2:])
+
+
 def drop_secret_changes(workdir: Path, head: str, env: dict, skipped: Optional[List[dict]]) -> None:
     """After `add -u`: a tracked file whose new content matches the secret filter goes back to its HEAD blob in
     the private index (the real working tree is untouched), and is listed in `skipped`. Deleted files stay."""
@@ -1622,15 +1702,7 @@ def drop_secret_changes(workdir: Path, head: str, env: dict, skipped: Optional[L
     for path in filter(None, changed.stdout.split("\0")):
         if not os.path.lexists(workdir / path) or safety_skip_reason(path, workdir) != "looks like a secret":
             continue
-        entry = git_safe("ls-tree", "-z", head, "--", path, cwd=workdir, env=env).stdout
-        meta, _, name = entry.rstrip("\0").partition("\t")
-        fields = meta.split()
-        if name != path or len(fields) != 3:
-            step = git_safe("update-index", "--force-remove", "--", path, cwd=workdir, env=env)  # new in the index only
-        else:
-            step = git_safe("update-index", "--cacheinfo", f"{fields[0]},{fields[2]},{path}", cwd=workdir, env=env)
-        if step.returncode != 0:
-            raise JobError(f"git update-index failed: {step.stderr.strip()}")
+        head_entry_back(workdir, head, env, path)
         if skipped is not None:
             skipped.append({"path": path, "reason": "looks like a secret"})
 
@@ -1654,6 +1726,7 @@ def safety_commit(workdir: Path, job_id: str, head: str, skipped: Optional[List[
             step = git_safe(*args, cwd=workdir, env=env)
             if step.returncode != 0:
                 raise JobError(f"git {args[0]} failed: {step.stderr.strip()}")
+        restore_skip_worktree(workdir, head, env)
         drop_secret_changes(workdir, head, env, skipped)
         listed = git_safe("ls-files", "-z", "--others", "--exclude-standard", cwd=workdir, env=env)
         if listed.returncode != 0:
@@ -1948,7 +2021,7 @@ def restore_workspace(previous: str, workdir: Path, spec: dict, log) -> None:
     repo = previous_repo(previous)
     if not repo.get("slug") or not repo.get("upstream"):
         raise JobError(f"job {previous}'s workspace is gone and its repository is unknown. Start a new "
-                       "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
+                       "`ns run` that names the branch to continue on.", code=4, reason="workspace-gone")
     result = read_result(previous)
     remotes = {"upstream": repo["upstream"], "origin": repo.get("fork") or repo["upstream"]}
     cache = ensure_cache(repo["slug"], remotes, log)
@@ -1969,7 +2042,7 @@ def restore_workspace(previous: str, workdir: Path, spec: dict, log) -> None:
                 check=False)
     if found.returncode != 0:
         raise JobError(f"job {previous}'s workspace is gone and nothing it saved could be found. Start a new "
-                       "`kr run` that names the branch to continue on.", code=4, reason="workspace-gone")
+                       "`ns run` that names the branch to continue on.", code=4, reason="workspace-gone")
     sha = found.stdout.strip()
     add_worktree(cache, workdir, sha)
     log(f"warning: job {previous} left no saved work (it may have been killed before it could save); workspace "
@@ -2274,6 +2347,9 @@ def write_atomic(path: Path, text: str) -> None:
 EXIT_WRITE_BACKOFF = (0, 1, 2, 4, 8)  # seconds waited before each try of writing exit_code
 
 
+SHARED_WRITE_JOIN_SECONDS = 20  # how long the job end waits for the shared exit_code write before it moves on
+
+
 def exit_fallback_file(job_id: str) -> Path:
     """Where the exit code goes when shared storage refuses it; on this microVM's disk, next to MARKER_DIR (not
     inside it: healthcheck.py counts the files there as running jobs)."""
@@ -2284,15 +2360,7 @@ def write_exit_code(d: Path, job_id: str, code: int, log) -> bool:
     """Write the job's exit_code, retrying with backoff (stalled shared storage). If every try fails, keep a
     copy on the local disk, which job_state reads while this microVM lives. Returns True when the shared file
     was written. Never raises OSError."""
-    last: Optional[OSError] = None
-    for wait in EXIT_WRITE_BACKOFF:
-        if wait:
-            time.sleep(wait)
-        try:
-            write_atomic(d / "exit_code", str(code))
-            return True
-        except OSError as error:
-            last = error
+    # The local copy first (cheap, never stalls): a stalled shared mount then cannot keep the job "running".
     try:
         fallback = exit_fallback_file(job_id)
         fallback.parent.mkdir(parents=True, exist_ok=True)
@@ -2300,6 +2368,26 @@ def write_exit_code(d: Path, job_id: str, code: int, log) -> bool:
         where = f"kept in {fallback}"
     except OSError:
         where = "and the local copy failed too"
+    outcome: dict = {}
+
+    def shared_write() -> None:
+        for wait in EXIT_WRITE_BACKOFF:
+            if wait:
+                time.sleep(wait)
+            try:
+                write_atomic(d / "exit_code", str(code))
+                outcome["ok"] = True
+                return
+            except OSError as error:
+                outcome["error"] = error
+
+    # A write to a stalled mount blocks instead of raising: do it on a thread and stop waiting after a while.
+    thread = threading.Thread(target=shared_write, daemon=True)
+    thread.start()
+    thread.join(SHARED_WRITE_JOIN_SECONDS)
+    if outcome.get("ok"):
+        return True
+    last = outcome.get("error") or "timed out"
     try:
         log(f"error: could not write exit_code ({last}); {where}")
     except OSError:
@@ -3244,12 +3332,14 @@ def save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, p
     The whole path has one budget, SHUTDOWN_BUDGET_SECONDS: when it is used up, git calls fail at once and
     the state copy stops, so the caller can still write exit_code."""
     global _shutdown_deadline
-    _shutdown_deadline = time.monotonic() + SHUTDOWN_BUDGET_SECONDS
+    outer = _shutdown_deadline  # already running when the caller counts its whole `finally` against the budget
+    if outer is None:
+        _shutdown_deadline = time.monotonic() + SHUTDOWN_BUDGET_SECONDS
     try:
         _save_results(d, job_id, spec, workdir, start_commit, problems, code, began, log, baseline, carried,
                       unavailable, engine_retries, over_budget)
     finally:
-        _shutdown_deadline = None
+        _shutdown_deadline = outer
 
 
 def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, problems, code: int,
@@ -3603,6 +3693,11 @@ def cmd_run(job_id: str) -> int:
                 log(line)  # the job log is private to the developer; the microVM is gone when someone asks why
             code = 2
         finally:
+            try:
+                log("saving your work...")
+            except OSError:
+                pass
+            set_shutdown_deadline(SHUTDOWN_BUDGET_SECONDS)  # the whole `finally` shares one budget
             # A signal here would skip the exit code and leave the job "stopped" for good.
             for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 for _attempt in range(3):  # a signal arriving right now raises Terminated: try again
@@ -3653,8 +3748,8 @@ def cmd_run(job_id: str) -> int:
             # Written first: nothing after it may keep the job from being recorded as finished.
             try:
                 # Before the exit code: a client that sees the job end finds the record already there.
-                put_engine_unavailable_live(job_id, unavailable, log)
                 write_exit_code(d, job_id, code, log)
+                put_engine_unavailable_live(job_id, unavailable, log)
                 # The log is complete: later problems go to stderr so its last line stays the exit code.
                 put_output_final_live(job_id, late_log)
                 phase_mark("final_puts")
@@ -3663,6 +3758,7 @@ def cmd_run(job_id: str) -> int:
                 put_result_live(job_id, d, late_log)
                 put_exit_code_live(job_id, code, late_log)
             finally:
+                set_shutdown_deadline(None)
                 if lock is not None:
                     lock.close()
                 try:

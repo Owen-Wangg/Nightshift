@@ -134,7 +134,7 @@ def test_exit_status_for_odd_values():
 
 def test_context_needs_a_config(tmp_path, monkeypatch):
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "empty"))
-    with pytest.raises(KrError, match="kr onboard"):
+    with pytest.raises(KrError, match="ns onboard"):
         c.Context()
 
 
@@ -1048,7 +1048,7 @@ def test_a_config_missing_required_settings_is_a_user_error_not_a_traceback(tmp_
 
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     (tmp_path / "config.json").write_text('{"region": "ca-central-1"}')
-    with pytest.raises(KrError, match="missing .*prefix.*kr onboard"):
+    with pytest.raises(KrError, match="missing .*prefix.*ns onboard"):
         Config.load()
 
 
@@ -1542,7 +1542,7 @@ def _only(ctx, *engines):
 def test_run_refuses_an_engine_the_developer_did_not_set_up(ctx, monkeypatch):
     _only(ctx, "claude")
     remote = use_remote(ctx, monkeypatch, FakeRemote())
-    with pytest.raises(KrError, match=r"kiro engine isn't set up.*kr keys"):
+    with pytest.raises(KrError, match=r"kiro engine isn't set up.*ns keys"):
         c.cmd_run(ctx, "do it", "o/r", None, None, True, False, engine="kiro")
     assert remote.commands == []
 
@@ -1558,7 +1558,7 @@ def test_handoff_to_an_engine_not_set_up_is_refused(ctx, monkeypatch):
     ctx.state.jobs[-1].engine = "claude"
     _only(ctx, "claude")
     remote = use_remote(ctx, monkeypatch, FakeRemote(run_replies=[(0, "/work/j1\n")]))
-    with pytest.raises(KrError, match=r"kiro engine isn't set up.*kr keys"):
+    with pytest.raises(KrError, match=r"kiro engine isn't set up.*ns keys"):
         c.cmd_resume(ctx, "abcd", "", None, True, engine="kiro")
     assert remote.commands == []
 

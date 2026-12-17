@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 import webbrowser
@@ -42,7 +43,7 @@ RESULT_NAME = "result.json"
 RESULT_RETRY_SECONDS = 600  # a missing result.json is looked for until the job ended this long ago
 RESULT_MAX_TRIES = 100  # only when the job's end time is unknown; otherwise the time limit above decides
 RESULT_TEXT_CHARS = 300
-BATCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,59}$")  # a spec's "batch" label (kr fan, kr flow)
+BATCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,59}$")  # a spec's "batch" label (ns fan, ns flow)
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,59}$")
 JOBS_CACHE_SECONDS = 5.0
@@ -56,7 +57,7 @@ FAILURE_CACHE_SECONDS = 3.0  # a failed listing is not retried by every request 
 FINISHED_CACHE_SECONDS = 60.0
 STALE_CACHE_AFTER_SECONDS = 600  # a job with no heartbeat for this long is not read again on every poll
 LOG_SETTLE_SECONDS = 10.0  # the synced log can lag the exit_code object by a few seconds
-FLOW_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")  # a spec's "flow" and "task" (kr flow); the same limits as its manifest
+FLOW_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")  # a spec's "flow" and "task" (ns flow); the same limits as its manifest
 FLOW_STEPS = ("plan", "work", "fix", "test", "review", "integrate", "final-test")
 JOB_ID = re.compile(r"^j\d{8}-\d{6}-[0-9a-f]{4,6}$")  # 6 hex digits since the client change; older ids have 4
 STATIC_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -76,7 +77,11 @@ HEADER_DEADLINE_SECONDS = 10  # all of the request line and headers must arrive 
 REQUEST_QUEUE_SIZE = 16
 MAX_REQUEST_THREADS = 32  # concurrent request threads; further connections wait, then are dropped
 THREAD_WAIT_SECONDS = 5.0
-HIDE_TOKEN_ENV = "KR_OFFICE_HIDE_TOKEN"  # "1": print and open a one-time URL instead of one holding the token
+SHOW_TOKEN_ENV = "KR_OFFICE_SHOW_TOKEN"  # "1": print and open a URL holding the token (the default is a one-time ticket URL)
+DEBUG_ENV = "KR_OFFICE_DEBUG"  # "1": log method, path (no query), status and exception class of each request to stderr
+STALE_LINK_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Nightshift office</title></head>"
+                   "<body><h1>Nightshift office</h1><p>This link is not valid any more. Run <code>ns office</code> again "
+                   "and use the new link.</p></body></html>")
 CSP = ("default-src 'none'; script-src {script}; style-src {style}; connect-src 'self'; "
        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 STATIC_TYPES = {".html": "text/html", ".js": "application/javascript", ".css": "text/css", ".json": "application/json",
@@ -209,6 +214,24 @@ def _result_counts(raw) -> dict | None:
             "guard": guard, "truncated": raw.get("truncated") is True}
 
 
+def _usage(raw) -> dict | None:
+    """The cost numbers kr-remote put in result.json, as numbers only: {"cost_usd", "cost_source", "turns", "duration_ms"}
+    or None when there is no usable cost, turns or duration (never a made-up 0)."""
+    if not isinstance(raw, dict):
+        return None
+
+    def number(value, integer=False):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            return None
+        return int(value) if integer else round(float(value), 6)
+    usage = {"cost_usd": number(raw.get("cost_usd")), "turns": number(raw.get("turns"), True),
+             "duration_ms": number(raw.get("duration_ms"), True)}
+    if all(v is None for v in usage.values()):
+        return None
+    usage["cost_source"] = "reported" if raw.get("cost_source") == "reported" and usage["cost_usd"] is not None else "unknown"
+    return usage
+
+
 def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | None:
     """What became of a finished job's work, from the result.json kr-remote writes at the end of the job.
 
@@ -231,7 +254,7 @@ def read_result(s3, bucket: str, prefix: str, meta: dict, now: float) -> dict | 
             diff["subject"] = str(data["diff"].get("subject") or "")[:120]
         else:
             diff = None
-        meta["result"] = {"status": status if status in ("clean", "preserved", "failed", "skipped") else None,
+        meta["result"] = {"usage": _usage(data.get("usage")), "status": status if status in ("clean", "preserved", "failed", "skipped") else None,
                           "branch": _branch_name(data.get("branch")), "head_branch": _branch_name(data.get("head_branch")),
                           "reason": reason, "began_at": _epoch(data.get("began_at")), "ended_at": _epoch(data.get("ended_at")),
                           "diff": diff}
@@ -566,7 +589,7 @@ def read_job(s3, bucket: str, prefix: str, now: float, meta: dict | None = None)
 
 
 def _flow_fields(spec: dict) -> dict:
-    """The optional flow structure kr flow writes into a spec; anything that does not fit is dropped (old jobs have none)."""
+    """The optional flow structure ns flow writes into a spec; anything that does not fit is dropped (old jobs have none)."""
     flow, step, task, rnd, deps = (spec.get(k) for k in ("flow", "step", "task", "round", "depends_on"))
     ok = isinstance(flow, str) and FLOW_NAME.fullmatch(flow) and step in FLOW_STEPS
     return {"flow": flow if ok else None, "step": step if ok else None,
@@ -861,8 +884,19 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:  # request lines hold the token; keep the terminal quiet
         pass
 
+    def _debug(self, error: BaseException | None = None) -> None:
+        """KR_OFFICE_DEBUG=1: one stderr line per request. The query, the cookie and a ticket are never printed."""
+        if os.environ.get(DEBUG_ENV) != "1":
+            return
+        path = urlsplit(self.path).path
+        if path.startswith("/open/"):
+            path = "/open/<ticket>"
+        extra = f" {type(error).__name__}" if error is not None else ""
+        print(f"nightshift office: {self.command} {path[:200]} {getattr(self, '_status', '-')}{extra}", file=sys.stderr, flush=True)
+
     def _send(self, status: int, body: bytes, content_type: str, no_store: bool = False, cookie: bool = False,
               script_src: str = "'none'", location: str | None = None, etag: str | None = None) -> None:
+        self._status = int(status)
         self.send_response(status)
         if etag:
             self.send_header("ETag", etag)
@@ -913,14 +947,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
             self.close_connection = True  # a GET body is never read; it must not become the next request
+        failure = None
         try:
             self._route()
         except (BotoCoreError, ClientError) as error:
+            failure = error
             self._error(HTTPStatus.BAD_GATEWAY, _s3_message(error, self.server.data.profile))
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception:  # noqa: BLE001 (a request must never print a traceback or kill the server)
+        except (BrokenPipeError, ConnectionResetError) as error:
+            failure = error
+        except Exception as error:  # noqa: BLE001 (a request must never print a traceback or kill the server)
+            failure = error
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal error.")
+        self._debug(failure)
 
     def _method_not_allowed(self) -> None:
         self.close_connection = True  # the request body is never read, so the connection can't be reused
@@ -941,12 +979,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             # a stale ?token= (an old bookmark) must not hide a valid cookie
             if not (self._token_ok((query.get("token") or [None])[0]) or self._token_ok(self._cookie_token())):
-                return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
+                return self._send(HTTPStatus.FORBIDDEN, STALE_LINK_PAGE.encode(), "text/html; charset=utf-8", no_store=True)
             return self._index()
         if path.startswith("/open/"):
             # one-time ticket: sets the cookie and redirects to a URL without any secret in it
             if not self.server.use_ticket(path[len("/open/"):]):
-                return self._error(HTTPStatus.FORBIDDEN, "Forbidden.")
+                return self._send(HTTPStatus.FORBIDDEN, STALE_LINK_PAGE.encode(), "text/html; charset=utf-8", no_store=True)
             return self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", no_store=True, cookie=True, location="/")
         if path.startswith("/static/"):
             name = path[len("/static/"):]
@@ -1078,7 +1116,7 @@ def health_report(data: OfficeData, sessions: dict, now: float | None = None) ->
                            "problem": "AWS login expired", "detail": "The AWS login is expired or missing.", "fix": f"aws sso login --profile {profile}"})
         else:
             checks.append({"id": "aws", "label": "AWS login", "status": "warn",
-                           "problem": "S3 cannot be read", "detail": "S3 could not be read. Run kr doctor.", "fix": "kr doctor"})
+                           "problem": "S3 cannot be read", "detail": "S3 could not be read. Run ns doctor.", "fix": "ns doctor"})
     rows = [row for row in (sessions.get("sessions") or []) if isinstance(row, dict) and row.get("probably_alive")]
     active = any(job.get("state") == "running" for job in jobs or [])
     idle = min((row["idle_seconds"] for row in rows if isinstance(row.get("idle_seconds"), (int, float))), default=None)
@@ -1089,7 +1127,7 @@ def health_report(data: OfficeData, sessions: dict, now: float | None = None) ->
         detail = (f"{len(rows)} session(s) probably still up with no job running{since}. A running session is billed until it ends."
                   if jobs is not None else f"{len(rows)} session(s) probably still running. A running session costs money.")
         problem = "session billed, no jobs running" if jobs is not None else "session still running"
-        checks.append({"id": "session", "label": "Session", "status": "warn", "problem": problem, "detail": detail, "fix": "kr stop"})
+        checks.append({"id": "session", "label": "Session", "status": "warn", "problem": problem, "detail": detail, "fix": "ns stop"})
     elif rows and oldest >= SESSION_MAX_SECONDS - 3600:
         checks.append({"id": "session", "label": "Session", "status": "warn", "problem": "session ends soon (8 h limit)",
                        "detail": f"A session has been up {_age_text(oldest)} and ends at 8 h.", "fix": None})
@@ -1107,15 +1145,15 @@ def health_report(data: OfficeData, sessions: dict, now: float | None = None) ->
         if beats and max(beats) > HEARTBEAT_STALE_SECONDS:
             checks.append({"id": "jobs", "label": "Job data", "status": "warn",
                            "problem": "a job has stopped reporting",
-                           "detail": f"A running job has sent no heartbeat for {_age_text(max(beats))}.", "fix": "kr doctor"})
+                           "detail": f"A running job has sent no heartbeat for {_age_text(max(beats))}.", "fix": "ns doctor"})
         elif newest:
             checks.append({"id": "jobs", "label": "Job data", "status": "ok",
                            "detail": f"The newest job started {_age_text(now - newest)} ago.", "fix": None})
         else:
             checks.append({"id": "jobs", "label": "Job data", "status": "ok", "detail": "No jobs yet.", "fix": None})
     from . import __version__
-    checks.append({"id": "version", "label": "kr version", "status": "ok", "detail": f"kr {__version__}. Update when a new release is out.",
-                   "fix": "kr upgrade"})
+    checks.append({"id": "version", "label": "Nightshift version", "status": "ok", "detail": f"ns {__version__}. Update when a new release is out.",
+                   "fix": "ns upgrade"})
     order = {"ok": 0, "warn": 1, "bad": 2}
     overall = max((c["status"] for c in checks), key=order.__getitem__)
     return {"overall": overall, "checks": checks, "generated_at": now, "ttl": HEALTH_CACHE_SECONDS}
@@ -1148,7 +1186,7 @@ class OfficeServer(ThreadingHTTPServer):
         return info if isinstance(info, dict) else {"sessions": []}
 
     def health(self) -> dict:
-        """Cheap kr doctor style checks for the help desk (m-helpdesk.js), cached HEALTH_CACHE_SECONDS. It reuses
+        """Cheap ns doctor style checks for the help desk (m-helpdesk.js), cached HEALTH_CACHE_SECONDS. It reuses
         the jobs cache and the local session list; it asks AWS for nothing new and returns no secret."""
         with self._health_lock:
             now = self.ticket_clock()
@@ -1209,17 +1247,24 @@ def make_server(s3, bucket: str, developer: str, port: int = 0, token: str | Non
         raise KrError(f"Can't listen on 127.0.0.1:{port}: {error}") from error
 
 
+def _can_open_browser() -> bool:
+    """On Linux a browser is opened only with a display (a text browser would take over an SSH terminal)."""
+    if not sys.platform.startswith("linux"):
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
 def run_office(s3, bucket: str, developer: str, port: int = 0, open_browser: bool = True, limit: int = MAX_JOBS,
                profile: str | None = None, sessions=None) -> int:
     server = make_server(s3, bucket, developer, port, limit=limit, profile=profile, sessions=sessions)
     base = f"http://127.0.0.1:{server.server_address[1]}"
-    # Default: the token URL, as before (the page removes the token from the address bar). With
-    # KR_OFFICE_HIDE_TOKEN=1 the URL holds a single-use ticket that is swapped for a cookie by a redirect.
-    url = f"{base}/open/{server.new_ticket()}" if os.environ.get(HIDE_TOKEN_ENV) == "1" \
-        else f"{base}/?token={server.token}"
+    # Default: a single-use ticket URL, swapped for a cookie by a redirect, so the token is never printed or
+    # passed to the browser launcher. KR_OFFICE_SHOW_TOKEN=1 gives the older URL that holds the token.
+    url = f"{base}/?token={server.token}" if os.environ.get(SHOW_TOKEN_ENV) == "1" else f"{base}/open/{server.new_ticket()}"
     print(url, flush=True)
-    say("kr office is read-only and reads the S3 copy of your jobs, so it can lag a few seconds. Ctrl+C stops it.")
-    if open_browser:
+    say("Nightshift office is read-only and reads the S3 copy of your jobs, so it can lag a few seconds. Ctrl+C stops it.")
+    say("Do not share this link: it opens your office.")
+    if open_browser and _can_open_browser():
         try:
             webbrowser.open(url)
         except Exception:  # noqa: BLE001 (no browser to open is not a reason to stop: the URL is printed)

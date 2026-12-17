@@ -47,7 +47,7 @@ def test_kr_error_with_json_leaves_stdout_empty(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path))
     assert cli.main(["status", "--json"]) == 2
     out = capsys.readouterr()
-    assert out.out == "" and "kr onboard" in out.err
+    assert out.out == "" and "ns onboard" in out.err
     assert sys.platform  # keep the import used on every platform
 
 

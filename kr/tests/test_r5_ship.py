@@ -98,7 +98,7 @@ def test_push_args_are_atomic_and_pushes_use_the_c_locale(monkeypatch):
     ship.run(["git", "status"])
     (push, penv), (_, senv) = seen
     assert "--atomic" in push and penv["LC_ALL"] == "C" and penv["LANGUAGE"] == "C"
-    assert senv is None
+    assert senv["LC_ALL"] == "de_DE.UTF-8" and senv["GIT_TERMINAL_PROMPT"] == "0"  # only a push forces C
 
 
 def test_already_gone_reads_crlf_text():

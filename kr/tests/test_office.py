@@ -446,6 +446,7 @@ def test_bad_port_is_an_error(s3):
 
 def test_run_office_prints_the_url_opens_the_browser_and_stops_on_ctrl_c(s3, monkeypatch, capsys):
     opened = []
+    monkeypatch.setattr(office, "_can_open_browser", lambda: True)
     monkeypatch.setattr(office.webbrowser, "open", opened.append)
 
     def interrupt(self, *a, **k):
@@ -454,7 +455,7 @@ def test_run_office_prints_the_url_opens_the_browser_and_stops_on_ctrl_c(s3, mon
     monkeypatch.setattr(office.OfficeServer, "serve_forever", interrupt)
     assert office.run_office(s3, BUCKET, DEV, 0, True) == 0
     url = capsys.readouterr().out.strip()
-    assert url.startswith("http://127.0.0.1:") and "/?token=" in url and opened == [url]
+    assert url.startswith("http://127.0.0.1:") and "/open/" in url and "token" not in url and opened == [url]
     assert office.run_office(s3, BUCKET, DEV, 0, False) == 0 and opened == [url]
 
 
@@ -1027,7 +1028,7 @@ def test_result_json_with_odd_content_is_cleaned_or_ignored(server, s3):
     finished_job(s3, J1, "0", spec=RESULT_SPEC, log="x\n")
     put_result(s3, J1, status="weird", branch="not a branch!", head_branch=["x"], reason="r" * 1000, ended_at=True)
     job = api(server, "/api/jobs")[2]["jobs"][0]
-    assert job["result"] == {"status": None, "branch": None, "head_branch": None, "reason": "r" * office.RESULT_TEXT_CHARS,
+    assert job["result"] == {"usage": None, "status": None, "branch": None, "head_branch": None, "reason": "r" * office.RESULT_TEXT_CHARS,
                              "began_at": None, "ended_at": None, "diff": None}
     s3.put(J1, "result.json", "[1, 2")
     office_data = office.OfficeData(s3, BUCKET, DEV)
@@ -1655,6 +1656,7 @@ def _stop_at_once(monkeypatch):
 
 def test_run_office_serves_when_no_browser_can_be_opened(s3, monkeypatch, capsys):
     served = []
+    monkeypatch.setattr(office, "_can_open_browser", lambda: True)
 
     def no_browser(url):
         raise office.webbrowser.Error("could not locate runnable browser")

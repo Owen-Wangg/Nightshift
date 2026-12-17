@@ -23,17 +23,26 @@ from .gitlocal import parse_github, remotes, repo_root
 from .output import say
 
 MAIN = "main"
+NETWORK_TIMEOUTS = {"ls-remote": 60, "fetch": 60, "push": 120}  # seconds, for git commands that use the network
 
 
 def run(args: list[str], cwd: Path | str | None = None, check: bool = True) -> subprocess.CompletedProcess:
     """One external command (git or gh). The single place the module starts processes."""
-    # A push is read for English text (`_already_gone`); git translates it per locale otherwise.
-    env = {**os.environ, "LC_ALL": "C", "LANGUAGE": "C"} if args[:2] == ["git", "push"] else None
+    env, timeout = None, None
+    if args[0] == "git":
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}  # a missing credential fails instead of prompting
+        if args[:2] == ["git", "push"]:
+            # A push is read for English text (`_already_gone`); git translates it per locale otherwise.
+            env.update({"LC_ALL": "C", "LANGUAGE": "C"})
+        timeout = NETWORK_TIMEOUTS.get(args[1]) if len(args) > 1 else None
     try:
         result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", check=False, env=env)
+                                errors="replace", check=False, env=env, stdin=subprocess.DEVNULL, timeout=timeout)
     except FileNotFoundError:
         raise KrError(f"{args[0]} isn't installed or isn't on PATH.") from None
+    except subprocess.TimeoutExpired:
+        raise KrError(f"{' '.join(args[:3])} timed out after {timeout} s: git could not reach GitHub. "
+                      "Run `gh auth login` and check your network.") from None
     if check and result.returncode != 0:
         raise KrError(f"{' '.join(args[:3])} failed: {(result.stderr or result.stdout).strip()}")
     return result
@@ -270,7 +279,7 @@ def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str, t
     wrong = [pr for pr in existing if pr.get("baseRefName") != MAIN]
     if wrong:
         raise KrError(f"An open PR for {owner}:{into} already targets {wrong[0].get('baseRefName') or 'another base'}, "
-                      f"not {MAIN}: {wrong[0]['url']}. Close it or change its base, then run kr ship again.")
+                      f"not {MAIN}: {wrong[0]['url']}. Close it or change its base, then run ns ship again with a new --into.")
     url = existing[0]["url"] if existing else ""
     if url:
         say(f"Reusing the open PR {url}")
@@ -292,7 +301,9 @@ def open_and_merge_pr(root: Path, det: dict, into: str, title: str, head: str, t
         run(["gh", "pr", "merge", url, "--squash", "--match-head-commit", head, "--subject", title,
              "--body", squash_body(root, det, into, head, url)], cwd=root)
     except KrError:
-        say(f"PR open: {url}. It was not merged. Merge it (the tested head is {head}), then run kr ship again.")
+        say(f"PR open: {url}. It was not merged. Merge it (the tested head is {head}), or close it.")
+        say(f"{into} is already on your fork, so ns ship cannot reuse it: use a new --into next time, "
+            f"and delete the old branch: git push {det['fork_remote']} --delete {into}")
         raise
     return url
 
@@ -493,7 +504,7 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
         for number, step in enumerate(plan_steps(det, patterns, into, test, title), 1):
             say(f"{number}. {step}")
         return 0
-    remote, stop, wake = None, None, None
+    remote, stop, wake, created = None, None, None, False
     if ctx is not None and hasattr(ctx, "work_session"):
         before = getattr(getattr(ctx, "state", None), "session", None)
         remote = ctx.work_session(new_session, "exec")  # the session the merge job will use; wake it meanwhile
@@ -508,6 +519,21 @@ def cmd_ship(ctx, patterns: list[str], into: str, test: str | None, title: str |
             with contextlib.suppress(Exception):  # the merge job wakes the session again and reports it
                 remote.wake()
     det = preflight(root, upstream, wake, stop)
+    code = 1
+    try:
+        code = _ship(ctx, root, det, patterns, into, test, title, new_session, no_test, remote)
+        return code
+    finally:
+        if remote is not None and created:
+            if code == 0:  # the work is done: do not leave a billing microVM idle
+                stop()
+            else:  # the job may still run or its log may be wanted
+                say(f"ns ship started session {remote.session_id}. Stop it when you are done: "
+                    f"ns stop --session {remote.session_id}")
+
+
+def _ship(ctx, root: Path, det: dict, patterns: list[str], into: str, test: str | None, title: str,
+          new_session: bool, no_test: bool, remote) -> int:
     result: dict = {}
     extra = {"remote": remote} if remote is not None else {}
     code = mg.cmd_merge(ctx, patterns, MAIN, into, test, False, det["fork"], new_session, result, **extra)

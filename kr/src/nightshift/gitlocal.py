@@ -98,7 +98,7 @@ def repo_root(cwd: Path | str | None = None, hint: str = "") -> Path:
     try:
         return Path(_git("rev-parse", "--show-toplevel", cwd=cwd))
     except KrError:
-        raise KrError("This isn't a git repository. Run kr from inside one." + hint) from None
+        raise KrError("This isn't a git repository. `cd` into a repo or `git clone` one first." + hint) from None
 
 
 _GIT_ENV_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
@@ -209,7 +209,7 @@ def detect_repo(github_user: str, cwd: Path | str | None = None) -> RepoSpec:
     Uses the `upstream` remote if there is one (the original repo of a fork checkout),
     otherwise `origin`.
     """
-    root = repo_root(cwd, hint=" For `kr run` you can also pass --repo owner/name.")
+    root = repo_root(cwd, hint=" For `ns run` you can also pass --repo owner/name.")
     found = remotes(root)
     for name in ("upstream", "origin"):
         if name in found and (parsed := parse_github(found[name])):
@@ -218,7 +218,7 @@ def detect_repo(github_user: str, cwd: Path | str | None = None) -> RepoSpec:
             if owner.lower() != github_user.lower():
                 fork_name = _fork_name(found, github_user)
                 if fork_name is None:
-                    say(f"kr: no 'fork' or 'origin' remote points to {github_user}; assuming your fork is "
+                    say(f"ns: no 'fork' or 'origin' remote points to {github_user}; assuming your fork is "
                     f"{github_user}/{repo}.")
             return repo_spec(owner, repo, github_user, fork_name)
     raise KrError("Couldn't find a GitHub remote (origin or upstream) in this repository. "
@@ -384,9 +384,9 @@ def _warn_secret_paths(root: Path, rels: list[str]) -> None:
         name = parts[-1]
         named = _SECRET_NAME.match(name) and not _SECRET_OK.match(name)
         if named or _SECRET_DIRS.intersection(p.lower() for p in parts[:-1]):
-            say(f"kr: warning: tracked file {rel} looks like a secret and its changes are being sent")
+            say(f"ns: warning: tracked file {rel} looks like a secret and its changes are being sent")
         elif _has_secret_content(root / rel):
-            say(f"kr: warning: tracked file {rel} contains what looks like a key or token and its changes are being sent")
+            say(f"ns: warning: tracked file {rel} contains what looks like a key or token and its changes are being sent")
 
 
 def _file_size(root: Path, rel: str) -> int:
@@ -739,7 +739,7 @@ def snapshot_patch(root: Path, max_untracked_bytes: int = MAX_UNTRACKED_BYTES,
         raise
     if skipped:
         shown = _printable(", ".join(skipped[:5])) + (f" and {len(skipped) - 5} more" if len(skipped) > 5 else "")
-        say(f"kr: not sending {len(skipped)} untracked file(s) (secret names, nested repositories, files over "
+        say(f"ns: not sending {len(skipped)} untracked file(s) (secret names, nested repositories, files over "
             f"{max_untracked_bytes // 1024 // 1024} MB or over {max_untracked_total // 1024 // 1024} MB in total): {shown}")
     return PatchSnapshot(path=path, commit=base, size=path.stat().st_size, skipped=skipped)
 
@@ -951,9 +951,9 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
             thread.start()
             deferred.append(thread)
     for note in notes:
-        say(f"kr: {note}")
+        say(f"ns: {note}")
     if skipped:
         shown = _printable(", ".join(skipped[:5])) + (f" and {len(skipped) - 5} more" if len(skipped) > 5 else "")
-        say(f"kr: not sending {len(skipped)} untracked file(s) (secret names, nested repositories, files over "
+        say(f"ns: not sending {len(skipped)} untracked file(s) (secret names, nested repositories, files over "
             f"{max_untracked_bytes // 1024 // 1024} MB or over {max_untracked_total // 1024 // 1024} MB in total): {shown}")
     return Snapshot(path=bundle, ref=ref, commit=commit, kind=kind, size=bundle.stat().st_size, skipped=skipped, notes=notes)

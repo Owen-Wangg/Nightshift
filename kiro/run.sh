@@ -374,12 +374,19 @@ claude_budget() {
 # share one budget of KR_CLAUDE_NOTES_MAX bytes. The text is untrusted repository data: it is
 # framed as conventions only, and a closing marker inside it is defused. The Claude project
 # settings source is off (--setting-sources user), so the files are passed by hand.
+notes_inside_repo() {
+  local real root
+  real=$(realpath -- "$1" 2>/dev/null) || return 1
+  root=$(realpath -- . 2>/dev/null) || return 1
+  case "$real" in "$root"/*) [ -f "$real" ] ;; *) return 1 ;; esac
+}
+
 claude_project_notes() {
   local out="$1" f left="$KR_CLAUDE_NOTES_MAX" size
   for f in CLAUDE.md .claude/CLAUDE.md AGENTS.md; do
     [ "$left" -gt 0 ] || break
-    # A symbolic link could point at a file outside the repository.
-    if [ -f "$f" ] && [ ! -L "$f" ]; then
+    # A symbolic link could point at a file outside the repository: it counts only when its real path is inside.
+    if [ -f "$f" ] && { [ ! -L "$f" ] || notes_inside_repo "$f"; }; then
       size=$(wc -c < "$f")
       {
         printf '\n\n## Project notes from the repository (%s)\n\n' "$f"

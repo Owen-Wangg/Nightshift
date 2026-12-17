@@ -110,7 +110,7 @@ def session_rows(records: list[SessionRecord], current: str | None, idle_timeout
 def _refuse_unreadable(state: State) -> None:
     """An unreadable state file is not an empty one: live sessions may be running."""
     if state._unreadable:
-        raise KrError("kr can't read its state file right now, so it doesn't know which sessions are running. "
+        raise KrError("ns can't read its state file right now, so it doesn't know which sessions are running. "
                       "Close whatever has state.json open and try again.")
 
 
@@ -125,14 +125,14 @@ def cmd_sessions(ctx: Context, as_json: bool = False) -> int:
         print(json.dumps(rows, indent=2), flush=True)
         return 0
     if not state.sessions:
-        print("No sessions tracked by kr.")
+        print("No sessions tracked by ns.")
         return 0
     print("\n".join(describe(state.sessions, state.session, ctx.cfg.idle_timeout, time.time(),
                           frozenset(pool_ids()), busy)))
     print()
     print(f"Idle timeout: {duration(ctx.cfg.idle_timeout)}. \"probably alive\" means used less than that ago (or running a job) and "
-          "started under 8 hours ago; kr can't ask AWS. * is the current session.")
-    print("End one with: kr stop --session SESSION_ID. End all of them: kr stop --all")
+          "started under 8 hours ago; ns can't ask AWS. * is the current session.")
+    print("End one with: ns stop --session SESSION_ID. End all of them: ns stop --all")
     return 0
 
 
@@ -192,8 +192,8 @@ def stop_all(ctx: Context) -> int:
     with contextlib.suppress(Exception):  # only pool.json is stale
         forget([s for s in pool_ids() if s in state.stopped])
     if failed:
-        say(f"{failed} of {len(targets)} sessions could not be stopped; they stay in `kr sessions`. "
-            "They end at the idle timeout. Run kr stop --all again to retry.")
+        say(f"{failed} of {len(targets)} sessions could not be stopped; they stay in `ns sessions`. "
+            "They end at the idle timeout. Run ns stop --all again to retry.")
         return 1
     say("Job logs and pushed branches are kept; workspaces on those sessions' disks are gone.")
     return 0

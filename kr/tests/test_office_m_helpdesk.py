@@ -57,7 +57,7 @@ def test_health_is_fine_with_readable_s3_and_no_session():
         stop(srv, thread)
     checks = by_id(report)
     assert report["overall"] == "ok" and checks["aws"]["status"] == "ok" and checks["session"]["status"] == "ok"
-    assert checks["session"]["fix"] is None and checks["version"]["fix"] == "kr upgrade"
+    assert checks["session"]["fix"] is None and checks["version"]["fix"] == "ns upgrade"
 
 
 def test_health_needs_the_token():
@@ -107,7 +107,7 @@ def test_a_running_session_warns_with_kr_stop():
     finally:
         stop(srv, thread)
     session = by_id(report)["session"]
-    assert session["status"] == "warn" and session["fix"] == "kr stop" and report["overall"] == "warn"
+    assert session["status"] == "warn" and session["fix"] == "ns stop" and report["overall"] == "warn"
 
 
 def session_report(rows, jobs):
@@ -123,7 +123,7 @@ def session_report(rows, jobs):
 def test_a_session_is_a_problem_only_when_it_is_billed_and_idle():
     up = {"probably_alive": True, "idle_seconds": 1800, "age_seconds": 3600}
     billed = session_report([up], [{"state": "finished"}])
-    assert billed["status"] == "warn" and billed["fix"] == "kr stop" and billed["problem"] == "session billed, no jobs running"
+    assert billed["status"] == "warn" and billed["fix"] == "ns stop" and billed["problem"] == "session billed, no jobs running"
     assert "idle for 30 min" in billed["detail"]
     assert session_report([up], [{"state": "running", "beat_age": 5}])["status"] == "ok"  # a job runs on it: no warning
     assert session_report([dict(up, idle_seconds=60)], [])["status"] == "ok"  # only just used
@@ -152,7 +152,7 @@ def test_old_heartbeat_of_a_running_job_warns_about_job_data():
             return {"jobs": [{"state": "running", "beat_age": 600, "started_at": "2026-12-03T22:10:00Z"}]}
 
     report = office.health_report(Data(), {}, now=1_800_000_000)
-    assert by_id(report)["jobs"]["status"] == "warn" and by_id(report)["jobs"]["fix"] == "kr doctor"
+    assert by_id(report)["jobs"]["status"] == "warn" and by_id(report)["jobs"]["fix"] == "ns doctor"
 
 
 DRIVER = r"""
@@ -179,19 +179,19 @@ def run(data, cmds=()):
 def test_summary_picks_the_worst_check_and_names_the_problem():
     ok = {"id": "aws", "label": "AWS", "status": "ok", "detail": "", "fix": None}
     assert run({"checks": [ok]})["sum"] == {"status": "ok", "word": "ALL OK", "fix": ""}
-    warn = {"id": "session", "label": "S", "status": "warn", "detail": "x", "fix": "kr stop"}
+    warn = {"id": "session", "label": "S", "status": "warn", "detail": "x", "fix": "ns stop"}
     bad = {"id": "aws", "label": "A", "status": "bad", "detail": "x", "fix": "aws login"}
-    assert run({"checks": [ok, warn]})["sum"] == {"status": "warn", "word": "session still running", "fix": "kr stop"}
+    assert run({"checks": [ok, warn]})["sum"] == {"status": "warn", "word": "session still running", "fix": "ns stop"}
     assert run({"checks": [warn, bad]})["sum"] == {"status": "bad", "word": "AWS login needed", "fix": "aws login"}
     assert run({"checks": [{"id": "zzz", "status": "warn"}]})["sum"]["word"] == "check needed"
-    named = {"id": "session", "label": "S", "status": "warn", "problem": "session billed, no jobs running", "detail": "x", "fix": "kr stop"}
+    named = {"id": "session", "label": "S", "status": "warn", "problem": "session billed, no jobs running", "detail": "x", "fix": "ns stop"}
     assert run({"checks": [ok, named]})["sum"]["word"] == "session billed, no jobs running"  # the chip names the problem, not the command
     assert run({"checks": []})["none"] == {"status": "unknown", "word": "?"}
 
 
 def test_only_known_copy_commands_survive_and_bad_input_is_dropped():
-    data = {"checks": [{"id": "a", "status": "warn", "fix": "rm -rf /"}, {"id": "b", "status": "weird", "fix": "kr stop"}, 5, None]}
-    res = run(data, ["kr stop", "kr upgrade", "aws sso login --profile dev", "kr stop; rm x", "aws sso login --profile a b", "kr run"])
-    assert [c["fix"] for c in res["clean"]] == [None, "kr stop"] and res["clean"][1]["status"] == "warn"
+    data = {"checks": [{"id": "a", "status": "warn", "fix": "rm -rf /"}, {"id": "b", "status": "weird", "fix": "ns stop"}, 5, None]}
+    res = run(data, ["ns stop", "ns upgrade", "aws sso login --profile dev", "kr stop; rm x", "aws sso login --profile a b", "kr run"])
+    assert [c["fix"] for c in res["clean"]] == [None, "ns stop"] and res["clean"][1]["status"] == "warn"
     assert res["cmds"] == [True, True, True, False, False, False]
     assert run({"nope": 1})["none"]["status"] == "unknown"

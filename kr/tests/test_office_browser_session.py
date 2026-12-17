@@ -92,7 +92,7 @@ def test_an_idle_session_names_the_problem_in_the_chip_and_the_dialog_says_more(
     keep_shot(browser, "idle-chip.png")
     browser.js(f"(() => {{ {CHIP}.click(); return 1; }})()")
     text = browser.wait("(() => { const d = document.querySelector('.kro-dialog'); return d ? d.textContent : ''; })()")
-    assert "kr stop" in text and "30 min" in text and "billed until it ends" in text
+    assert "ns stop" in text and "30 min" in text and "billed until it ends" in text
 
 
 def test_a_running_job_means_no_session_warning(browser, base):

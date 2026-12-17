@@ -621,7 +621,15 @@ class Merger:
             raise Failure(f"base branch {args.base} not found on the fork")
         if args.into in heads:
             raise Failure(f"{args.into} already exists on the fork; pick another --into (merge never rewrites a branch)")
-        wanted, unmatched = match_branches(args.branches, heads, exclude=PROTECTED + (args.base, args.into))
+        # A glob never sweeps in an integration branch (a stale one from an earlier merge); naming it still works.
+        globbed = {n: s for n, s in heads.items() if not INTO_PATTERN.match(n)}
+        wanted, unmatched = match_branches(args.branches, globbed, exclude=PROTECTED + (args.base, args.into))
+        for pattern in args.branches:
+            if any(ch in pattern for ch in GLOB_CHARS):
+                for name in sorted(heads):
+                    if (INTO_PATTERN.match(name) and fnmatch.fnmatchcase(name, pattern)
+                            and name not in PROTECTED + (args.base, args.into)):
+                        result["skipped"].append({"branch": name, "reason": "an integration branch; name it explicitly to merge it"})
         for pattern in args.branches:
             if pattern in PROTECTED + (args.base, args.into):
                 result["skipped"].append({"branch": pattern, "reason": "the base, the integration branch or protected"})

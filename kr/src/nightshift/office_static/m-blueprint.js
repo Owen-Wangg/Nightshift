@@ -1,9 +1,9 @@
 // kr-order: 30
 'use strict';
-// kr office module "blueprint": a kr flow drawn as a blueprint on the boardroom wall.
+// kr office module "blueprint": a ns flow drawn as a blueprint on the boardroom wall.
 // Plan, work (one box per task), test, fix rounds, review and integrate are connected boxes coloured by the state of
 // their job. A click on the sheet opens a larger blueprint in a panel; each box there opens its job.
-// A job that carries flow data (flow, step, task, round, depends_on: written by kr flow into the job spec) gives the
+// A job that carries flow data (flow, step, task, round, depends_on: written by ns flow into the job spec) gives the
 // exact structure. Older jobs have none: then the jobs of one batch are grouped by their role instead.
 // All job text is untrusted: it only reaches the page through textContent and attributes (api.el).
 (function () {
@@ -194,7 +194,7 @@
         api.rect(SHEET.x, SHEET.y, 1, SHEET.h, th.ink); api.rect(SHEET.x + SHEET.w - 1, SHEET.y, 1, SHEET.h, th.ink);
         api.rect(SHEET.x + 2, SHEET.y + 2, 2, 2, th.accent); api.rect(SHEET.x + SHEET.w - 4, SHEET.y + SHEET.h - 4, 2, 2, th.accent);
         api.rect(rx, ry + 2, 12, 5, th.paper); api.rect(rx, ry + 2, 2, 5, th.accent); api.rect(rx + 10, ry + 2, 2, 5, th.accent);
-        if (!sheet) { api.text('FLOW BLUEPRINT', SHEET.x + SHEET.w / 2, SHEET.y + 15, th.ink, 6, 'center'); api.text('no kr flow running', SHEET.x + SHEET.w / 2, SHEET.y + 27, th.muted, 5, 'center'); return; }
+        if (!sheet) { api.text('FLOW BLUEPRINT', SHEET.x + SHEET.w / 2, SHEET.y + 15, th.ink, 6, 'center'); api.text('no ns flow running', SHEET.x + SHEET.w / 2, SHEET.y + 27, th.muted, 5, 'center'); return; }
         api.text(sheet.title, SHEET.x + 6, SHEET.y + 6, th.accent, 5, 'left');
         api.text(sheet.status + (flows.length > 1 ? '  +' + (flows.length - 1) : ''), SHEET.x + SHEET.w - 16, SHEET.y + 6, th.ink, 4.5, 'right');
         ctx.globalAlpha = 0.85;
@@ -232,7 +232,7 @@
             if (flows.length > 1) flows.forEach((fl, i) => tabs.appendChild(api.el('button', { type: 'button', className: 'bp-btn', 'aria-pressed': i === shown ? 'true' : 'false',
               text: fl.name + ' (' + fl.state + ')', on: { click: () => { shown = i; draw(); } } })));
             wrap.textContent = '';
-            if (!f) { info.textContent = 'No kr flow has run yet. Start one with kr flow; its jobs are drawn here as plan, work, test, review and integrate boxes.'; drawLines = null; return; }
+            if (!f) { info.textContent = 'No ns flow has run yet. Start one with ns flow; its jobs are drawn here as plan, work, test, review and integrate boxes.'; drawLines = null; return; }
             info.textContent = f.name + ': ' + f.state + ', ' + f.count + ' job' + (f.count === 1 ? '' : 's') + (f.structured ? '' : '. Grouped by batch and role: these jobs carry no flow data.');
             const inner = api.el('div', { className: 'bp-in' });
             const canvas = api.el('canvas', { className: 'bp-lines', 'aria-hidden': 'true' });
@@ -277,8 +277,8 @@
         if (panel) window.requestAnimationFrame(() => { if (drawLines) drawLines(); });
       }
 
-      // ---- demo: the plain ?demo=1 page has no kr flow, so some of its finished and running jobs are given the flow
-      // data kr flow writes (a plan, three tasks, tests, a fix round in progress). Only annotations: no job is added.
+      // ---- demo: the plain ?demo=1 page has no ns flow, so some of its finished and running jobs are given the flow
+      // data ns flow writes (a plan, three tasks, tests, a fix round in progress). Only annotations: no job is added.
       function annotateDemo() {
         const jobs = window.krDemo && window.krDemo.jobs;
         if (!Array.isArray(jobs) || jobs.some(j => j.flow)) return;

@@ -175,12 +175,12 @@ def verify_image_exists(session: boto3.Session, uri: str) -> None:
         code = error.response.get("Error", {}).get("Code", "")
         if code == "ImageNotFoundException":
             raise KrError(f"Image tag '{tag}' doesn't exist in the registry ({repo_uri}). "
-                          "Nothing was changed. Check the tag with `kr doctor` or ask your lead.") from None
+                          "Nothing was changed. Check the tag with `ns doctor` or ask your lead.") from None
         if code == "RepositoryNotFoundException":
             raise KrError(f"The image repository '{repo}' doesn't exist. Nothing was changed.") from None
         raise KrError(f"Couldn't check image tag '{tag}' in the registry: {error}. Nothing was changed.") from None
     except IndexError:
-        raise KrError(f"'{uri}' isn't an image URI kr can check. Nothing was changed.") from None
+        raise KrError(f"'{uri}' isn't an image URI ns can check. Nothing was changed.") from None
 
 
 def sanitize_name(raw: str) -> str:
@@ -296,7 +296,7 @@ def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: 
             # upgrade/keys only send what they change; a recreate has no previous values, and DeveloperName
             # has no template default. Deleting first would leave nothing and then fail on create.
             raise KrError(f"Stack {stack} is left over from a failed first deploy. Nothing was changed. "
-                          "Run `kr onboard` (it removes the stack and deploys it again).")
+                          "Run `ns onboard` (it removes the stack and deploys it again).")
         say(f"Removing {stack}, left over from a failed first deploy...")
         cf.delete_stack(StackName=stack)
         cf.get_waiter("stack_delete_complete").wait(StackName=stack)
@@ -332,7 +332,7 @@ def deploy_stack(session: boto3.Session, stack: str, template: str, parameters: 
         _wait(cf, stack, started)
     except KeyboardInterrupt:
         say(f"\nStopped waiting. The change to {stack} keeps running in CloudFormation. "
-            f"Check it with `{stack_progress_command(stack, session.region_name)}`, or run `kr doctor`.")
+            f"Check it with `{stack_progress_command(stack, session.region_name)}`, or run `ns doctor`.")
         raise
     return _result(stack_outputs(session, stack), True)
 
@@ -356,7 +356,7 @@ def _remove_empty_bucket(session: boto3.Session, bucket: str) -> None:
                       "the retry will fail with 'already exists'. Fix the access or delete the empty bucket, "
                       "then run this again.") from error
     if found.get("Versions") or found.get("DeleteMarkers"):
-        raise KrError(f"Bucket {bucket} is left over from a failed deploy but contains data, so kr won't "
+        raise KrError(f"Bucket {bucket} is left over from a failed deploy but contains data, so ns won't "
                       "delete it. Empty or rename it yourself, then run this again.")
     s3.delete_bucket(Bucket=bucket)
     say(f"  Removed the empty leftover bucket {bucket}.")
@@ -452,7 +452,7 @@ def _wait(cf, stack: str, since: float, timeout: float = WAIT_TIMEOUT_SECONDS) -
 def _admin_session(profile: str | None, region: str | None):
     """Session for admin commands: --profile, else the saved profile like other commands.
 
-    Admin commands also work before `kr onboard`, so a missing or unreadable config is not an error.
+    Admin commands also work before `ns onboard`, so a missing or unreadable config is not an error.
     """
     try:
         cfg = Config.load()
@@ -473,8 +473,39 @@ def admin_deploy_base(profile: str | None, region: str | None, prefix: str) -> i
                            after_delete=lambda: _remove_empty_bucket(
                                session, f"{prefix}-agents-{account}-{session.region_name}"))
     say(f"\nBase ready. Bucket: {outputs['BucketName']}")
-    say("Next: build the agent image with `kr admin build-image` (from a clone of the Kiro-AgentCore repo).")
+    activate_cost_tags(session)
+    say("Next: build the agent image with `ns admin build-image` (from a clone of the Kiro-AgentCore repo).")
     return 0
+
+
+COST_TAGS = ("Owner", "Project")
+
+
+def activate_cost_tags(session: boto3.Session) -> bool:
+    """Activate the Owner and Project cost allocation tags (budgets filter on them; an inactive tag reads as 0
+    spend). Needs ce:UpdateCostAllocationTagsStatus in the management account. True when done; otherwise
+    the console step is printed."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    console = ("Activate them in the Billing console: Cost allocation tags > select Owner and Project > Activate "
+               "(a tag shows up there up to 24 hours after the first stack uses it). Until then the per-developer "
+               "budget reads 0.")
+    try:
+        # The Cost Explorer API is only served from us-east-1.
+        ce = session.client("ce", region_name="us-east-1")
+        response = ce.update_cost_allocation_tags_status(
+            CostAllocationTagsStatus=[{"TagKey": key, "Status": "Active"} for key in COST_TAGS])
+    except (ClientError, BotoCoreError) as error:
+        code = error.response.get("Error", {}).get("Code", "") if isinstance(error, ClientError) else ""
+        why = "your role isn't allowed to" if "AccessDenied" in code else f"it failed ({error})"
+        say(f"Couldn't activate the cost allocation tags {' and '.join(COST_TAGS)}: {why}. {console}")
+        return False
+    if response.get("Errors"):
+        say(f"The cost allocation tags {' and '.join(COST_TAGS)} aren't active yet (AWS lists them once a "
+            f"resource carries them). {console}")
+        return False
+    say(f"Activated the cost allocation tags {' and '.join(COST_TAGS)}.")
+    return True
 
 
 def _find_image_source(source: str | None) -> Path:
@@ -649,7 +680,7 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
         # A build-N image moves `latest` for every developer, so it must come from committed code.
         raise KrError("The image source has uncommitted changes, so this build would publish code that is "
                       "in no commit and move the latest image for every developer. Commit or stash first, "
-                      "or pass allow_dirty (kr admin build-image --allow-dirty). Nothing was built.")
+                      "or pass allow_dirty (ns admin build-image --allow-dirty). Nothing was built.")
     session = _admin_session(profile, region)
     outputs = stack_outputs(session, base_stack(prefix))
     hashes = steering_hashes(src, team)
@@ -717,7 +748,7 @@ def admin_build_image(profile: str | None, region: str | None, prefix: str, sour
     if git_tag:
         say(f"Git tag: {outputs['ImageRepositoryUri']}:{git_tag}  (roll back by pinning a runtime to this tag; "
             "a clean git tag that already existed keeps its first image)")
-    say("Developers pick it up with `kr upgrade` (new developers get it automatically with `kr onboard`).")
+    say("Developers pick it up with `ns upgrade` (new developers get it automatically with `ns onboard`).")
     return 0
 
 
@@ -737,7 +768,7 @@ def _record_published_image(session: boto3.Session, prefix: str, uri: str) -> No
         if current == uri or (have is not None and ours is not None and have > ours):
             return
         ssm.put_parameter(Name=name, Value=uri, Type="String", Overwrite=True,
-                          Description="Latest kr agent image (kr admin build-image)")
+                          Description="Latest kr agent image (ns admin build-image)")
     except (ClientError, BotoCoreError) as error:  # the build itself succeeded; the project writes this too
         say(f"  Couldn't update {name} ({error}). The build succeeded; the CodeBuild project normally writes it.")
 
@@ -745,8 +776,12 @@ def _record_published_image(session: boto3.Session, prefix: str, uri: str) -> No
 # ------------------------------------------------------------------ keys
 
 
-def check_github_token(token: str) -> tuple[str, str | None]:
-    """(login, expiry) for a GitHub token, or KrError if GitHub rejects it."""
+TOKEN_PAGE = "https://github.com/settings/personal-access-tokens/new"
+TOKEN_TRIES = 3
+
+
+def check_github_token(token: str, retry: str = "ns keys") -> tuple[str, str | None]:
+    """(login, expiry) for a GitHub token, or KrError if GitHub rejects it. retry is the command to run again."""
     request = urllib.request.Request("https://api.github.com/user", headers={
         "Authorization": f"Bearer {token}", "User-Agent": "kr", "Accept": "application/vnd.github+json"})
     try:
@@ -755,7 +790,7 @@ def check_github_token(token: str) -> tuple[str, str | None]:
     except urllib.error.HTTPError as error:
         if error.code == 401:
             raise KrError("GitHub rejected that token (HTTP 401): it is wrong, revoked or expired. "
-                          "Create a new one at github.com/settings/tokens, then run `kr keys` again.") from None
+                          f"Create a new one at {TOKEN_PAGE}, then run `{retry}` again.") from None
         raise KrError(f"GitHub answered HTTP {error.code} (rate limit, an organization that requires SSO "
                       "authorization, or an outage). Try again later or authorize the token.") from None
     except (urllib.error.URLError, OSError) as error:  # URLError covers DNS failures; socket.timeout is an OSError
@@ -794,6 +829,15 @@ def _check_provider_is_yours(control, session: boto3.Session, names: Names, prov
     return True
 
 
+def check_key_providers(session: boto3.Session, names: Names, kiro_key: str | None, github_token: str | None,
+                        takeover: bool = False) -> None:
+    """The ownership check of store_keys, on its own: read-only, so it can run before anything is deployed."""
+    control = session.client("bedrock-agentcore-control")
+    for provider, value in ((names.kiro_provider, kiro_key), (names.github_provider, github_token)):
+        if value is not None:
+            _check_provider_is_yours(control, session, names, provider, takeover)
+
+
 def store_keys(session: boto3.Session, names: Names, kiro_key: str | None, github_token: str | None,
                takeover: bool = False) -> None:
     control = session.client("bedrock-agentcore-control")
@@ -827,24 +871,38 @@ def _ask_secret_optional(prompt: str) -> str | None:
     return getpass.getpass(f"{prompt}: ").strip() or None
 
 
-def _prompt_keys(github_user_hint: str | None, kiro: str = "ask") -> tuple[str | None, str, str, str | None]:
+def _prompt_keys(github_user_hint: str | None, kiro: str = "ask",
+                 retry: str = "ns keys") -> tuple[str | None, str, str, str | None]:
     """Ask for the keys (hidden input). KR_KIRO_API_KEY / KR_GITHUB_TOKEN skip the prompts (automation).
 
     kiro says what to do about the Kiro key: "ask" (required), "optional" (Enter keeps the stored key,
     returns None) or "skip" (the developer doesn't use the kiro engine; an env key still counts).
-    The GitHub token is always required.
+    The GitHub token is always required. A token typed at the prompt that GitHub rejects is asked for again
+    (up to TOKEN_TRIES times); one from KR_GITHUB_TOKEN fails at once. retry is the command to name in errors.
     """
-    say("Your keys go straight to AgentCore Token Vault; kr never writes them to disk.")
+    say("Your keys go straight to AgentCore Token Vault; ns never writes them to disk.")
     kiro_key = os.environ.get("KR_KIRO_API_KEY") or None
     if kiro_key is None and kiro == "ask":
         kiro_key = _ask_secret("Kiro API key (from app.kiro.dev)")
     elif kiro_key is None and kiro == "optional":
         kiro_key = _ask_secret_optional("Kiro API key (from app.kiro.dev; Enter keeps the stored one)")
-    if not os.environ.get("KR_GITHUB_TOKEN"):
-        say("GitHub fine-grained token: your own account, only the repos (forks) the agent should push to,")
-        say("Contents and Pull requests read and write, everything else no access.")
-    github_token = os.environ.get("KR_GITHUB_TOKEN") or _ask_secret("GitHub token")
-    login, expires = check_github_token(github_token)
+    env_token = os.environ.get("KR_GITHUB_TOKEN")
+    if not env_token:
+        say(f"GitHub fine-grained token. Create one at {TOKEN_PAGE} with:")
+        say("  Resource owner: your own account")
+        say("  Repository access: only select repositories (the forks the agent should push to)")
+        say("  Permissions: Contents and Pull requests read and write, everything else no access")
+        say("  Expiration: your choice (ns shows the date and `ns keys` replaces the token later)")
+    for attempt in range(1, TOKEN_TRIES + 1):
+        github_token = env_token or _ask_secret("GitHub token")
+        try:
+            login, expires = check_github_token(github_token, retry)
+            break
+        except KrError as error:
+            if env_token or attempt == TOKEN_TRIES or "rejected that token" not in str(error):
+                raise
+            say(f"  {error}")
+            say(f"  Try again ({attempt} of {TOKEN_TRIES} used).")
     say(f"  GitHub token belongs to {login}" + (f", expires {expires}" if expires else ""))
     if github_user_hint and login.lower() != github_user_hint.lower():
         say(f"  Note: you're configured as GitHub user {github_user_hint}; using {login}.")
@@ -989,35 +1047,70 @@ SUGGESTED_MONTHLY_BUDGET_USD = 100
 
 def _ask_budget(existing: dict[str, str], default_email: str | None) -> dict[str, str]:
     """Ask for MonthlyBudgetUsd and the alert email on a terminal. An existing value above 0 is kept
-    and never asked about; with no terminal nothing is asked (kr doctor shows the missing budget)."""
+    and never asked about; with no terminal nothing is asked (ns doctor shows the missing budget)."""
     try:
         if float(existing.get("MonthlyBudgetUsd") or 0) > 0:
             return {}
     except ValueError:
         return {}
     if not sys.stdin.isatty():
-        say("No monthly budget alert is set. Pass --monthly-budget and --budget-email, or run `kr upgrade` with them.")
+        say("No monthly budget alert is set. Pass --monthly-budget and --budget-email, or run `ns upgrade` with them.")
         return {}
     say("Cost guardrails email you when spend passes a monthly budget (they don't stop the runtime).")
-    raw = input(f"Monthly budget in USD [{SUGGESTED_MONTHLY_BUDGET_USD}, 0 = no alerts]: ").strip()
-    try:
-        amount = float(raw) if raw else float(SUGGESTED_MONTHLY_BUDGET_USD)
-    except ValueError:
-        raise KrError(f"'{raw}' isn't a number. Run `kr onboard` again.") from None
+    amount = None
+    for _ in range(3):
+        raw = input(f"Monthly budget in USD [{SUGGESTED_MONTHLY_BUDGET_USD}, 0 = no alerts]: ").strip()
+        try:
+            amount = float(raw) if raw else float(SUGGESTED_MONTHLY_BUDGET_USD)
+        except ValueError:
+            say(f"  '{raw}' isn't a number. Type an amount such as 100, or 0 for no alerts.")
+            continue
+        if not 0 <= amount <= 1_000_000:  # also rejects NaN and inf
+            say("  Use an amount between 0 and 1000000.")
+            amount = None
+            continue
+        break
+    if amount is None:
+        raise KrError("No valid budget entered. Run `ns onboard` again, or pass --monthly-budget and --budget-email.")
     if amount == 0:
         return {}
     shown = f" [{default_email}]" if default_email else ""
-    email = input(f"Email for the alerts{shown}: ").strip() or (default_email or "")
-    return cost_guardrail_params(amount, email, existing)
+    for _ in range(3):
+        email = input(f"Email for the alerts{shown}: ").strip() or (default_email or "")
+        if _EMAIL.match(email):
+            return cost_guardrail_params(amount, email, existing)
+        say(f"  '{email}' doesn't look like an email address.")
+    raise KrError("No valid email entered. Run `ns onboard` again, or pass --monthly-budget and --budget-email.")
+
+
+# Every parameter of developer.yaml. CloudFormation resets a parameter that an update leaves out to its default,
+# so each one is passed as None (keep the stack's value) unless the caller changes it. A test keeps this list
+# in step with the template.
+DEVELOPER_PARAMETERS = (
+    "Prefix", "DeveloperName", "RuntimeName", "GitHubUsername", "GitUserName", "GitUserEmail", "ImageUri",
+    "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess", "MonthlyBudgetUsd", "BudgetAlertEmail",
+    "BedrockBudgetUsd", "ActivityAlarmGbHours", "ActivityAlarmHourlyGbHours", "BedrockRegion",
+    "BedrockProfilePrefix", "JobMaxUsd", "JobTimeoutSeconds")
+
+
+def bedrock_budget_params(bedrock_budget: float | None, email: str | None) -> dict[str, str]:
+    """{"BedrockBudgetUsd": ...} for --bedrock-budget, or {} to keep the stack's value. email is the alert
+    address the stack will have; the budget is only created with one."""
+    if bedrock_budget is None:
+        return {}
+    if not 0 <= bedrock_budget <= 1_000_000:  # also rejects NaN
+        raise KrError("--bedrock-budget must be between 0 and 1000000 (USD). Use 0 to switch it off.")
+    amount = f"{bedrock_budget:.2f}".rstrip("0").rstrip(".")
+    if bedrock_budget > 0 and amount == "0":
+        raise KrError("--bedrock-budget must be at least 0.01 USD. Use 0 to switch it off.")
+    if bedrock_budget > 0 and not email:
+        raise KrError("--bedrock-budget needs an email address for the alerts: add --budget-email you@example.com.")
+    return {"BedrockBudgetUsd": amount}
 
 
 def _deploy_developer(session: boto3.Session, names: Names, changes: dict[str, str],
                       wait: bool = True) -> DeployResult:
-    keep = ["Prefix", "DeveloperName", "RuntimeName", "GitHubUsername", "GitUserName", "GitUserEmail", "ImageUri",
-            "MemoryMiB", "IdleTimeoutSeconds", "MaxLifetimeSeconds", "AwsAccess", "MonthlyBudgetUsd",
-            "BudgetAlertEmail", "ActivityAlarmGbHours", "ActivityAlarmHourlyGbHours", "JobTimeoutSeconds",
-            "BedrockRegion", "BedrockProfilePrefix", "JobMaxUsd"]
-    params: dict[str, str | None] = {k: None for k in keep}
+    params: dict[str, str | None] = {k: None for k in DEVELOPER_PARAMETERS}
     params.update(changes)
     # Stack updates replace all tags, so carry the existing ones (including who owns the stack).
     existing = _stack_tags(session, names.stack)
@@ -1088,24 +1181,57 @@ def check_name_is_yours(session: boto3.Session, names: Names, takeover: bool) ->
                           "--takeover if it is yours.")
 
 
+def _caller_arn(profile: str | None, region: str | None) -> str:
+    try:
+        return make_session(profile, region).client("sts").get_caller_identity()["Arn"]
+    except Exception:  # noqa: BLE001 - only used to word an error
+        return "the role you signed in with"
+
+
 def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str | None, memory: int | None,
                 idle_timeout: int | None, smoke_test: bool, takeover: bool = False, aws_access: str | None = "none",
-                monthly_budget: float | None = None, budget_email: str | None = None) -> int:
+                monthly_budget: float | None = None, budget_email: str | None = None,
+                bedrock_budget: float | None = None, yes: bool = False) -> int:
     """memory, idle_timeout and aws_access may be None: an existing stack keeps its value, a new one
-    gets the template default."""
+    gets the template default. yes skips the question before anything is created."""
+    from botocore.exceptions import ClientError
+
+    try:
+        return _onboard(profile, region, prefix, name, memory, idle_timeout, smoke_test, takeover, aws_access,
+                        monthly_budget, budget_email, bedrock_budget, yes)
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code", "")
+        if code not in ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation"):
+            raise
+        raise KrError(
+            f"AWS denied this step ({error.response.get('Error', {}).get('Message') or code}). The role "
+            f"{_caller_arn(profile, region)} can't set up a runtime. Ask your AWS admin (the person who ran "
+            "`ns admin deploy-base`) to give that role the developer onboarding permissions, then run "
+            "`ns onboard` again.") from None
+
+
+def _onboard(profile: str | None, region: str | None, prefix: str, name: str | None, memory: int | None,
+             idle_timeout: int | None, smoke_test: bool, takeover: bool, aws_access: str | None,
+             monthly_budget: float | None, budget_email: str | None, bedrock_budget: float | None,
+             yes: bool) -> int:
     from botocore.exceptions import ClientError
 
     low, high = IDLE_TIMEOUT_RANGE
     if idle_timeout is not None and not low <= idle_timeout <= high:
         raise KrError(f"--idle-timeout must be between {low} and {high} seconds.")
     validate_prefix(prefix)
+    if monthly_budget and monthly_budget > 0 and budget_email is None:
+        budget_email = _git_config("user.email")  # a budget without an address would be refused
+        if budget_email:
+            say(f"Budget alerts go to {budget_email} (from git config user.email); change it with --budget-email.")
     guardrails = cost_guardrail_params(monthly_budget, budget_email)  # reject bad input before any AWS call
+    bedrock_params = bedrock_budget_params(bedrock_budget, budget_email or "-")  # range check; the alert address is checked below
     session = make_session(profile, region)
     check_region(session.region_name)  # before any prompt or key
     identity = session.client("sts").get_caller_identity()
     developer = sanitize_name(name) if name else default_developer_name(session)
     names = Names(prefix, developer)
-    say(f"Setting up kr for '{developer}' in account {identity['Account']}, {session.region_name}.")
+    say(f"Setting up ns for '{developer}' in account {identity['Account']}, {session.region_name}.")
 
     try:
         base = stack_outputs(session, base_stack(prefix))
@@ -1113,15 +1239,15 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
         if "doesn't exist" not in str(error):
             raise
         raise KrError(f"The shared base ({base_stack(prefix)}) isn't deployed in account {identity['Account']}, "
-                      f"{session.region_name}. If you are the admin: run `kr admin deploy-base`, then "
-                      "`kr admin build-image` (from a clone of the repository). Otherwise ask your lead.") from None
+                      f"{session.region_name}. If you are the admin: run `ns admin deploy-base`, then "
+                      "`ns admin build-image` (from a clone of the repository). Otherwise ask your lead.") from None
     check_name_is_yours(session, names, takeover)  # before anything is stored or overwritten
     check_runtime_name_is_free(session, names)
     ssm = session.client("ssm")
     try:
         image = ssm.get_parameter(Name=image_parameter(prefix))["Parameter"]["Value"]
     except ssm.exceptions.ParameterNotFound:
-        raise KrError("No agent image has been published yet. Ask your lead to run `kr admin build-image`.") from None
+        raise KrError("No agent image has been published yet. Ask your lead to run `ns admin build-image`.") from None
 
     try:
         existing = _stack_parameters(session, names.stack) if _stack_status(session.client("cloudformation"), names.stack) else {}
@@ -1130,6 +1256,9 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
     check_lifetime(existing.get("MaxLifetimeSeconds"), existing.get("JobTimeoutSeconds"))
     if not guardrails:  # flags win; an existing budget is kept
         guardrails = _ask_budget(existing, _git_config("user.email"))
+    alert_email = guardrails.get("BudgetAlertEmail", existing.get("BudgetAlertEmail", ""))
+    if bedrock_params and bedrock_params["BedrockBudgetUsd"] != "0" and not alert_email:
+        raise KrError("--bedrock-budget needs an email address for the alerts: add --budget-email you@example.com.")
 
     before = _saved_config_or_none()
     same = before is not None and before.developer == developer and before.prefix == prefix
@@ -1141,43 +1270,69 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
         kiro_mode = "optional"  # a re-run keeps the Kiro key already in the Token Vault
     else:
         kiro_mode = "ask"
-    kiro_key, github_token, login, _ = _prompt_keys(None, kiro=kiro_mode)
-    say("Storing keys...")
-    store_keys(session, names, kiro_key, github_token, takeover)
-    del kiro_key, github_token
+
+    say("\nPlan:")
+    say(f"  Account:  {identity['Account']}")
+    say(f"  Region:   {session.region_name}")
+    say(f"  Name:     {developer} (stack {names.stack}{', exists: settings are kept' if existing else ''})")
+    say(f"  Engines:  {' and '.join(engines)}")
+    if guardrails.get("MonthlyBudgetUsd", "0") != "0" and guardrails.get("BudgetAlertEmail"):
+        say(f"  Budget:   ${guardrails['MonthlyBudgetUsd']} a month, alerts to {guardrails['BudgetAlertEmail']}")
+    if bedrock_params.get("BedrockBudgetUsd", "0") != "0":
+        say(f"  Bedrock:  ${bedrock_params['BedrockBudgetUsd']} a month for the whole account, alerts to {alert_email}")
+    if not yes and sys.stdin.isatty():
+        try:
+            answer = input("Create this? [Y/n]: ").strip().lower()
+        except EOFError:
+            answer = "n"
+        if answer not in ("", "y", "yes"):
+            say("Cancelled. Nothing was changed.")
+            return 1
+
+    kiro_key, github_token, login, _ = _prompt_keys(None, kiro=kiro_mode, retry="ns onboard")
+    # Deploy first and store the keys last: a failed deploy then leaves nothing half done in the Token Vault.
+    # Ownership of the key providers is checked now, before anything is created.
+    check_key_providers(session, names, kiro_key, github_token, takeover)
 
     git_name = _git_config("user.name") or login
     git_email = _git_config("user.email") or f"{login}@users.noreply.github.com"
     say(f"Commits will be made as {git_name} <{git_email}>.")
     say("Deploying your runtime (about 3 to 5 minutes)...")
+    # None keeps an existing stack's value (omitting a parameter would reset a re-onboarded stack to the
+    # default); a new stack gets the template default.
+    params: dict[str, str | None] = {k: None for k in DEVELOPER_PARAMETERS}
+    params.update({
+        "Prefix": prefix, "DeveloperName": developer, "RuntimeName": names.runtime, "GitHubUsername": login,
+        "GitUserName": git_name, "GitUserEmail": git_email, "ImageUri": image,
+        "MemoryMiB": None if memory is None else str(memory),
+        "IdleTimeoutSeconds": None if idle_timeout is None else str(idle_timeout),
+        "AwsAccess": aws_access, **guardrails, **bedrock_params})
     try:
-        outputs = deploy_stack(session, names.stack, _template("developer.yaml"), {
-            "Prefix": prefix, "DeveloperName": developer, "RuntimeName": names.runtime, "GitHubUsername": login,
-            "GitUserName": git_name, "GitUserEmail": git_email, "ImageUri": image,
-            "MemoryMiB": None if memory is None else str(memory),
-            "IdleTimeoutSeconds": None if idle_timeout is None else str(idle_timeout),
-            "AwsAccess": aws_access,
-            # None keeps an existing stack's values; omitting them would reset a re-onboarded stack to the defaults.
-            "MaxLifetimeSeconds": None, "MonthlyBudgetUsd": None, "BudgetAlertEmail": None,
-            "ActivityAlarmGbHours": None, "ActivityAlarmHourlyGbHours": None, "JobTimeoutSeconds": None,
-            # Existing values are kept; a new stack gets the template defaults.
-            "BedrockRegion": None, "BedrockProfilePrefix": None, "JobMaxUsd": None,
-            **guardrails,
-        }, {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
+        outputs = deploy_stack(session, names.stack, _template("developer.yaml"), params,
+                               {"Project": prefix, "Owner": developer, IDENTITY_TAG: identity_name(session)})
     except (KeyboardInterrupt, KrError):
-        say("Your keys are stored, but the runtime isn't ready and no settings were saved. "
-            "Run `kr onboard` again to finish (it asks for the keys again).")
+        say("The runtime isn't ready, no settings were saved and no keys were stored. "
+            "Run `ns onboard` again to finish (it asks for the keys again).")
         raise
     if idle_timeout is None:
         idle_timeout = int(existing.get("IdleTimeoutSeconds") or 3600)
-    cfg = Config(profile=profile, region=session.region_name, prefix=prefix, developer=developer, github_user=login,
-                 bucket=base["BucketName"], runtime_arn=outputs["RuntimeArn"], stack=names.stack,
+    used_profile = os.environ.get("AWS_PROFILE") or profile  # what make_session actually used
+    cfg = Config(profile=used_profile, region=session.region_name, prefix=prefix, developer=developer,
+                 github_user=login, bucket=base["BucketName"], runtime_arn=outputs["RuntimeArn"], stack=names.stack,
                  idle_timeout=idle_timeout, engines=engines, engine_notice_shown=True)
     if same and before is not None:  # a re-run keeps the saved default engine and its notice state
         cfg.engine = before.engine
         cfg.engine_notice_shown = before.engine_notice_shown or before.engine is not None
     path = cfg.save()
     say(f"Saved settings to {path}.")
+    say("Storing keys...")
+    try:
+        store_keys(session, names, kiro_key, github_token, takeover)
+    except (KeyboardInterrupt, KrError):
+        say("Your runtime is deployed and your settings are saved, but the keys were not stored. "
+            "Run `ns keys` to store them.")
+        raise
+    del kiro_key, github_token
     ensure_log_retention(session, outputs["RuntimeArn"])
     if smoke_test:
         from .doctor import run_doctor
@@ -1187,11 +1342,15 @@ def cmd_onboard(profile: str | None, region: str | None, prefix: str, name: str 
         ensure_log_retention(session, outputs["RuntimeArn"])  # the group exists once a session has run
         if failed:
             say("\nYour runtime was deployed and your settings are saved, but the health check failed. "
-                "Fix what it reported, then run `kr doctor` again.")
+                "Fix what it reported, then run `ns doctor` again.")
             return 1
-    say("\nYou're set up. Try, from a git repository:")
-    say('  kr exec "npm test"        run a command on your current changes')
-    say('  kr run "Fix the bug..."   give the agent a task; it pushes a branch to your fork')
+    say("\nYou're set up. Next:")
+    say("  1. cd into a git repository (a clone of a repo your token can push to)")
+    say('  2. ns run "Fix the bug..."   give the agent a task; it pushes a branch to your fork')
+    say("  3. ns status | ns logs | ns office   watch it; `ns stop` ends the session when you're done")
+    if guardrails.get("BudgetAlertEmail") or bedrock_params.get("BedrockBudgetUsd", "0") != "0":
+        say(f"\nOne more thing: AWS emails {alert_email} to confirm the alert subscription. Open it and click "
+            "Confirm subscription, or the budget alerts will never arrive.")
     return 0
 
 
@@ -1199,9 +1358,9 @@ def pinned_image_uri(latest: str, tag: str) -> str:
     """The image URI for `tag` (for example build-7 or git-1a2b3c4d5e6f) in the same repository as `latest`."""
     if tag == "latest":
         raise KrError("'latest' can't be pinned: it moves with every build, and a runtime already on that URI "
-                      "is never updated. Use build-<number>, or run `kr upgrade` without --image.")
+                      "is never updated. Use build-<number>, or run `ns upgrade` without --image.")
     if not re.fullmatch(r"(build-\d+|git-[0-9a-f]{12}(-s[0-9a-f]{8})?(-dirty)?)", tag):
-        raise KrError(f"'{tag}' isn't an image tag kr builds. Use build-<number> or git-<12 hex characters>.")
+        raise KrError(f"'{tag}' isn't an image tag ns builds. Use build-<number> or git-<12 hex characters>.")
     return f"{latest.rpartition(':')[0]}:{tag}"
 
 
@@ -1250,13 +1409,13 @@ def _wait_runtime_image(session: boto3.Session, runtime_arn: str, image: str,
     except Exception:  # noqa: BLE001 - best effort
         return False
     say("  The stack is updated but the runtime isn't READY on the new image yet. "
-        "Run `kr doctor` in a minute before your next job.")
+        "Run `ns doctor` in a minute before your next job.")
     return False
 
 
 def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None = None,
                 monthly_budget: float | None = None, budget_email: str | None = None,
-                image_tag: str | None = None, wait: bool = True) -> int:
+                image_tag: str | None = None, wait: bool = True, bedrock_budget: float | None = None) -> int:
     from botocore.exceptions import ClientError
 
     cfg = Config.load()
@@ -1267,7 +1426,7 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
     except ClientError as error:
         raise KrError("Can't read the published agent image "
                       f"({error.response.get('Error', {}).get('Code', 'error')}). Ask your lead to run "
-                      "`kr admin build-image`, or to give you read access to it.") from None
+                      "`ns admin build-image`, or to give you read access to it.") from None
     if image_tag:  # roll back (or forward) to a specific build instead of the latest
         image = pinned_image_uri(image, image_tag)
         verify_image_exists(session, image)
@@ -1276,7 +1435,7 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
         if running is not None and target is not None and target < running:
             raise KrError(f"Your runtime is on build-{running}, which is newer than the published build-{target}. "
                           f"Nothing was changed. To move to build-{target} anyway, run "
-                          f"`kr upgrade --image build-{target}`.")
+                          f"`ns upgrade --image build-{target}`.")
     current = _stack_parameters(session, names.stack)
     check_lifetime(current.get("MaxLifetimeSeconds"), current.get("JobTimeoutSeconds"))
     say(f"Moving your runtime to {image} [{describe_image(session, image)}]...")
@@ -1284,22 +1443,25 @@ def cmd_upgrade(profile: str | None, region: str | None, aws_access: str | None 
     if aws_access:
         changes["AwsAccess"] = aws_access
     if monthly_budget is not None or budget_email is not None:
-        changes.update(cost_guardrail_params(monthly_budget, budget_email, _stack_parameters(session, names.stack)))
+        changes.update(cost_guardrail_params(monthly_budget, budget_email, current))
+    if bedrock_budget is not None:
+        email = changes.get("BudgetAlertEmail", current.get("BudgetAlertEmail", ""))
+        changes.update(bedrock_budget_params(bedrock_budget, email))
     if not wait:
         result = _deploy_developer(session, names, changes, wait=False)
         if not getattr(result, "changed", True):
             say(f"Already up to date: stack {names.stack} already uses {image}. No update was started.")
             return 0
         say(f"Update started for stack {names.stack} (target image {image}). It takes about 4-5 minutes.")
-        say(f"Check progress with `kr doctor` or `{stack_progress_command(names.stack, session.region_name)}`.")
-        say("Log retention is set by the next `kr upgrade` without --no-wait.")
+        say(f"Check progress with `ns doctor` or `{stack_progress_command(names.stack, session.region_name)}`.")
+        say("Log retention is set by the next `ns upgrade` without --no-wait.")
         return 0
     result = _deploy_developer(session, names, changes)
     if not getattr(result, "changed", True):
         say("Nothing to change: your runtime is already up to date.")
         return 0
     _wait_runtime_image(session, cfg.runtime_arn, image)
-    say("Done. New sessions use the new image; stop the current one with `kr stop` to switch now.")
+    say("Done. New sessions use the new image; stop the current one with `ns stop` to switch now.")
     return 0
 
 
@@ -1326,7 +1488,7 @@ def _check_stack_is_yours(session: boto3.Session, names: Names) -> None:
     if owner and owner != identity_name(session):
         raise KrError(f"Stack {names.stack} belongs to another person ({owner}), not to you. Nothing was "
                       "deleted. If your settings are out of date, fix or remove them; if you were that "
-                      "person under an old login name, run `kr onboard --takeover` first.")
+                      "person under an old login name, run `ns onboard --takeover` first.")
 
 
 def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, yes: bool,
@@ -1413,7 +1575,7 @@ def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, ye
     if delete_files and not stack_deleted and not force_files:
         # The runtime may still be running and writing to this storage; the files are the only copy.
         say(f"  Kept the files under agents/users/{cfg.developer}/ and exchange/{cfg.developer}/ because "
-            f"stack {names.stack} was not deleted. Run `kr offboard --delete-files` again once it is gone.")
+            f"stack {names.stack} was not deleted. Run `ns offboard --delete-files` again once it is gone.")
     elif delete_files:
         s3 = session.client("s3")
         for prefix in (f"agents/users/{cfg.developer}/", f"exchange/{cfg.developer}/"):
@@ -1424,7 +1586,7 @@ def cmd_offboard(profile: str | None, region: str | None, delete_files: bool, ye
                     raise KrError(f"{len(errors)} objects could not be deleted (first: {errors[0]})")
             attempt(f"files under {prefix}", purge)
     if problems:
-        say(f"\nOffboarding is incomplete ({len(problems)} problem(s)). Fix the cause and run `kr offboard` again; "
+        say(f"\nOffboarding is incomplete ({len(problems)} problem(s)). Fix the cause and run `ns offboard` again; "
             "your local settings were kept for that.")
         return 1
     for file in ("config.json", "state.json"):

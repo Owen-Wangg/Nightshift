@@ -2,7 +2,7 @@
 
 Researched 2026-12-08 from vendor documentation only. Every product claim has a source URL. Anything I could not confirm is marked **UNVERIFIED**. Vendor pages change often and some of these are beta, so recheck before deciding. Nothing in this repository's code was changed or run.
 
-The baseline is `kr` (README.md, [docs/user-guide.md](../user-guide.md), [docs/deployment-guide.md](../deployment-guide.md)): each developer gets a runtime in the team's own AWS account, and `kr run` pushes work to an `agent/*` branch.
+The baseline is `kr` (README.md, [docs/user-guide.md](../user-guide.md), [docs/deployment-guide.md](../deployment-guide.md)): each developer gets a runtime in the team's own AWS account, and `ns run` pushes work to an `agent/*` branch.
 
 ## 1. GitHub Copilot coding agent ("Copilot in the cloud" / cloud agent)
 
@@ -70,18 +70,18 @@ Sources: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-h
 
 ## 6. Comparison against `kr` (self-hosted AgentCore runner)
 
-`kr` facts come from this repository: README.md, docs/user-guide.md (limits table, `kr fan`), docs/deployment-guide.md (session lifecycle, cost).
+`kr` facts come from this repository: README.md, docs/user-guide.md (limits table, `ns fan`), docs/deployment-guide.md (session lifecycle, cost).
 
 | | Copilot cloud agent | Codex cloud | Claude Code cloud / Actions | Devin | AgentCore, generic | `kr` runner |
 |---|---|---|---|---|---|---|
 | Runs where | GitHub cloud sandbox, Actions runner or remote env | OpenAI cloud env (host UNVERIFIED) | Anthropic VM; your runner (self-hosted env, Team/Enterprise beta); Actions workflow | Cognition cloud; Enterprise VPC option (details UNVERIFIED) | Your AWS account | Your AWS account, one microVM runtime per developer |
 | Data control | Org firewall allowlist, content exclusions; chat kept 28 days or account life | Network allowlist, secrets; retention UNVERIFIED | Commercial: no training, 30-day retention; self-hosted env keeps code in your network | SSO, SCIM, isolation (Enterprise); retention UNVERIFIED | Full: your IAM, VPC, KMS options, logs | Job logs and files in your S3 bucket; prompts go to Kiro (terms outside this repo, UNVERIFIED) |
 | Pricing model | Seat plan + vCPU/GiB-second sandbox meters + AI credits | ChatGPT plan allowance + credits | Plan usage limits, no VM charge; Actions: API key or token | $20 / $80 / $200 per month plans, credits, Enterprise custom | Per-second consumption, or EC2 + fee | AWS runtime usage + NAT + S3, plus Kiro credits billed outside AWS |
-| Parallelism | One branch and PR per task; task cap UNVERIFIED | Separate workspace per task; cap UNVERIFIED | Many sessions, shared rate limits | Up to 150 sessions; 2-4 in Free mode | One microVM per session; quota UNVERIFIED | `kr fan --new-session` gives each group of up to 3 jobs its own microVM |
+| Parallelism | One branch and PR per task; task cap UNVERIFIED | Separate workspace per task; cap UNVERIFIED | Many sessions, shared rate limits | Up to 150 sessions; 2-4 in Free mode | One microVM per session; quota UNVERIFIED | `ns fan --new-session` gives each group of up to 3 jobs its own microVM |
 | BYO account | No (Actions self-hosted runners only) | UNVERIFIED | Self-hosted env or Actions; `--cloud` not with Bedrock | Enterprise VPC only | Yes | Yes (required) |
 | Repo hosts | GitHub only | GitHub, GitLab | GitHub (GHES on Team/Enterprise) | GitHub, GitLab, Bitbucket, custom | Any | GitHub (token-based) |
 | Time limits | 59 min on Actions | UNVERIFIED | UNVERIFIED | UNVERIFIED | 8 h session, 15 min idle default | 7 h 30 min job, 8 h session, 1 h idle default |
-| Setup effort | Low | Low | Low (web), medium (self-hosted env) | Low | High, build it all | Medium: admin deploys base stack and image once, then each developer runs `kr onboard` |
+| Setup effort | Low | Low | Low (web), medium (self-hosted env) | Low | High, build it all | Medium: admin deploys base stack and image once, then each developer runs `ns onboard` |
 
 Takeaways, limited to what the sources show:
 

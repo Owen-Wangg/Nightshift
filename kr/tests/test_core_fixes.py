@@ -52,7 +52,7 @@ def test_main_reports_aws_errors_without_a_traceback(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_dispatch", boom)
     monkeypatch.delenv("KR_DEBUG", raising=False)
     assert cli.main(["status"]) == 2
-    assert "kr: NoSuchBucket" in capsys.readouterr().err
+    assert "ns: NoSuchBucket" in capsys.readouterr().err
     monkeypatch.setenv("KR_DEBUG", "1")
     with pytest.raises(ClientError):
         cli.main(["status"])

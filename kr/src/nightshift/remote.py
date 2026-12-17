@@ -115,7 +115,7 @@ async def _within(awaitable, what: str, timeout: float | None = None, phase: str
 def _timeout_message(what: str, timeout: float, phase: str, elapsed: float) -> str:
     return (f"Couldn't {what} within {timeout:g} seconds (the {phase} step waited {elapsed:.1f} s). "
             "The runtime did not answer in time. Try again. Jobs that already started keep running; "
-            "check them with `kr status`.")
+            "check them with `ns status`.")
 
 
 def ready_marker(token: str) -> str:
@@ -574,7 +574,7 @@ class Remote:
             raise KrError(f"The connection to the runtime failed ({type(error).__name__}: {error}).") from error
         if flt.rc is None:
             raise KrError("The connection to the runtime closed before the command finished. "
-                          "If it was a job, it is still running: check `kr status`.")
+                          "If it was a job, it is still running: check `ns status`.")
         return flt.rc, flt.text
 
     async def _open_shell(self, open_timeout: float):

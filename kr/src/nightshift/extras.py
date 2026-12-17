@@ -80,7 +80,7 @@ def cmd_cancel(ctx, job_ref: str | None) -> int:
     job = ctx.state.find_job(job_ref)
     if session_ended(ctx.state, job.session, ctx.cfg.idle_timeout, time.time()):
         say(f"Job {job.id[-4:]}: its session has ended, so nothing is running. "
-            "kr did not start a session to check.")
+            "ns did not start a session to check.")
         return 0
     if _exit_code_in_s3(ctx, job.id):
         say(f"Job {job.id[-4:]} had already finished.")
@@ -89,7 +89,7 @@ def cmd_cancel(ctx, job_ref: str | None) -> int:
         _, out = remote.run(cancel_script(job.id))
     if "KR_CANCELLED" in out:
         say(f"Sent SIGTERM to job {job.id[-4:]}. It saves its work and finishes with exit 143 within seconds. "
-            f"Check with: kr status")
+            f"Check with: ns status")
         return 0
     if "KR_FINISHED" in out:
         say(f"Job {job.id[-4:]} had already finished.")
@@ -107,7 +107,7 @@ def job_matches(job: dict, running: bool, failed: bool) -> bool:
     state = str(job.get("state") or "")
     if state.startswith("finished:"):
         state = state.replace("finished:", "exit ")
-    return (running and state == "running") or (
+    return (running and state in ("running", "stale")) or (
         failed and (state == "stopped" or (state.startswith("exit ") and state != "exit 0")))
 
 
@@ -118,8 +118,21 @@ def cmd_status(ctx, running: bool = False, failed: bool = False, as_json: bool =
     if not (running or failed):
         return c.cmd_status(ctx, as_json=as_json) if as_json else c.cmd_status(ctx)
     what = " or ".join(name for name, on in (("running", running), ("failed", failed)) if on)
-    return c.cmd_status(ctx, select=lambda job: job_matches(job, running, failed), as_json=as_json,
-                        none_note=f"No {what} jobs among the latest ones. Plain `kr status` lists all.")
+    hidden = []  # stale jobs a --failed-only listing leaves out (they may still be running)
+
+    def select(job: dict) -> bool:
+        if job_matches(job, running, failed):
+            return True
+        if failed and not running and job.get("state") == "stale":
+            hidden.append(job)
+        return False
+
+    code = c.cmd_status(ctx, select=select, as_json=as_json,
+                        none_note=f"No {what} jobs among the latest ones. Plain `ns status` lists all.")
+    if hidden:
+        say(f"{len(hidden)} stale job(s) not shown: no recent heartbeat, so they may still be running. "
+            "`ns status --running` includes them.")
+    return code
 
 
 # ------------------------------------------------------------------ kr completion
@@ -204,7 +217,7 @@ def local_changes_warning(cwd=None) -> str | None:
     if unpushed:
         parts.append(f"{unpushed} unpushed commit(s)")
     return (f"Warning: you have {' and '.join(parts)}. They are not sent: the agent works from the GitHub copy of "
-            "the branch. Push first, or use `kr exec` to run a command on your local changes.")
+            "the branch. Push first, or use `ns exec` to run a command on your local changes.")
 
 
 def warn_local_changes(repo_arg: str | None) -> None:
@@ -231,6 +244,9 @@ def cmd_migrate(apply: bool) -> int:
     from .config import atomic_write, atomic_write_bytes, legacy_config_dir, new_config_dir
 
     old, new = legacy_config_dir(), new_config_dir()
+    if os.environ.get("KR_CONFIG_DIR"):
+        say(f"Note: KR_CONFIG_DIR is set ({os.environ['KR_CONFIG_DIR']}), so ns reads that folder, not {new}. "
+            f"The copy below fills {new} only; unset KR_CONFIG_DIR to use it.")
     if not old.is_dir():
         say(f"Nothing to migrate: {old} does not exist.")
         return 0
@@ -248,21 +264,27 @@ def cmd_migrate(apply: bool) -> int:
     if conflict in differ:
         raise KrError(f"{conflict} already exists and differs from {old / 'config.json'}. Nothing was copied. "
                       "Compare the two files, keep the one you want in ~/.nightshift (or remove the other by hand), "
-                      "then run `kr migrate` again.")
+                      "then run `ns migrate` again.")
     for src, target in todo:
         say(f"{'copy' if apply else 'would copy'}: {src} -> {target}")
     for target in differ:
         say(f"keep (already in {new} and different, not overwritten): {target}")
     note = old / _MIGRATED_NOTE
     if apply:
-        for src, target in todo:
-            atomic_write_bytes(target, src.read_bytes(), os.stat(src).st_mode & 0o777)
+        try:
+            for src, target in todo:
+                atomic_write_bytes(target, src.read_bytes(), os.stat(src).st_mode & 0o777)
+        except OSError as error:
+            raise KrError(f"Couldn't copy to {new}: {error}. Check that the folder is writable, then run "
+                          "`ns migrate --apply` again.") from error
+        todo_note = False
         if not note.exists():
-            atomic_write(note, f"Settings were copied to {new} by `kr migrate`. This folder is no longer used once "
-                               f"{new} exists, and kr never deletes it; you may remove it yourself.\n")
-            todo_note = True
-        else:
-            todo_note = False
+            try:
+                atomic_write(note, f"Settings were copied to {new} by `ns migrate`. This folder is no longer used once "
+                                   f"{new} exists, and ns never deletes it; you may remove it yourself.\n")
+                todo_note = True
+            except OSError as error:  # a read-only old folder: the copy itself worked
+                say(f"Note: {old} is read-only, so no note was left there ({error.strerror or error}).")
         if not todo and not todo_note:
             say(f"Already migrated: {new} has every file from {old}. Nothing changed.")
         else:
@@ -270,6 +292,6 @@ def cmd_migrate(apply: bool) -> int:
     elif not todo and note.exists():
         say(f"Already migrated: {new} has every file from {old}. Nothing to change.")
     else:
-        say(f"Dry run: {len(todo)} file(s) would be copied. Run `kr migrate --apply` to copy them.")
+        say(f"Dry run: {len(todo)} file(s) would be copied. Run `ns migrate --apply` to copy them.")
     say("No AWS calls were made: stack names, the bucket and the runtime are unchanged.")
     return 0

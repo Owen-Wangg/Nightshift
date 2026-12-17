@@ -113,6 +113,7 @@ def test_deploy_base_keeps_the_network_settings_it_was_created_with(monkeypatch)
     sts = MagicMock()
     sts.get_caller_identity.return_value = {"Account": "123456789012"}
     monkeypatch.setattr(p, "make_session", lambda *a: session_with(sts=sts))
+    monkeypatch.setattr(p, "activate_cost_tags", lambda session: True)
     p.admin_deploy_base(None, None, "kr")
     assert seen["params"] == {"Prefix": "kr", "VpcCidr": None, "LogRetentionDays": None}
 
@@ -620,7 +621,7 @@ def test_store_keys_tolerates_an_existing_identity_but_not_other_validation_erro
 def test_prompt_keys_reads_the_environment_without_asking(monkeypatch, capsys):
     monkeypatch.setenv("KR_KIRO_API_KEY", "kiro")
     monkeypatch.setenv("KR_GITHUB_TOKEN", "gh")
-    monkeypatch.setattr(p, "check_github_token", lambda token: ("Jane", "2030-01-01"))
+    monkeypatch.setattr(p, "check_github_token", lambda token, retry="": ("Jane", "2030-01-01"))
     assert p._prompt_keys("someone-else") == ("kiro", "gh", "Jane", "2030-01-01")
     err = capsys.readouterr().err
     assert "expires 2030-01-01" in err and "configured as GitHub user someone-else" in err
@@ -631,7 +632,7 @@ def test_prompt_keys_asks_when_the_environment_is_empty(monkeypatch):
     monkeypatch.delenv("KR_GITHUB_TOKEN", raising=False)
     answers = iter(["kiro", "gh"])
     monkeypatch.setattr(p.getpass, "getpass", lambda prompt: next(answers))
-    monkeypatch.setattr(p, "check_github_token", lambda token: ("jane", None))
+    monkeypatch.setattr(p, "check_github_token", lambda token, retry="": ("jane", None))
     assert p._prompt_keys("jane") == ("kiro", "gh", "jane", None)
 
 
@@ -701,6 +702,7 @@ def onboarding(monkeypatch, tmp_path):
     monkeypatch.setattr(p, "stack_outputs", lambda *a: {"BucketName": "bkt"})
     monkeypatch.setattr(p, "_prompt_keys", lambda hint, **kw: ("kiro", "gh", "jane", None))
     monkeypatch.setattr(p, "store_keys", lambda *a: done["stored"].append(a[2:4]))
+    monkeypatch.setattr(p, "check_key_providers", lambda *a: None)
     monkeypatch.setattr(p, "_git_config", lambda key: None)
     monkeypatch.setattr(p, "ensure_log_retention", lambda *a: done.__setitem__("retention", done["retention"] + 1))
     monkeypatch.setattr(p, "deploy_stack", lambda session, stack, template, params, tags, **kw:
@@ -745,7 +747,7 @@ def test_onboard_needs_a_region(onboarding):
 
 def test_onboard_needs_a_published_image_and_stores_nothing_without_one(onboarding):
     onboarding["ssm"].get_parameter.side_effect = onboarding["ssm"].exceptions.ParameterNotFound()
-    with pytest.raises(KrError, match="kr admin build-image"):
+    with pytest.raises(KrError, match="ns admin build-image"):
         p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
     assert onboarding["stored"] == [] and onboarding["deploys"] == []
 
@@ -806,7 +808,7 @@ def test_upgrade_can_change_aws_access_and_prefers_command_line_profile(monkeypa
 
 def test_upgrade_needs_a_configured_machine(monkeypatch, tmp_path):
     monkeypatch.setenv("KR_CONFIG_DIR", str(tmp_path / "none"))
-    with pytest.raises(KrError, match="kr onboard"):
+    with pytest.raises(KrError, match="ns onboard"):
         p.cmd_upgrade(None, None)
 
 
@@ -839,7 +841,7 @@ def test_upgrade_no_wait_starts_the_update_and_says_how_to_check(monkeypatch, tm
     assert p.cmd_upgrade(None, None, wait=False) == 0
     assert call(cf, "update_stack")["Parameters"][0]["ParameterValue"] == "img:build-5"
     err = capsys.readouterr().err
-    assert "kr-dev-jane-doe" in err and "img:build-5" in err and "kr doctor" in err
+    assert "kr-dev-jane-doe" in err and "img:build-5" in err and "ns doctor" in err
     assert "aws cloudformation describe-stacks --stack-name kr-dev-jane-doe" in err
 
 
@@ -856,9 +858,9 @@ def test_no_wait_flag_reaches_cmd_upgrade(monkeypatch):
     got = {}
     monkeypatch.setattr(p, "cmd_upgrade", lambda *a: got.update(args=a) or 0)
     assert cli.main(["upgrade", "--no-wait"]) == 0
-    assert got["args"][-1] is False
+    assert got["args"][6] is False
     cli.main(["upgrade"])
-    assert got["args"][-1] is True
+    assert got["args"][6] is True
 
 
 def test_interrupting_the_wait_says_the_update_keeps_running(monkeypatch, capsys):
@@ -1144,7 +1146,7 @@ def test_short_names_still_satisfy_the_template_pattern(raw, expected):
 
 
 def test_reonboarding_keeps_the_cost_guardrails_of_the_existing_stack(onboarding):
-    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False, yes=True)
     params = onboarding["deploys"][0][1]
     assert params["MonthlyBudgetUsd"] is None and params["BudgetAlertEmail"] is None
     assert params["ActivityAlarmGbHours"] is None
@@ -1693,7 +1695,7 @@ def test_build_image_on_a_dirty_tree_keeps_the_dirty_tag_when_allowed(tmp_path, 
 
 def test_upgrade_does_not_delete_a_failed_stack_it_cannot_recreate():
     cf = FakeCloudFormation("ROLLBACK_COMPLETE")
-    with pytest.raises(KrError, match="kr onboard"):
+    with pytest.raises(KrError, match="ns onboard"):
         p.deploy_stack(session_with(cloudformation=cf), "s", "{}", {"DeveloperName": None, "ImageUri": "i"}, {})
     assert cf.calls == []
 
@@ -1760,7 +1762,7 @@ def test_a_failed_first_deploy_tells_the_user_to_run_onboard_again(onboarding, m
     with pytest.raises(KrError):
         p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
     captured = capsys.readouterr()
-    assert "Run `kr onboard` again" in captured.out + captured.err
+    assert "Run `ns onboard` again" in captured.out + captured.err
 
 
 # ---- onboarding: Region, base stack, identity, budget, Bedrock parameters, GitHub reachability
@@ -1793,7 +1795,7 @@ def test_onboard_without_a_base_stack_says_what_to_do(onboarding, monkeypatch):
         raise KrError("Stack kr-base doesn't exist in ca-central-1.")
 
     monkeypatch.setattr(p, "stack_outputs", missing)
-    with pytest.raises(KrError, match="kr admin deploy-base.*kr admin build-image.*ask your lead"):
+    with pytest.raises(KrError, match="ns admin deploy-base.*ns admin build-image.*ask your lead"):
         p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
 
 
@@ -1817,7 +1819,7 @@ def _terminal(monkeypatch, answers):
 
 def test_onboard_asks_for_a_budget_with_a_suggestion(onboarding, monkeypatch):
     _terminal(monkeypatch, ["", "me@ubc.ca"])
-    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False, yes=True)
     params = onboarding["deploys"][0][1]
     assert params["MonthlyBudgetUsd"] == "100" and params["BudgetAlertEmail"] == "me@ubc.ca"
 
@@ -1827,7 +1829,7 @@ def test_onboard_never_asks_when_a_budget_exists(onboarding, monkeypatch):
     monkeypatch.setattr(p, "_stack_status", lambda *a: "CREATE_COMPLETE")
     monkeypatch.setattr(p, "_stack_tags", lambda *a: {p.IDENTITY_TAG: "jane-doe"})
     monkeypatch.setattr(p, "_stack_parameters", lambda *a: {"MonthlyBudgetUsd": "50", "BudgetAlertEmail": "a@b.ca"})
-    p.cmd_onboard(None, None, "kr", None, 1024, 600, False)
+    p.cmd_onboard(None, None, "kr", None, 1024, 600, False, yes=True)
     params = onboarding["deploys"][0][1]
     assert params["MonthlyBudgetUsd"] is None and params["BudgetAlertEmail"] is None
 

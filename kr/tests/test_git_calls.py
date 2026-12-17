@@ -460,7 +460,7 @@ def test_repo_root_outside_a_repository_still_asks_git_and_keeps_the_message(tmp
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
-    with pytest.raises(KrError, match="This isn't a git repository. Run kr from inside one."):
+    with pytest.raises(KrError, match="This isn't a git repository. `cd` into a repo or `git clone` one first."):
         gitlocal.repo_root()
 
 

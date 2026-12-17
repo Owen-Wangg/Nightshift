@@ -608,13 +608,25 @@ DEFAULT_MAX_FAN_JOBS = 8
 _FAN_ROLE_PREFIX = re.compile(r"^(" + "|".join(ROLE_CHOICES) + r"):\s*", re.IGNORECASE)
 
 
+def decode_prompt_bytes(raw: bytes, label: str) -> str:
+    """Prompt text from bytes: UTF-8 (a byte order mark is dropped) or UTF-16 with a byte order mark, which
+    Windows PowerShell 5.1 writes for `>` and `Out-File`. Anything else asks for UTF-8."""
+    try:
+        if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            return raw.decode("utf-16")
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise KrError(f"{label} is not valid UTF-8 text ({error.reason}). Save it as UTF-8 and try again "
+                      "(in PowerShell: `Set-Content -Encoding utf8`).") from error
+
+
 def _read_stdin_text() -> str:
-    """Standard input as UTF-8 text. Only stdout and stderr are switched to UTF-8 on Windows, so stdin is read
-    as bytes (the console code page would garble non-ASCII prompts) and a byte order mark is dropped."""
+    """Standard input as text. Only stdout and stderr are switched to UTF-8 on Windows, so stdin is read
+    as bytes (the console code page would garble non-ASCII prompts); see decode_prompt_bytes."""
     raw = getattr(sys.stdin, "buffer", None)
     if raw is None:
         return sys.stdin.read().lstrip("\ufeff")
-    return raw.read().decode("utf-8-sig")
+    return decode_prompt_bytes(raw.read(), "The input")
 
 
 _FAN_FILES_TAG = re.compile(r"^\[files:([^\]]*)\]\s*", re.IGNORECASE)
@@ -633,10 +645,13 @@ def read_fan_lines(prompt_file: str, max_jobs: int) -> list[tuple[str | None, tu
         raise KrError("--max-jobs must be at least 1.")
     try:
         # utf-8-sig drops the byte order mark that Windows PowerShell 5.1 writes with Set-Content -Encoding utf8.
-        text = _read_stdin_text() if prompt_file == "-" else Path(prompt_file).read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError) as error:
+        text = (_read_stdin_text() if prompt_file == "-"
+                else decode_prompt_bytes(Path(prompt_file).read_bytes(), prompt_file))
+    except OSError as error:
         raise KrError(f"Can't read {prompt_file}: {error}") from error
     lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()  # a trailing blank line (an editor's final newline, a here-string) is not a prompt
     if not lines:
         raise KrError(f"{prompt_file} has no prompts. Put one prompt per line.")
     entries: list[tuple[str | None, tuple[str, ...], str]] = []
@@ -1399,17 +1414,15 @@ def handoff_hint(job_id: str, record: dict) -> str:
 
 
 def print_handoff_hint(job_id: str, record: dict, cfg: Config | None = None) -> None:
-    """One hint line on stderr: what stopped the job and the command that continues it on the other engine.
+    """One hint line on the progress stream: what stopped the job and the command that continues it on the other engine.
     With cfg, an engine the developer did not set up is not offered; the line says how to add it."""
     message = str(record.get("message") or record["reason"])[:100]
     other = other_engine(record["engine"])
     if cfg is not None and other not in developer_engines(cfg):
         fix = "kr keys" if other == "kiro" else "kr onboard"
-        print(f"Job {job_id[-4:]} stopped: {message}. The {other} engine isn't set up for you; `{fix}` adds it.",
-              file=sys.stderr, flush=True)
+        say(f"Job {job_id[-4:]} stopped: {message}. The {other} engine isn't set up for you; `{fix}` adds it.")
         return
-    print(f"Job {job_id[-4:]} stopped: {message}. Continue on {other}: "
-          f"{handoff_hint(job_id, record)}", file=sys.stderr, flush=True)
+    say(f"Job {job_id[-4:]} stopped: {message}. Continue on {other}: {handoff_hint(job_id, record)}")
 
 
 def _interactive() -> bool:
@@ -1441,8 +1454,7 @@ def _offer_handoff(ctx: Context, job_id: str) -> int | None:
 
 
 def _print_stop_reason(job_id: str, record: dict) -> None:
-    print(f"Job {job_id[-4:]} stopped: {str(record.get('message') or record['reason'])[:100]}.",
-          file=sys.stderr, flush=True)
+    say(f"Job {job_id[-4:]} stopped: {str(record.get('message') or record['reason'])[:100]}.")
 
 
 def _after_start(ctx: Context, remote: Remote, job_id: str, background: bool, follow_up: bool,
@@ -2007,6 +2019,10 @@ def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
     if not settled:
         say(f"\nThe job just ended and its log was still being copied to S3, so the end may be missing. "
             f"Run kr logs {job_id[-4:]} again in a minute.")
+    with contextlib.suppress(Exception):  # the cost line is a courtesy: it never changes the log or the exit code
+        cost = cost_text(read_job_result(s3, bucket, prefix))
+        if cost != "-":
+            say(f"\nCost: {cost} (estimate from tokens; your AWS bill is the final word)")
     return exit_status(code.strip())
 
 
@@ -2068,6 +2084,185 @@ def _age(timestamp: str) -> str:
     return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h" if minutes < 2880 else f"{minutes // 1440}d"
 
 
+_RESULT_NUMBER_KEYS = ("exit_code", "blocked", "engine_retries")
+
+
+def _plain_text(value, limit: int) -> str:
+    """Untrusted text (a prompt, a repo name, a guard message) without terminal escapes or control characters."""
+    from .wait import _ANSI, _CONTROL
+
+    return " ".join(_CONTROL.sub("", _ANSI.sub("", str(value))).split())[:limit]
+
+
+def _number(value, integer: bool = False):
+    """The finite non-negative number, else None (bool is not a number here)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        return None
+    return int(value) if integer else value
+
+
+def _clean_result(raw) -> dict | None:
+    """The few result.json fields `ns status` shows, each checked: exit_code, duration_s, cost_usd, cost_source,
+    reason, blocked, guard_msg, engine_retries, status, branch, max_usd. None when raw is not a dict."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict = {}
+    for key in _RESULT_NUMBER_KEYS:
+        value = _number(raw.get(key), True)
+        if value is not None:
+            out[key] = value
+    for key in ("duration_s", "cost_usd", "max_usd"):
+        value = _number(raw.get(key))
+        if value is not None:
+            out[key] = value
+    if "cost_usd" in out:
+        out["cost_source"] = raw.get("cost_source") if raw.get("cost_source") == "reported" else "unknown"
+    for key, limit in (("reason", 80), ("guard_msg", 80), ("status", 20), ("branch", 80)):
+        if isinstance(raw.get(key), str) and raw[key]:
+            out[key] = _plain_text(raw[key], limit)
+    return out
+
+
+def read_job_result(s3, bucket: str, prefix: str) -> dict | None:
+    """The finished job's result.json (`result-live` first, as `ns office` and `ns merge` read it), reduced to
+    what status shows (see _clean_result). None when there is no usable file."""
+    try:
+        data = json.loads(_s3_first(s3, bucket, prefix, ("result-live", "result.json")) or "")
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    began, ended = _number(data.get("began_at")), _number(data.get("ended_at"))
+    duration = ended - began if began is not None and ended is not None and ended >= began else None
+    if duration is None and _number(usage.get("duration_ms")) is not None:
+        duration = usage["duration_ms"] / 1000
+    counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+    guard = counts.get("guard") if isinstance(counts.get("guard"), list) else []
+    first = guard[0] if guard and isinstance(guard[0], dict) else {}
+    return _clean_result({
+        "exit_code": data.get("exit_code"), "duration_s": duration, "cost_usd": usage.get("cost_usd"),
+        "cost_source": usage.get("cost_source"), "reason": data.get("reason"), "blocked": counts.get("blocked"),
+        "guard_msg": first.get("msg"), "engine_retries": data.get("engine_retries"),
+        "status": data.get("status"), "branch": data.get("branch")})
+
+
+def cost_text(result: dict | None) -> str:
+    """`~$0.42` for a priced job, `-` when the cost is unknown (still running, Kiro, no result line)."""
+    if result and result.get("cost_source") == "reported" and result.get("cost_usd") is not None:
+        return f"~${result['cost_usd']:.2f}"
+    return "-"
+
+
+def duration_text(seconds: float | None) -> str:
+    """`9s`, `4m12s` or `1h02m`; `-` when unknown."""
+    if seconds is None or seconds < 0:
+        return "-"
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m{seconds % 60:02d}s"
+    return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
+
+
+_ENGINE_STOP_TEXT = {"kiro-credits": "Kiro credits used up", "kiro-throttle": "Kiro throttled the job",
+                     "kiro-auth": "Kiro sign-in failed", "bedrock-throttle": "throttled by Bedrock",
+                     "bedrock-quota": "Bedrock quota used up", "bedrock-denied": "Bedrock access denied"}
+
+
+def failure_info(job: dict) -> tuple[str, str] | None:
+    """(code, one line) saying why a job failed, or None for a job that did not fail (running, exit 0, unknown).
+    The first rule that fits wins: engine stopped it, spend cap, timeout (124), session ended (125 or no exit
+    code), commits not pushed (5), setup guard (6), cancelled (>=128), guard blocks, work not saved, a failed
+    exec command, else the exit code."""
+    state = str(job.get("state") or "")
+    result = job.get("result") or {}
+    if state == "stopped":
+        code = None
+    elif state.startswith("finished:") and state != "finished:0":
+        try:
+            code = int(state.split(":", 1)[1])
+        except ValueError:
+            return "exit", f"exit {_plain_text(state.split(':', 1)[1], 12)}"
+    else:
+        return None
+    retries = result.get("engine_retries") or 0
+    stopped = job.get("engine_unavailable")
+    if isinstance(stopped, dict) and stopped.get("reason") in _STATE_MARKERS:
+        text = _ENGINE_STOP_TEXT.get(stopped["reason"], "the engine stopped the job")
+        if retries and "throttle" in stopped["reason"]:
+            text += f" after {retries} {'retry' if retries == 1 else 'retries'}"
+        return "engine_unavailable", text
+    if result.get("reason") == "budget-exceeded":
+        cap = result.get("max_usd")
+        return "budget", f"hit the ${cap:g} spend cap (--max-usd)" if cap else "hit the spend cap (--max-usd)"
+    if code == 124:
+        return "timeout", "timed out (job time limit)"
+    if code is None or code == 125:
+        return "session_ended", "session ended before the job finished"
+    branch = result.get("branch")
+    if code == 5:
+        return "unpushed", "commits not pushed" + (f"; saved to {branch}" if branch else "")
+    if code == 6:
+        return "setup_guard", "setup guard stopped the job"
+    if code >= 128:
+        return "cancelled", "cancelled"
+    if result.get("blocked"):
+        msg = result.get("guard_msg")
+        return "guard_blocked", (f"guard blocked {result['blocked']} command(s)" + (f": {msg[:40]}" if msg else ""))
+    if result.get("status") == "failed":
+        return "work_not_saved", "work not saved" + (f": {result['reason']}" if result.get("reason") else "")
+    if job.get("mode") == "exec":
+        return "command_failed", f"command exited {code}"
+    return "exit", f"exit {code}"
+
+
+def failure_reason(job: dict) -> str | None:
+    """One line saying why the job failed (see failure_info), or None."""
+    info = failure_info(job)
+    return info[1] if info else None
+
+
+def _job_run_seconds(job: dict, now: float) -> float | None:
+    """How long a job ran (finished: from result.json), or has run so far (running: since its start)."""
+    result = job.get("result") or {}
+    if result.get("duration_s") is not None:
+        return result["duration_s"]
+    if job.get("state") == "running":
+        started = _utc_seconds(job.get("started_at") or "")
+        return now - started if started else None
+    return None
+
+
+def _job_exit_code(job: dict) -> int | None:
+    state = str(job.get("state") or "")
+    if state.startswith("finished:"):
+        with contextlib.suppress(ValueError):
+            return int(state.split(":", 1)[1])
+    return (job.get("result") or {}).get("exit_code")
+
+
+def _day_total(jobs: list[dict]) -> str | None:
+    """`Today: $0.44 across 2 jobs; 1 not priced` over the listed jobs started on the local date, else None."""
+    today = time.strftime("%Y-%m-%d")
+    total, priced, unpriced = 0.0, 0, 0
+    for job in jobs:
+        started = _utc_seconds(job.get("started_at") or "")
+        if not started or time.strftime("%Y-%m-%d", time.localtime(started)) != today:
+            continue
+        result = job.get("result") or {}
+        if result.get("cost_source") == "reported" and result.get("cost_usd") is not None:
+            total += result["cost_usd"]
+            priced += 1
+        else:
+            unpriced += 1
+    if not priced and not unpriced:
+        return None
+    return (f"Today: ${total:.2f} across {priced} job{'' if priced == 1 else 's'}; {unpriced} not priced "
+            "(estimate from tokens; Kiro and running jobs have no figure)")
+
+
 def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
     """One job row (same fields as `kr-remote status`) from its synced folder, or None when the folder has
     no readable spec.json (`kr-remote status` skips those too)."""
@@ -2102,10 +2297,19 @@ def _job_from_s3(s3, bucket: str, prefix: str, now: float) -> dict | None:
             if last and now - last > SESSION_MAX_SECONDS + HEARTBEAT_STALE_SECONDS:
                 state = "stopped"
     ends_at = _time_limit_end(get("time-limit-live")) if state == "running" else None
+    result = None
+    if state.startswith("finished:"):
+        try:
+            result = read_job_result(s3, bucket, prefix)
+        except (BotoCoreError, ClientError):
+            result = None  # cost and reason are a courtesy: the row stays without them
+        if result is not None and isinstance(spec.get("max_usd"), (int, float)):
+            result = _clean_result({**result, "max_usd": spec["max_usd"]})
     slug = repo.get("slug") if isinstance(repo, dict) else None
     return {"id": prefix.rstrip("/").rsplit("/", 1)[-1], **({"ends_at": ends_at} if ends_at else {}), "mode": mode if isinstance(mode, str) else None, "engine": engine,
             "repo": slug if isinstance(slug, str) else None,
             "summary": summary[:120],
+            **({"result": result} if result else {}),
             "started_at": _started_from_id(prefix) or (get("started_at") or "").strip(), "state": state}
 
 
@@ -2204,12 +2408,15 @@ def _clean_rows(rows) -> list[dict]:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("id", "state")):
             continue
         started = row.get("started_at")
-        clean.append({"id": row["id"], "state": row["state"], "started_at": started if isinstance(started, str) else "",
+        result = _clean_result(row.get("result"))
+        clean.append({"id": _plain_text(row["id"], 80), "state": row["state"],
+                      "started_at": started if isinstance(started, str) else "",
+                      **({"result": result} if result else {}),
                       **({"engine": row["engine"]} if row.get("engine") in ("kiro", "claude") else {}),
                       "mode": row["mode"] if isinstance(row.get("mode"), str) else None,
                       **({"ends_at": row["ends_at"]} if isinstance(row.get("ends_at"), int) else {}),
-                      "repo": row["repo"] if isinstance(row.get("repo"), str) else None,
-                      "summary": row["summary"] if isinstance(row.get("summary"), str) else ""})
+                      "repo": _plain_text(row["repo"], 120) if isinstance(row.get("repo"), str) else None,
+                      "summary": _plain_text(row["summary"], 120) if isinstance(row.get("summary"), str) else ""})
     return clean
 
 
@@ -2241,6 +2448,23 @@ def _s3_rows_miss_local(ctx: Context, rows: list[dict]) -> bool:
 def _newest_local_job_is_new(ctx: Context) -> bool:
     now = time.time()
     return any(job.session == ctx.state.session and 0 <= now - job.started < _NEW_JOB_SECONDS for job in ctx.state.jobs)
+
+
+def _status_json(job: dict, now: float) -> dict:
+    """One job of `status --json`: the original keys, then (additive) engine, exit_code, duration_s, cost_usd,
+    cost_source, failure_code, failure_reason. Unknown values are null."""
+    result = job.get("result") or {}
+    info = failure_info(job)
+    out = {key: job.get(key) for key in ("id", "state", "mode", "started_at", "repo", "summary")}
+    out["engine"] = job.get("engine")
+    if job.get("engine_unavailable"):
+        out["engine_unavailable"] = job["engine_unavailable"]
+    duration = _job_run_seconds(job, now)
+    out.update(exit_code=_job_exit_code(job), duration_s=round(duration, 1) if duration is not None else None,
+               cost_usd=result.get("cost_usd") if job.get("engine") == "claude" else None,
+               cost_source=result.get("cost_source", "unknown") if job.get("engine") == "claude" else "unknown",
+               failure_code=info[0] if info else None, failure_reason=info[1] if info else None)
+    return out
 
 
 def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: str | None = None) -> int:
@@ -2282,19 +2506,27 @@ def cmd_status(ctx: Context, *, select=None, as_json: bool = False, none_note: s
         shown = [job for job in shown if select(job)]
     _mark_engine_unavailable(ctx, shown)
     if as_json:
-        keys = ("id", "state", "mode", "started_at", "repo", "summary")
-        print(json.dumps([{key: job.get(key) for key in keys} | ({"engine": "claude"} if job.get("engine") == "claude"
-                                                                  else {})
-                          | ({"engine_unavailable": job["engine_unavailable"]} if job.get("engine_unavailable") else {})
-                          for job in shown], indent=2), flush=True)
+        print(json.dumps([_status_json(job, time.time()) for job in shown], indent=2), flush=True)
     elif shown:
+        now = time.time()
         width = max([7] + [len(job["label"]) for job in shown])
-        print(f"{'JOB':<6} {'STATE':<12} {'MODE':<{width}} {'AGE':>4}  {'REPO':<24} SUMMARY", flush=True)
+        reasons = {job["id"]: failure_reason(job) for job in shown}
+        why_head = f" {'':<{60 - 7}}WHY" if any(reasons.values()) else ""
+        print(f"{'JOB':<6} {'STATE':<12} {'MODE':<{width}} {'AGE':>4} {'TIME':>7} {'COST':>7}  {'REPO':<24} SUMMARY{why_head}", flush=True)
         for job in shown:
             state = state_marker(job.get("engine_unavailable")) or job["state"].replace("finished:", "exit ")
             summary = " ".join(job["summary"].split())[:60]
-            print(f"{job['id'][-4:]:<6} {state:<12} {job['label']:<{width}} {_age(job['started_at']):>4}  "
-                  f"{(job['repo'] or '')[:24]:<24} {summary}", flush=True)
+            cost = cost_text(job.get("result")) if job["state"].startswith("finished:") else "-"
+            if job.get("engine") != "claude":
+                cost = "-"
+            why = reasons[job["id"]]
+            tail = f"{summary:<60} {why[:60]}" if why else summary
+            print(f"{job['id'][-4:]:<6} {state:<12} {job['label']:<{width}} {_age(job['started_at']):>4} "
+                  f"{duration_text(_job_run_seconds(job, now)):>7} {cost:>7}  "
+                  f"{(job['repo'] or '')[:24]:<24} {tail}".rstrip(), flush=True)
+        total = _day_total(jobs[:20])
+        if total:
+            print(total, flush=True)
     if select is not None and not shown and none_note:
         say(none_note)
     if not as_json:

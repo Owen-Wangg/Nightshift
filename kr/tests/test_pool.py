@@ -233,7 +233,7 @@ def test_registry_keeps_the_record_when_the_stop_fails(monkeypatch, capsys):
     registry.stop(SID, healthy=False)
     assert pool.pool_ids() == set()
     assert [r.id for r in State.load().sessions] == [SID]
-    assert f"kr stop --session {SID}" in capsys.readouterr().err
+    assert f"ns stop --session {SID}" in capsys.readouterr().err
 
 
 def start_ctx(monkeypatch, tmp_path, warm):
@@ -263,7 +263,7 @@ def test_pool_start_failed_stop_keeps_the_record(monkeypatch, tmp_path, capsys):
     ctx.remote = remote
     assert pool.cmd_pool_start(ctx, 2) == 1
     out = capsys.readouterr().err
-    assert f"kr stop --session {SID}" in out
+    assert f"ns stop --session {SID}" in out
     assert [r.id for r in State.load().sessions] == [SID, SID2]
     assert pool.pool_ids() == {SID2}
     assert pool._read()[1] == {SID2: "o/mine"}

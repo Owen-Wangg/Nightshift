@@ -4,18 +4,21 @@ Nightshift runs coding agents (Claude Code by default) on their own cloud machin
 
 The command is `ns` (the longer alias `night` works too). The old name `kr` stays a working alias, so existing scripts keep running. The Python package is still `nightshift` and the repository is still named Kiro-AgentCore for now.
 
-- **Claude Code on Amazon Bedrock** is the default engine. It uses the runtime's IAM role, so it needs no extra key. The usage is billed to your AWS account, and each job has a spend cap (`--max-usd`, default 20 USD). It reads the repository's `CLAUDE.md` and `AGENTS.md`; the repository's `.claude/` settings and MCP servers are ignored.
-- **Kiro** (kiro-cli) is an optional second engine. It needs a Kiro Pro+ subscription and a Kiro API key. Both engines run with the same guard, branches, logs and `ns office`. Only Kiro reads the repository's `.kiro/` configuration, and `ns attach` (a live tmux session) is Kiro only; those parts stay documented in labelled Kiro sections.
+- **Claude Code on Amazon Bedrock** is the default engine. It uses the runtime's IAM role, so it needs no extra key. The usage is billed to your AWS account, and each Claude job has a per-job spend limit (`--max-usd`, default 20 USD). There is no hard monthly cap: budgets only send email. It reads the repository's `CLAUDE.md` and `AGENTS.md`; the repository's `.claude/` settings and MCP servers are ignored.
+- **Kiro** (kiro-cli) is an optional second engine. It needs a Kiro Pro+ subscription and a Kiro API key. Kiro credits are billed and capped in your Kiro account; AWS budgets and `--max-usd` do not see them. Both engines run with the same guard, branches, logs and `ns office`. Only Kiro reads the repository's `.kiro/` configuration, and `ns attach` (a live tmux session) is Kiro only; those parts stay documented in labelled Kiro sections.
 
 You use Nightshift through `ns`, an installable command-line tool. Nobody needs Docker, Node.js or CDK on their laptop.
 
 | Index | Description |
 | :---- | :---------- |
+| [Getting started](docs/getting-started.md) | New here, or setting it up alone: what you need, both roles, a first job, a glossary |
 | [First 15 minutes](#first-15-minutes) | Install, onboard and run a first job |
+| [Commands](#commands) | The everyday commands and where each is explained |
 | [High-Level Architecture](#high-level-architecture) | How ns, the runtime, storage and keys fit together |
 | [Deployment Guide](#deployment-guide) | Account setup for leads, developer onboarding, cleanup |
 | [User Guide](#user-guide) | Everyday `ns` commands |
 | [Directories](#directories) | Repository layout |
+| [API Documentation](#api-documentation) | Why there is none |
 | [Troubleshooting](#troubleshooting) | Fixes keyed by `ns doctor` output |
 | [Security](#security) | What is enforced and what is only recommended, and the incident runbook |
 | [Modification Guide](#modification-guide) | Change the agent's behavior, and add your team's steering |
@@ -30,9 +33,9 @@ You use Nightshift through `ns`, an installable command-line tool. Nobody needs 
 For a developer whose lead has already set up the account:
 
 ```bash
-uv tool install "git+https://github.com/OWNER/Kiro-AgentCore#subdirectory=kr"   # OWNER: the owner of the repository you use, for example your fork
+uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"   # a fork installs the same way: replace UBC-CIC with its owner
 aws sso login --profile <PROFILE>
-ns onboard --profile <PROFILE> --region <REGION>   # asks which engines you want (default: claude) and for a GitHub token
+ns onboard --profile <PROFILE> --region <REGION>   # prints a plan and asks to confirm, then asks for engines (default: claude), a GitHub token, a monthly budget and an alert email; 3 to 5 minutes
 cd path/to/your-git-repo                           # ns exec and ns run work from inside a git repository
 ns exec "echo hi"                                  # runs on your local files, no AI
 ns run "Explain what this repository does"         # runs on Claude by default (--engine kiro for Kiro); sees only what is pushed to GitHub; code changes end as an agent/* branch
@@ -44,11 +47,11 @@ Before you start you need `uv`, `git` with read access to the repository, and th
 - **Claude:** an AWS account where Anthropic models are enabled in Amazon Bedrock. By default ns calls Bedrock in `ca-central-1` through the `us.` cross-Region inference profiles for Sonnet, Haiku and Opus (the stack parameters `BedrockRegion` and `BedrockProfilePrefix` change this). `global.` profiles are denied.
 - **Kiro:** a Kiro Pro+ subscription and a Kiro API key from [app.kiro.dev](https://app.kiro.dev).
 
-Both need a GitHub fine-grained token. Run `ns doctor` if anything fails. The [User Guide](docs/user-guide.md#first-15-minutes) explains each step, and [Choosing an engine](docs/user-guide.md#choosing-an-engine) covers switching.
+Both need a GitHub fine-grained token. Run `ns doctor` if anything fails (it works before onboarding too and ends with the next step). On your own, with no lead? See [Getting started](docs/getting-started.md). The [User Guide](docs/user-guide.md#first-15-minutes) explains each step, and [Choosing an engine](docs/user-guide.md#choosing-an-engine) covers switching.
 
 ## High-Level Architecture
 
-The following architecture diagram illustrates the AWS components used to deliver the solution. For an in-depth explanation of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md). The numbered badges in the diagram match the numbered steps of its walkthrough. Optional components (two AWS Budgets budgets, Amazon SNS and two CloudWatch activity alarms) exist only when a monthly budget above 0 and an alert email are both set: `ns onboard` asks for them, or you pass `--monthly-budget` and `--budget-email`.
+The following architecture diagram illustrates the AWS components used to deliver the solution. For an in-depth explanation of every component, see the [Architecture Deep Dive](docs/architecture-deep-dive.md). The numbered badges in the diagram match the numbered steps of its walkthrough. Optional components (AWS Budgets budgets, Amazon SNS and two CloudWatch activity alarms) exist only when a monthly budget above 0 and an alert email are both set: `ns onboard` asks for them, or you pass `--monthly-budget` and `--budget-email`.
 
 ![Architecture Diagram](./docs/media/architecture.png)
 
@@ -60,34 +63,62 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/OWNER/Kiro-AgentCore#subdirectory=kr"` (replace `OWNER` with the owner of the repository you use, or you get that repository's code), then use `ns exec`, `ns run`, `ns logs` and `ns stop` from inside a git repository. `ns engine kiro` or `ns run --engine kiro` runs jobs with Kiro instead of Claude; `KR_ENGINE` does the same from the environment. If an engine stops a job (no credits, throttling, no model access), ns prints the command that continues on the other engine. It never switches by itself. See [Choosing an engine](docs/user-guide.md#choosing-an-engine) and the [data residency table](docs/security-guide.md#claude-engine-data-residency-iam-and-guard). `ns status --json` and `ns sessions --json` print a JSON array on stdout for scripts. `ns office` opens a read-only local page that shows your recent jobs as characters in a pixel-art office. `ns merge` merges many `agent/*` branches into one tested integration branch with a script, no AI, and `ns ship` carries it through a PR (it needs `--test CMD` or `--no-test`) ([docs/merge.md](docs/merge.md)). `ns wait JOB... [--report]` blocks until jobs end by reading S3 (no microVM) and prints one row, or with `--report` a summary, per job; `ns fan prompts.txt --wait` starts jobs and waits the same way. `ns pool start N` keeps N warm sessions, and each claim of a pool session starts a background top-up of the pool (`KR_POOL_TOPUP=0` turns it off). The exit codes are in the [troubleshooting guide](docs/troubleshooting.md#ns-exit-codes). The guide also lists what works on AgentCore and its limits.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"` (a fork installs the same way: replace `UBC-CIC` with its owner), then work from inside a git repository.
+
+## Commands
+
+| Task | Command | Details |
+| :--- | :------ | :------ |
+| Run a task on the agent | `ns run "..."` (`--engine kiro`, `--max-usd N`, `--protect-tests`) | [User Guide](docs/user-guide.md) |
+| Run a command, no AI | `ns exec "cmd"` | [User Guide](docs/user-guide.md) |
+| See jobs, cost and why one failed | `ns status` (`--json` for scripts), `ns sessions` | [User Guide](docs/user-guide.md) |
+| Read a job's output | `ns logs`, `ns fetch` | [User Guide](docs/user-guide.md) |
+| Continue or stop a job | `ns resume`, `ns cancel`, `ns stop` | [User Guide](docs/user-guide.md) |
+| Many jobs at once | `ns fan prompts.txt --wait`, `ns wait JOB... --report`, `ns pool start N` | [User Guide](docs/user-guide.md) |
+| Plan, work, test, review in one pipeline | `ns flow flow.yaml --repo OWNER/NAME` | [docs/flow.md](docs/flow.md) |
+| Split a slow test suite | `ns shard` | [docs/shard.md](docs/shard.md) |
+| Merge many `agent/*` branches, open a PR | `ns merge`, `ns ship` | [docs/merge.md](docs/merge.md) |
+| Watch jobs as characters | `ns office` | [docs/office.md](docs/office.md) |
+| Switch engine | `ns engine kiro`, `KR_ENGINE` | [Choosing an engine](docs/user-guide.md#choosing-an-engine) |
+| Keys, upgrade, leave | `ns keys`, `ns upgrade`, `ns offboard` | [User Guide](docs/user-guide.md) |
+| Check your setup | `ns doctor` | [Troubleshooting](docs/troubleshooting.md) |
+
+Run `ns pool start N` to keep N warm sessions; every claim of a pool session starts a background top-up (`KR_POOL_TOPUP=0` turns it off).
+
+`ns status` shows a COST and a TIME column per finished job, a WHY column for failed jobs and a `Today: $X across N jobs` line; `ns logs` and `ns wait --report` print one cost line. If an engine stops a job (no credits, throttling, no model access), ns prints the command that continues on the other engine and never switches by itself. The exit codes are in the [troubleshooting guide](docs/troubleshooting.md#ns-exit-codes). The data residency table is in the [Security Guide](docs/security-guide.md#claude-engine-data-residency-iam-and-guard).
 
 ## Directories
 
 ```text
 ├── .github/                      # CI workflow (ruff, pytest, pip-audit, cfn-lint, Checkov, Bandit, Semgrep, gitleaks, image build and scan), version-drift check and Dependabot
 ├── CONTRIBUTING.md               # How to set up, test and submit changes
+├── ci/                           # Scanner image for the CI security checks
 ├── LICENSE                       # MIT
 ├── docs/                         # Guides
 │   ├── media/                    # Architecture and network diagrams (.drawio sources, .png exports)
+│   ├── changes/                  # One changelog fragment per change
 │   └── research/                 # Background notes on agent workflows and the guard
-├── kiro/                         # The agent image (Python, shell)
+├── tools/                        # check.sh (all checks in parallel) and build_changelog.py
+├── kiro/                         # The agent image for both engines (Python, shell)
 │   ├── Dockerfile                # Amazon Linux image: Node, AWS CLI, CDK, uv, kiro-cli, Claude Code, Playwright CLI, tmux
 │   ├── kr-remote                 # Job runner inside the microVM, driven by ns (Python 3.9)
 │   ├── run.sh                    # Starts the chosen engine (Claude Code with the runtime role, or kiro-cli with the Kiro key from Token Vault)
+│   ├── claude/                   # Claude Code managed settings and the log helper
+│   ├── warmup.py                 # Warms the runtime before the first job
+│   ├── pip-constraints.txt       # Pinned Python packages for the image
 │   ├── healthcheck.py            # /ping endpoint (HealthyBusy while a job runs)
 │   ├── git-credential-tokenvault # git credential helper: GitHub token from Token Vault on demand
 │   ├── .hadolint.yaml            # Hadolint rules the image build ignores on purpose
 │   ├── ruff.toml                 # Lint settings for the Python 3.9 files in kiro/
 │   ├── guard/                    # kr-guard agent, hook (guard.py, run-guard.sh) and test-guard.sh
 │   ├── steering/                 # agent.md, agent-tools.md and project.example.md (a team's own files come in with --team-steering)
-└── kr/                           # The ns CLI (Python 3.10+, uv)
+└── kr/                           # The ns client (the directory keeps its old name)
     ├── src/nightshift/          # cli, commands, remote (runtime shell), sessions, aws, gitlocal, config, provisioning, doctor, console, extras, output, flow, merge, merge_remote, ship, wait, shard, pool, office
     │   └── templates/            # base.yaml (shared stack) and developer.yaml (per-developer stack)
     └── tests/                    # pytest: client, provisioning and templates, runtime scripts
 ```
 
-- `/kr`: the command-line client and its CloudFormation templates (Python)
+- `/kr`: the command-line client (`ns`; the directory name is a leftover from the old `kr` name) and its CloudFormation templates (Python)
 - `/kiro`: what runs on AgentCore: the image, job runner, health check and steering (Python, shell)
 - `/docs`: project documentation
 

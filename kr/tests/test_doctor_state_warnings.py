@@ -1,4 +1,4 @@
-"""kr doctor: tracked session ids AWS would reject, and output when stdout is not a TTY."""
+"""ns doctor: tracked session ids AWS would reject, and output when stdout is not a TTY."""
 # ruff: noqa: F811
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def test_malformed_tracked_sessions_warn_with_stop_fix_and_do_not_fail(env, caps
     assert run() == 0
     out = capsys.readouterr().out
     assert "[warn] Tracked sessions AWS would reject: bad, also bad" in out
-    assert "fix: kr stop --session bad" in out and "kr stop --session 'also bad'" in out
+    assert "fix: ns stop --session bad" in out and "ns stop --session 'also bad'" in out
     assert "kr-d-" + "a" * 32 not in out
     assert "problem(s)" not in out
 

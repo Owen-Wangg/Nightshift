@@ -323,7 +323,7 @@ def test_ctrl_c_cancels_all_shards_and_stops_only_its_sessions(world, monkeypatc
 def test_keep_sessions_stops_nothing(world, capsys):
     assert shard.cmd_shard(world.ctx, 1, "pytest tests", keep_sessions=True) == 0
     assert world.ctx.stopped == []
-    assert "kr stop --session" in capsys.readouterr().err
+    assert "ns stop --session" in capsys.readouterr().err
 
 
 def test_timeout_cancels_the_job_and_fails(world, monkeypatch, capsys):
@@ -500,7 +500,7 @@ def test_failed_stop_of_unhealthy_pooled_session_says_the_kr_stop_command(pooled
         raise RuntimeError("net down")
     monkeypatch.setattr(FakeRemote, "stop", boom)
     shard.cmd_shard(pooled_world.ctx, 1, "pytest tests/test_a.py")
-    assert f"kr stop --session {POOLED}" in capsys.readouterr().err
+    assert f"ns stop --session {POOLED}" in capsys.readouterr().err
     assert pooled_world.ctx.state.forgotten == []  # the record stays
 
 

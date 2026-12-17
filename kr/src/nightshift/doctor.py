@@ -1,4 +1,4 @@
-"""kr doctor: check every piece and say exactly what to fix."""
+"""ns doctor: check every piece and say exactly what to fix."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ class _Result:
 
     def __init__(self, buffered: bool = False) -> None:
         self.failures = 0
+        self.first_fix: str | None = None  # the fix of the first FAIL, repeated at the end
         # buffered: lines are kept (level, what, fix) instead of printed, so checks can run in threads
         self.lines: list[tuple[str, str, str | None]] | None = [] if buffered else None
 
@@ -34,6 +35,8 @@ def _report(level: str, what: str, fix: str | None = None, result: _Result | Non
     if level == "FAIL":
         if result is not None:
             result.failures += 1
+            if result.first_fix is None and fix:
+                result.first_fix = fix
         else:
             _failures += 1
     if result is not None and result.lines is not None:
@@ -65,9 +68,9 @@ def _check_stack(session, stack: str, runtime_image: str | None, result: _Result
         found = session.client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
     except Exception as error:
         if "does not exist" in str(error):
-            _report("FAIL", f"Stack {stack} not found", "Run `kr onboard` to create it.", result)
+            _report("FAIL", f"Stack {stack} not found", "Run `ns onboard` to create it.", result)
         else:
-            _report("warn", f"Couldn't read stack {stack}: {error}", "Run `kr doctor` again.", result)
+            _report("warn", f"Couldn't read stack {stack}: {error}", "Run `ns doctor` again.", result)
         return {}
     values = {p["ParameterKey"]: p.get("ParameterValue", "") for p in found.get("Parameters", [])}
     status = found["StackStatus"]
@@ -75,19 +78,19 @@ def _check_stack(session, stack: str, runtime_image: str | None, result: _Result
                    if p["ParameterKey"] == "ImageUri"), None)
     label = f"Stack {stack}: {status} (runtime on {runtime_image or 'unknown'}, stack parameter {target or 'unknown'})"
     if status.endswith("_IN_PROGRESS"):
-        _report("warn", label, "An update is still running, for example after `kr upgrade --no-wait`. "
-                               "Wait, then run `kr doctor` again.", result)
+        _report("warn", label, "An update is still running, for example after `ns upgrade --no-wait`. "
+                               "Wait, then run `ns doctor` again.", result)
     elif status == "UPDATE_ROLLBACK_COMPLETE":
         _report("warn", label, "The last update failed and was rolled back. Read the stack events in "
-                               "CloudFormation, then run `kr upgrade` again.", result)
+                               "CloudFormation, then run `ns upgrade` again.", result)
     elif status in ("ROLLBACK_COMPLETE", "CREATE_FAILED", "DELETE_COMPLETE"):
         _report("FAIL", label, "The first deploy failed and nothing is running. Read the stack events in "
-                               "CloudFormation, then run `kr onboard` again (`kr upgrade` can't fix this).", result)
+                               "CloudFormation, then run `ns onboard` again (`ns upgrade` can't fix this).", result)
     elif status.endswith("FAILED"):
-        _report("FAIL", label, "Read the stack events in CloudFormation. Run `kr upgrade`, or `kr onboard` "
+        _report("FAIL", label, "Read the stack events in CloudFormation. Run `ns upgrade`, or `ns onboard` "
                                "again if it keeps failing.", result)
     elif runtime_image and target and runtime_image != target:
-        _report("warn", label, "The runtime isn't on the stack's image. Wait a minute, or run `kr upgrade`.", result)
+        _report("warn", label, "The runtime isn't on the stack's image. Wait a minute, or run `ns upgrade`.", result)
     else:
         _report("ok", label, None, result)
     try:
@@ -96,7 +99,7 @@ def _check_stack(session, stack: str, runtime_image: str | None, result: _Result
         budget_off = False
     if budget_off and "MonthlyBudgetUsd" in values:
         _report("info", "No monthly budget alert is set (MonthlyBudgetUsd is 0)",
-                "Run `kr upgrade --monthly-budget <USD> --budget-email you@example.com`.", result)
+                "Run `ns upgrade --monthly-budget <USD> --budget-email you@example.com`.", result)
     return values
 
 
@@ -164,12 +167,12 @@ def _run_checks(session, cfg: Config, profile: str | None, result: _Result) -> d
                      f"{sizing[0].get('minimumMemoryInMiB', 'default')} MiB")
             if status == "READY":
                 report("ok", label)
-            elif status in ("CREATING", "UPDATING"):  # a change is under way, usually after kr upgrade
-                report("warn", label, "Still changing. Wait a minute or two and run `kr doctor` again.")
+            elif status in ("CREATING", "UPDATING"):  # a change is under way, usually after ns upgrade
+                report("warn", label, "Still changing. Wait a minute or two and run `ns doctor` again.")
             else:
-                report("FAIL", label, "Run `kr upgrade`, or `kr onboard` again if it keeps failing.")
+                report("FAIL", label, "Run `ns upgrade`, or `ns onboard` again if it keeps failing.")
         except Exception as error:
-            report("FAIL", "Runtime", login_hint(error, profile) or f"{error}. Run `kr onboard` again.")
+            report("FAIL", "Runtime", login_hint(error, profile) or f"{error}. Run `ns onboard` again.")
 
         params = _check_stack(shared, cfg.stack, runtime_image, out)
 
@@ -190,15 +193,16 @@ def _run_checks(session, cfg: Config, profile: str | None, result: _Result) -> d
             s3.delete_object(Bucket=cfg.bucket, Key=key)
             report("ok", f"Upload access to s3://{cfg.bucket}/exchange/{cfg.developer}/")
         except Exception as error:
-            report("FAIL", "Upload access for kr exec", login_hint(error, profile) or
+            report("FAIL", "Upload access for ns exec", login_hint(error, profile) or
                    f"{error}. Ask an AWS admin for s3:PutObject and s3:DeleteObject on that prefix, "
-                   "then run `kr doctor`.")
+                   "then run `ns doctor`.")
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         ssm_future = pool.submit(published_image)
         futures = [pool.submit(buffered, runtime_stack_image), pool.submit(buffered, upload),
                    pool.submit(buffered, lambda out, report: _check_results_read(shared, cfg, report)),
-                   pool.submit(buffered, lambda out, report: _check_log_retention(shared, cfg.runtime_arn, out))]
+                   pool.submit(buffered, lambda out, report: _check_log_retention(shared, cfg.runtime_arn, out)),
+                   pool.submit(buffered, lambda out, report: _check_cost_alerts(shared, cfg, report))]
         outcomes = [f.result() for f in futures]
     for out, _ in outcomes:
         for level, what, fix in out.lines:
@@ -213,15 +217,15 @@ def _report_image(report, runtime_image: str | None, latest: str, describe) -> N
         if mine is not None and published is not None and runtime_image.rpartition(":")[0] != latest.rpartition(":")[0]:
             # Build numbers of different repositories can't be compared.
             report("info", f"{shown}; pinned (published image: {describe(latest)})",
-                   "`kr upgrade` moves it to the published image.")
+                   "`ns upgrade` moves it to the published image.")
         elif mine is not None and published is not None and published > mine:
-            report("warn", f"{shown}; newer one available ({describe(latest)})", "kr upgrade")
+            report("warn", f"{shown}; newer one available ({describe(latest)})", "ns upgrade")
         elif mine is not None and published is not None and published < mine:
             report("info", f"{shown}; ahead of the published image ({describe(latest)})",
-                   "Nothing to do. `kr upgrade` refuses to move back unless you pass --image.")
+                   "Nothing to do. `ns upgrade` refuses to move back unless you pass --image.")
         elif mine is None or published is None:
             report("info", f"{shown}; pinned (published image: {describe(latest)})",
-                   "`kr upgrade` moves it to the published image.")
+                   "`ns upgrade` moves it to the published image.")
         else:
             report("ok", f"{shown} (latest)")
     elif runtime_image:
@@ -279,12 +283,70 @@ def settings_folder_line() -> str:
     folder = config_dir()
     line = f"Settings folder: {folder}"
     if not os.environ.get("KR_CONFIG_DIR") and folder == legacy_config_dir():
-        line += " (legacy). To move to ~/.nightshift run `kr migrate` (dry run), then `kr migrate --apply`"
+        line += " (using legacy ~/.kiro-remote, run `ns migrate`; it is a dry run, then `ns migrate --apply`)"
     return line
 
 
+def _doctor_before_onboarding(profile: str | None, region: str | None, result: _Result, prefix: str = "kr") -> int:
+    """No settings yet: check what `ns onboard` needs (git, AWS CLI, AWS login, Region, the shared base stack)
+    and end with the next command."""
+    from .provisioning import base_stack, check_region, stack_outputs
+
+    def report(level: str, what: str, fix: str | None = None) -> None:
+        _report(level, what, fix, result)
+
+    say("ns isn't set up on this machine yet. Checking what `ns onboard` needs.")
+    has_git = bool(shutil.which("git"))
+    report("ok" if has_git else "FAIL", "git installed", None if has_git else
+           "Install git (ns exec and ns run need it), then run `ns doctor`. macOS: `xcode-select --install`.")
+    has_aws = bool(shutil.which("aws"))
+    report("ok" if has_aws else "warn", "AWS CLI installed", None if has_aws else
+           "Install AWS CLI v2 (needed for `aws sso login`; not needed if you use access keys).")
+
+    base_visible = False
+    try:
+        session = make_session(profile, region)
+        arn = session.client("sts").get_caller_identity()["Arn"]
+        report("ok", f"AWS login: {arn}")
+    except Exception as error:
+        report("FAIL", "AWS login", login_hint(error, profile) or str(error))
+        session = None
+    if session is not None:
+        try:
+            check_region(session.region_name)
+            report("ok", f"AWS Region: {session.region_name}")
+        except KrError as error:
+            report("FAIL", "AWS Region", f"{error} Run `ns onboard --region <Region>` with a supported Region.")
+        else:
+            try:
+                stack_outputs(session, base_stack(prefix))
+                base_visible = True
+                report("ok", f"Shared base stack {base_stack(prefix)} is visible in {session.region_name}")
+            except KrError as error:
+                if "doesn't exist" in str(error):
+                    report("info", f"Shared base stack {base_stack(prefix)} not found in {session.region_name}")
+                else:
+                    report("warn", f"Couldn't read the base stack {base_stack(prefix)}: {error}",
+                           "Check that your AWS role can read CloudFormation, then run `ns doctor` again.")
+            except Exception as error:
+                report("warn", f"Couldn't read the base stack {base_stack(prefix)}: {error}",
+                       login_hint(error, profile) or "Run `ns doctor` again.")
+    if result.failures:
+        print(f"\n{result.failures} problem(s) found.", flush=True)
+        if result.first_fix:
+            print(f"Fix this first: {result.first_fix}", flush=True)
+        return 1
+    if base_visible:
+        print("\nNext: ns onboard", flush=True)
+    else:
+        print("\nNext: if you are the lead (or working alone), run `ns admin deploy-base`, then "
+              "`ns admin build-image`, then `ns onboard`. Otherwise ask your lead to do the first two, "
+              "then run `ns onboard`.", flush=True)
+    return 0
+
+
 def run_doctor(quick: bool, profile: str | None = None, region: str | None = None) -> int:
-    """profile and region (kr doctor --profile/--region) override the saved ones."""
+    """profile and region (ns doctor --profile/--region) override the saved ones."""
     result = _Result()
 
     def report(level: str, what: str, fix: str | None = None) -> None:
@@ -293,8 +355,10 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     try:
         cfg = Config.load()
     except KrError as error:
-        report("FAIL", "Settings not found", str(error))
-        return 1
+        if (config_dir() / "config.json").exists():  # saved but unreadable: say what is wrong
+            report("FAIL", "Settings can't be used", str(error))
+            return _summary(result)
+        return _doctor_before_onboarding(profile, region, result)
     profile, region = profile or cfg.profile, region or cfg.region
     report("ok", f"Settings: {config_dir() / 'config.json'} (developer {cfg.developer}, {region})")
     report("info", settings_folder_line())
@@ -308,7 +372,7 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
         return 1
 
     report("ok" if shutil.which("git") else "FAIL", "git installed", None if shutil.which("git") else
-            "Install git (kr exec needs it), then run `kr doctor`. macOS: `xcode-select --install`.")
+            "Install git (ns exec needs it), then run `ns doctor`. macOS: `xcode-select --install`.")
 
     # The runtime check boots a microVM (about 10 s) and does not depend on the AWS checks: start it now that the
     # login works (a failed login never boots one) and join it after them. Output order is unchanged.
@@ -327,7 +391,7 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     say("Checking the runtime itself (starts a short-lived session, about 10 seconds)...")
     data, error = probe()
     if error is not None:
-        report("FAIL", "Runtime session", login_hint(error, profile) or f"{error}. Run `kr doctor` again.")
+        report("FAIL", "Runtime session", login_hint(error, profile) or f"{error}. Run `ns doctor` again.")
         return _summary(result)
 
     report("ok", f"Session: {data.get('cpus')} vCPU, {data.get('memory_gb')} GB, "
@@ -335,34 +399,34 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
     engines = developer_engines(cfg)
     _report_claude(data, engines, report, stack_params)
     report("ok" if data.get("storage_mounted") else "FAIL", "Shared storage mounted at /mnt/s3files",
-            None if data.get("storage_mounted") else "Run `kr upgrade`; if it still fails, check the developer stack's access point and runtime role.")
+            None if data.get("storage_mounted") else "Run `ns upgrade`; if it still fails, check the developer stack's access point and runtime role.")
     _report_kiro_key(data, engines, report)
     if not data.get("github_token"):
         report("FAIL", f"GitHub token (github-pat in Token Vault): {data.get('github_token_error') or 'not found'}",
-               "Run `kr keys` and paste a GitHub token.")
+               "Run `ns keys` and paste a GitHub token.")
     elif data.get("github_token_error"):
         problem = data["github_token_error"]
         if "couldn't reach" in problem:  # GitHub or the runtime's network, not the token
-            report("warn", f"GitHub token: {problem}", "Run `kr doctor` again in a minute.")
+            report("warn", f"GitHub token: {problem}", "Run `ns doctor` again in a minute.")
         else:
             report("FAIL", f"GitHub token: {problem}",
-                   "Create a new token at github.com/settings/tokens, then run `kr keys`.")
+                   "Create a new token at github.com/settings/tokens, then run `ns keys`.")
     else:
         expires = data.get("github_token_expires")
         days = _days_until(expires) if expires else None
         if expires and days is None:
             report("warn", f"GitHub token for {data.get('github_login')}: couldn't read its expiry date "
-                            f"({expires!r})", "Run `kr keys` to store a fresh token.")
+                            f"({expires!r})", "Run `ns keys` to store a fresh token.")
         elif days is not None and days < 0:
             report("FAIL", f"GitHub token ({data.get('github_login')}) expired {expires}",
-                    "Create a new token at github.com/settings/tokens, then run `kr keys`.")
+                    "Create a new token at github.com/settings/tokens, then run `ns keys`.")
         elif days is not None and days < 14:
-            report("warn", f"GitHub token ({data.get('github_login')}) expires in {days} days", "kr keys")
+            report("warn", f"GitHub token ({data.get('github_login')}) expires in {days} days", "ns keys")
         else:
             report("ok", f"GitHub token for {data.get('github_login')}" + (f", expires {expires}" if expires else ""))
     if data.get("github_login") and data["github_login"].lower() != cfg.github_user.lower():
-        report("warn", f"Token is for {data['github_login']} but kr is configured for {cfg.github_user}",
-               "Run `kr keys` with a token for that account.")
+        report("warn", f"Token is for {data['github_login']} but ns is configured for {cfg.github_user}",
+               "Run `ns keys` with a token for that account.")
 
     state = State.load()
     try:
@@ -371,7 +435,7 @@ def run_doctor(quick: bool, profile: str | None = None, region: str | None = Non
         report("warn", f"Couldn't tell whether a session is still running: {error}")
         return _summary(result)
     if state.session_is_fresh(cfg.idle_timeout):
-        report("info", f"Session ...{state.session[-6:]} may still be running (billed while idle). End it: kr stop")
+        report("info", f"Session ...{state.session[-6:]} may still be running (billed while idle). End it: ns stop")
     return _summary(result)
 
 
@@ -384,22 +448,27 @@ _NETWORK = {"ReadTimeoutError", "ConnectTimeoutError", "EndpointConnectionError"
             "ConnectionClosedError", "SSLError", "ProxyConnectionError"}
 
 
-def _bedrock_advice(code: str, profile: str, region: str) -> tuple[bool, str]:
-    """(transient, advice) for a Bedrock error code from the runtime's one-token request."""
+def _bedrock_advice(code: str, profile: str, region: str, kiro: bool = False) -> tuple[bool, str]:
+    """(transient, advice) for a Bedrock error code from the runtime's one-token request.
+
+    kiro: the developer has set up Kiro, so the advice may say Kiro jobs are not affected."""
+    unaffected = " Kiro jobs are not affected." if kiro else ""
     if code in _RETRY_LATER:
-        return True, "Bedrock is throttling or busy. Run `kr doctor` again in a minute."
+        return True, "Bedrock is throttling or busy. Run `ns doctor` again in a minute."
     if code in _NETWORK:
         return True, (f"The runtime couldn't reach Bedrock in {region} ({code}). Check the stack's network "
-                      "(NAT gateway) and run `kr doctor` again.")
+                      "(NAT gateway) and run `ns doctor` again.")
     if code in ("ResourceNotFoundException", "ValidationException"):
         return False, (f"Model or inference profile {profile} wasn't found in {region}. An AWS admin should "
                        "check that the Region has the model and the profile prefix is right (stack "
                        "parameters BedrockRegion and BedrockProfilePrefix).")
     if code.startswith("AccessDenied") or "Unauthorized" in code:
-        return False, ("Run `kr upgrade` for the runtime role's Bedrock permissions, and ask an AWS admin to "
-                       "enable the Anthropic model in this account. Kiro jobs are not affected.")
-    return False, (f"Unexpected Bedrock error ({code}). Run `kr doctor` again; if it repeats, ask an AWS admin "
-                   "to check model access. Kiro jobs are not affected.")
+        return False, (f"Enable the Anthropic models: in the AWS console open Bedrock > Model access (Region "
+                       f"{region}), request access, then run `ns doctor` again. If that is already done, run "
+                       "`ns upgrade` for the runtime role's Bedrock permissions. If you can't change it, ask an "
+                       f"AWS admin.{unaffected}")
+    return False, (f"Unexpected Bedrock error ({code}). Run `ns doctor` again; if it repeats, ask an AWS admin "
+                   f"to check model access.{unaffected}")
 
 
 def _report_claude(data: dict, engines: tuple[str, ...], report, stack_params: dict[str, str] | None = None) -> None:
@@ -415,15 +484,16 @@ def _report_claude(data: dict, engines: tuple[str, ...], report, stack_params: d
     if "claude_version" not in data:
         # Images before build 47 don't report on claude at all.
         report(bad, "Claude engine: this runtime image doesn't report on Claude Code",
-               "Run `kr upgrade` to get an image with the claude engine.")
+               "Run `ns upgrade` to get an image with the claude engine.")
         return
     if not data["claude_version"]:
         if data.get("claude_version_error"):
             report(bad, f"Claude engine: `claude --version` failed ({data['claude_version_error']})",
-                   "Run `kr doctor` again. If it repeats, run `kr upgrade` or ask for the runtime logs.")
+                   "Run `ns doctor` again. If it repeats, run `ns upgrade` or ask for the runtime logs.")
         else:
             report(bad, "Claude engine: Claude Code is not installed in the runtime image",
-                   "Run `kr upgrade` to move to the latest image. Kiro jobs are not affected.")
+                   "Run `ns upgrade` to move to the latest image."
+                   + (" Kiro jobs are not affected." if "kiro" in engines else ""))
         return
     report("ok", f"Claude engine: Claude Code {data['claude_version']}")
     profile = data.get("claude_profile") or CLAUDE_DEFAULT_PROFILE
@@ -433,7 +503,7 @@ def _report_claude(data: dict, engines: tuple[str, ...], report, stack_params: d
         report("ok", f"Claude engine access: Bedrock profile {profile} in {region} answered a one-token request")
     else:
         code = data.get("claude_access_error") or "no answer"
-        transient, advice = _bedrock_advice(code, profile, region)
+        transient, advice = _bedrock_advice(code, profile, region, "kiro" in engines)
         report("warn" if transient else bad, f"Claude engine access: Bedrock profile {profile} in {region} "
                f"not usable ({code})", advice)
 
@@ -441,19 +511,19 @@ def _report_claude(data: dict, engines: tuple[str, ...], report, stack_params: d
 def _report_kiro_key(data: dict, engines: tuple[str, ...], report) -> None:
     if "kiro" not in engines:
         report("info", "Kiro engine: not set up (no Kiro API key needed for claude)",
-               "To add it, run `kr keys` and answer y to the Kiro question.")
+               "To add it, run `ns keys` and answer y to the Kiro question.")
     elif data.get("kiro_key"):
         report("ok", "Kiro engine: API key in Token Vault")
     else:
         why = data.get("kiro_key_error")
         report("FAIL", "Kiro API key (kiro-api-key in Token Vault) is missing or can't be read"
                + (f" ({why})" if why else ""),
-               "Run `kr keys` and paste a new Kiro API key from app.kiro.dev, or use only claude: "
-               "`kr engine claude`.")
+               "Run `ns keys` and paste a new Kiro API key from app.kiro.dev, or use only claude: "
+               "`ns engine claude`.")
 
 
 def _check_results_read(session, cfg: Config, report) -> None:
-    """Job results are read back from the bucket (kr status, kr logs, kr fetch): probe that access."""
+    """Job results are read back from the bucket (ns status, ns logs, ns fetch): probe that access."""
     prefix = job_prefix(cfg.developer)
     try:
         session.client("s3").list_objects_v2(Bucket=cfg.bucket, Prefix=prefix, MaxKeys=1)
@@ -463,7 +533,31 @@ def _check_results_read(session, cfg: Config, report) -> None:
         level = "FAIL" if code in ("AccessDenied", "AllAccessDisabled", "403") else "warn"
         report(level, "Read access to job results", login_hint(error, cfg.profile) or
                f"{error}. Ask an AWS admin for s3:ListBucket and s3:GetObject on that prefix, "
-               "then run `kr doctor`.")
+               "then run `ns doctor`.")
+
+
+def _check_cost_alerts(session, cfg: Config, report) -> None:
+    """Warn when the Owner cost allocation tag is inactive (the budget then reads 0 USD) and when the alarm
+    email subscription is still pending. Stays quiet when the stack has no alert topic or AWS says no."""
+    try:
+        topic = session.client("cloudformation").describe_stack_resource(
+            StackName=cfg.stack, LogicalResourceId="CostAlertTopic")["StackResourceDetail"]["PhysicalResourceId"]
+    except Exception:
+        return  # no cost guardrails in this stack, or no permission: nothing to check
+    with contextlib.suppress(Exception):  # no Billing permission: stay quiet
+        inactive = session.client("ce", region_name="us-east-1").list_cost_allocation_tags(
+            Status="Inactive", TagKeys=["Owner"]).get("CostAllocationTags") or []
+        if inactive:
+            report("warn", "The Owner cost allocation tag is not active, so the monthly budget reads 0 USD",
+                   "Ask the AWS payer account admin to activate it: Billing and Cost Management > Cost "
+                   "allocation tags > Owner > Activate. It can take 24 hours to take effect.")
+    with contextlib.suppress(Exception):
+        subs = session.client("sns").list_subscriptions_by_topic(TopicArn=topic).get("Subscriptions") or []
+        pending = [x for x in subs if x.get("SubscriptionArn") == "PendingConfirmation"]
+        if pending:
+            who = ", ".join(x.get("Endpoint", "?") for x in pending)
+            report("warn", f"Cost alarm email {who} is not confirmed yet, so the hourly alarm can't reach you",
+                   "Open the email from AWS Notifications and click Confirm subscription.")
 
 
 def _check_malformed_sessions(report) -> None:
@@ -474,7 +568,7 @@ def _check_malformed_sessions(report) -> None:
     bad = state.malformed_sessions()
     if bad:
         report("warn", "Tracked sessions AWS would reject: " + ", ".join(bad),
-               "; ".join(f"kr stop --session {shlex.quote(session_id)}" for session_id in bad))
+               "; ".join(f"ns stop --session {shlex.quote(session_id)}" for session_id in bad))
 
 
 def _check_log_retention(session, runtime_arn: str, result: _Result | None = None) -> None:
@@ -487,16 +581,23 @@ def _check_log_retention(session, runtime_arn: str, result: _Result | None = Non
         _report("info", f"Couldn't look at the runtime log group: {error}", None, result)
         return
     if found and not found[0].get("retentionInDays"):
-        _report("warn", "Runtime logs are kept forever (and billed)", "Run `kr upgrade` to set 30-day retention.", result)
+        _report("warn", "Runtime logs are kept forever (and billed)", "Run `ns upgrade` to set 30-day retention.", result)
+
+
+NEXT_EXEC = 'Next: ns exec "npm test" (from a git repository), or ns run "Explain what this repository does"'
 
 
 def _summary(result: _Result, quick: bool = False) -> int:
     failures = result.failures
     if failures:
         print(f"\n{failures} problem(s) found.", flush=True)
+        if result.first_fix:
+            print(f"Fix this first: {result.first_fix}", flush=True)
     elif quick:
         print("\nQuick checks passed. Keys, storage and the runtime session were not checked: "
-              "run `kr doctor` for those.", flush=True)
+              "run `ns doctor` for those.", flush=True)
+        print(NEXT_EXEC, flush=True)
     else:
         print("\nAll good.", flush=True)
+        print(NEXT_EXEC, flush=True)
     return 0 if failures == 0 else 1

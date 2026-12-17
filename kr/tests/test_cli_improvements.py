@@ -96,4 +96,4 @@ def test_unexpected_error_points_to_debug_and_report(capsys, monkeypatch):
             patch.object(cli.Config, "load", side_effect=KrError("none")):
         assert cli.main(["whoami"]) == 2
     err = capsys.readouterr().err
-    assert "KR_DEBUG=1" in err and "issues" in err
+    assert "KR_DEBUG=1" in err and "issue tracker" in err

@@ -381,10 +381,10 @@ def _warm(ctx: Context, session_id: str, root, repo: dict, subdir, shared=None) 
         _join(waker.thread)  # no wake may race the stop cmd_pool_start does for a failed warm-up
         raise
     spec = {"mode": "exec", "command": WARM_COMMAND, "repo": repo, "subdir": None}
-    c._start_recorded(ctx, remote, job_id, "exec", repo["slug"], "kr pool warm-up", spec)
+    c._start_recorded(ctx, remote, job_id, "exec", repo["slug"], "ns pool warm-up", spec)
     state = c.follow(remote, job_id)
     if c.exit_status(state) != 0:
-        raise KrError(f"the warm-up job ended with {state}; see: kr logs {job_id[-4:]}")
+        raise KrError(f"the warm-up job ended with {state}; see: ns logs {job_id[-4:]}")
 
 
 def _live_members(ctx: Context) -> list[str]:
@@ -411,7 +411,7 @@ def cmd_pool_start(ctx: Context, count: int) -> int:
     live = _live_members(ctx)
     if len(live) + count > MAX_POOL:
         raise KrError(f"The pool has {len(live)} session(s) and the limit is {MAX_POOL}; "
-                      f"start at most {max(MAX_POOL - len(live), 0)} more or run: kr pool stop")
+                      f"start at most {max(MAX_POOL - len(live), 0)} more or run: ns pool stop")
     root = repo_root()
     repo = c._exec_repo(ctx, root)
     ids = [new_session_id(ctx.cfg.developer) for _ in range(count)]
@@ -471,10 +471,10 @@ def cmd_pool_start(ctx: Context, count: int) -> int:
         if stop_error is None or rejected_session_id(stop_error, session_id):
             ctx.state.forget_session(session_id)
         else:  # still running and billing: keep the record so kr sessions and kr stop --all find it
-            say(f"Couldn't stop ...{session_id[-6:]}: {stop_error}\nRun: kr stop --session {session_id}")
+            say(f"Couldn't stop ...{session_id[-6:]}: {stop_error}\nRun: ns stop --session {session_id}")
     ctx.state.save()
     say(f"{count - failed} warm session(s) in the pool. Idle pool sessions bill until the idle timeout "
-        f"({duration(ctx.cfg.idle_timeout)}) or `kr pool stop`.")
+        f"({duration(ctx.cfg.idle_timeout)}) or `ns pool stop`.")
     return 1 if failed else 0
 
 
@@ -485,7 +485,7 @@ def _stop_unlisted(ctx: Context, session_id: str) -> None:
         ctx.remote(session_id).stop()
     except Exception as error:  # noqa: BLE001 - report it and go on
         if not rejected_session_id(error, session_id):
-            say(f"{label}: couldn't stop: {error}\nRun: kr stop --session {session_id}")
+            say(f"{label}: couldn't stop: {error}\nRun: ns stop --session {session_id}")
             return
     ctx.state.forget_session(session_id)
     say(f"{label}: stopped")
@@ -501,7 +501,7 @@ def _members(ctx: Context) -> list:
 def cmd_pool_status(ctx: Context) -> int:
     records = _members(ctx)
     if not records:
-        say("The pool is empty. Start it with: kr pool start N")
+        say("The pool is empty. Start it with: ns pool start N")
         return 0
     now = time.time()
     jobs = State.load().jobs
@@ -539,7 +539,7 @@ def cmd_pool_stop(ctx: Context) -> int:
             except Exception as error:  # noqa: BLE001 - report it and go on
                 if not rejected_session_id(error, session_id):
                     failed += 1
-                    say(f"{label}: FAILED to stop: {error}\nRun: kr stop --session {session_id}")
+                    say(f"{label}: FAILED to stop: {error}\nRun: ns stop --session {session_id}")
                     continue
             say(f"{label}: stopped")
         if readable:

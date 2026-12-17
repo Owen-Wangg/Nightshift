@@ -166,10 +166,10 @@ function demoHealth(path) {
   const checks = [
     mode === 'aws' ? { id: 'aws', label: 'AWS login', status: 'bad', problem: 'AWS login expired', detail: 'The AWS login is expired or missing.', fix: 'aws sso login --profile demo' }
       : ok('aws', 'AWS login', 'S3 reads work.'),
-    mode === 'session' ? { id: 'session', label: 'Session', status: 'warn', problem: 'session billed, no jobs running', detail: '1 session(s) probably still up with no job running, idle for 12 min. A running session is billed until it ends.', fix: 'kr stop' }
+    mode === 'session' ? { id: 'session', label: 'Session', status: 'warn', problem: 'session billed, no jobs running', detail: '1 session(s) probably still up with no job running, idle for 12 min. A running session is billed until it ends.', fix: 'ns stop' }
       : ok('session', 'Session', 'No session is running.'),
     ok('jobs', 'Job data', 'The newest job started 3 min ago.'),
-    ok('version', 'kr version', 'kr 0.1.0. Update when a new release is out.', 'kr upgrade'),
+    ok('version', 'Nightshift version', 'ns 0.1.0. Update when a new release is out.', 'ns upgrade'),
   ];
   return { overall: checks.some(c => c.status === 'bad') ? 'bad' : (checks.some(c => c.status === 'warn') ? 'warn' : 'ok'), checks, generated_at: Date.now() / 1000, ttl: 60 };
 }

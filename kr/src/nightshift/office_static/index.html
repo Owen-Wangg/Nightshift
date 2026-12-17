@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="kr-token" content="__KR_TOKEN__">
-<title>kr office</title>
+<title>Nightshift office</title>
 <link rel="icon" href="data:,">
 <style nonce="__KR_NONCE__">
   :root { color-scheme: dark; }
@@ -108,6 +108,7 @@
   .tl-track { position: relative; flex: 1; height: 14px; background: #1f1826; }
   .tl-bar { position: absolute; top: 2px; bottom: 2px; min-width: 3px; background: #3d8bd9; }
   .tl-bar.k-blocked { background: #e8a43a; } .tl-bar.k-done { background: #1fbf4a; } .tl-bar.k-failed { background: #d94141; } .tl-bar.k-stale { background: #8a909a; }
+  #dayCost { font-size: 12px; color: #d9cfe6; }
   #emptyMsg { position: absolute; left: 50%; bottom: 7%; transform: translateX(-50%); z-index: 3; pointer-events: none; text-align: center;
     background: #14101acc; color: #f2ead8; padding: 10px 16px; border: 1px solid #5a4a6b; max-width: 80%; }
   body.api-stale #attn, body.api-stale #counts { opacity: 0.55; filter: grayscale(0.6); }
@@ -155,9 +156,10 @@
 </head>
 <body>
 <header>
-  <h1>kr office</h1>
+  <h1>Nightshift office</h1>
   <span id="dev">developer: -</span>
   <span id="counts" role="group" aria-label="Jobs by state: press one to filter by it"></span>
+  <span id="dayCost" title="Cost of the jobs that ended today (only jobs that reported a cost)"></span>
   <span id="age">waiting for data</span>
   <button id="bHelp" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="legend" aria-label="What am I looking at?" title="What am I looking at?">?</button>
   <div id="moreWrap">
@@ -194,7 +196,7 @@
 <main>
   <div id="stage"><div id="world">
     <div id="emptyMsg" role="status" hidden></div>
-    <canvas id="cv" tabindex="0" aria-label="Office with one character per kr job. Press j and k for the next or previous job, / to search, t for the timeline."></canvas>
+    <canvas id="cv" tabindex="0" aria-label="Office with one character per Nightshift job. Press j and k for the next or previous job, / to search, t for the timeline."></canvas>
     <div id="regions" class="sr" role="group" aria-label="Clickable areas of the office"></div>
   </div></div>
   <div id="timeline" role="region" aria-label="Job timeline" hidden></div>
@@ -204,11 +206,11 @@
     <div id="pState" role="group" aria-label="State of the job"></div>
     <div id="pBranch"></div>
     <div id="pRun"></div>
-    <div id="pBtns" role="group" aria-label="Copy a command or the summary"><span class="lab">copy:</span><button id="bLogs" title="Copy the kr logs command"></button><button id="bAttach" title="Copy the kr attach command"></button><button id="bResume" title="Copy the kr resume command"></button><button id="bCancel" title="Copy the kr cancel command"></button><button id="lCopy" type="button" title="Copy the log the page holds">copy log</button><button id="bSummary" title="Copy a short Markdown summary: the 120 character summary, state, run time, branch, link, changes and tests. Not the full prompt.">summary</button></div>
+    <div id="pBtns" role="group" aria-label="Copy a command or the summary"><span class="lab">copy:</span><button id="bLogs" title="Copy the ns logs command"></button><button id="bAttach" title="Copy the ns attach command"></button><button id="bResume" title="Copy the ns resume command"></button><button id="bCancel" title="Copy the ns cancel command"></button><button id="lCopy" type="button" title="Copy the log the page holds">copy log</button><button id="bSummary" title="Copy a short Markdown summary: the 120 character summary, state, run time, branch, link, changes and tests. Not the full prompt.">summary</button></div>
     <div id="copyInfo" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="termInfo" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="logBar" role="group" aria-label="Log view">
-      <button id="lTools" type="button" aria-pressed="false" title="Show only tool calls, guard blocks and kr lines">tools only</button>
+      <button id="lTools" type="button" aria-pressed="false" title="Show only tool calls, guard blocks and ns lines">tools only</button>
     </div>
     <div id="logSearch" role="search" aria-label="Search the log">
       <input id="lSearch" type="search" placeholder="search the log" aria-label="Search the loaded part of the log" autocomplete="off" maxlength="200">

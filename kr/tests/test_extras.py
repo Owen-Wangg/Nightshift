@@ -150,9 +150,9 @@ ALL_STATES = [{"id": i, "state": st} for i, st in
 
 def test_job_matches_running_and_failed():
     ids = lambda r, f: [j["id"] for j in ALL_STATES if extras.job_matches(j, r, f)]
-    assert ids(True, False) == ["a"]
+    assert ids(True, False) == ["a", "e"]  # a stale job may still be running
     assert ids(False, True) == ["c", "d"]
-    assert ids(True, True) == ["a", "c", "d"]
+    assert ids(True, True) == ["a", "c", "d", "e"]
 
 
 JOBS = [{"id": "aaaa", "state": "running"}, {"id": "bbbb", "state": "finished:0"},
@@ -250,7 +250,7 @@ def test_preflight_dirty_and_unpushed(clone):
     assert "uncommitted changes" in extras.local_changes_warning(clone)
     _git(clone, "commit", "-am", "two")
     message = extras.local_changes_warning(clone)
-    assert "1 unpushed commit(s)" in message and "uncommitted" not in message and "kr exec" in message
+    assert "1 unpushed commit(s)" in message and "uncommitted" not in message and "ns exec" in message
 
 
 def test_preflight_outside_a_repo_is_silent(tmp_path):

@@ -120,7 +120,7 @@ def locate_pytest(command: str) -> Located:
             end = next((j for j in range(found + 1, len(tokens)) if _is_operator(tokens[j])), len(tokens))
             return Located(tokens[:found + 1], tokens[found + 1:end], tokens[end:], workdir)
         start = i + 1
-    raise KrError("kr shard needs a pytest command, for example: kr shard --jobs 4 -- pytest -q tests")
+    raise KrError("ns shard needs a pytest command, for example: ns shard --jobs 4 -- pytest -q tests")
 
 
 def split_paths(args: list[str], base: Path) -> tuple[list[str], list[str]]:
@@ -137,7 +137,7 @@ def split_paths(args: list[str], base: Path) -> tuple[list[str], list[str]]:
             rest.append(arg)
             skip = arg in VALUE_OPTIONS
         elif "::" in arg and (base / arg.split("::", 1)[0]).exists():
-            raise KrError(f"kr shard splits by test file; remove the test id {arg!r} or run it without kr shard.")
+            raise KrError(f"ns shard splits by test file; remove the test id {arg!r} or run it without ns shard.")
         elif (base / arg).exists():
             paths.append(arg)
         else:
@@ -416,7 +416,7 @@ class SessionRegistry:
         try:
             self.ctx.remote(session).stop()
         except Exception as error:  # noqa: BLE001 - report, keep going: the other sessions must still be stopped
-            say(f"Couldn't stop session ...{session[-6:]}: {error}\nRun: kr stop --session {session}")
+            say(f"Couldn't stop session ...{session[-6:]}: {error}\nRun: ns stop --session {session}")
             return
         with self.lock:
             self.ctx.state.forget_session(session)
@@ -445,7 +445,7 @@ class SessionRegistry:
             sessions = sorted(self.live)
         if self.keep:
             for session in sessions:
-                say(f"Session kept running (and billing): kr stop --session {session}")
+                say(f"Session kept running (and billing): ns stop --session {session}")
             return
         for session in sessions:
             self.stop(session)

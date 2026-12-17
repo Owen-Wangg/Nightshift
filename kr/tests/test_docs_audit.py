@@ -19,8 +19,7 @@ def _row(text: str, parameter: str) -> list[str]:
 def test_parameters_kept_by_onboard_and_upgrade_are_documented_as_kept() -> None:
     from nightshift import provisioning
 
-    source = Path(provisioning.__file__).read_text(encoding="utf-8")
-    assert '"MaxLifetimeSeconds": None' in source and '"JobTimeoutSeconds": None' in source
+    assert {"MaxLifetimeSeconds", "JobTimeoutSeconds"} <= set(provisioning.DEVELOPER_PARAMETERS)
     text = _read("deployment-guide.md")
     for parameter in ("MaxLifetimeSeconds", "ActivityAlarmGbHours", "ActivityAlarmHourlyGbHours", "JobTimeoutSeconds"):
         cells = _row(text, parameter)
