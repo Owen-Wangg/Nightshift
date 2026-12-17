@@ -332,7 +332,7 @@ wheels = [
 
 [[package]]
 name = "cfn-lint"
-version = "1.61.0"
+version = "1.63.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsonpatch" },
@@ -342,9 +342,9 @@ dependencies = [
     { name = "sympy" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9a/cd/82bc68b69eb8a1a6a09a88ad6a0b54e1990ea127665e4c9faa8b1ea0f4c9/cfn_lint-1.61.0.tar.gz", hash = "sha256:a408e1ae0a059b1e8cdcd581c01545ebc99a40961e2edd2a1c0a77e463dcc922", size = 5243970, upload-time = "2026-11-19T22:48:21.77Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2a/18/a93b119ff7e5a3980b406b89dc939ca2e4e923e9972b95d5af496a51e2e5/cfn_lint-1.63.0.tar.gz", hash = "sha256:3e3d1b0b5c9a1553398e60ca86da1ad5c16444f1927a325838a1a15cac16b39e", size = 5452135, upload-time = "2026-12-10T20:57:03.067Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/12/ee/19b224f0c957d748ed8ed22ecb615f099d5fdc4a9d8c488fae546d423f82/cfn_lint-1.61.0-py3-none-any.whl", hash = "sha256:0fe32c20bce54dde16b777f453c071b633a76de75e6ee32e5bb7fc12e052856e", size = 5862112, upload-time = "2026-11-19T22:48:19.509Z" },
+    { url = "https://files.pythonhosted.org/packages/65/da/c9d7282ee8f47ab6a4c8262d1ba11d57af9f4ce6e7362024bde540e64558/cfn_lint-1.63.0-py3-none-any.whl", hash = "sha256:cfe4137fdff1644ecbaaae975b186993aced968e6bfbffdb67fe74afc68d6de2", size = 6073168, upload-time = "2026-12-10T20:57:00.729Z" },
 ]
 
 [[package]]
@@ -919,7 +919,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "bandit", specifier = "==1.9.4" },
-    { name = "cfn-lint", specifier = "==1.61.0" },
+    { name = "cfn-lint", specifier = "==1.63.0" },
     { name = "checkov", specifier = "==3.4.14" },
     { name = "pip-audit", specifier = "==2.10.1" },
     { name = "semgrep", specifier = "==1.188.0" },
