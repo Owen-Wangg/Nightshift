@@ -9,7 +9,7 @@ Coding agents tie up your laptop and run with whatever access you have. Nightshi
 *`ns office` with generated demo data (`?demo=1`), not a real account. You can run it without AWS from a checkout, see [docs/office.md](docs/office.md).*
 
 ```bash
-uv tool install "git+https://github.com/Owen-Wangg/Kiro-AgentCore#subdirectory=kr"
+uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=kr"
 ns onboard --profile <PROFILE> --region <REGION>   # once; a lead sets up the account first, see Getting started
 cd path/to/your-git-repo
 ns run "Explain what this repository does"         # code changes end as an agent/* branch on your fork
@@ -54,7 +54,7 @@ The guard is defense in depth, a heuristic safety net and not a permission bound
 
 Nightshift runs coding agents (Claude Code by default) on their own cloud machine in your AWS account, so your laptop stays free and the work continues while you sleep. You hand a task to the agent with one command, close the lid, and come back to a pushed `agent/*` branch and a link for opening the pull request. The same machine also runs slow builds and test suites. It is built on Amazon Bedrock AgentCore: each developer gets a private microVM (2 vCPU and 8 GB by default, bursting up to 8 vCPU and 32 GB) with their own keys, so nothing is shared between developers. `ns office` opens a local pixel-art office where each of your jobs is a small character at work.
 
-The command is `ns` (the longer alias `night` works too). The old name `kr` stays a working alias, so existing scripts keep running. The Python package is still `nightshift` and the repository is still named Kiro-AgentCore for now. See [Names](CONTRIBUTING.md#names).
+The command is `ns` (the longer alias `night` works too). The old name `kr` stays a working alias, so existing scripts keep running. The Python package is still `nightshift` and the repository is `Owen-Wangg/Nightshift`. See [Names](CONTRIBUTING.md#names).
 
 - **Claude Code on Amazon Bedrock** is the default engine. It uses the runtime's IAM role, so it needs no extra key. The usage is billed to your AWS account, and each Claude job has a per-job spend limit (`--max-usd`, default 20 USD). There is no hard monthly cap: budgets only send email. It reads the repository's `CLAUDE.md` and `AGENTS.md`; the repository's `.claude/` settings and MCP servers are ignored.
 - **Kiro** (kiro-cli) is an optional second engine. It needs a Kiro Pro+ subscription and a Kiro API key. Kiro credits are billed and capped in your Kiro account; AWS budgets and `--max-usd` do not see them. Both engines run with the same guard, branches, logs and `ns office`. Only Kiro reads the repository's `.kiro/` configuration, and `ns attach` (a live tmux session) is Kiro only; those parts stay documented in labelled Kiro sections.
@@ -87,7 +87,7 @@ You use Nightshift through `ns`, an installable command-line tool. Nobody needs 
 For a developer whose lead has already set up the account:
 
 ```bash
-uv tool install "git+https://github.com/Owen-Wangg/Kiro-AgentCore#subdirectory=kr"   # a fork installs the same way: replace Owen-Wangg with the fork owner
+uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=kr"   # a fork installs the same way: replace Owen-Wangg with the fork owner
 aws sso login --profile <PROFILE>
 ns onboard --profile <PROFILE> --region <REGION>   # prints a plan and asks to confirm, then asks for engines (default: claude), a GitHub token, a monthly budget and an alert email; 3 to 5 minutes
 cd path/to/your-git-repo                           # ns exec and ns run work from inside a git repository
@@ -125,7 +125,7 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/Owen-Wangg/Kiro-AgentCore#subdirectory=kr"` (a fork installs the same way: replace `Owen-Wangg` with the fork owner), then work from inside a git repository.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=kr"` (a fork installs the same way: replace `Owen-Wangg` with the fork owner), then work from inside a git repository.
 
 ## Commands
 
@@ -215,7 +215,7 @@ See [docs/changelog.md](docs/changelog.md).
 
 ## Credits
 
-Created and maintained by Owen Wang (107 of the 112 commits at `b0aa94a`, from `git log --format=%an | sort | uniq -c`); started at the UBC Cloud Innovation Centre (UBC CIC). The other 5 commits are by other contributors. Powered by AWS.
+Created and maintained by Owen Wang Powered by AWS.
 
 ## License
 

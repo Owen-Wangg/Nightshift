@@ -21,7 +21,7 @@ Your team lead has set up the account once (or you did, if you work alone: see [
 **1. Install** (needs [uv](https://docs.astral.sh/uv/getting-started/installation/) and git; git must be able to read the repository, which matters if you install from a private fork):
 
 ```bash
-uv tool install "git+https://github.com/Owen-Wangg/Kiro-AgentCore#subdirectory=kr"
+uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=kr"
 ```
 
 A fork installs the same way: replace `Owen-Wangg` with the fork owner. Working alone with no lead? Start with [Getting started](getting-started.md).

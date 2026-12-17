@@ -170,7 +170,7 @@ The cheapest way to give an agent lasting project context is a notes file commit
 
 ## Team steering bundle
 
-The image carries no organization's standards by default. A team that wants its own rules in every job (security rules, coding standards, a production-safety policy) puts them in a folder of Markdown files and gives the folder to the image build. UBC CIC is only one example of such a team: its security and production-safety rules would go in a folder like any other team's.
+The image carries no organization's standards by default. A team that wants its own rules in every job (security rules, coding standards, a production-safety policy) puts them in a folder of Markdown files and gives the folder to the image build. Any team's security and production-safety rules go in such a folder.
 
 ```bash
 ns admin build-image --team-steering ./my-team-steering --profile <PROFILE> --region <REGION>

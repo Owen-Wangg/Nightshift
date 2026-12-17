@@ -59,7 +59,7 @@ Each experiment ran once. The model's replies are nondeterministic, so tests tha
 
 ## (e) Steering
 
-- Experiment: project file `/tmp/probe/.kiro/steering/probe.md` holding a made-up codeword, and a question about it plus a question about the content of `~/.kiro/steering/ubc-cic-production-safety.md`. Run: `chat --no-interactive --trust-workspace "..."`.
+- Experiment: project file `/tmp/probe/.kiro/steering/probe.md` holding a made-up codeword, and a question about it plus a question about the content of `~/.kiro/steering/org-production-safety.md`. Run: `chat --no-interactive --trust-workspace "..."`.
 - Result: the model gave the codeword and named the source file, and it described the Production Safety rule from the global file. Verdict: works, for both user-level and project-level steering.
 - Steering is instructions to the model. It is followed by a model, not enforced by the runtime (see the push to `main` refusal in (c)).
 

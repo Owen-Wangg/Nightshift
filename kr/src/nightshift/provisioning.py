@@ -474,7 +474,7 @@ def admin_deploy_base(profile: str | None, region: str | None, prefix: str) -> i
                                session, f"{prefix}-agents-{account}-{session.region_name}"))
     say(f"\nBase ready. Bucket: {outputs['BucketName']}")
     activate_cost_tags(session)
-    say("Next: build the agent image with `ns admin build-image` (from a clone of the Kiro-AgentCore repo).")
+    say("Next: build the agent image with `ns admin build-image` (from a clone of the Nightshift repo).")
     return 0
 
 
@@ -518,7 +518,7 @@ def _find_image_source(source: str | None) -> Path:
     for folder in (here, *here.parents):
         if (folder / "kiro" / "Dockerfile").exists():
             return folder / "kiro"
-    raise KrError("Couldn't find the image source (kiro/Dockerfile). Run this from a clone of the Kiro-AgentCore "
+    raise KrError("Couldn't find the image source (kiro/Dockerfile). Run this from a clone of the Nightshift "
                   "repo, or pass --source.")
 
 

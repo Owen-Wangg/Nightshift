@@ -27,10 +27,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Owen-Wangg/Kiro-AgentCore"
-Source = "https://github.com/Owen-Wangg/Kiro-AgentCore"
-Documentation = "https://github.com/Owen-Wangg/Kiro-AgentCore/tree/main/docs"
-Changelog = "https://github.com/Owen-Wangg/Kiro-AgentCore/blob/main/docs/changelog.md"
+Homepage = "https://github.com/Owen-Wangg/Nightshift"
+Source = "https://github.com/Owen-Wangg/Nightshift"
+Documentation = "https://github.com/Owen-Wangg/Nightshift/tree/main/docs"
+Changelog = "https://github.com/Owen-Wangg/Nightshift/blob/main/docs/changelog.md"
 
 [project.scripts]
 kr = "nightshift.cli:main"
