@@ -1898,6 +1898,79 @@ def diff_summary(workdir: Path, start_commit: str) -> Optional[dict]:
     return {"files": len(lines), "added": added, "deleted": deleted, "commits": int(count.stdout), "subject": subject}
 
 
+# End-of-job audit: which protected paths did the job change? Detect only: it never blocks, reverts or fails a job.
+# It reads the resulting git state, so it does not matter how a file was written (a script on disk, git plumbing).
+# The constants copy guard.py (the drift test in kr/tests fails when they differ); names match case-blind.
+PROTECTED_AGENT_FILES = (".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md")
+PROTECTED_TEST_GLOBS = ("test_*", "*_test.*", "*.test.*", "*.spec.*", "*Test.java",
+                        "*Tests.java", "*Test.kt", "*_spec.rb", "conftest.py")
+PROTECTED_TEST_DIRS = ("test", "tests", "__tests__", "spec", "specs", "e2e", "__mocks__")
+PROTECTED_LIMIT = 100  # paths listed in result.json; "total" counts all
+PROTECTED_LOG_LINES = 20  # warning lines in output.log
+PROTECTED_BRANCH_LIMIT = 20  # local branches other than HEAD that are compared with the start commit
+
+
+def protected_kind(path: str, protect_tests: bool) -> str:
+    """"workflow", "agent-config" or "test" when `path` is protected, else "". Tests count only with protect_tests."""
+    raw = path.replace("\\", "/").split("/")
+    parts = os.path.normpath(path).replace("\\", "/").split("/")
+    if any(parts[i:i + 2] == [".github", "workflows"] for i in range(len(parts) - 1)):
+        return "workflow"
+    if parts[-1].lower() in {name.lower() for name in PROTECTED_AGENT_FILES}:
+        return "agent-config"
+    if protect_tests and (any(fnmatch.fnmatch(raw[-1], glob) for glob in PROTECTED_TEST_GLOBS)
+                          or any(part in PROTECTED_TEST_DIRS for part in raw[:-1])):
+        return "test"
+    return ""
+
+
+def protected_changes(workdir: Path, start_commit: str, protect_tests: bool, skipped=()) -> dict:
+    """{"checked", "paths": [{"path", "kind", "how", "status"}], "total", "truncated"} for the protected paths the job
+    changed since `start_commit`: committed, uncommitted (index or tree), untracked, on another local branch
+    (compared from the merge base), and the skipped files that stayed off the safety branch. `checked` is False when
+    a git call failed, so "total 0" is not read as "none changed". Never raises."""
+    seen: dict = {}
+    complete = True
+
+    def add(path: str, status: str, how: str) -> None:
+        kind = protected_kind(path, protect_tests)
+        if kind and path not in seen:
+            seen[path] = {"path": path, "kind": kind, "how": how, "status": status}
+
+    def names(args: List[str], how: str) -> None:
+        nonlocal complete
+        out = git_safe(*args, cwd=workdir)
+        if out.returncode != 0:
+            complete = False
+            return
+        fields = [f for f in out.stdout.split("\0") if f]  # name-status -z: status NUL path NUL
+        for status, path in zip(fields[0::2], fields[1::2]):
+            add(path, status, how)
+
+    try:
+        names(["diff", "--name-status", "-z", "--no-renames", start_commit, "HEAD"], "committed")
+        names(["diff", "--name-status", "-z", "--no-renames", start_commit], "uncommitted")
+        for item in skipped:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                add(item["path"], "A", "not saved: " + str(item.get("reason") or "skipped"))
+        untracked = git_safe("ls-files", "-o", "--exclude-standard", "-z", cwd=workdir)
+        if untracked.returncode != 0:
+            complete = False
+        for path in filter(None, untracked.stdout.split("\0")):
+            add(path, "A", "untracked")
+        refs = git_safe("for-each-ref", "--format=%(refname)", "refs/heads", cwd=workdir)
+        head = git_safe("symbolic-ref", "-q", "HEAD", cwd=workdir).stdout.strip()
+        if refs.returncode != 0:
+            complete = False
+        for ref in [r for r in refs.stdout.split() if r != head][:PROTECTED_BRANCH_LIMIT]:
+            names(["diff", "--name-status", "-z", "--no-renames", f"{start_commit}...{ref}"], "other branch")
+    except Exception:  # noqa: BLE001 - the audit must never fail a job
+        complete = False
+    items = list(seen.values())
+    return {"checked": complete, "paths": items[:PROTECTED_LIMIT], "total": len(items),
+            "truncated": len(items) > PROTECTED_LIMIT}
+
+
 COUNT_MAX_BYTES = 64 * 1024 * 1024  # output.log bytes read for the counts in result.json; more is left out ("truncated")
 COUNT_GUARD_KINDS = 10  # distinct guard messages kept in the counts
 COUNT_LINE_BYTES = 65536  # a longer line is read in pieces and only its first piece is looked at
@@ -3360,6 +3433,14 @@ def _save_results(d: Path, job_id: str, spec: dict, workdir, start_commit: str, 
         summary = diff_summary(workdir, start_commit)
         if summary:
             record["diff"] = summary
+        record["protected"] = audit = protected_changes(workdir, start_commit, spec.get("protect_tests") is True,
+                                                        record.get("skipped") or ())
+        for item in audit["paths"][:PROTECTED_LOG_LINES]:
+            log(f"warning: protected path changed: {item['path']} ({item['kind']}, {item['how']})")
+        if audit["total"] > PROTECTED_LOG_LINES:
+            log(f"warning: {audit['total']} protected paths changed in total; see {RESULT_FILE}")
+        if not audit["checked"]:
+            log(f"warning: the protected-path check could not read all of git; see {RESULT_FILE}")
     elif workdir is not None:
         record["reason"] = "exec jobs have no branch to save; their workspace is a copy of your local changes"
     if over_budget:  # kr shows it; the safety commit and push above already ran

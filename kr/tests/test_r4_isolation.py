@@ -66,9 +66,9 @@ def test_signal_fixture_restores_the_alarm_handler():
 
 
 def test_boto3_is_not_replaced_by_the_token_vault_tests():
-    """test_remote_round3 used to swap sys.modules['boto3'] for a fake; patch the real module instead."""
+    """test_kr_remote_locks_and_atomic_files used to swap sys.modules['boto3'] for a fake; patch the real module instead."""
     pytest.importorskip("boto3")
-    import test_remote_round3 as round3
+    import test_kr_remote_locks_and_atomic_files as round3
 
     kr_src = round3.__file__
     with open(kr_src, encoding="utf-8") as fh:

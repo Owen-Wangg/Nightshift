@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="872" height="888" viewBox="0 0 872 888" role="img" aria-labelledby="t">
+<title id="t">ns --help</title>
+<style>text{font:14px ui-monospace,Menlo,Consolas,monospace;fill:#d4d4d4;white-space:pre}.l{opacity:0;animation:in .2s forwards}@keyframes in{to{opacity:1}}@media (prefers-reduced-motion:reduce){.l{animation:none;opacity:1}}</style>
+<rect width="872" height="888" rx="8" fill="#1e1e1e"/>
+<circle cx="20" cy="20" r="6" fill="#ff5f56"/><circle cx="40" cy="20" r="6" fill="#ffbd2e"/><circle cx="60" cy="20" r="6" fill="#27c93f"/>
+<text x="436" y="25" text-anchor="middle" style="fill:#8a8a8a">ns --help</text>
+<text class="l" x="16" y="58" style="animation-delay:0.00s" xml:space="preserve">usage: ns [-h] [--version] &lt;command&gt; ...</text>
+<text class="l" x="16" y="76" style="animation-delay:0.06s" xml:space="preserve"></text>
+<text class="l" x="16" y="94" style="animation-delay:0.12s" xml:space="preserve">Run AI agent tasks (Claude Code or Kiro) and ordinary commands on Amazon Bedrock AgentCore instead …</text>
+<text class="l" x="16" y="112" style="animation-delay:0.18s" xml:space="preserve"></text>
+<text class="l" x="16" y="130" style="animation-delay:0.24s" xml:space="preserve">positional arguments:</text>
+<text class="l" x="16" y="148" style="animation-delay:0.30s" xml:space="preserve">  &lt;command&gt;</text>
+<text class="l" x="16" y="166" style="animation-delay:0.36s" xml:space="preserve">    run         Give the agent a task in a fresh copy of the repository</text>
+<text class="l" x="16" y="184" style="animation-delay:0.42s" xml:space="preserve">    fan         Start one background ns run per line of a prompt file</text>
+<text class="l" x="16" y="202" style="animation-delay:0.48s" xml:space="preserve">    flow        Run plan, work, test, review, fix and integrate from a</text>
+<text class="l" x="16" y="220" style="animation-delay:0.54s" xml:space="preserve">                manifest</text>
+<text class="l" x="16" y="238" style="animation-delay:0.60s" xml:space="preserve">    merge       Merge many agent/* branches into one tested integration branch</text>
+<text class="l" x="16" y="256" style="animation-delay:0.66s" xml:space="preserve">    ship        ns merge, then PR, merge, update main and delete merged</text>
+<text class="l" x="16" y="274" style="animation-delay:0.72s" xml:space="preserve">                branches</text>
+<text class="l" x="16" y="292" style="animation-delay:0.78s" xml:space="preserve">    resume      Follow up on an earlier ns run, same conversation</text>
+<text class="l" x="16" y="310" style="animation-delay:0.84s" xml:space="preserve">    exec        Run a shell command on your current local changes</text>
+<text class="l" x="16" y="328" style="animation-delay:0.90s" xml:space="preserve">    shard       Split a pytest command by test file across several microVMs</text>
+<text class="l" x="16" y="346" style="animation-delay:0.96s" xml:space="preserve">    logs        Follow a job's output (default: the latest job)</text>
+<text class="l" x="16" y="364" style="animation-delay:1.02s" xml:space="preserve">    status      List your recent jobs</text>
+<text class="l" x="16" y="382" style="animation-delay:1.08s" xml:space="preserve">    wait        Wait until jobs end; exit 0 only if all exited 0</text>
+<text class="l" x="16" y="400" style="animation-delay:1.14s" xml:space="preserve">    cancel      Stop one job (default: the latest); other jobs keep running</text>
+<text class="l" x="16" y="418" style="animation-delay:1.20s" xml:space="preserve">    engine      Show or save the default agent engine (claude or kiro)</text>
+<text class="l" x="16" y="436" style="animation-delay:1.26s" xml:space="preserve">    whoami      Show the profile, region, stack and session ns uses</text>
+<text class="l" x="16" y="454" style="animation-delay:1.32s" xml:space="preserve">    migrate     Copy settings from ~/.kiro-remote to ~/.nightshift (dry run</text>
+<text class="l" x="16" y="472" style="animation-delay:1.38s" xml:space="preserve">                unless --apply)</text>
+<text class="l" x="16" y="490" style="animation-delay:1.44s" xml:space="preserve">    completion  Print a shell completion script (bash or zsh)</text>
+<text class="l" x="16" y="508" style="animation-delay:1.50s" xml:space="preserve">    office      Open a local pixel-art office that shows your jobs</text>
+<text class="l" x="16" y="526" style="animation-delay:1.56s" xml:space="preserve">    fetch       Download files from a job's workspace</text>
+<text class="l" x="16" y="544" style="animation-delay:1.62s" xml:space="preserve">    attach      Live Kiro agent session in tmux (Kiro only; use ns run for</text>
+<text class="l" x="16" y="562" style="animation-delay:1.68s" xml:space="preserve">                Claude)</text>
+<text class="l" x="16" y="580" style="animation-delay:1.74s" xml:space="preserve">    stop        End the current session now</text>
+<text class="l" x="16" y="598" style="animation-delay:1.80s" xml:space="preserve">    sessions    List the sessions ns started and which are probably alive</text>
+<text class="l" x="16" y="616" style="animation-delay:1.86s" xml:space="preserve">    pool        Keep warm sessions ready (start N, status, stop)</text>
+<text class="l" x="16" y="634" style="animation-delay:1.92s" xml:space="preserve">    sh          Run a raw shell command on the microVM (debugging)</text>
+<text class="l" x="16" y="652" style="animation-delay:1.98s" xml:space="preserve">    doctor      Check the setup and say what to fix</text>
+<text class="l" x="16" y="670" style="animation-delay:2.04s" xml:space="preserve">    onboard     Set up your own runtime (once per developer)</text>
+<text class="l" x="16" y="688" style="animation-delay:2.10s" xml:space="preserve">    keys        Replace your GitHub token (and the optional Kiro key)</text>
+<text class="l" x="16" y="706" style="animation-delay:2.16s" xml:space="preserve">    upgrade     Move your runtime to the latest agent image</text>
+<text class="l" x="16" y="724" style="animation-delay:2.22s" xml:space="preserve">    offboard    Delete your runtime and keys</text>
+<text class="l" x="16" y="742" style="animation-delay:2.28s" xml:space="preserve">    admin       Account setup, done once by a lead</text>
+<text class="l" x="16" y="760" style="animation-delay:2.34s" xml:space="preserve"></text>
+<text class="l" x="16" y="778" style="animation-delay:2.40s" xml:space="preserve">options:</text>
+<text class="l" x="16" y="796" style="animation-delay:2.46s" xml:space="preserve">  -h, --help    show this help message and exit</text>
+<text class="l" x="16" y="814" style="animation-delay:2.52s" xml:space="preserve">  --version     show program's version number and exit</text>
+<text class="l" x="16" y="832" style="animation-delay:2.58s" xml:space="preserve"></text>
+<text class="l" x="16" y="850" style="animation-delay:2.64s" xml:space="preserve">everyday:</text>
+<text class="l" x="16" y="868" style="animation-delay:2.70s" xml:space="preserve">  ns exec "npm test"                 run a command on your current changes (no AI, so no agent cost)</text>
+</svg>

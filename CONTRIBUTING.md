@@ -2,6 +2,10 @@
 
 ns runs coding agents (Claude Code on Amazon Bedrock by default, or Kiro) on Amazon Bedrock AgentCore. This repository has two parts: `kr/` (the command-line client, Python 3.10+, managed with uv) and `kiro/` (the agent image: Dockerfile, shell scripts and a Python 3.9 job runner). Docs are in `docs/`.
 
+## Names
+
+One project, several names, and none of them is changing: the command is `ns` (alias `night`; the old `kr` still works), the Python package is `nightshift` (in `kr/src/nightshift`), the directory `kr/` keeps its old name, and the repository is `Owen-Wangg/Kiro-AgentCore`. The image code in `kiro/` and some test and file names still say `kr`. This is history, not a second product.
+
 ## Set up
 
 ```bash
@@ -40,7 +44,7 @@ bash -n kiro/run.sh kiro/guard/hooks/run-guard.sh kiro/guard/test-guard.sh
 
 CI also runs cfn-lint and Checkov on the templates, Bandit and Semgrep, `pip-audit`, gitleaks, and an image job (ShellCheck, Hadolint, a build and a Trivy scan). See [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
-The Windows and macOS test jobs run only in the upstream repository (the one named in the CI workflow's `if` condition, currently UBC-CIC/Kiro-AgentCore). A fork (for example Owen-Wangg/Kiro-AgentCore) runs the two Linux test jobs, because GitHub bills a private fork's Windows minutes at 2x and macOS minutes at 10x against the fork owner's quota. Code with Windows or macOS paths is checked only after it reaches upstream, so keep such changes small.
+The Windows and macOS test jobs run only in the upstream repository (the one named in the CI workflow's `if` condition, which at this writing still names `UBC-CIC/Kiro-AgentCore`, not the repository the install lines use; changing it is a workflow edit for the owner). A fork (for example Owen-Wangg/Kiro-AgentCore) runs the two Linux test jobs, because GitHub bills a private fork's Windows minutes at 2x and macOS minutes at 10x against the fork owner's quota. Code with Windows or macOS paths is checked only after it reaches upstream, so keep such changes small.
 
 ## Code style
 
@@ -50,6 +54,10 @@ The Windows and macOS test jobs run only in the upstream repository (the one nam
 - Never put keys or tokens in code, tests, logs or docs.
 - Keep ns engine-neutral. Do not add an organization's files, names or rules as a default. A team's own standards belong in the team steering bundle (see the [Modification Guide](docs/modification-guide.md#team-steering-bundle)).
 - Keep the CloudFormation templates least-privilege, and explain any new IAM permission in your pull request.
+
+## Demo assets and recordings
+
+Never put the output of `ns doctor`, `ns whoami` or `ns status` in a screenshot, recording or doc: they print your AWS account id, profile and bucket names. Use generated demo data (the office's `?demo=1`) and say so in the caption.
 
 ## Docs
 
@@ -71,4 +79,4 @@ When you add or change a command, a template parameter or a file, update the mat
 
 ## Security problems
 
-Do not post keys, tokens or exploit details in a public issue. For a leak in a deployed account, follow the [incident runbook](docs/security-guide.md#incident-runbook).
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability, and the [Code of Conduct](CODE_OF_CONDUCT.md) for how we work together. Do not post keys, tokens or exploit details in a public issue. For a leak in a deployed account, follow the [incident runbook](docs/security-guide.md#incident-runbook).

@@ -2,7 +2,7 @@
 FROM public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:2a72550bb0fa21f562db34ad3ed2813f388a20a82cb38fafa9f040078f1cda76
 LABEL org.opencontainers.image.title="kr agent" \
       org.opencontainers.image.description="Kiro CLI and Claude Code (two agent engines), Node, uv, AWS CLI, AWS CDK and Playwright for AgentCore Runtime (kr)" \
-      org.opencontainers.image.source="https://github.com/UBC-CIC/Kiro-AgentCore"
+      org.opencontainers.image.source="https://github.com/Owen-Wangg/Kiro-AgentCore"
 
 # Fail a RUN step when any command in a pipe fails (hadolint DL4006).
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]

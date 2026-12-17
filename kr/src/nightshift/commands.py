@@ -2019,10 +2019,13 @@ def _logs_from_s3(ctx: Context, job_id: str) -> int | None:
     if not settled:
         say(f"\nThe job just ended and its log was still being copied to S3, so the end may be missing. "
             f"Run kr logs {job_id[-4:]} again in a minute.")
-    with contextlib.suppress(Exception):  # the cost line is a courtesy: it never changes the log or the exit code
-        cost = cost_text(read_job_result(s3, bucket, prefix))
+    with contextlib.suppress(Exception):  # these lines are a courtesy: they never change the log or the exit code
+        result = read_job_result(s3, bucket, prefix)
+        cost = cost_text(result)
         if cost != "-":
             say(f"\nCost: {cost} (estimate from tokens; your AWS bill is the final word)")
+        if result and result.get("protected"):
+            say(protected_line(result["protected"]))
     return exit_status(code.strip())
 
 
@@ -2084,7 +2087,7 @@ def _age(timestamp: str) -> str:
     return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h" if minutes < 2880 else f"{minutes // 1440}d"
 
 
-_RESULT_NUMBER_KEYS = ("exit_code", "blocked", "engine_retries")
+_RESULT_NUMBER_KEYS = ("exit_code", "blocked", "engine_retries", "protected")
 
 
 def _plain_text(value, limit: int) -> str:
@@ -2103,7 +2106,8 @@ def _number(value, integer: bool = False):
 
 def _clean_result(raw) -> dict | None:
     """The few result.json fields `ns status` shows, each checked: exit_code, duration_s, cost_usd, cost_source,
-    reason, blocked, guard_msg, engine_retries, status, branch, max_usd. None when raw is not a dict."""
+    reason, blocked, guard_msg, engine_retries, status, branch, max_usd, protected (the count of protected paths
+    the job changed; only when above 0). None when raw is not a dict."""
     if not isinstance(raw, dict):
         return None
     out: dict = {}
@@ -2140,11 +2144,20 @@ def read_job_result(s3, bucket: str, prefix: str) -> dict | None:
     counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
     guard = counts.get("guard") if isinstance(counts.get("guard"), list) else []
     first = guard[0] if guard and isinstance(guard[0], dict) else {}
+    audit = data.get("protected") if isinstance(data.get("protected"), dict) else {}
+    changed = _number(audit.get("total"), True)
     return _clean_result({
-        "exit_code": data.get("exit_code"), "duration_s": duration, "cost_usd": usage.get("cost_usd"),
+        "protected": changed if changed and changed > 0 else None, "exit_code": data.get("exit_code"),
+        "duration_s": duration, "cost_usd": usage.get("cost_usd"),
         "cost_source": usage.get("cost_source"), "reason": data.get("reason"), "blocked": counts.get("blocked"),
         "guard_msg": first.get("msg"), "engine_retries": data.get("engine_retries"),
         "status": data.get("status"), "branch": data.get("branch")})
+
+
+def protected_line(count: int) -> str:
+    """The one line `ns logs` prints when the end-of-job audit found protected paths changed (detect only)."""
+    return (f"Protected paths changed: {count} (found after the job ran, not blocked; "
+            "the list is under `protected` in the job's result.json)")
 
 
 def cost_text(result: dict | None) -> str:

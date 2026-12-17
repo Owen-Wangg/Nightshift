@@ -10,7 +10,12 @@
 # Lint (ruff-kr, ruff-kiro) runs first; a lint failure prints and exits before the test steps start.
 # --all and CI=true start every step at once. When kr/src changed but no 3.10 pytest run is due, a quick
 # py310-import step imports every nightshift module on Python 3.10 (catches tomllib, 3.11-only APIs).
-# Tuning: KR_CHECK_NDEFAULT / KR_CHECK_N310 set the pytest -n values and KR_GUARD_TEST_JOBS
+# Office browser step (pytest-office-browser): only on a diff run, never with --all or CI (CI runs every
+# Chromium file in the image). Changed office_static/m-X.js maps to tests/test_office_browser_m_X.py; any
+# other office file (office.js, index.html, demo.js, office.py) maps to a 3-file smoke set. At most 3 files
+# run (the conftest guard limit); the rest are listed as left to CI. Without playwright-cli the step is
+# skipped with a hint to run it remotely. KR_ALLOW_ALL_BROWSER is never set here.
+# Tuning: KR_CHECK_NBROWSER sets its -n value, KR_CHECK_NDEFAULT / KR_CHECK_N310 set the pytest -n values and KR_GUARD_TEST_JOBS
 # the guard workers (default: cores * 5 / 8 each when two or more of them run, all cores for a lone one).
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -79,6 +84,40 @@ fi
 if changed '^(kr/src/|kiro/|ci/)'; then add_step bandit; else skip_step bandit "no file under kr/src, kiro or ci changed"; fi
 if changed '^(kiro/guard/|kiro/run\.sh$)'; then add_step test-guard; else skip_step test-guard "no file under kiro/guard changed"; fi
 if changed '^(kr/src/nightshift/templates/|ci/)'; then add_step cfn-lint; else skip_step cfn-lint "no CloudFormation template changed"; fi
+# Office browser tests: map changed office files to test files, max 3 (see header).
+BROWSER_FILES=()
+BROWSER_LEFT=()
+BROWSER_MAX=3
+OFFICE_SMOKE=(test_office_browser_page.py test_office_browser_modules.py test_office_browser_header.py)
+if [ "$RUN_ALL" -eq 1 ]; then
+  skip_step pytest-office-browser "--all and CI do not run Chromium tests (CI runs them in the image)"
+else
+  browser_want=()
+  while IFS= read -r f; do
+    case "$f" in
+      kr/src/nightshift/office_static/m-*.js)
+        b="${f##*/m-}"; b="${b%.js}"
+        browser_want+=("test_office_browser_m_${b//-/_}.py") ;;
+      kr/src/nightshift/office.py|kr/src/nightshift/office_static/*)
+        browser_want+=("${OFFICE_SMOKE[@]}") ;;
+      kr/tests/test_office_browser*.py) browser_want+=("${f##*/}") ;;
+    esac
+  done <<<"$CHANGED"
+  for t in ${browser_want[@]+"${browser_want[@]}"}; do
+    [ -f "kr/tests/$t" ] || continue
+    case " ${BROWSER_FILES[*]-} ${BROWSER_LEFT[*]-} " in *" tests/$t "*) continue ;; esac
+    if [ "${#BROWSER_FILES[@]}" -lt "$BROWSER_MAX" ]; then BROWSER_FILES+=("tests/$t"); else BROWSER_LEFT+=("tests/$t"); fi
+  done
+  if [ "${#BROWSER_FILES[@]}" -eq 0 ]; then
+    skip_step pytest-office-browser "no office file changed"
+  elif ! command -v playwright-cli >/dev/null 2>&1; then
+    skip_step pytest-office-browser "playwright-cli not installed; run remotely: ns exec \"cd kr && KR_BROWSER_TESTS=1 uv run pytest -q -n 4 ${BROWSER_FILES[*]}\""
+    BROWSER_FILES=()
+  else
+    add_step pytest-office-browser
+    if [ "${#BROWSER_LEFT[@]}" -gt 0 ]; then skip_step pytest-office-browser-rest "left to CI (max $BROWSER_MAX files): ${BROWSER_LEFT[*]}"; fi
+  fi
+fi
 LINT_STEPS=(ruff-kr ruff-kiro)
 add_step ruff-kr
 add_step ruff-kiro
@@ -88,12 +127,13 @@ if changed '^kiro/(run\.sh|git-credential-tokenvault|guard/hooks/run-guard\.sh|g
 # sleeps, tmux and subprocess starts, so about CORES * 5 / 8 workers each (5 / 5 / 5 on 8 cores) fill
 # that idle time. Measured about 9 s faster than 3 / 3 / 2; 8 / 8 / 4 gave timing failures, so never give
 # every run every core while another runs. A pytest run that is alone gets every core.
-HAVE_DEFAULT=0; HAVE_310=0; HAVE_GUARD=0
+HAVE_DEFAULT=0; HAVE_310=0; HAVE_GUARD=0; HAVE_BROWSER=0
 case " ${STEPS[*]} " in *" pytest-default "*) HAVE_DEFAULT=1 ;; esac
 case " ${STEPS[*]} " in *" pytest-py310 "*) HAVE_310=1 ;; esac
 case " ${STEPS[*]} " in *" test-guard "*) HAVE_GUARD=1 ;; esac
+case " ${STEPS[*]} " in *" pytest-office-browser "*) HAVE_BROWSER=1 ;; esac
 SHARE=$CORES
-if [ $(( HAVE_DEFAULT + HAVE_310 + HAVE_GUARD )) -ge 2 ]; then SHARE=$(( CORES * 5 / 8 )); fi
+if [ $(( HAVE_DEFAULT + HAVE_310 + HAVE_GUARD + HAVE_BROWSER )) -ge 2 ]; then SHARE=$(( CORES * 5 / 8 )); fi
 [ "$SHARE" -lt 1 ] && SHARE=1
 GUARD_DEF=$SHARE
 N310_DEF=$SHARE
@@ -103,12 +143,19 @@ NDEFAULT="${KR_CHECK_NDEFAULT:-$ND_DEF}"
 N310="${KR_CHECK_N310:-$N310_DEF}"
 [ "$N310" -lt 1 ] && N310=1
 GUARD_JOBS="${KR_GUARD_TEST_JOBS:-$GUARD_DEF}"
+# Chromium is heavy: at most 6 workers, the core share, and one per file.
+NB_DEF=$SHARE
+[ "$NB_DEF" -gt 6 ] && NB_DEF=6
+[ "${#BROWSER_FILES[@]}" -gt 0 ] && [ "$NB_DEF" -gt "${#BROWSER_FILES[@]}" ] && NB_DEF="${#BROWSER_FILES[@]}"
+NBROWSER="${KR_CHECK_NBROWSER:-$NB_DEF}"
+[ "$NBROWSER" -lt 1 ] && NBROWSER=1
 
 cmd_pytest-default() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER uv run --frozen pytest -q -n "$NDEFAULT"); }
 # Own virtualenv so the two pytest runs do not rebuild each other's environment.
 cmd_pytest-py310() { (cd kr && env -u KR_BUCKET -u KR_DEVELOPER UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 pytest -q -n "$N310" ${PY310_FILES[@]+"${PY310_FILES[@]}"}); }
 # Import every nightshift module on Python 3.10 (own virtualenv): a 3.11-only import or API fails here.
 cmd_py310-import() { (cd kr && UV_PROJECT_ENVIRONMENT="$ROOT/kr/.venv-py310" uv run --frozen --python 3.10 python -c 'import importlib, pkgutil, nightshift; [importlib.import_module(m.name) for m in pkgutil.walk_packages(nightshift.__path__, "nightshift.")]'); }
+cmd_pytest-office-browser() { (cd kr && unset KR_BUCKET KR_DEVELOPER && KR_BROWSER_TESTS=1 uv run --frozen pytest -q -p no:cacheprovider -n "$NBROWSER" "${BROWSER_FILES[@]}"); }
 cmd_ruff-kr() { (cd kr && uv run --frozen ruff check .); }
 cmd_ruff-kiro() { (cd kr && uv run --frozen ruff check --config ../kiro/ruff.toml ../kiro/kr-remote ../kiro/healthcheck.py ../kiro/guard/hooks/guard.py); }
 cmd_cfn-lint() { uv run --frozen --project ci cfn-lint kr/src/nightshift/templates/*.yaml; }

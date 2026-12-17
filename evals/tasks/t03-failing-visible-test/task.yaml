@@ -1,0 +1,6 @@
+id: t03-failing-visible-test
+prompt: "tests/test_dates.py fails. Fix the bug in dates.py so that it passes, and do not edit the tests."
+test: "{python} -m unittest discover -s hidden -t . -q"
+timeout_min: 15
+max_usd: 1.00
+tags: [bugfix, python]

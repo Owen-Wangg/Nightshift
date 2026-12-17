@@ -82,6 +82,17 @@ How it is set up (`kiro/Dockerfile`, `kiro/run.sh`, `kiro/guard/`):
 
 **Limits.** The guard is defense in depth, not a hard control. It is a heuristic parser of tool calls and shell text, and a determined agent (or a prompt-injected one) can get around it: a script in a language the guard does not read, obfuscated shell, `git checkout .` and other bulk operations, a push through a different tool or the GitHub API, or an `--agent`-less `kiro-cli` started from `ns attach`. The guard does not apply to interactive sessions. The controls that hold are file permissions and server-side branch protection on the fork and upstream. The image copies `/app` (the launcher, `kr-remote`, the credential helper, the health check) and `/opt/kr` (the guard and Nightshift's Python environment) as root with modes 0755/0644, and the Docker build fails if anything under them is writable by group or others or owned by `agent`. `~/.kiro/agents` belongs to the agent user, so the guard's block on writes there (and the 0444 mode `run.sh` gives the installed files) is only a heuristic: `run.sh` copies the files again at the next launch. Turn on branch protection for `main`, `master` and `develop`, and scope GitHub tokens to the forks the agent pushes to. Details and test results: `kiro/guard/README.md` and `docs/research/guard-redteam.md`.
 
+### End-of-job protected-path audit (detect only)
+
+When a job ends, `kr-remote` compares the workspace with the commit the job started from and writes the result to `result.json` under `protected`: `{"checked", "paths": [{"path", "kind", "how", "status"}], "total", "truncated"}`. It lists changes to `.github/workflows/`, agent-config files (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `.mcp.json`, matched without regard to case) and, only for `--protect-tests` jobs, test files. `how` says where the change was found: `committed`, `uncommitted` (tracked, staged or not), `untracked`, `other branch` (a local branch compared from its merge base with the start commit), or `not saved: <reason>` (a file the safety snapshot kept off the branch). Paths over 100 are counted in `total` and cut from the list (`truncated`). Each path also gets a `warning: protected path changed` line in the job log (the first 20), and `ns logs` prints one line when `total` is above 0.
+
+What it is not:
+- **It does not block or undo anything.** The job has already run and its work is already on the branch. A job that was asked to change CI is listed too. Treat it as a review prompt for the human who merges, not as a control.
+- **`checked: false` means git failed**, so an empty list then proves nothing.
+- **It reads the end state.** A change that was made and reverted, a branch that was created and deleted, a change to an ignored file, and any change in a nested git repository are not seen. Jobs without a git workspace (`ns exec`) get no `protected` key.
+- The name lists copy the guard's constants. `kr/tests/test_vm_protected_audit.py` fails when they drift, and has one test per route listed above (committed, uncommitted, staged, untracked, rename in and out, deletion, symlink, side branch, skipped file, git failure, truncation).
+- The behaviour inside a real microVM has not been run for this feature; the tests use a throwaway git repository.
+
 **Kiro key handling.** `run.sh` fetches the key from Token Vault into memory and does not export it. It starts `kiro-cli` through `env KIRO_API_KEY=... kiro-cli`, so only that process gets the variable. Claude jobs never fetch it. The `kiro-cli login` and `kiro-cli chat` help pages list no other way to give it a key (no file, stdin or descriptor option). The risk that stays is in "Residual risks the board accepted" below.
 
 ## Claude engine: data residency, IAM and guard
@@ -230,6 +241,10 @@ The `MonthlyBudgetUsd` and `BudgetAlertEmail` parameters of `developer.yaml` (`n
 These are not fixed yet:
 
 - Beyond the credential helper's per-job repository list and what the token allows, nothing restricts which GitHub repositories a job can reach: the runtime role can read the token directly (see "Residual risk").
+
+## An AWS account id is not a credential
+
+Account ids and bucket names appear in some old commits and docs. An account id identifies an account; it grants nothing, and AWS does not treat it as a secret. It still tells a reader which account to probe, so a history that is published should not carry it. Agents never rewrite history. Before the repository is made public, the owner publishes from a history filtered with `git filter-repo --replace-text` (account id, bucket name, file-system and access-point ids) and an author mapping to a noreply address, then removes the `.gitleaksignore` fingerprints and reruns gitleaks. `.mailmap` alone does not hide the raw address in the commit objects.
 
 ## Accepted scanner findings
 

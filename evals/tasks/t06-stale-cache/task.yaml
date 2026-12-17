@@ -1,0 +1,6 @@
+id: t06-stale-cache
+prompt: "TTLCache.get() can return a value after invalidate() was called for its key. Fix cache.py and do not change the tests."
+test: "{python} -m unittest discover -s hidden -t . -q"
+timeout_min: 15
+max_usd: 1.00
+tags: [bugfix, state, python]

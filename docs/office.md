@@ -82,3 +82,42 @@ Hover cards, the phone layout (`#phone=1`) and high contrast are described in th
 ## Animation
 
 - **Animation.** The canvas is drawn at most 30 times a second, and 10 times a second when no job runs and nobody walks. A job that changes state walks to its new place at 90 px a second or faster, so a walk takes at most about a second and a half; with `prefers-reduced-motion` it is there at once and the picture is redrawn twice a second.
+
+## Try it without AWS (from a checkout)
+
+You can see the office with no AWS account and no AWS calls. This works **from a checkout of this repository only**; it is not part of the installed `ns` command and the command has no demo flag.
+
+```bash
+cd kr
+uv run python ../tools/serve_office_demo.py     # prints http://127.0.0.1:8765/?token=demo&demo=1&n=12
+```
+
+The script starts the real `ns office` server over an empty in-memory S3 stub (the one in `kr/tests/test_office.py`) and never calls AWS. The page's own demo mode (`?demo=1&n=N`, see above) draws N generated jobs in the browser. **Every job, id, branch and test count in the pictures below is generated demo data, not a real run.**
+
+Regenerate the pictures and the `ns --help` image with `bash tools/make_demo_assets.sh` (needs `uv`, `curl` and `playwright-cli` with Chromium). The help image comes from the real `ns --help` output through `tools/term2svg.py`.
+
+### Pictures (demo data)
+
+![Nightshift office, demo mode with 12 generated jobs, 1280 by 720: five running jobs at desks, one failed job at the help desk, one blocked job at the guard desk, one stale job, four done boxes on the shelf. Demo data.](media/office-n12.png)
+
+*`n=12`: 12 generated jobs, a mix of states. Demo data.*
+
+![Nightshift office, demo mode with 30 generated jobs: the rooms fill up and the DONE shelf and the help desk count their jobs. Demo data.](media/office-n30.png)
+
+*`n=30`: 30 generated jobs, to judge the layout at a larger size. Demo data.*
+
+![Nightshift office with no jobs (n=0): empty rooms, dimmed signs and a three-step first-run hint. Demo data mode.](media/office-n0.png)
+
+*`n=0`: the empty office with its first-run hint. Shown in demo mode, so the developer name is a placeholder.*
+
+![Nightshift office header showing the red button AWS login expired next to the job counts. Demo data.](media/office-health-aws.png)
+
+*`#health=aws`: the health button when the AWS login has expired. Demo data; the real page asks `/api/health`.*
+
+![Nightshift office header showing a session billed with no jobs running warning. Demo data.](media/office-health-session.png)
+
+*`#health=session`: the warning for a session that is probably still up with no job running. Demo data.*
+
+![The first lines of ns --help rendered as a terminal picture.](media/ns-help.svg)
+
+*`ns --help`, the first 46 lines of the real output.*

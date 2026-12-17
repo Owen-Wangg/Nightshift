@@ -1,0 +1,65 @@
+flowchart LR
+  %% Source of truth: kr/src/nightshift/templates/base.yaml and developer.yaml.
+  %% Each `%% cfn: <template>:<LogicalId>:<Type>` line is checked against the template by
+  %% kr/tests/test_demo_architecture_diagram.py. Nodes with no cfn line are not template resources.
+  Dev["Developer laptop<br/>ns CLI (SigV4, IAM Identity Center)"]
+
+  subgraph Dev_stack["One stack per developer (developer.yaml)"]
+    RT["AgentCore Runtime<br/>one microVM per session"]
+    %% cfn: developer.yaml:Runtime:AWS::BedrockAgentCore::Runtime
+    ROLE["Runtime IAM role"]
+    %% cfn: developer.yaml:RuntimeRole:AWS::IAM::Role
+    AP["S3 Files access point<br/>agents/users/name"]
+    %% cfn: developer.yaml:AccessPoint:AWS::S3Files::AccessPoint
+    BUD["AWS Budgets x2, optional"]
+    %% cfn: developer.yaml:CostBudget:AWS::Budgets::Budget
+    %% cfn: developer.yaml:BedrockBudget:AWS::Budgets::Budget
+    SNS["SNS alert topic"]
+    %% cfn: developer.yaml:CostAlertTopic:AWS::SNS::Topic
+    ALM["CloudWatch alarms x2<br/>runtime memory use"]
+    %% cfn: developer.yaml:RuntimeActivityAlarm:AWS::CloudWatch::Alarm
+    %% cfn: developer.yaml:RuntimeActivityHourlyAlarm:AWS::CloudWatch::Alarm
+  end
+
+  subgraph Base_stack["Shared base stack (base.yaml)"]
+    S3[("S3 bucket<br/>exchange/, build/, agents/")]
+    %% cfn: base.yaml:Bucket:AWS::S3::Bucket
+    FS["S3 Files file system<br/>+ 2 mount targets"]
+    %% cfn: base.yaml:FileSystem:AWS::S3Files::FileSystem
+    %% cfn: base.yaml:MountTarget1:AWS::S3Files::MountTarget
+    %% cfn: base.yaml:MountTarget2:AWS::S3Files::MountTarget
+    VPC["VPC, 2 public + 2 private subnets"]
+    %% cfn: base.yaml:VPC:AWS::EC2::VPC
+    NAT["NAT gateway"]
+    %% cfn: base.yaml:NatGateway:AWS::EC2::NatGateway
+    IGW["Internet gateway"]
+    %% cfn: base.yaml:InternetGateway:AWS::EC2::InternetGateway
+    EP["S3 gateway endpoint"]
+    %% cfn: base.yaml:S3GatewayEndpoint:AWS::EC2::VPCEndpoint
+    FL["VPC flow logs"]
+    %% cfn: base.yaml:FlowLog:AWS::EC2::FlowLog
+    CB["CodeBuild project<br/>builds the arm64 image"]
+    %% cfn: base.yaml:ImageBuild:AWS::CodeBuild::Project
+    ECR["ECR repository"]
+    %% cfn: base.yaml:ImageRepository:AWS::ECR::Repository
+  end
+
+  TV["AgentCore Token Vault<br/>GitHub token, Kiro key<br/>(created by ns onboard, not CloudFormation)"]
+  EXT["GitHub, Amazon Bedrock / Kiro,<br/>package registries"]
+
+  Dev -- "ns exec: git bundle" --> S3
+  Dev -- "wake session, runtime shell (WebSocket)" --> RT
+  Dev -- "ns fetch: download archive" --> S3
+  Dev -- "ns admin build-image: build/*.zip" --> S3
+  S3 --> CB --> ECR
+  ECR -- "image pull at session start" --> RT
+  RT --- ROLE
+  RT -- "NFS 2049 via mount targets" --> FS
+  FS --- AP
+  FS <--> S3
+  RT -- "keys on demand" --> TV
+  RT --> NAT --> IGW --> EXT
+  RT -- "bundles, archives" --> EP --> S3
+  VPC --- FL
+  BUD --> SNS
+  ALM --> SNS

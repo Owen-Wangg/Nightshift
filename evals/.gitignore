@@ -1,0 +1,3 @@
+# Local run output. A result worth keeping goes in results/published/ (its .json and its .txt table).
+results/*
+!results/published/

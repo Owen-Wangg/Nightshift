@@ -1,0 +1,6 @@
+id: t01-off-by-one
+prompt: "Pagination loses an item: the last page of paginate() is one item short. Fix it in pager.py and do not change the tests."
+test: "{python} -m unittest discover -s hidden -t . -q"
+timeout_min: 15
+max_usd: 1.00
+tags: [bugfix, python]

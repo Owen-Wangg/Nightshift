@@ -86,6 +86,7 @@ everyday:
   ns shard --jobs 4 -- pytest -q tests   split a pytest run by file across 4 microVMs, one table, one exit code
   ns fan prompts.txt                 start one background ns run per line (max 8; --max-jobs N)
   ns merge 'agent/office-*' --test "npm test"   merge many branches deterministically, test, push one branch
+  ns eval list | setup | run         measure the agent on fixture tasks, graded by hidden tests (from a checkout)
   ns flow flow.yaml --dry-run        check a plan-work-test-review-integrate manifest and print its plan
   ns resume "Also add a test"        follow up on the last task
   ns status                          list your jobs (--running, --failed to narrow)
@@ -318,6 +319,22 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("sessions", parents=[common], help="List the sessions ns started and which are probably alive")
     p.add_argument("--json", action="store_true", help="Print a JSON array on stdout")
 
+    p = sub.add_parser("eval", parents=[common], help="Measure the agent on fixture tasks (list, setup, run)")
+    p.add_argument("action", choices=["list", "setup", "run"])
+    p.add_argument("--repo", help="setup, run: owner/name of a repository you own that holds the fixture branches "
+                   "(or set $NS_EVAL_REPO)")
+    p.add_argument("--tasks", metavar="IDS", help="Comma list of task ids (t01 or the full id); default: all")
+    p.add_argument("--dir", metavar="PATH", help="The evals folder (default: evals/ of the checkout you are in)")
+    p.add_argument("--engine", choices=ENGINES, help="run: agent engine (default: $KR_ENGINE, else the saved one)")
+    p.add_argument("--model", help="run: claude: sonnet, haiku or opus; kiro: a Kiro model id (default: auto)")
+    p.add_argument("--max-usd-total", type=_positive_usd, default=10.0, metavar="N",
+                   help="run: refuse when the worst case (sum of the task caps) is above N US dollars (default: 10)")
+    p.add_argument("--yes", action="store_true", help="run: start the jobs (they spend real money); without it ns eval refuses")
+    p.add_argument("--dry-run", action="store_true", help="run: check tasks, fixtures and budget; start nothing")
+    p.add_argument("--parallel", type=_positive_int, default=4, metavar="N", help="run: jobs running at once (default: 4)")
+    p.add_argument("--new-session", action="store_true", help="run: give each job its own microVM")
+    p.add_argument("--out", metavar="FILE", help="run: where to write the results JSON (default: evals/results/RUN-ID.json)")
+
     p = sub.add_parser("pool", parents=[common], help="Keep warm sessions ready (start N, status, stop)")
     p.add_argument("action", choices=["start", "status", "stop"])
     p.add_argument("count", nargs="?", type=int, help="start: how many sessions to warm")
@@ -503,6 +520,10 @@ def _dispatch_provisioning(args: argparse.Namespace, p) -> int:
 
 
 def _dispatch_rest(args: argparse.Namespace) -> int:
+    if args.command == "eval":
+        from .evals import cmd_eval
+
+        return cmd_eval(args)
     if args.command == "flow":
         from .flow import cmd_flow
 

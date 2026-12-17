@@ -18,13 +18,13 @@ Everything else is reference. The command table is in step 4 of the quick start,
 
 Your team lead has set up the account once (or you did, if you work alone: see [Getting started](getting-started.md); see [Setting up an account](deployment-guide.md#ns-setting-up-an-account-leads)). Then, on your laptop:
 
-**1. Install** (needs [uv](https://docs.astral.sh/uv/getting-started/installation/) and git; the repository is private, so git must be able to read it):
+**1. Install** (needs [uv](https://docs.astral.sh/uv/getting-started/installation/) and git; git must be able to read the repository, which matters if you install from a private fork):
 
 ```bash
-uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"
+uv tool install "git+https://github.com/Owen-Wangg/Kiro-AgentCore#subdirectory=kr"
 ```
 
-A fork installs the same way: replace `UBC-CIC` with its owner. Working alone with no lead? Start with [Getting started](getting-started.md).
+A fork installs the same way: replace `Owen-Wangg` with the fork owner. Working alone with no lead? Start with [Getting started](getting-started.md).
 
 **2. Check the prerequisites for your engine, and get a GitHub token.** You need the prerequisites of at least one engine:
 
@@ -56,6 +56,7 @@ ns onboard --profile <PROFILE> --region <REGION>
 | `ns flow flow.yaml --repo OWNER/NAME` | Runs plan, work, test, review, fix and integrate from one manifest and prints a summary table. `--dry-run` checks the manifest and prints the plan and job count without starting anything. Fix rounds (default 2, at most 5) and jobs (8; `--max-jobs N` raises it) are counted by ns. A flow needs `2 x tasks + 3` jobs at least (one more with a planner), so the default of 8 fits only 2 tasks without a planner and leaves no room for a fix round. `--engine`, `--model` and `--protect-tests` apply to every agent job; without `--engine` the flow uses the same default engine as `ns run`. The integrate step is the deterministic script of `ns merge` (no AI); `--resolve` uses an agent job there instead, so it can resolve conflicts. See [ns flow](flow.md). |
 | `ns merge 'agent/office-*' --test "npm test"` | Merges many `agent/*` branches (names or globs, matched against your fork) into one integration branch with one job and no AI: it prechecks every pair, merges conflict-free branches first (merge commits, no fast-forward), reports all conflicting pairs and files at once, runs `--test` and pushes only the integration branch (`--into agent/integration-NAME` or `integration/NAME`, `--base main`). Exit 7: conflicts, 8: conflict markers refused, 9: tests failed, nothing pushed. `--resolve` starts one `ns run` agent on the branch when conflicts remain. See [ns merge](merge.md). |
 | `ns ship 'agent/office-*' --into integration/NAME --test "npm test"` | Needs `--test CMD`, or `--no-test` to ship untested (the two exclude each other; `--no-test` prints a warning and writes it into the PR body). Needs `gh` installed and logged in on your laptop; the PR goes to `main`. Runs `ns merge` and, only when it passed and the tests exited 0, opens the upstream PR with `gh`, merges it, fast-forwards local `main`, pushes `main` to your fork and deletes the merged branches on the fork. `--dry-run` prints the steps. See [ns ship](merge.md#ns-ship). |
+| `ns eval list`, `ns eval setup`, `ns eval run --tasks t01,t02 --max-usd-total 4 --yes` | Runs the repository's eval tasks (`evals/`) through `ns run` and grades each result locally with hidden tests. `list` shows the tasks, `setup` publishes the task repositories to your GitHub account, `run` refuses to start when the worst-case cost exceeds `--max-usd-total` and asks for confirmation unless `--yes` is given. Real Bedrock spend; there is no published score yet, so run it yourself. See [docs/evals.md](evals.md). |
 | `ns office` | Opens a read-only local pixel-art office where each job is a character; click one for its live log. Shows the newest 30 jobs; `--limit N` (1 to 100) changes that. See [ns office](#ns-office). |
 | `ns run --protect-tests "..."` | Same as `ns run`, and also asks the guard to block edits to existing test files for this job. Also accepted by `ns resume` and `ns fan`. See [Protecting existing tests](#protecting-existing-tests). |
 | `ns engine [kiro\|claude]` | Shows the default agent engine and where it comes from, or saves `kiro` or `claude` as the default in `config.json` in your settings folder (`~/.nightshift`; needs `ns onboard` first). See [Choosing an engine](#choosing-an-engine). |

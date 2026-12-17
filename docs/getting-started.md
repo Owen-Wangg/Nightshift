@@ -11,10 +11,10 @@ This page is for someone who is new to Nightshift, or who sets it up alone with 
 - An engine. **Claude** (the default) needs Anthropic model access enabled in Amazon Bedrock: in the AWS console open Amazon Bedrock, then Model access. **Kiro** (optional) needs a Kiro Pro+ subscription and an API key from [app.kiro.dev](https://app.kiro.dev).
 - A Region from this list: `us-east-1`, `us-east-2`, `us-west-2`, `eu-west-1`, `eu-central-1`, `ca-central-1`.
 
-Install `ns` (a fork installs the same way: replace `UBC-CIC` with its owner):
+Install `ns` (a fork installs the same way: replace `Owen-Wangg` with the fork owner):
 
 ```bash
-uv tool install "git+https://github.com/UBC-CIC/Kiro-AgentCore#subdirectory=kr"
+uv tool install "git+https://github.com/Owen-Wangg/Kiro-AgentCore#subdirectory=kr"
 ns doctor
 ```
 
