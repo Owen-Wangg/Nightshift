@@ -13,7 +13,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Personal steering: project settings, old copied team standards and the team bundle (kr admin build-image --team-steering)
+# Personal steering: project settings, old copied team standards and the team bundle (ns admin build-image --team-steering)
 kiro/steering/project.md
 kiro/steering/org-*.md
 kiro/team-steering/
@@ -25,8 +25,8 @@ kiro/team-steering/
 # playwright-cli console logs from browser test runs
 .playwright-cli/
 
-# kr's lock files, copied here for the image build (CI, kr admin build-image)
-kiro/kr-lock/
+# ns's lock files, copied here for the image build (CI, ns admin build-image)
+kiro/ns-lock/
 
 # Second virtualenv for the Python 3.10 test run (tools/check.sh)
 .venv-py310/

@@ -1,0 +1,2 @@
+### Added (ns shard)
+- `ns shard --jobs N -- pytest ...` splits a pytest run by test file across N microVMs (one new session each, started together), waits for all, prints one table and the failed test ids, and exits 0 only if every shard passed. The split uses a weights file (`.ns-shard-weights.json`, refreshed with `--write-weights`) or file sizes. A shard that fails to start is retried once, Ctrl+C cancels every shard, and ns stops the sessions it started. See [docs/shard.md](shard.md).

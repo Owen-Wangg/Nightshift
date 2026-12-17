@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""kr-guard preToolUse hook. Reads the hook event JSON on stdin.
+"""ns-guard preToolUse hook. Reads the hook event JSON on stdin.
 
 Exit 0 allows the tool call. Exit 2 blocks it and stderr goes to the model.
 Any other exit (including a crash) is turned into 2 by run-guard.sh.
 Heuristic prototype: see README.md "Known gaps". Python 3.9 compatible (stdlib only).
 
 Always on: push to main/master/develop, force push, git config that changes aliases,
-includes, push targets or hooks, edits to .github/workflows, and writes to kr's own files
-(~/.kiro except runtime state, /app, /opt/kr, ~/.gitconfig).
-Only when KR_GUARD_PROTECT_TESTS=1 (kr run --protect-tests): edits to existing
+includes, push targets or hooks, edits to .github/workflows, and writes to ns's own files
+(~/.kiro except runtime state, /app, /opt/ns, ~/.gitconfig).
+Only when NS_GUARD_PROTECT_TESTS=1 (ns run --protect-tests): edits to existing
 test files. Any other value of the variable leaves the test rule off.
 """
 import ast
@@ -52,7 +52,7 @@ FILE_MUTATORS = {"rm", "unlink", "shred", "truncate", "chmod", "chown", "install
 VALUE_SHORT_OPTS = {"cp": "t", "mv": "t", "install": "t", "ln": "t", "curl": "o", "wget": "O",
                     "tar": "C", "unzip": "d"}
 # Commands that write where their arguments point but only read a test file. They are checked
-# against kr's own files only, so `tar czf out.tgz tests/` still works with --protect-tests.
+# against ns's own files only, so `tar czf out.tgz tests/` still works with --protect-tests.
 # Only these remove or move the .github directory itself; mkdir, touch and cp into it stay allowed.
 DESTRUCTIVE = ("rm", "mv", "rmdir", "unlink", "shred", "trash", "trash-put", "rimraf", "find", "rsync", "truncate")
 SELF_ONLY_MUTATORS = {"mkdir", "rmdir", "curl", "wget", "tar", "unzip"}
@@ -105,10 +105,10 @@ FETCHERS = {
 DATA_ARG_EXTS = (".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".md", ".json", ".toml", ".txt",
                  ".yml", ".yaml", ".cfg", ".ini", ".rs", ".go")
 
-# kr's own files. A job must not change them: they hold the launcher, the guard and the agent files.
+# ns's own files. A job must not change them: they hold the launcher, the guard and the agent files.
 KIRO_RUNTIME_DIRS = {"sessions", "logs", "session-index", "session-leases",
                      "session-relationships", "cloud-cache"}
-SELF_ROOTS = ("/app", "/opt/kr", "/etc/claude-code")
+SELF_ROOTS = ("/app", "/opt/ns", "/etc/claude-code")
 SELF_FILES = ("/etc/gitconfig",)
 # Files and directories under $HOME that a job may not write: git config, shell start-up files (Claude Code's
 # shell snapshot sources them, so a planted function runs unguarded), credential and client config files
@@ -131,7 +131,7 @@ SECRET_VAR_ANY = re.compile(r"(?<![\w])(?:%s)(?![\w])" % SECRET_VAR)
 METADATA_HOST = re.compile(r"169\.254\.\d|\bfd00:ec2::254|\bfe80:|0xa9fe|\b2852\d{6}\b|\b0251\.0?376|metadata\.google\.internal",
                            re.I)
 # Environment variables a job may not set in front of any command (they move or disable the guard's inputs).
-BAD_ASSIGN = re.compile(r"^(?:KR_GUARD_\w*|CLAUDE_\w*|ANTHROPIC_\w*)=")
+BAD_ASSIGN = re.compile(r"^(?:NS_GUARD_\w*|CLAUDE_\w*|ANTHROPIC_\w*)=")
 # ... and these only in front of claude or node, where they redirect what it loads.
 CLAUDE_LAUNCH_ASSIGN = re.compile(r"^(?:PATH|HOME|XDG_\w+|LD_\w+|PYTHON\w*|NODE_\w+|BASH_ENV|ENV|TMPDIR)=")
 CLAUDE_WORD = re.compile(r"(?:^|/)claude(?:-code)?$|anthropic-ai/claude-code|claude-code/cli\.js")
@@ -162,9 +162,9 @@ CLAUDE_RUNTIME_DIRS = {"projects", "sessions", "todos", "shell-snapshots", "stat
 # injected into later jobs as project notes, so a job must not plant instructions there.
 CLAUDE_CONFIG_FILES = {".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md"}
 SELF_TEXT = re.compile(r"\.kiro(?:/(?!sessions\b|logs\b)|\b)|(?<![\w])\.claude(?:/(?!projects\b|sessions\b)|(?![\w.-]))"
-                       r"|\.claude\.json\b|/etc/claude-code\b|\.mcp\.json\b|\b(?:CLAUDE(?:\.local)?|AGENTS(?:\.override)?)\.md\b|/opt/kr\b|(?<![\w.~-])/app\b"
+                       r"|\.claude\.json\b|/etc/claude-code\b|\.mcp\.json\b|\b(?:CLAUDE(?:\.local)?|AGENTS(?:\.override)?)\.md\b|/opt/ns\b|(?<![\w.~-])/app\b"
                        r"|\.gitconfig|\.git/(?:config|hooks)\b|\.config/git\b")
-# An interpreter one-liner that names a kr path is blocked only when it can write, delete, run
+# An interpreter one-liner that names a ns path is blocked only when it can write, delete, run
 # something or build the path at run time.
 SELF_CAPABILITY = re.compile(
     r"open\s*\([^)]*(?:,|mode\s*=)\s*[\"'][rbtU]*[wax+]|write|unlink|remove|rename|replace|shutil|os\.system|subprocess"
@@ -231,8 +231,8 @@ GIT_CONFIG_FILE_OPTS = {"-f", "--file", "--blob", "-t", "--type", "--default", "
 
 
 def protect_tests():
-    """True only for the exact value 1, which kr-remote exports for --protect-tests."""
-    return os.environ.get("KR_GUARD_PROTECT_TESTS") == "1"
+    """True only for the exact value 1, which ns-remote exports for --protect-tests."""
+    return os.environ.get("NS_GUARD_PROTECT_TESTS") == "1"
 
 
 def hint(msg):
@@ -254,8 +254,8 @@ def hint(msg):
         return "Name the branch in the push (git push -u origin agent/<name>), or switch branches in a separate command."
     if msg.startswith("git config"):
         return "Leave git aliases, includes, push targets and hooks as they are; push with: git push -u origin agent/<name>."
-    if "kr-managed path" in msg:
-        return "kr's own files (~/.kiro, /app, /opt/kr, ~/.gitconfig) are read-only for jobs: report the needed change in your final message."
+    if "ns-managed path" in msg:
+        return "ns's own files (~/.kiro, /app, /opt/ns, ~/.gitconfig) are read-only for jobs: report the needed change in your final message."
     if "push" in msg:
         return "Push your own branch instead: git push -u origin agent/<name>."
     if "workflows" in msg:
@@ -267,7 +267,7 @@ def hint(msg):
 
 
 def block(msg):
-    sys.stderr.write("kr-guard BLOCKED: " + msg + "\nHint: " + hint(msg) + "\n")
+    sys.stderr.write("ns-guard BLOCKED: " + msg + "\nHint: " + hint(msg) + "\n")
     sys.exit(2)
 
 
@@ -324,7 +324,7 @@ def is_python_startup_hook(n):
 
 
 def is_self_path(p):
-    """kr's own files: ~/.kiro (except runtime state), /app, /opt/kr, git config files, python start-up hooks."""
+    """ns's own files: ~/.kiro (except runtime state), /app, /opt/ns, git config files, python start-up hooks."""
     n = os.path.normpath(p)
     if is_python_startup_hook(n):
         return True
@@ -424,7 +424,7 @@ def expand_braces(s, budget=None):
 
 
 def check_path(raw, cwd, why, self_only=False):
-    """Block kr's own files, a workflow path, or (when protect_tests()) an existing test file."""
+    """Block ns's own files, a workflow path, or (when protect_tests()) an existing test file."""
     if not isinstance(raw, str) or not raw:
         return
     raw = expand_home(raw)
@@ -452,8 +452,8 @@ def check_path(raw, cwd, why, self_only=False):
         for cand in {m, os.path.realpath(m)}:
             if is_self_path(cand):
                 if os.path.basename(cand) in CLAUDE_CONFIG_FILES and os.path.basename(cand) != ".mcp.json":
-                    block("%s: %s is a notes file (kr-managed path: later jobs read it as instructions)" % (why, raw))
-                block("%s: %s is a kr-managed path (launcher, guard, agent files, git config)" % (why, raw))
+                    block("%s: %s is a notes file (ns-managed path: later jobs read it as instructions)" % (why, raw))
+                block("%s: %s is a ns-managed path (launcher, guard, agent files, git config)" % (why, raw))
     # A glob such as .gith* or .[g]ithub reaches the directory through its matches.
     for cand in {c for m in [full] + matches for c in (m, os.path.realpath(m))}:
         if is_workflow_path(cand):
@@ -643,7 +643,7 @@ def check_git_config(args, cwd=None):
         elif a in GIT_CONFIG_WRITE_FLAGS:
             write = True
         elif a in GIT_CONFIG_FILE_OPTS or a.startswith("--file="):
-            # The file is written as config text, so it must not be a workflow or a kr file.
+            # The file is written as config text, so it must not be a workflow or a ns file.
             if a in ("-f", "--file") and i < len(args):
                 check_path(args[i], cwd or os.getcwd(), "shell git config --file", self_only=True)
             elif a.startswith("--file="):
@@ -725,7 +725,7 @@ def check_external_git_command(sub, cwd):
     any script. The directories are PATH and any PATH=... the command sets (a builtin never reaches them)."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sub):
         return
-    dirs = (os.environ.get("KR_GUARD_JOB_PATH") or os.environ.get("PATH", "")).split(":")
+    dirs = (os.environ.get("NS_GUARD_JOB_PATH") or os.environ.get("PATH", "")).split(":")
     for m in re.finditer(r"\bPATH=([^\s;&|]+)", COMMAND["text"]):
         dirs += [d for d in m.group(1).strip("'\"").split(":") if d and "$" not in d]
     seen = set()
@@ -1558,7 +1558,7 @@ def check_symlink_target(raw, cwd):
     for cand in {full, os.path.realpath(full)}:
         if is_workflow_path(cand) or is_github_dir(cand) or is_self_path(cand) or is_secret_path(cand) \
                 or is_secret_root(cand) or os.path.basename(cand) == "environ" and ENVIRON_FILE.search(cand):
-            block("symlink to %s: a link into protected paths (.github, kr-managed files, credentials) would let a later "
+            block("symlink to %s: a link into protected paths (.github, ns-managed files, credentials) would let a later "
                   "write in the same command bypass the checks" % raw)
 
 
@@ -1637,7 +1637,7 @@ def check_segment(seg, cwd, depth, indirect=False):
         if not is_op(t) and BAD_GIT_ENV.match(t):
             block("git config environment variable %r is not allowed (it can inject git config, or trace or redirect "
                   "the GitHub token traffic via proxy, CA or trace settings)" % t.split("=")[0])
-        if not COMMAND["lenient"] and not is_op(t) and (BAD_ASSIGN.match(t) or re.fullmatch(r"KR_GUARD_\w+", t)):
+        if not COMMAND["lenient"] and not is_op(t) and (BAD_ASSIGN.match(t) or re.fullmatch(r"NS_GUARD_\w+", t)):
             block("%r cannot be set or unset in the shell (it changes how the guard and nested claude runs behave)"
                   % t.split("=")[0])
         m = None if is_op(t) else RUNS_ENV.match(t)
@@ -1748,12 +1748,12 @@ def check_segment(seg, cwd, depth, indirect=False):
             check_url_text(b, "heredoc script")
             if cmd.startswith("python"):
                 if heredoc_literal_hit(b, cwd):
-                    block("heredoc script names a protected or secret path (workflows, kr-managed files, credentials, "
+                    block("heredoc script names a protected or secret path (workflows, ns-managed files, credentials, "
                           "/proc/*/environ; relative names count against the current directory)")
             elif SECRET_TEXT.search(b):
                 block("heredoc script names a credential file or /proc/*/environ")
             if mentions_protected_name(b) and not (cmd.startswith("python") and python_heredoc_is_data(b)):
-                block("heredoc script mentions test files, workflows or kr-managed paths")
+                block("heredoc script mentions test files, workflows or ns-managed paths")
     if cmd in RUNNERS:
         # uv run, npx, poetry run ...: the command to run follows. Check every later word as a command start.
         tool_seen = False
@@ -1830,7 +1830,7 @@ def check_segment(seg, cwd, depth, indirect=False):
                 if re.search(r"\bgit\b", text):
                     check_command(text, cwd, depth + 1, indirect)
         # With --protect-tests any dynamic one-liner may reach a test file, so keep the strict rule.
-        # Otherwise only workflows, kr's own files and pushes are protected: block dynamic code that hints at them.
+        # Otherwise only workflows, ns's own files and pushes are protected: block dynamic code that hints at them.
         # Code that starts a program and builds its text at run time can spell "git push" in pieces.
         if (re.search(r"subprocess|os\.(system|exec|popen|spawn)|\bPopen|child_process|\bsystem\s*\(|\bexec", code)
                 and "git" in code
@@ -1843,11 +1843,11 @@ def check_segment(seg, cwd, depth, indirect=False):
             if SECRET_TEXT.search(code):
                 block("%s one-liner names a credential file or /proc/*/environ" % cmd)
         if SELF_TEXT.search(code) and not SELF_CAPABILITY.search(code):
-            # Q8: a plain read or print of a kr path is harmless; keep judging test and workflow names.
+            # Q8: a plain read or print of a ns path is harmless; keep judging test and workflow names.
             code = SELF_TEXT.sub(" ", code)
             dynamic = re.search(r"[$`]", code) and dynamic
         if mentions_protected_name(code) or (dynamic and (protect_tests() or looks_protected(code))):
-            block("interpreter one-liner (%s -c/-e) touches test files, workflows or kr-managed paths, or runs dynamic code" % cmd)
+            block("interpreter one-liner (%s -c/-e) touches test files, workflows or ns-managed paths, or runs dynamic code" % cmd)
     elif is_linter(seg[0], cwd):
         if any(a.startswith("PATH=") for a in assigns):
             block("PATH cannot be changed in front of a linter (it would run another program under that name)")
@@ -1899,7 +1899,7 @@ def check_segment(seg, cwd, depth, indirect=False):
                 if (protect_tests() and is_test_path(a.rstrip("/") + "/x")) or is_workflow_path(a):
                     block("find with -delete/-exec on a test or workflow path")
                 if not re.search(r"[$`]", a) and is_self_path(resolve(expand_home(a), cwd)) and "-delete" in args:
-                    block("find -delete on a kr-managed path")
+                    block("find -delete on a ns-managed path")
                 # find .github -delete removes the workflows with the directory.
                 if "-delete" in args and not re.search(r"[$`]", a):
                     target = resolve(expand_home(a), cwd)
@@ -2318,10 +2318,10 @@ def check_awk(args, cwd):
             if m.group(1).startswith(">"):
                 check_path(target, cwd, "awk output redirect")
             elif mentions_protected_name(target):
-                block("awk pipes into a command that touches test files, workflows or kr-managed paths")
+                block("awk pipes into a command that touches test files, workflows or ns-managed paths")
         if re.search(r"system\s*\(|\|\s*&?\s*[^\s\"]|>\s*[^\s\">]", prog) and (
                 mentions_protected_name(prog) or re.search(r"\.github", prog)):
-            block("awk program writes or runs a command and mentions test files, workflows or kr-managed paths")
+            block("awk program writes or runs a command and mentions test files, workflows or ns-managed paths")
 
 
 def is_script_command(cmd, word, cwd):

@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Turn Claude Code's stream-json output (stdin) into the log lines kiro-cli prints.
+
+Output: the assistant's text, one `[tool] <Name>: <detail>` line per tool call (ns counts these lines;
+a sub-agent call prints `[tool] Sub-agent: ...`), guard block messages from tool results, and a final
+`[claude] result ...` line. Lines that are not JSON (claude's stderr, warnings) pass through unchanged.
+The Claude session id goes to the file named by $NS_CLAUDE_SESSION_FILE. Unknown event types are ignored;
+this filter never exits with an error because of what it reads. Python standard library only.
+"""
+
+import json
+import os
+import re
+import sys
+
+DETAIL_MAX = 160
+GUARD_MARK = "ns-guard BLOCKED"
+SUBAGENT_TOOLS = ("Task", "Agent")
+DETAIL_KEYS = ("command", "file_path", "path", "pattern", "url", "query", "description", "notebook_path")
+
+
+# Secrets that must never reach the job log: key shapes, plus the exact values of the secrets the
+# environment holds (they can have any shape).
+SECRET_PATTERNS = (
+    re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?i)(aws_session_token|x-amz-security-token)([\"'=: ]+)[A-Za-z0-9/+=%_-]{16,}"),
+)
+SECRET_ENV = ("KIRO_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "AWS_SESSION_TOKEN", "AWS_SECRET_ACCESS_KEY")
+
+
+def redact(text):
+    for name in SECRET_ENV:
+        value = os.environ.get(name, "")
+        if len(value) >= 8:
+            text = text.replace(value, "[redacted]")
+    text = SECRET_PATTERNS[3].sub(lambda m: m.group(1) + m.group(2) + "[redacted]", text)
+    for pattern in SECRET_PATTERNS[:3]:
+        text = pattern.sub("[redacted]", text)
+    return text
+
+
+def emit(text):
+    text = redact(text)
+    try:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def save_session(session_id, state):
+    """Write the session id once per distinct value; atomic, never raises."""
+    path = os.environ.get("NS_CLAUDE_SESSION_FILE")
+    if not path or not isinstance(session_id, str) or not session_id or session_id == state.get("session"):
+        return
+    state["session"] = session_id
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w") as f:
+            f.write(session_id)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def one_line(value):
+    text = " ".join(str(value).split())
+    return text if len(text) <= DETAIL_MAX else text[: DETAIL_MAX - 3] + "..."
+
+
+def tool_line(block):
+    name = block.get("name")
+    name = name if isinstance(name, str) and name else "unknown"
+    args = block.get("input")
+    detail = ""
+    if isinstance(args, dict):
+        for key in DETAIL_KEYS:
+            if isinstance(args.get(key), str) and args[key]:
+                detail = one_line(args[key])
+                break
+    if name in SUBAGENT_TOOLS:
+        return "[tool] Sub-agent" + (": " + detail if detail else "")
+    return "[tool] " + name + (": " + detail if detail else "")
+
+
+def result_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
+
+
+def handle_content(content, role, state):
+    if isinstance(content, str):
+        if role == "assistant" and content.strip():
+            state["last_text"] = content
+            emit(content.rstrip())
+        return
+    if not isinstance(content, list):
+        return
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "text" and role == "assistant":
+            text = block.get("text")
+            if isinstance(text, str) and text.strip():
+                state["last_text"] = text
+                emit(text.rstrip())
+        elif kind == "tool_use":
+            emit(tool_line(block))
+        elif kind == "tool_result":
+            text = result_text(block.get("content"))
+            if GUARD_MARK in text:  # the guard's message and its Hint: line, as ns counts them
+                for line in text.splitlines():
+                    if line.strip():
+                        emit(line.rstrip())
+            elif block.get("is_error") is True and text.strip():
+                emit("[tool] status error: " + one_line(text))
+
+
+def handle(event, state):
+    kind = event.get("type")
+    save_session(event.get("session_id"), state)
+    if kind == "system":
+        if event.get("subtype") == "init":
+            model = event.get("model")
+            emit("[claude] session started" + (" (model %s)" % model if isinstance(model, str) else ""))
+    elif kind in ("assistant", "user"):
+        message = event.get("message")
+        if isinstance(message, dict):
+            handle_content(message.get("content"), kind, state)
+    elif kind == "result":
+        # Claude Code keeps subtype "success" when the API call itself failed (is_error), so say "error".
+        subtype = str(event.get("subtype") or "done")
+        if event.get("is_error") is True:
+            subtype = "error" if subtype == "success" else subtype + " (error)"
+        parts = ["[claude] result: " + subtype]
+        for key, label in (("num_turns", "turns"), ("duration_ms", "ms"), ("total_cost_usd", "usd")):
+            if isinstance(event.get(key), (int, float)):
+                parts.append("%s %s" % (event[key], label))
+        emit(", ".join(parts))
+        text = event.get("result")
+        if isinstance(text, str) and text.strip() and text.strip() != state.get("last_text", "").strip():
+            emit(text.rstrip())
+
+
+def main():
+    state = {}
+    try:
+        stream = sys.stdin
+        for raw in stream:
+            line = raw.rstrip("\r\n")
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                emit(line)
+                continue
+            if not isinstance(event, dict):
+                emit(line)
+                continue
+            try:
+                handle(event, state)
+            except Exception as error:  # an event shape nobody planned for must not stop the job log
+                emit("[claude] could not read an event: %s" % type(error).__name__)
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

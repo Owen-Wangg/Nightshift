@@ -11,7 +11,7 @@ This is a small, maintained-on-a-best-effort-basis project. There is no promised
 
 ## What is in scope
 
-The code in this repository: the `ns` client (`kr/`), the agent image and guard (`kiro/`) and the CloudFormation templates. What is enforced and what is only recommended is listed in the [Security Guide](docs/security-guide.md).
+The code in this repository: the `ns` client (`ns/`), the agent image and guard (`kiro/`) and the CloudFormation templates. What is enforced and what is only recommended is listed in the [Security Guide](docs/security-guide.md).
 
 ## If a credential leaked in a deployed account
 

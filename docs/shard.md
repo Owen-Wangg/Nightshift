@@ -4,8 +4,8 @@
 
 ```bash
 ns shard --jobs 4 -- pytest -q tests
-ns shard --jobs 4 -- cd kr '&&' uv run pytest -q -n auto
-ns shard --jobs 4 "cd kr && uv run pytest -q -n auto"     # one quoted string works too
+ns shard --jobs 4 -- cd ns '&&' uv run pytest -q -n auto
+ns shard --jobs 4 "cd ns && uv run pytest -q -n auto"     # one quoted string works too
 ```
 
 Put your command after `--`. A command with `&&`, `;` or `|` must be one quoted string, or have those words quoted as above.
@@ -17,7 +17,7 @@ Put your command after `--`. A command with `&&`, `;` or `|` must be one quoted 
 | `--jobs N` | Number of microVMs, 1 to 32. With fewer test files than N, ns uses one shard per file and says so. |
 | `--full` | Send the whole git history up front, as `ns exec --full`. |
 | `--weights FILE` | JSON file with seconds per test file. Default: see [Balancing](#balancing). |
-| `--write-weights [FILE]` | Measure the test times in this run and write them (default file `.kr-shard-weights.json` in the folder pytest runs in). Put `--` before the command when you leave FILE out. |
+| `--write-weights [FILE]` | Measure the test times in this run and write them (default file `.ns-shard-weights.json` in the folder pytest runs in). Put `--` before the command when you leave FILE out. |
 | `--timeout MINUTES` | Give up on a shard after this long (default 60). The job is cancelled and the shard counts as failed. |
 | `--keep-sessions` | Do not stop the sessions afterwards. They keep billing until `ns stop --session ...`; ns prints each ID. |
 
@@ -30,7 +30,7 @@ ns finds the first `pytest` (or `python -m pytest`, `uv run pytest`) in the comm
 Each shard runs, for example:
 
 ```
-cd kr && uv run pytest -q -n auto -rfE tests/test_a.py tests/test_c.py
+cd ns && uv run pytest -q -n auto -rfE tests/test_a.py tests/test_c.py
 ```
 
 Limits: a test id such as `tests/test_a.py::test_x` in the command is refused (ns splits by file). Options that take a value and are not in Nightshift's list could have that value mistaken for a path only if it names an existing file or folder. Anything after the pytest arguments (`&& echo done`) runs in every shard.
@@ -42,7 +42,7 @@ The split is deterministic: the same files, weights and N always give the same s
 The weights come from the first file that exists and is valid JSON, looked up in the folder pytest runs in and then in the repository root:
 
 1. `--weights FILE` (an error if unreadable).
-2. `.kr-shard-weights.json`, meant to be checked in.
+2. `.ns-shard-weights.json`, meant to be checked in.
 3. `.test_durations` (the file `pytest-split` writes).
 4. `.pytest_cache/v/cache/durations`, if some plugin wrote one there. pytest itself does not write timings to `.pytest_cache`.
 
@@ -52,7 +52,7 @@ The format is `{"tests/test_a.py": 12.5, ...}` (seconds). Keys that are test ids
 
 ```bash
 ns shard --jobs 4 --write-weights -- pytest -q tests
-git add kr/.kr-shard-weights.json     # in the folder pytest ran in
+git add ns/.ns-shard-weights.json     # in the folder pytest ran in
 ```
 
 This adds `--durations=0 --durations-min=0` to every shard, adds up the setup, call and teardown seconds per file from the logs, and writes them. Files that were not measured keep their old value. The paths are the ones pytest prints, relative to its rootdir; keep the rootdir equal to the folder you run in. With `-n auto` the seconds are summed test time, not wall time, which is the right measure for balancing. Refresh it when files are added or tests change a lot; a stale file only makes the split less even.
@@ -65,7 +65,7 @@ This adds `--durations=0 --durations-min=0` to every shard, adds up the setup, c
 4. Waits for each job's `exit_code` in S3 (checked every 5 seconds), reads its log, and stops that shard's session.
 5. Prints one table (shard, files, time, result, pytest summary line), the failed test ids from all shards (`FAILED` and `ERROR` lines), and shards that did not finish. This goes to stdout; progress goes to stderr.
 
-If you started a warm pool with `ns pool start N`, each shard takes an idle pool session first and opens a cold one only when none is free, so the 25 s cold start disappears and the repository's `kr/.venv` is already synced. Pooled sessions whose shard passed or failed are released, not stopped, when the run ends, and are free to claim at once; they bill until the idle timeout or `ns pool stop`. A pooled session whose shard did not finish cleanly (not started, error, dead, timeout, cancelled) gets its job cancelled, is removed from the pool and is stopped; if the stop fails, ns keeps the session record and prints `ns stop --session <id>`. Sessions warmed for this repository are taken first. With a pool, a session the run had to start cold is added to the pool when its shard ends instead of being stopped, but only when that shard passed: a cold session whose shard failed is stopped. Each claim triggers a background top-up of the pool; its output goes to `pool-topup.log` next to `pool.json`, and a warm-up requested in the last 5 minutes counts as already there (`KR_POOL_TOPUP=0` turns it off; see `ns pool` in the user guide).
+If you started a warm pool with `ns pool start N`, each shard takes an idle pool session first and opens a cold one only when none is free, so the 25 s cold start disappears and the repository's `ns/.venv` is already synced. Pooled sessions whose shard passed or failed are released, not stopped, when the run ends, and are free to claim at once; they bill until the idle timeout or `ns pool stop`. A pooled session whose shard did not finish cleanly (not started, error, dead, timeout, cancelled) gets its job cancelled, is removed from the pool and is stopped; if the stop fails, ns keeps the session record and prints `ns stop --session <id>`. Sessions warmed for this repository are taken first. With a pool, a session the run had to start cold is added to the pool when its shard ends instead of being stopped, but only when that shard passed: a cold session whose shard failed is stopped. Each claim triggers a background top-up of the pool; its output goes to `pool-topup.log` next to `pool.json`, and a warm-up requested in the last 5 minutes counts as already there (`NS_POOL_TOPUP=0` turns it off; see `ns pool` in the user guide).
 
 ## Exit code
 

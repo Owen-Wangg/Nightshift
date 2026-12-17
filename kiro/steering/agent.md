@@ -15,7 +15,7 @@ You are a headless coding agent running on Amazon Bedrock AgentCore. Act on the 
 
 ## Where to work
 
-- Tasks started with `ns run` (Nightshift) begin with a block named "Context for this task (from kr)". It names the repository, the upstream and fork remotes, and your working directory: a fresh git worktree, already checked out at the latest upstream default branch. Work there and use its values for `<UPSTREAM_OWNER>` and for the repository and remotes named in this file.
+- Tasks started with `ns run` (Nightshift) begin with a block named "Context for this task (from ns)". It names the repository, the upstream and fork remotes, and your working directory: a fresh git worktree, already checked out at the latest upstream default branch. Work there and use its values for `<UPSTREAM_OWNER>` and for the repository and remotes named in this file.
 - Without that block (older clients), take the repository and remotes from the task prompt or from `git remote -v`. There is no `project.md` in the image.
 - The working directory is on the session's local disk and is deleted when the session ends. If the task changes files, commit and push before you finish. A read-only or review task changes nothing, so it commits and pushes nothing.
 
@@ -33,12 +33,12 @@ Your GitHub token is scoped to the developer's own repositories (usually their f
 
 ## Guard layer
 
-Jobs started with `ns run` run under the guard, whichever engine runs them (the `kr-guard` agent with Kiro, a managed PreToolUse hook with Claude Code). Before each tool call a hook checks it and blocks:
+Jobs started with `ns run` run under the guard, whichever engine runs them (the `ns-guard` agent with Kiro, a managed PreToolUse hook with Claude Code). Before each tool call a hook checks it and blocks:
 
 - `git push` to `main`, `master` or `develop` (including `HEAD:main`, a bare push while one of them is checked out, `--all`, `--mirror`, `--delete` and wildcard refspecs), and any force push (`--force`, `-f`, `--force-with-lease`, `+ref`). Pushes hidden in subshells, `bash -c`, wrappers such as `timeout` or `env`, `xargs` and scripts run from disk are read too.
 - Git configuration that hides or redirects a push: `alias.*`, `include.*`, `remote.*.push`, `push.*`, `core.hooksPath`, `branch.*.merge`, the `GIT_CONFIG_*` variables, and `HOME=` or `XDG_CONFIG_HOME=` in front of git.
 - Edits to `.github/workflows/`.
-- Writes to Nightshift's own files: `~/.kiro` (except runtime state such as `sessions`), `/app`, `/opt/kr`, `~/.gitconfig`, `/etc/gitconfig`, and `.git/config` and `.git/hooks` in any repository.
+- Writes to Nightshift's own files: `~/.kiro` (except runtime state such as `sessions`), `/app`, `/opt/ns`, `~/.gitconfig`, `/etc/gitconfig`, and `.git/config` and `.git/hooks` in any repository.
 - Unanalysable shell such as `eval`, a bare shell reading a pipe and `base64 -d | sh`.
 - Edits to existing test files, only when the job was started with `ns run --protect-tests`. Otherwise extending existing tests is allowed. Creating new test files is always allowed.
 
@@ -65,8 +65,8 @@ These make a task finish sooner. They never replace the Guard, Git Workflow, Res
 - Commit, push and verify in one Bash call: `git add -A && git commit -m "..." && git push -u origin <branch> && git ls-remote --heads origin <branch>`. Run the tests before it, not inside it.
 - Start long checks in the background and write the report or changelog while they run. Rerun only if you edited files after the run started.
 - While iterating, run targeted tests: `<test command> path/to/test_file.py::test_name` (with pytest and xdist, add `-n0`) or `-k expr`. `-n0` skips the xdist start-up cost for a few tests.
-- Run the project's full test suite once, just before pushing, with the command the repo documents (in this repo `cd kr && uv run pytest -n auto -q`, about 40 s on the 8-core VM), and only when the change touches `kr/src` or `kiro/`. Do not repeat full runs; after a failure, rerun only the failing tests, then the full suite once more at most.
-- Python 3.10 check (`uv run --python 3.10 ...`): run only the test files you touched or added. `kr ship` and CI run the full 3.10 suite. Read-only, review, research and docs-only tasks run no tests, lint or build.
+- Run the project's full test suite once, just before pushing, with the command the repo documents (in this repo `cd ns && uv run pytest -n auto -q`, about 40 s on the 8-core VM), and only when the change touches `ns/src` or `kiro/`. Do not repeat full runs; after a failure, rerun only the failing tests, then the full suite once more at most.
+- Python 3.10 check (`uv run --python 3.10 ...`): run only the test files you touched or added. `ns ship` and CI run the full 3.10 suite. Read-only, review, research and docs-only tasks run no tests, lint or build.
 - Never wait with `sleep N` followed by a read, and do not poll a run with `sleep N; tail` (those polls took 27% of agent time): run a short test in the foreground with a `timeout`, a long one in the background and wait for its notification.
 - If a test run hits its timeout, do not rerun the whole suite. Rerun only the failing test once, then report.
 - Browser (Chromium) tests are the slowest thing you can run: a serial run of every browser file takes about 18 min. Run only the browser test files your change touches, with `-n 6`, and never every browser file; the all-file run happens after the merge.

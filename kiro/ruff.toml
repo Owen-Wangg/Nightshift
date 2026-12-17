@@ -1,5 +1,5 @@
 # kiro/ runs on the system Python 3.9 of Amazon Linux 2023, so lint it for that target.
-# The kr/ settings in kr/pyproject.toml do not apply here.
+# The ns/ settings in ns/pyproject.toml do not apply here.
 line-length = 120
 target-version = "py39"
 

@@ -7,8 +7,8 @@ Each change adds one file `docs/changes/<slug>.md`. Nobody edits `docs/changelog
 A fragment starts with one `### ` heading that names the feature, followed by a bullet list:
 
 ```markdown
-### Added (kr example)
-- `kr example` does something. One bullet per user-visible change.
+### Added (ns example)
+- `ns example` does something. One bullet per user-visible change.
 ```
 
 Rules checked by the script: the first line is a `### ` heading, there is content after it, and there is no `#` or `##` heading in the file. Markdown, flags and links follow the same rules as the rest of the docs.

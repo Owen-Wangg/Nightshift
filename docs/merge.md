@@ -30,14 +30,14 @@ Like `ns exec`, it must run inside a clone: ns uploads your local changes to the
 The last line of output is machine readable:
 
 ```text
-KR_MERGE_RESULT {"base":"main","conflict_pairs":[...],"conflicted":[...],"head":"<sha>","into":"agent/integration-x","merged":[...],"order":[...],"pushed":true,"refused":[],"seconds":{"fetch":1.2,"precheck":0.4,"merge":0.9,"test":12.0,"push":1.1,"total":16.0},"skipped":[...],"status":"ok","test_exit":0,"version":1}
+NS_MERGE_RESULT {"base":"main","conflict_pairs":[...],"conflicted":[...],"head":"<sha>","into":"agent/integration-x","merged":[...],"order":[...],"pushed":true,"refused":[],"seconds":{"fetch":1.2,"precheck":0.4,"merge":0.9,"test":12.0,"push":1.1,"total":16.0},"skipped":[...],"status":"ok","test_exit":0,"version":1}
 ```
 
 `status` is `ok`, `conflicts`, `refused`, `tests-failed` or `error` (with an `error` text). With `--test`, the test command runs with `set -o pipefail`; if it moves HEAD, nothing is pushed, the status is `error` and `test_head` holds the new head. `merged`, `conflicted` (`branch`, `files`, `with`, `auto`), `refused` (`branch`, `files`) and `skipped` (`branch`, `reason`) are the per-branch outcomes, `conflict_pairs` has `a`, `b`, `files` and `auto` (the files the policy resolves), `test_exit` is `null` when the tests did not run, `head` is the integration head (`null` if the job failed before merging) and `seconds` holds the time of each step. ns prints a table from it and the compare link.
 
 ## Warm test environment
 
-With `--test`, when the checkout has exactly one `uv.lock`, the test command runs in a shared virtualenv kept under `~/.cache/kr-venvs` on the VM (or `KR_VENV_CACHE`), keyed by the lock file and the Python version, so a later merge with the same lock skips `uv sync`. Two merges on the same VM take a file lock so they do not sync one environment at once. A merge waits up to `KR_VENV_LOCK_WAIT` seconds (default 120) for that lock; after that it runs the tests in a private environment that is deleted afterwards. The test command always runs with `set -o pipefail`.
+With `--test`, when the checkout has exactly one `uv.lock`, the test command runs in a shared virtualenv kept under `~/.cache/ns-venvs` on the VM (or `NS_VENV_CACHE`), keyed by the lock file and the Python version, so a later merge with the same lock skips `uv sync`. Two merges on the same VM take a file lock so they do not sync one environment at once. A merge waits up to `NS_VENV_LOCK_WAIT` seconds (default 120) for that lock; after that it runs the tests in a private environment that is deleted afterwards. The test command always runs with `set -o pipefail`.
 
 ## Conflict policy
 
@@ -51,7 +51,7 @@ Small, fixed, and the same every time:
 - `core.autocrlf=false` and `core.safecrlf=false` are set for every git command, so line endings are never rewritten. Files kept as the branches wrote them; a file that the union merge writes is UTF-8 without a BOM (a BOM at the start of either side is dropped) and keeps its line endings.
 - Before each merge commit, and again over the whole result, ns checks the lines the merge adds for conflict markers (`<<<<<<<` or `>>>>>>>` at the start of a line). A branch that would bring one in is **refused** and not merged. Test files and fixtures (a `test`, `tests`, `spec`, `fixtures` or `testdata` folder, `test_*` files, `*.test.*`, `*.spec.*`, `*_test.*`) are exempt.
 - A failing test, a conflict that remains or a refused branch means no push, unless `--resolve` is given (below).
-- The job runs git with hooks disabled and in worktrees it removes afterwards. It leaves temporary refs `refs/kr-merge/*` only while it runs.
+- The job runs git with hooks disabled and in worktrees it removes afterwards. It leaves temporary refs `refs/ns-merge/*` only while it runs.
 
 ## Exit codes
 
@@ -80,7 +80,7 @@ With `--resolve` the job also pushes the clean part of the integration branch (m
 ## `ns ship`
 
 ```bash
-ns ship 'agent/office-*' --into integration/office (--test "cd kr && uv run pytest -q" | --no-test) [--title T] [--upstream OWNER/NAME] [--dry-run]
+ns ship 'agent/office-*' --into integration/office (--test "cd ns && uv run pytest -q" | --no-test) [--title T] [--upstream OWNER/NAME] [--dry-run]
 ```
 
 `--test CMD` is required unless you pass `--no-test` (the two exclude each other). `--no-test` prints a warning and writes it into the PR body; With `--test`, `ns ship` refuses to open or merge the PR unless the tests ran and exited 0. It needs `gh` installed and logged in on your laptop.

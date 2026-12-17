@@ -1,6 +1,6 @@
 """Minimal HTTP server for the AgentCore Runtime /ping health check.
 
-Reports "HealthyBusy" while a detached job (see kr-remote) is running, so the
+Reports "HealthyBusy" while a detached job (see ns-remote) is running, so the
 session stays alive past the idle timeout, and "Healthy" otherwise so idle
 sessions are cleaned up.
 
@@ -31,7 +31,7 @@ _state = {"status": "Healthy", "changed_at": int(time.time())}
 
 
 def _running_job_ids() -> set:
-    """Job IDs whose `kr-remote _run <id>` process is alive.
+    """Job IDs whose `ns-remote _run <id>` process is alive.
 
     Reads /proc instead of asking tmux: no child process to wait for (the reaper below
     would race with it), and no way for a hung tmux server to hang /ping.
@@ -49,7 +49,7 @@ def _running_job_ids() -> set:
                 args = handle.read().rstrip(b"\0").split(b"\0")  # cmdline ends with a NUL
         except OSError:
             continue  # the process exited while we looked
-        if len(args) >= 3 and args[-3].endswith(b"kr-remote") and args[-2] == b"_run":
+        if len(args) >= 3 and args[-3].endswith(b"ns-remote") and args[-2] == b"_run":
             running.add(args[-1].decode("utf-8", "replace"))
     return running
 
@@ -154,9 +154,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    # AgentCore sends health checks to 0.0.0.0:8080. KR_HEALTH_PORT exists only so tests can pick a free port.
+    # AgentCore sends health checks to 0.0.0.0:8080. NS_HEALTH_PORT exists only so tests can pick a free port.
     try:
-        port = int(os.environ.get("KR_HEALTH_PORT", "8080"))
+        port = int(os.environ.get("NS_HEALTH_PORT", "8080"))
         server = ThreadingHTTPServer(("0.0.0.0", port), Handler)  # nosec B104 - must listen on all interfaces
     except (ValueError, OSError) as error:
         raise SystemExit(f"Health check server cannot start: {error}")

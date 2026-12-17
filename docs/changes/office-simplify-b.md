@@ -1,4 +1,4 @@
-### kr office: a first screen that answers "what needs me"
+### ns office: a first screen that answers "what needs me"
 
 - The header is one line: developer, job counts by state (running, blocked, failed, done), updated Ns ago, the health chip, a `?` legend button and a More menu. A click on a count sets the state filter. One function counts the loaded jobs and the header, the tab title and the task board all use it, so they no longer disagree; the board says `loaded`.
 - The timeline, notify, load older jobs, report and settings buttons moved into one More menu (keyboard and Escape work). The repo and batch filters show only when there is more than one repo or batch.

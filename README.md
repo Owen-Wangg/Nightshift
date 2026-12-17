@@ -9,7 +9,7 @@ Coding agents tie up your laptop and run with whatever access you have. Nightshi
 *`ns office` with generated demo data (`?demo=1`), not a real account. You can run it without AWS from a checkout, see [docs/office.md](docs/office.md).*
 
 ```bash
-uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=kr"
+uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=ns"
 ns onboard --profile <PROFILE> --region <REGION>   # once; a lead sets up the account first, see Getting started
 cd path/to/your-git-repo
 ns run "Explain what this repository does"         # code changes end as an agent/* branch on your fork
@@ -22,9 +22,9 @@ Architecture: [diagram below](#high-level-architecture) and its [Mermaid source]
 
 Counted at commit `b0aa94a` and rounded; the counts drift as the code changes.
 
-- Client: about 15,500 lines of Python in `kr/src` (`git ls-files kr/src | grep '\.py$' | xargs cat | wc -l`) and 29 `ns` commands (`ns --help`).
-- Tests: 230+ test files and about 3,000 test functions (`ls kr/tests/test_*.py | wc -l`; `grep -rhE '^\s*def test_' kr/tests | wc -l`). The coverage floor is 85 (`fail_under` in `kr/pyproject.toml`); the real coverage has not been measured for this page.
-- CI: 6 jobs in `.github/workflows/ci.yml` (kr, runtime, iac, sast, secrets, image).
+- Client: about 15,500 lines of Python in `ns/src` (`git ls-files ns/src | grep '\.py$' | xargs cat | wc -l`) and 29 `ns` commands (`ns --help`).
+- Tests: 230+ test files and about 3,000 test functions (`ls ns/tests/test_*.py | wc -l`; `grep -rhE '^\s*def test_' ns/tests | wc -l`). The coverage floor is 85 (`fail_under` in `ns/pyproject.toml`); the real coverage has not been measured for this page.
+- CI: 6 jobs in `.github/workflows/ci.yml` (ns, runtime, iac, sast, secrets, image).
 - Eval harness: `ns eval` runs fixed tasks and grades them with hidden tests ([docs/evals.md](docs/evals.md)). There is no published score: run it yourself.
 - Not measured, so not claimed: cost per job, speed-up, number of users.
 
@@ -34,27 +34,27 @@ The guard is defense in depth, a heuristic safety net and not a permission bound
 
 | Control | Where | Test |
 | :--- | :--- | :--- |
-| Hook blocks pushes to `main`, `master` and `develop`, force pushes and git config that hides a push; any hook error is a block | `kiro/guard/hooks/guard.py`, `kiro/guard/hooks/run-guard.sh` | `kr/tests/test_guard_hook.py::test_hook_blocks`; `bash kiro/guard/test-guard.sh` |
-| The repository's `.kiro/settings`, hooks and agents are set aside before a Kiro job | `kiro/run.sh` | `kr/tests/test_image_scripts.py::test_quarantine_moves_repo_mcp_hooks_and_agents_but_keeps_steering` |
-| One developer cannot mount another's storage folder | `nightshift/templates/developer.yaml` (`s3files:AccessPointArn`) | `kr/tests/test_templates.py::test_root_access_and_log_group_listing_stay_scoped_as_documented` |
-| Job output cannot forge a job's exit status (random per-run marker) | `kiro/kr-remote` | `kr/tests/test_client.py::test_output_cannot_forge_the_exit_marker_or_lose_blank_lines` |
-| `ns exec` leaves out files that hold a private key or token, also across read-chunk boundaries | `nightshift/gitlocal.py` | `kr/tests/test_scan_chunks.py` |
-| `--max-usd` must be a positive number | `nightshift/cli.py` | `kr/tests/test_cli_main.py::test_max_usd_must_be_a_positive_number` |
+| Hook blocks pushes to `main`, `master` and `develop`, force pushes and git config that hides a push; any hook error is a block | `kiro/guard/hooks/guard.py`, `kiro/guard/hooks/run-guard.sh` | `ns/tests/test_guard_hook.py::test_hook_blocks`; `bash kiro/guard/test-guard.sh` |
+| The repository's `.kiro/settings`, hooks and agents are set aside before a Kiro job | `kiro/run.sh` | `ns/tests/test_image_scripts.py::test_quarantine_moves_repo_mcp_hooks_and_agents_but_keeps_steering` |
+| One developer cannot mount another's storage folder | `nightshift/templates/developer.yaml` (`s3files:AccessPointArn`) | `ns/tests/test_templates.py::test_root_access_and_log_group_listing_stay_scoped_as_documented` |
+| Job output cannot forge a job's exit status (random per-run marker) | `kiro/ns-remote` | `ns/tests/test_client.py::test_output_cannot_forge_the_exit_marker_or_lose_blank_lines` |
+| `ns exec` leaves out files that hold a private key or token, also across read-chunk boundaries | `nightshift/gitlocal.py` | `ns/tests/test_scan_chunks.py` |
+| `--max-usd` must be a positive number | `nightshift/cli.py` | `ns/tests/test_cli_main.py::test_max_usd_must_be_a_positive_number` |
 
 ### How it is tested
 
-- Unit and integration tests in `kr/tests` (pytest, in parallel), with a coverage floor of 85.
+- Unit and integration tests in `ns/tests` (pytest, in parallel), with a coverage floor of 85.
 - The guard hook has its own case suite, `kiro/guard/test-guard.sh`, run by `tools/check.sh` and by CI.
-- Chromium tests for the office page, switched on with `KR_BROWSER_TESTS=1`; they skip otherwise.
-- The in-VM job runner `kiro/kr-remote` must stay Python 3.9 compatible and is linted with a 3.9 target; the client's tests also run on Python 3.10.
+- Chromium tests for the office page, switched on with `NS_BROWSER_TESTS=1`; they skip otherwise.
+- The in-VM job runner `kiro/ns-remote` must stay Python 3.9 compatible and is linted with a 3.9 target; the client's tests also run on Python 3.10.
 - `tools/check.sh` runs the checks in parallel locally; CI adds cfn-lint, Checkov, Bandit, Semgrep, `pip-audit`, gitleaks, ShellCheck, Hadolint and a Trivy scan.
-- Docs tests (`kr/tests/test_docs*.py`) fail when links, commands or the directory tree below drift from the code.
+- Docs tests (`ns/tests/test_docs*.py`) fail when links, commands or the directory tree below drift from the code.
 
 ## What it is
 
 Nightshift runs coding agents (Claude Code by default) on their own cloud machine in your AWS account, so your laptop stays free and the work continues while you sleep. You hand a task to the agent with one command, close the lid, and come back to a pushed `agent/*` branch and a link for opening the pull request. The same machine also runs slow builds and test suites. It is built on Amazon Bedrock AgentCore: each developer gets a private microVM (2 vCPU and 8 GB by default, bursting up to 8 vCPU and 32 GB) with their own keys, so nothing is shared between developers. `ns office` opens a local pixel-art office where each of your jobs is a small character at work.
 
-The command is `ns` (the longer alias `night` works too). The old name `kr` stays a working alias, so existing scripts keep running. The Python package is still `nightshift` and the repository is `Owen-Wangg/Nightshift`. See [Names](CONTRIBUTING.md#names).
+The command is `ns` (the longer alias `night` works too). The Python package is still `nightshift` and the repository is `Owen-Wangg/Nightshift`. See [Names](CONTRIBUTING.md#names).
 
 - **Claude Code on Amazon Bedrock** is the default engine. It uses the runtime's IAM role, so it needs no extra key. The usage is billed to your AWS account, and each Claude job has a per-job spend limit (`--max-usd`, default 20 USD). There is no hard monthly cap: budgets only send email. It reads the repository's `CLAUDE.md` and `AGENTS.md`; the repository's `.claude/` settings and MCP servers are ignored.
 - **Kiro** (kiro-cli) is an optional second engine. It needs a Kiro Pro+ subscription and a Kiro API key. Kiro credits are billed and capped in your Kiro account; AWS budgets and `--max-usd` do not see them. Both engines run with the same guard, branches, logs and `ns office`. Only Kiro reads the repository's `.kiro/` configuration, and `ns attach` (a live tmux session) is Kiro only; those parts stay documented in labelled Kiro sections.
@@ -87,7 +87,7 @@ You use Nightshift through `ns`, an installable command-line tool. Nobody needs 
 For a developer whose lead has already set up the account:
 
 ```bash
-uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=kr"   # a fork installs the same way: replace Owen-Wangg with the fork owner
+uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=ns"   # a fork installs the same way: replace Owen-Wangg with the fork owner
 aws sso login --profile <PROFILE>
 ns onboard --profile <PROFILE> --region <REGION>   # prints a plan and asks to confirm, then asks for engines (default: claude), a GitHub token, a monthly budget and an alert email; 3 to 5 minutes
 cd path/to/your-git-repo                           # ns exec and ns run work from inside a git repository
@@ -125,7 +125,7 @@ See [docs/deployment-guide.md](docs/deployment-guide.md), including its [cost ex
 
 ## User Guide
 
-See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=kr"` (a fork installs the same way: replace `Owen-Wangg` with the fork owner), then work from inside a git repository.
+See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git+https://github.com/Owen-Wangg/Nightshift#subdirectory=ns"` (a fork installs the same way: replace `Owen-Wangg` with the fork owner), then work from inside a git repository.
 
 ## Commands
 
@@ -142,11 +142,11 @@ See [docs/user-guide.md](docs/user-guide.md). Install with `uv tool install "git
 | Merge many `agent/*` branches, open a PR | `ns merge`, `ns ship` | [docs/merge.md](docs/merge.md) |
 | Measure the agent on fixed tasks | `ns eval list`, `ns eval setup`, `ns eval run --tasks t01,t02 --max-usd-total 4 --yes` | [docs/evals.md](docs/evals.md) |
 | Watch jobs as characters | `ns office` | [docs/office.md](docs/office.md) |
-| Switch engine | `ns engine kiro`, `KR_ENGINE` | [Choosing an engine](docs/user-guide.md#choosing-an-engine) |
+| Switch engine | `ns engine kiro`, `NS_ENGINE` | [Choosing an engine](docs/user-guide.md#choosing-an-engine) |
 | Keys, upgrade, leave | `ns keys`, `ns upgrade`, `ns offboard` | [User Guide](docs/user-guide.md) |
 | Check your setup | `ns doctor` | [Troubleshooting](docs/troubleshooting.md) |
 
-Run `ns pool start N` to keep N warm sessions; every claim of a pool session starts a background top-up (`KR_POOL_TOPUP=0` turns it off).
+Run `ns pool start N` to keep N warm sessions; every claim of a pool session starts a background top-up (`NS_POOL_TOPUP=0` turns it off).
 
 `ns status` shows a COST and a TIME column per finished job, a WHY column for failed jobs and a `Today: $X across N jobs` line; `ns logs` and `ns wait --report` print one cost line. If an engine stops a job (no credits, throttling, no model access), ns prints the command that continues on the other engine and never switches by itself. The exit codes are in the [troubleshooting guide](docs/troubleshooting.md#ns-exit-codes). The data residency table is in the [Security Guide](docs/security-guide.md#claude-engine-data-residency-iam-and-guard).
 
@@ -164,7 +164,7 @@ Run `ns pool start N` to keep N warm sessions; every claim of a pool session sta
 ├── tools/                        # check.sh (all checks in parallel) and build_changelog.py
 ├── kiro/                         # The agent image for both engines (Python, shell)
 │   ├── Dockerfile                # Amazon Linux image: Node, AWS CLI, CDK, uv, kiro-cli, Claude Code, Playwright CLI, tmux
-│   ├── kr-remote                 # Job runner inside the microVM, driven by ns (Python 3.9)
+│   ├── ns-remote                 # Job runner inside the microVM, driven by ns (Python 3.9)
 │   ├── run.sh                    # Starts the chosen engine (Claude Code with the runtime role, or kiro-cli with the Kiro key from Token Vault)
 │   ├── claude/                   # Claude Code managed settings and the log helper
 │   ├── warmup.py                 # Warms the runtime before the first job
@@ -173,15 +173,15 @@ Run `ns pool start N` to keep N warm sessions; every claim of a pool session sta
 │   ├── git-credential-tokenvault # git credential helper: GitHub token from Token Vault on demand
 │   ├── .hadolint.yaml            # Hadolint rules the image build ignores on purpose
 │   ├── ruff.toml                 # Lint settings for the Python 3.9 files in kiro/
-│   ├── guard/                    # kr-guard agent, hook (guard.py, run-guard.sh) and test-guard.sh
+│   ├── guard/                    # ns-guard agent, hook (guard.py, run-guard.sh) and test-guard.sh
 │   ├── steering/                 # agent.md, agent-tools.md and project.example.md (a team's own files come in with --team-steering)
-└── kr/                           # The ns client (the directory keeps its old name)
+└── ns/                           # The ns client
     ├── src/nightshift/          # cli, commands, remote (runtime shell), sessions, aws, gitlocal, config, provisioning, doctor, console, extras, output, flow, merge, merge_remote, ship, wait, shard, pool, office, evals
     │   └── templates/            # base.yaml (shared stack) and developer.yaml (per-developer stack)
     └── tests/                    # pytest: client, provisioning and templates, runtime scripts
 ```
 
-- `/kr`: the command-line client (`ns`; the directory name is a leftover from the old `kr` name, see [Names](CONTRIBUTING.md#names)) and its CloudFormation templates (Python)
+- `/ns`: the command-line client (`ns`, see [Names](CONTRIBUTING.md#names)) and its CloudFormation templates (Python)
 - `/kiro`: what runs on AgentCore: the image, job runner, health check and steering (Python, shell)
 - `/docs`: project documentation
 

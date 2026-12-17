@@ -1,4 +1,4 @@
-### Changed (kr exec with uncommitted changes)
-- When the tree is dirty and HEAD is already on a remote-tracking branch, `kr exec` sends the commit id plus a small tar (`git diff --binary HEAD` and the untracked files that pass the secret filter) instead of a git bundle. The runtime applies it on a temporary index (`import_patch` in `kr-remote`). Git calls on the laptop drop from about 7 to 4: `status` and `for-each-ref --contains` run in parallel, then one `diff`; no `add`, `write-tree`, `commit-tree`, `update-ref`, `bundle create` or cleanup.
-- The bundle is still used when HEAD is not pushed, a submodule changed, you staged a secret, the patch is over 32 MB, or untracked files exist with `core.autocrlf` true or input. Older images answer `invalid-bundle`; `kr exec` then sends the bundle and remembers it for the session.
-- Tests: `kr/tests/test_git_calls.py`.
+### Changed (ns exec with uncommitted changes)
+- When the tree is dirty and HEAD is already on a remote-tracking branch, `ns exec` sends the commit id plus a small tar (`git diff --binary HEAD` and the untracked files that pass the secret filter) instead of a git bundle. The runtime applies it on a temporary index (`import_patch` in `ns-remote`). Git calls on the laptop drop from about 7 to 4: `status` and `for-each-ref --contains` run in parallel, then one `diff`; no `add`, `write-tree`, `commit-tree`, `update-ref`, `bundle create` or cleanup.
+- The bundle is still used when HEAD is not pushed, a submodule changed, you staged a secret, the patch is over 32 MB, or untracked files exist with `core.autocrlf` true or input. Older images answer `invalid-bundle`; `ns exec` then sends the bundle and remembers it for the session.
+- Tests: `ns/tests/test_git_calls.py`.

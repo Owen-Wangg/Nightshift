@@ -1,4 +1,4 @@
-### kr office: simpler page (stage A)
+### ns office: simpler page (stage A)
 
 - Removed 18 office modules: weather, celebrate, walk, share, mailroom, fame, lounge, archive, elevator, replay, wall, tour, terminal, compare, servers, warroom, guardwall and ambience. Their unit and browser tests, demo data and user guide bullets are gone too. `#off=weather` and other old flags are ignored.
 - The annex is gone: the office is the whole world (800 by 390 logical pixels). Modules draw only inside it.

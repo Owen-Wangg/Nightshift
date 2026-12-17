@@ -1,0 +1,564 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Kiro remote (ns) developer runtime: one AgentCore runtime, IAM role and private
+  storage folder per developer. Deployed by `ns onboard`, removed by `ns offboard`.
+  Needs the shared base stack (base.yaml) with the same Prefix.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: ns
+    AllowedPattern: "^[a-z][a-z0-9-]{0,14}$"
+  DeveloperName:
+    Type: String
+    AllowedPattern: "^(?!base$)[a-z][a-z0-9-]{1,30}$"
+    Description: Short, unique name for the developer (resource names and storage folder).
+  RuntimeName:
+    Type: String
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,47}$"
+    Description: AgentCore runtime name (letters, digits and underscores only).
+  GitHubUsername:
+    Type: String
+  GitUserName:
+    Type: String
+    Default: Agent
+  GitUserEmail:
+    Type: String
+    Default: agent@example.com
+  ImageUri:
+    Type: String
+    Description: Agent image, normally <repo-uri>:build-<n> published by `ns admin build-image`.
+  MemoryMiB:
+    Type: Number
+    Default: 8192
+    AllowedValues: [1024, 2048, 4096, 8192]
+    Description: Baseline memory. vCPU is 1 per 4 GB; sessions burst to 4x the baseline.
+  IdleTimeoutSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 60
+    MaxValue: 28800
+  MaxLifetimeSeconds:
+    Type: Number
+    Default: 28800
+    MinValue: 60
+    MaxValue: 28800
+  AwsAccess:
+    Type: String
+    Default: none
+    AllowedValues: [none, view]
+    Description: >-
+      AWS permissions for the AWS CLI and CDK inside the session. "none" (default): the role can only
+      do what ns needs. "view": adds the AWS managed ViewOnlyAccess policy (list and describe calls
+      only, no reading of objects, secrets or log contents) so Kiro can inspect resources and run
+      cdk diff. It never allows creating, changing or deleting anything.
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 1000000
+    Description: >-
+      Opt-in cost guardrail. 0 (default) creates no budget and no alarm. A value above 0, together with
+      BudgetAlertEmail, creates a monthly AWS Budgets budget (USD) for this developer's resources and a
+      CloudWatch alarm on runtime activity. Both only send email; neither stops the runtime.
+  BudgetAlertEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Email address that receives the budget and alarm notifications. Needed when MonthlyBudgetUsd is above 0.
+  BedrockBudgetUsd:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 1000000
+    Description: >-
+      Opt-in, ACCOUNT-WIDE Bedrock cost guardrail. 0 (default) creates no Bedrock budget. A value above 0,
+      together with BudgetAlertEmail, creates a monthly budget (USD) on all Claude (Amazon Bedrock Edition)
+      and Amazon Bedrock spend in the whole account, because Bedrock usage has no per-developer tag. Use
+      the same value in every developer stack that sets it, or set it in one stack only. Only sends email.
+  ActivityAlarmGbHours:
+    Type: Number
+    Default: 128
+    MinValue: 1
+    Description: >-
+      Alarm threshold for the cost guardrail: GB-hours of runtime memory used in 24 hours. The default is
+      about two thirds of one 8 GB session running all day (8 x 24 = 192). It assumes MemoryMiB is 8192: lower it for a smaller MemoryMiB, or
+      the alarm fires late. A changed default applies to new stacks only; an existing stack keeps its
+      value until you pass this parameter.
+  ActivityAlarmHourlyGbHours:
+    Type: Number
+    Default: 12
+    MinValue: 1
+    Description: >-
+      Alarm threshold for the fast cost guardrail: GB-hours of runtime memory used in one hour, so a
+      runaway session is reported within about one to two hours (CloudWatch can receive the metric up to an
+      hour late) instead of a day. The default is one 8 GB session using 1.5x its baseline for the
+      whole hour. It assumes MemoryMiB is 8192: lower it for a smaller MemoryMiB.
+  BedrockRegion:
+    Type: String
+    Default: ca-central-1
+    AllowedPattern: "^[a-z]{2}(-[a-z]+)+-[0-9]$"
+    ConstraintDescription: Must be an AWS Region name such as ca-central-1.
+    Description: >-
+      Region where the Claude engine calls Bedrock (the inference profile is addressed here). Passed to the
+      runtime as NS_BEDROCK_REGION.
+  BedrockProfilePrefix:
+    Type: String
+    Default: us
+    AllowedValues: [us, eu, apac, ca]
+    Description: >-
+      Geography prefix of the Claude inference profiles (us.anthropic.claude-...). Passed to the runtime as
+      NS_BEDROCK_PROFILE_PREFIX. global.* profiles stay denied.
+  JobMaxUsd:
+    Type: Number
+    Default: 20
+    MinValue: 0.01
+    Description: >-
+      Per-job Claude spend cap in USD, passed to the runtime as NS_CLAUDE_MAX_USD (claude --max-budget-usd).
+      The figure is estimated from tokens, so it is approximate; the cost alarms are the backstop.
+  JobTimeoutSeconds:
+    Type: Number
+    Default: 27000
+    MinValue: 60
+    MaxValue: 28800
+    Description: >-
+      NS_JOB_TIMEOUT for ns-remote: how long one job may run. Keep it at least 30 minutes below
+      MaxLifetimeSeconds, so ns-remote ends a job and saves its work before the platform ends the session.
+      The default is 7 h 30 min.
+
+Conditions:
+  AwsView: !Equals [!Ref AwsAccess, view]
+  CostGuardrails: !And
+    - !Not [!Equals [!Ref MonthlyBudgetUsd, 0]]
+    - !Not [!Equals [!Ref BudgetAlertEmail, ""]]
+  BedrockBudgetOn: !And
+    - !Not [!Equals [!Ref BedrockBudgetUsd, 0]]
+    - !Not [!Equals [!Ref BudgetAlertEmail, ""]]
+
+Resources:
+  # Private folder on the shared storage, mounted at /mnt/s3files in the runtime.
+  AccessPoint:
+    Type: AWS::S3Files::AccessPoint
+    Properties:
+      FileSystemId: { "Fn::ImportValue": !Sub "${Prefix}-FileSystemArn" }
+      PosixUser:
+        Uid: 1000
+        Gid: 1000
+      RootDirectory:
+        Path: !Sub "/users/${DeveloperName}"
+        CreationPermissions:
+          OwnerUid: 1000
+          OwnerGid: 1000
+          Permissions: "755"
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
+
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub "ns runtime role for ${DeveloperName}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              # The runtime's own ARN cannot be used: the runtime needs this role first, so referencing it
+              # would be circular. The runtime id is <RuntimeName>-<random suffix> and RuntimeName cannot
+              # contain "-", so this pattern matches only this developer's runtime, not other AgentCore
+              # resources or other developers' runtimes. Not verified against a live deployment.
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${RuntimeName}-*" }
+      ManagedPolicyArns: !If
+        - AwsView
+        - [!Sub "arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess"]
+        - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: ns-runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # AgentCore names the runtime's log group /aws/bedrock-agentcore/runtimes/<runtime id>-DEFAULT, and the
+              # runtime id is <RuntimeName>-<random suffix>. The suffix is not known when the role is created
+              # (the runtime needs the role first), so the trailing "*" stays. RuntimeName cannot contain "-",
+              # so this pattern cannot match another developer's runtime.
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*"
+              # AgentCore's documented runtime policy grants DescribeLogGroups on log-group:*, and this keeps it.
+              # The API takes no log group name, so IAM cannot scope it to one group; a narrower ARN would risk
+              # breaking AgentCore's log setup. It only lists group names.
+              # https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-permissions.html
+              - Sid: LogsDescribe
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: "*"
+              - Sid: EcrAuth
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: EcrPull
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: { "Fn::ImportValue": !Sub "${Prefix}-ImageRepositoryArn" }
+              - Sid: S3FilesDescribe
+                Effect: Allow
+                Action:
+                  - s3files:GetAccessPoint
+                  - s3files:GetFileSystem
+                  - s3files:GetMountTarget
+                  - s3files:ListMountTargets
+                Resource:
+                  - !GetAtt AccessPoint.AccessPointArn
+                  - { "Fn::ImportValue": !Sub "${Prefix}-FileSystemArn" }
+              # The file system is shared by every developer. Without this condition any role that can
+              # mount it could do so through another developer's access point and read their files.
+              # https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-files-access-point-policy-examples.html
+              # ClientRootAccess stays: S3 Files evaluates ClientMount, ClientWrite and ClientRootAccess on every
+              # mount and fails the mount if a required action is not granted. The docs do not say which are
+              # required, so it is not dropped without a live mount test. The condition still limits it to
+              # this developer's access point.
+              - Sid: S3FilesMountOwnAccessPointOnly
+                Effect: Allow
+                Action:
+                  - s3files:ClientMount
+                  - s3files:ClientWrite
+                  - s3files:ClientRootAccess
+                Resource: { "Fn::ImportValue": !Sub "${Prefix}-FileSystemArn" }
+                Condition:
+                  StringEquals:
+                    s3files:AccessPointArn: !GetAtt AccessPoint.AccessPointArn
+              # Only this developer's storage folder and exchange area (ns exec bundles, ns fetch).
+              - Sid: OwnObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - !Sub
+                    - "${BucketArn}/agents/users/${DeveloperName}/*"
+                    - BucketArn: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+                  - !Sub
+                    - "${BucketArn}/exchange/${DeveloperName}/*"
+                    - BucketArn: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+              # The bucket is versioned. Deleting a version destroys data for good, so the runtime can only
+              # add delete markers (s3:DeleteObject); the lifecycle rules expire old versions.
+              - Sid: NoVersionDeletion
+                Effect: Deny
+                Action: s3:DeleteObjectVersion
+                Resource: !Sub
+                  - "${BucketArn}/*"
+                  - BucketArn: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+              - Sid: ListOwnPrefixes
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - !Sub "agents/users/${DeveloperName}/*"
+                      - !Sub "exchange/${DeveloperName}/*"
+              # Only this developer's workload identity and Token Vault keys.
+              - Sid: OwnIdentity
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetResourceApiKey
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${Prefix}-${DeveloperName}"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-kiro"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${Prefix}-${DeveloperName}-github"
+              # Claude engine: invoke only the three pinned inference profiles, in BedrockRegion with
+              # BedrockProfilePrefix. A profile call also needs foundation-model access in each destination
+              # Region, which differs per prefix and changes over time, so the model ARN uses a wildcard
+              # Region. The bedrock:InferenceProfileArn condition keeps it safe: it allows the model only when
+              # the call came through one of these profiles, so direct model calls stay denied.
+              # global.* is never allowed. Anthropic models need no aws-marketplace actions at runtime: the
+              # one-time model enablement is done by an admin, not by this role.
+              - Sid: ClaudeInvokeProfiles
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${BedrockProfilePrefix}.anthropic.claude-sonnet-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${BedrockProfilePrefix}.anthropic.claude-haiku-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${BedrockProfilePrefix}.anthropic.claude-opus-5-5"
+              - Sid: ClaudeInvokeModels
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-haiku-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-opus-5-5"
+                Condition:
+                  ArnEquals:
+                    bedrock:InferenceProfileArn:
+                      - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${BedrockProfilePrefix}.anthropic.claude-sonnet-5-5"
+                      - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${BedrockProfilePrefix}.anthropic.claude-haiku-5-5"
+                      - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${BedrockProfilePrefix}.anthropic.claude-opus-5-5"
+              - Sid: ClaudeGetProfiles
+                Effect: Allow
+                Action: bedrock:GetInferenceProfile
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${BedrockProfilePrefix}.anthropic.claude-sonnet-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${BedrockProfilePrefix}.anthropic.claude-haiku-5-5"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${BedrockProfilePrefix}.anthropic.claude-opus-5-5"
+              - Sid: NoGlobalInferenceProfiles
+                Effect: Deny
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:*:*:inference-profile/global.*"
+              # Residual risk: agent shell commands run as this role, so a prompt-injected agent can read the
+              # developer's own GitHub PAT and Kiro key through GetResourceApiKey or this secret read. Both are
+              # kept: ns-remote and run.sh fetch the keys with GetResourceApiKey, and AgentCore Identity
+              # documents secretsmanager:GetSecretValue on the provider's secret as part of the execution role
+              # for API-key providers. That the direct read is unneeded is not proven, so it stays.
+              # The scope is this developer's two secrets only.
+              - Sid: OwnTokenVaultSecrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  # Token Vault names its secrets <provider>-<8 characters>-<6 characters>. A "-*" wildcard
+                  # would also match developer "bob-kiro"'s secrets for developer "bob"; the fixed-length
+                  # "-????????-??????" cannot, because the longer name has more characters.
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/apikey/${Prefix}-${DeveloperName}-kiro-????????-??????"
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/apikey/${Prefix}-${DeveloperName}-github-????????-??????"
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
+
+  # ViewOnlyAccess lets a role list every bucket. Keep the shared bucket's other folders private.
+  AwsViewGuard:
+    Type: AWS::IAM::RolePolicy
+    Condition: AwsView
+    Properties:
+      RoleName: !Ref RuntimeRole
+      PolicyName: ns-aws-view-guard
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NoOtherDeveloperFolders
+            Effect: Deny
+            Action: [s3:ListBucket, "s3:ListBucketVersions", "s3:ListBucketMultipartUploads"]
+            Resource: { "Fn::ImportValue": !Sub "${Prefix}-BucketArn" }
+            Condition:
+              StringNotLike:
+                s3:prefix:
+                  - !Sub "agents/users/${DeveloperName}/*"
+                  - !Sub "exchange/${DeveloperName}/*"
+
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Ref RuntimeName
+      Description: !Sub "ns agent for ${DeveloperName}"
+      RoleArn: !GetAtt RuntimeRole.Arn
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !Ref ImageUri
+      NetworkConfiguration:
+        NetworkMode: VPC
+        NetworkModeConfig:
+          Subnets:
+            - { "Fn::ImportValue": !Sub "${Prefix}-PrivateSubnet1" }
+            - { "Fn::ImportValue": !Sub "${Prefix}-PrivateSubnet2" }
+          SecurityGroups:
+            - { "Fn::ImportValue": !Sub "${Prefix}-SecurityGroup" }
+      ProtocolConfiguration: HTTP
+      PlatformVersion: V2
+      ResourceConfigurations:
+        - MinimumMemoryInMiB: !Ref MemoryMiB
+      HooksConfiguration:
+        Build:
+          Warmup:
+            Action:
+              HttpPost:
+                Path: /warmup
+                Port: 8080
+      LifecycleConfiguration:
+        IdleRuntimeSessionTimeout: !Ref IdleTimeoutSeconds
+        MaxLifetime: !Ref MaxLifetimeSeconds
+      FilesystemConfigurations:
+        - S3FilesAccessPoint:
+            AccessPointArn: !GetAtt AccessPoint.AccessPointArn
+            MountPath: /mnt/s3files
+      EnvironmentVariables:
+        AWS_REGION: !Ref "AWS::Region"
+        GITHUB_USERNAME: !Ref GitHubUsername
+        GIT_USER_NAME: !Ref GitUserName
+        GIT_USER_EMAIL: !Ref GitUserEmail
+        AGENTCORE_WORKLOAD_NAME: !Sub "${Prefix}-${DeveloperName}"
+        AGENTCORE_CREDENTIAL_PROVIDER: !Sub "${Prefix}-${DeveloperName}-kiro"
+        AGENTCORE_GITHUB_CREDENTIAL: !Sub "${Prefix}-${DeveloperName}-github"
+        NS_BUCKET: { "Fn::ImportValue": !Sub "${Prefix}-BucketName" }
+        NS_DEVELOPER: !Ref DeveloperName
+        NS_JOB_TIMEOUT: !Ref JobTimeoutSeconds
+        NS_CLAUDE_MAX_USD: !Ref JobMaxUsd
+        NS_BEDROCK_REGION: !Ref BedrockRegion
+        NS_BEDROCK_PROFILE_PREFIX: !Ref BedrockProfilePrefix
+      Tags:
+        Project: !Ref Prefix
+        Owner: !Ref DeveloperName
+
+  # Cost guardrails (opt in with MonthlyBudgetUsd and BudgetAlertEmail). Both only notify.
+  # The budget needs the cost allocation tag "Owner" to be activated in the Billing console;
+  # without it the budget stays at 0 spend and never alerts.
+  # https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/activating-tags.html
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    Condition: CostGuardrails
+    Properties:
+      Budget:
+        BudgetName: !Sub "${Prefix}-${DeveloperName}-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+        CostFilters:
+          TagKeyValue:
+            - !Sub "user:Owner$${DeveloperName}"
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetAlertEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetAlertEmail }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetAlertEmail }
+
+  # Bedrock spend through system inference profiles carries no Owner tag, so the tag-filtered budget may
+  # not see it. This one filters on the service instead and covers the WHOLE ACCOUNT (opt in with
+  # BedrockBudgetUsd). Claude usage is billed under per-model service names, not "Amazon Bedrock".
+  BedrockBudget:
+    Type: AWS::Budgets::Budget
+    Condition: BedrockBudgetOn
+    Properties:
+      Budget:
+        BudgetName: !Sub "${Prefix}-${DeveloperName}-bedrock-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BedrockBudgetUsd
+          Unit: USD
+        CostFilters:
+          Service:
+            - Amazon Bedrock
+            - Claude Sonnet 5.5 (Amazon Bedrock Edition)
+            - Claude Haiku 5.5 (Amazon Bedrock Edition)
+            - Claude Opus 5.5 (Amazon Bedrock Edition)
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetAlertEmail }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetAlertEmail }
+
+  CostAlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: CostGuardrails
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_26
+            comment: CloudWatch alarms cannot publish to a topic that uses the AWS managed SNS key. The topic carries only an alarm name.
+    Properties:
+      TopicName: !Sub "${Prefix}-${DeveloperName}-cost-alerts"
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref BudgetAlertEmail }
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
+
+  RuntimeActivityAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CostGuardrails
+    Properties:
+      AlarmName: !Sub "${Prefix}-${DeveloperName}-runtime-activity"
+      AlarmDescription: !Sub "Runtime memory use of ${DeveloperName} is at or above ${ActivityAlarmGbHours} GB-hours in 24 hours."
+      Namespace: AWS/Bedrock-AgentCore
+      MetricName: MemoryUsed-GBHours
+      Dimensions:
+        - { Name: Service, Value: AgentCore.Runtime }
+        - { Name: Resource, Value: !GetAtt Runtime.AgentRuntimeArn }
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: !Ref ActivityAlarmGbHours
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref CostAlertTopic]
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
+
+  # Same metric over 1 hour: the daily alarm above fires up to a day after a runaway starts.
+  RuntimeActivityHourlyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CostGuardrails
+    Properties:
+      AlarmName: !Sub "${Prefix}-${DeveloperName}-runtime-activity-hourly"
+      AlarmDescription: !Sub "Runtime memory use of ${DeveloperName} is at or above ${ActivityAlarmHourlyGbHours} GB-hours in 1 hour."
+      Namespace: AWS/Bedrock-AgentCore
+      MetricName: MemoryUsed-GBHours
+      Dimensions:
+        - { Name: Service, Value: AgentCore.Runtime }
+        - { Name: Resource, Value: !GetAtt Runtime.AgentRuntimeArn }
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref ActivityAlarmHourlyGbHours
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      # "missing" keeps the alarm in its last state when the metric stops, so a dead metric is not shown as healthy.
+      TreatMissingData: missing
+      AlarmActions: [!Ref CostAlertTopic]
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+        - { Key: Owner, Value: !Ref DeveloperName }
+
+Outputs:
+  RuntimeArn:
+    Value: !GetAtt Runtime.AgentRuntimeArn
+  RuntimeId:
+    Value: !GetAtt Runtime.AgentRuntimeId
+  AccessPointArn:
+    Value: !GetAtt AccessPoint.AccessPointArn
+  RoleArn:
+    Value: !GetAtt RuntimeRole.Arn

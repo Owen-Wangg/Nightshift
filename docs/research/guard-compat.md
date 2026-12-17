@@ -128,8 +128,8 @@ Differences are inside run-to-run noise. Earlier single runs with a longer answe
 
 ## Recommendation for `kiro/run.sh`
 
-1. **Name and location.** Create the guard agent as `~/.kiro/agents/kr-guard.json` in the image (home is `/home/agent`, which `run.sh` already sets). Put the hook script at a fixed path such as `/opt/kr/guard/pre-tool.sh`, owned by root, not writable by the agent user (the agent user can write `~/.kiro` unless the image sets it up otherwise, so the directory should be root-owned and read-only in the image; **unverified**, file permissions did not stop `agent upgrade` rewriting in this probe, so ownership of the directory is what matters).
-2. **Pre-upgrade at image build.** `kiro-cli agent upgrade --no-backup /home/agent/.kiro/agents`, then run it a second time and check it prints `unchanged` for `kr-guard.json`. This avoids the first-run rewrite and `.bak` file.
+1. **Name and location.** Create the guard agent as `~/.kiro/agents/ns-guard.json` in the image (home is `/home/agent`, which `run.sh` already sets). Put the hook script at a fixed path such as `/opt/ns/guard/pre-tool.sh`, owned by root, not writable by the agent user (the agent user can write `~/.kiro` unless the image sets it up otherwise, so the directory should be root-owned and read-only in the image; **unverified**, file permissions did not stop `agent upgrade` rewriting in this probe, so ownership of the directory is what matters).
+2. **Pre-upgrade at image build.** `kiro-cli agent upgrade --no-backup /home/agent/.kiro/agents`, then run it a second time and check it prints `unchanged` for `ns-guard.json`. This avoids the first-run rewrite and `.bak` file.
 3. **Agent contents.**
    - `"tools": ["*"]`: keeps the 8 built-in tools, `invoke_sub_agent`, and project MCP servers.
    - `toolsSettings.write.deniedPaths` (or the upgraded `permissions.rules` with capability `fs_write`): `**/*.test.ts`, `**/test/**`, `**/tests/**`, `**/__tests__/**`, `**/.github/workflows/**`, `**/.kiro/agents/**`, `/home/agent/.kiro/**`. For "existing test files only", a deny rule cannot tell new from existing; use a hook for that (not built here).
@@ -138,23 +138,23 @@ Differences are inside run-to-run noise. Earlier single runs with a longer answe
 4. **Always pass the flag.** Exact command lines (replacing the two in `run.sh`):
 
    ```bash
-   exec kiro-cli chat "${MODEL_ARGS[@]}" --agent kr-guard --no-interactive --trust-all-tools -- "$PROMPT"
-   exec kiro-cli chat "${MODEL_ARGS[@]}" --agent kr-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
+   exec kiro-cli chat "${MODEL_ARGS[@]}" --agent ns-guard --no-interactive --trust-all-tools -- "$PROMPT"
+   exec kiro-cli chat "${MODEL_ARGS[@]}" --agent ns-guard --resume --no-interactive --trust-all-tools -- "$PROMPT"
    ```
 
-   An explicit `--agent` fails closed (exit 4) if the agent is missing, while `chat.defaultAgent` fails open. Do not use the default as the only control. Setting `chat.defaultAgent` to `kr-guard` in `~/.kiro/settings/cli.json` as well is a reasonable second layer for `kiro-cli` calls that do not go through `run.sh` (for example `ns attach`), with the fail-open caveat.
-5. **Shadowing.** A workspace `.kiro/agents/kr-guard.json` overrides the global one. Before `exec`, `run.sh` should refuse to start if that file exists in the working directory (a check like `[ -e .kiro/agents/kr-guard.json ] && exit 1`; not tested **(unverified)**). The guard's deny on `**/.kiro/agents/**` stops the agent creating it through the write tool, but shell can still create it.
-6. **Subagent names.** Tell the model in the task or a steering file that `general-task-execution` is not available under the guard. It can call `kr-guard` itself (observed with the `gprot` equivalent) or other agents defined in the global or workspace directories. Child agents must carry their own guard, since a child with no `tools` has no tools and a child with `*` and no denies was still blocked in the one parent-denied run, so the inheritance is observed but not understood **(unverified mechanism)**.
+   An explicit `--agent` fails closed (exit 4) if the agent is missing, while `chat.defaultAgent` fails open. Do not use the default as the only control. Setting `chat.defaultAgent` to `ns-guard` in `~/.kiro/settings/cli.json` as well is a reasonable second layer for `kiro-cli` calls that do not go through `run.sh` (for example `ns attach`), with the fail-open caveat.
+5. **Shadowing.** A workspace `.kiro/agents/ns-guard.json` overrides the global one. Before `exec`, `run.sh` should refuse to start if that file exists in the working directory (a check like `[ -e .kiro/agents/ns-guard.json ] && exit 1`; not tested **(unverified)**). The guard's deny on `**/.kiro/agents/**` stops the agent creating it through the write tool, but shell can still create it.
+6. **Subagent names.** Tell the model in the task or a steering file that `general-task-execution` is not available under the guard. It can call `ns-guard` itself (observed with the `gprot` equivalent) or other agents defined in the global or workspace directories. Child agents must carry their own guard, since a child with no `tools` has no tools and a child with `*` and no denies was still blocked in the one parent-denied run, so the inheritance is observed but not understood **(unverified mechanism)**.
 7. **Verify after any kiro-cli upgrade.** Re-run the smoke checks: write to a `*.test.ts` through `fs_write` and `str_replace`, a push to a throwaway bare remote, a shell redirect into a test file, `--resume`, and `git status --porcelain` after the run.
 
 ### Resulting file layout
 
 ```
-/home/agent/.kiro/agents/kr-guard.json   # agent, pre-upgraded, read-only for the agent user
-/home/agent/.kiro/settings/cli.json      # {"chat.defaultAgent": "kr-guard"}  (second layer, fails open)
+/home/agent/.kiro/agents/ns-guard.json   # agent, pre-upgraded, read-only for the agent user
+/home/agent/.kiro/settings/cli.json      # {"chat.defaultAgent": "ns-guard"}  (second layer, fails open)
 /home/agent/.kiro/steering/*.md          # unchanged, still loaded under --agent
-/opt/kr/guard/pre-tool.sh                # hook script, root-owned (path fixed in the agent's hooks)
-<worktree>/.kiro/...                     # untouched; run.sh refuses a repo-supplied kr-guard.json
+/opt/ns/guard/pre-tool.sh                # hook script, root-owned (path fixed in the agent's hooks)
+<worktree>/.kiro/...                     # untouched; run.sh refuses a repo-supplied ns-guard.json
 ```
 
 ## Not tested

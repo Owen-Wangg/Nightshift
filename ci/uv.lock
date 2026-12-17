@@ -905,7 +905,7 @@ wheels = [
 ]
 
 [[package]]
-name = "kr-ci-tools"
+name = "ns-ci-tools"
 version = "0.0.0"
 source = { virtual = "." }
 dependencies = [

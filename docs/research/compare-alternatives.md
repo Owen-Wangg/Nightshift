@@ -2,7 +2,7 @@
 
 Researched 2026-12-08 from vendor documentation only. Every product claim has a source URL. Anything I could not confirm is marked **UNVERIFIED**. Vendor pages change often and some of these are beta, so recheck before deciding. Nothing in this repository's code was changed or run.
 
-The baseline is `kr` (README.md, [docs/user-guide.md](../user-guide.md), [docs/deployment-guide.md](../deployment-guide.md)): each developer gets a runtime in the team's own AWS account, and `ns run` pushes work to an `agent/*` branch.
+The baseline is `ns` (README.md, [docs/user-guide.md](../user-guide.md), [docs/deployment-guide.md](../deployment-guide.md)): each developer gets a runtime in the team's own AWS account, and `ns run` pushes work to an `agent/*` branch.
 
 ## 1. GitHub Copilot coding agent ("Copilot in the cloud" / cloud agent)
 
@@ -68,11 +68,11 @@ Sources: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-h
 - **BYO account.** Yes, by definition. Platform V2 sessions can reach 8 vCPU and 32 GB with a committed baseline.
 - **Not included.** It is a runtime, not a coding agent. Agent, git workflow, job tracking and guardrails are yours to build.
 
-## 6. Comparison against `kr` (self-hosted AgentCore runner)
+## 6. Comparison against `ns` (self-hosted AgentCore runner)
 
-`kr` facts come from this repository: README.md, docs/user-guide.md (limits table, `ns fan`), docs/deployment-guide.md (session lifecycle, cost).
+`ns` facts come from this repository: README.md, docs/user-guide.md (limits table, `ns fan`), docs/deployment-guide.md (session lifecycle, cost).
 
-| | Copilot cloud agent | Codex cloud | Claude Code cloud / Actions | Devin | AgentCore, generic | `kr` runner |
+| | Copilot cloud agent | Codex cloud | Claude Code cloud / Actions | Devin | AgentCore, generic | `ns` runner |
 |---|---|---|---|---|---|---|
 | Runs where | GitHub cloud sandbox, Actions runner or remote env | OpenAI cloud env (host UNVERIFIED) | Anthropic VM; your runner (self-hosted env, Team/Enterprise beta); Actions workflow | Cognition cloud; Enterprise VPC option (details UNVERIFIED) | Your AWS account | Your AWS account, one microVM runtime per developer |
 | Data control | Org firewall allowlist, content exclusions; chat kept 28 days or account life | Network allowlist, secrets; retention UNVERIFIED | Commercial: no training, 30-day retention; self-hosted env keeps code in your network | SSO, SCIM, isolation (Enterprise); retention UNVERIFIED | Full: your IAM, VPC, KMS options, logs | Job logs and files in your S3 bucket; prompts go to Kiro (terms outside this repo, UNVERIFIED) |
@@ -85,8 +85,8 @@ Sources: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-h
 
 Takeaways, limited to what the sources show:
 
-- Only AgentCore and `kr` guarantee that compute, storage and network sit in your own AWS account. Claude self-hosted environments and Devin Enterprise VPC offer partial equivalents.
-- `kr` adds a coding-agent workflow (branch push, guard hook, job tracking) on top of the bare runtime, but it depends on Kiro for the model and keeps parallelism limited to one microVM per session.
+- Only AgentCore and `ns` guarantee that compute, storage and network sit in your own AWS account. Claude self-hosted environments and Devin Enterprise VPC offer partial equivalents.
+- `ns` adds a coding-agent workflow (branch push, guard hook, job tracking) on top of the bare runtime, but it depends on Kiro for the model and keeps parallelism limited to one microVM per session.
 - The hosted products offer less setup and higher parallel limits (Devin up to 150). Their cost is less control over where code and transcripts live.
 
 ## 7. Gaps

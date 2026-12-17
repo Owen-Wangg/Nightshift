@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/docs/media"
 PORT="${DEMO_PORT:-8765}"
 SESSION="demo-assets-$$"
-cd "$ROOT/kr"
+cd "$ROOT/ns"
 
 # 1. ns --help, from the real argparse output
 uv run ns --help | python3 "$ROOT/tools/term2svg.py" --title "ns --help" --max-lines 46 > "$OUT/ns-help.svg"

@@ -1,18 +1,18 @@
 # Only what the Dockerfile COPYs goes into the build context. Keep in step with
-# _IMAGE_INCLUDE in kr/src/nightshift/provisioning.py (kr admin build-image zips the same list).
+# _IMAGE_INCLUDE in ns/src/nightshift/provisioning.py (ns admin build-image zips the same list).
 *
 !Dockerfile
 !healthcheck.py
 !warmup.py
 !pip-constraints.txt
 !run.sh
-!kr-remote
+!ns-remote
 !git-credential-tokenvault
 !guard
 !claude
 !steering
 !team-steering
-!kr-lock
+!ns-lock
 
 # Never in the image, even inside the folders above.
 **/.*

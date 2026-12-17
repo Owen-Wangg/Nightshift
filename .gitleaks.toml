@@ -1,6 +1,7 @@
-# gitleaks configuration: the default rules plus narrow allowlists for fake secrets in kr's tests.
-# kr's secret filter and guard are tested with fake keys, and gitleaks scans the whole history, so
-# rewriting a test does not clear an old commit. Real secrets anywhere else still fail CI.
+# gitleaks configuration: the default rules plus narrow allowlists for fake secrets in ns's tests.
+# ns's secret filter and guard are tested with fake keys, and gitleaks scans the whole history, so
+# rewriting a test does not clear an old commit. The client lived in kr/ before the rename to ns/, so the
+# path allowlist covers both. Real secrets anywhere else still fail CI.
 [extend]
 useDefault = true
 
@@ -15,4 +16,4 @@ regexes = [
 [[allowlists]]
 description = "Private-key headers in the secret-filter tests (no real key material)"
 targetRules = ["private-key"]
-paths = ['''^kr/tests/test_[A-Za-z0-9_]+\.py$''']
+paths = ['''^(?:kr|ns)/tests/test_[A-Za-z0-9_]+\.py$''']

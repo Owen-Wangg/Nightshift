@@ -1,4 +1,4 @@
-# Pins every Python package of the /opt/kr venv install in the Dockerfile (Python 3.9, arm64). The system
+# Pins every Python package of the /opt/ns venv install in the Dockerfile (Python 3.9, arm64). The system
 # pip3 install does not use it, because awscli-2's RPM owns some of these packages.
 # Regenerate after changing SYSTEM_BOTO3_VERSION or AWSCURL_VERSION in the Dockerfile:
 #   printf 'boto3==<SYSTEM_BOTO3_VERSION>\nawscurl==<AWSCURL_VERSION>\n' > requirements.in
