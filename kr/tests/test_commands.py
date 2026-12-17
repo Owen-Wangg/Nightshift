@@ -837,7 +837,8 @@ def test_status_from_s3_lists_the_newest_twenty_first(ctx, monkeypatch, capsys):
         objects.update(s3_job(f"j202601{day:02d}-000000-{day:04d}", code=0, started=stamp))
     fake = use_s3(ctx, monkeypatch, FakeS3(objects))
     assert c.cmd_status(ctx) == 0
-    ids = [line.split()[0] for line in capsys.readouterr().out.splitlines()[1:]]
+    lines = capsys.readouterr().out.splitlines()[1:]
+    ids = [line.split()[0] for line in lines if line.split()[0] != "Today:"]   # the cost total shows only when a job ended today (UTC)
     assert ids == [f"{day:04d}" for day in range(25, 5, -1)]
     assert not any("j20260105" in key for key in fake.gets)
 
