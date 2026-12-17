@@ -1,4 +1,4 @@
-"""kr flow: dead jobs, test start retries, marker nonce and parsing, Ctrl-C cleanup message."""
+"""ns flow: dead jobs, test start retries, marker nonce and parsing, Ctrl-C cleanup message."""
 
 from __future__ import annotations
 

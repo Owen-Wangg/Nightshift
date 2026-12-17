@@ -1,4 +1,4 @@
-"""The cold-exec warm-up steps in kiro/warmup.py: they touch what the first kr exec job reads, never fail."""
+"""The cold-exec warm-up steps in kiro/warmup.py: they touch what the first ns exec job reads, never fail."""
 
 import importlib.util
 import shutil

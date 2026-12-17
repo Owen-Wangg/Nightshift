@@ -1,4 +1,4 @@
-"""R3: stack and build polling schedule, runtime check after kr upgrade, parallel kr doctor, LARGE builds."""
+"""R3: stack and build polling schedule, runtime check after ns upgrade, parallel ns doctor, LARGE builds."""
 
 from __future__ import annotations
 

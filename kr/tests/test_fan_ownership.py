@@ -1,4 +1,4 @@
-"""kr fan: per-line [files: ...] ownership, overlap check and --allow-overlap."""
+"""ns fan: per-line [files: ...] ownership, overlap check and --allow-overlap."""
 import pytest
 import test_commands as tc
 from test_commands import FakeRemote, fan_file, use_remote

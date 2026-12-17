@@ -1,4 +1,4 @@
-"""Tests for kr attach's console handling, without a real terminal, Windows or AWS."""
+"""Tests for ns attach's console handling, without a real terminal, Windows or AWS."""
 
 from __future__ import annotations
 

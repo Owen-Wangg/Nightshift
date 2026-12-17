@@ -1,4 +1,4 @@
-"""kr fetch refuses .git members; kr logs prefers output-final.log once the job has ended."""
+"""ns fetch refuses .git members; ns logs prefers output-final.log once the job has ended."""
 
 from __future__ import annotations
 

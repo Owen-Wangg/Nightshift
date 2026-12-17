@@ -1,4 +1,4 @@
-"""kr logs: an expired AWS login prints only the login hint, other S3 errors keep the old message."""
+"""ns logs: an expired AWS login prints only the login hint, other S3 errors keep the old message."""
 
 from __future__ import annotations
 

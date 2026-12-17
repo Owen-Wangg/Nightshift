@@ -75,7 +75,7 @@ def test_a_normal_failure_is_never_retried(kr_remote):
 
 @linux_only
 def test_a_cancel_is_never_classified_so_never_retried(kr_remote):
-    # kr cancel ends the job with 128 + signal; the classifier returns None for it, even with throttle text.
+    # ns cancel ends the job with 128 + signal; the classifier returns None for it, even with throttle text.
     verdict = kr_remote.classify_engine_unavailable("kiro", 143, "ClientThrottleError\n")
     assert verdict is None and kr_remote.throttle_retry_delay(verdict, 0, 2, 10_000) is None
 

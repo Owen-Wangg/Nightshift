@@ -1,4 +1,4 @@
-"""kr office module "phone": served and registered; the row logic runs in Node; the source stays text-only."""
+"""ns office module "phone": served and registered; the row logic runs in Node; the source stays text-only."""
 
 from __future__ import annotations
 

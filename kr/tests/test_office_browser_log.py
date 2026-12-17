@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""The live log of kr office in Chromium: job switches and hidden tabs. (opt in with KR_BROWSER_TESTS=1)."""
+"""The live log of ns office in Chromium: job switches and hidden tabs. (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

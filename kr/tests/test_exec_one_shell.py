@@ -1,4 +1,4 @@
-"""kr exec opens one shell (kr-remote exec-run) instead of three, and falls back on older images."""
+"""ns exec opens one shell (kr-remote exec-run) instead of three, and falls back on older images."""
 
 from __future__ import annotations
 
@@ -91,7 +91,7 @@ def test_background_exec_asks_for_no_stream_and_returns_after_start(setup, monke
     assert c.cmd_exec(setup, "make", True, False, ["out/a"], False) == 0
     assert json.loads(remote.stdin[0])["follow"] is False
     err = capsys.readouterr().err
-    assert "Running in the background" in err and "kr fetch out/a" in err
+    assert "Running in the background" in err and "ns fetch out/a" in err
     assert len(remote.commands) == 1 and len(setup.state.jobs) == 1
 
 

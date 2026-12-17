@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""The health chip of kr office in Chromium (opt in with KR_BROWSER_TESTS=1)."""
+"""The health chip of ns office in Chromium (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def test_the_chip_is_in_the_header_and_names_the_worst_problem_in_words(browser,
     open_demo(browser, base, "#still=1&health=session")
     browser.wait(f"{CHIP} && {CHIP}.textContent.startsWith('session')")
     assert browser.js(f"{CHIP}.parentElement.tagName") == "HEADER"
-    assert browser.js(f"{CHIP}.textContent") == "session billed, no jobs running"  # the problem, not "kr stop"
+    assert browser.js(f"{CHIP}.textContent") == "session billed, no jobs running"  # the problem, not "ns stop"
     assert browser.js(f"{CHIP}.getAttribute('data-status')") == "warn"
     assert browser.js("document.querySelectorAll('#regions button[aria-label^=\"Help desk\"]').length") == 0  # no room, no region
     keep_shot(browser, "health-chip-warn.png")

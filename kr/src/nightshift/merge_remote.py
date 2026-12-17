@@ -1,6 +1,6 @@
-"""The deterministic merge that `kr merge` and `kr flow` run on the VM (no LLM).
+"""The deterministic merge that `ns merge` and `ns flow` run on the VM (no LLM).
 
-This file is self-contained on purpose: kr sends its source to the VM inside a `kr exec` job, where it
+This file is self-contained on purpose: kr sends its source to the VM inside a `ns exec` job, where it
 runs with the system python3 (3.9) and git. Keep it standard library only and 3.9 compatible. The same
 module is imported by kr's tests and by merge.py (glob matching, ordering and the policy live here once).
 
@@ -45,7 +45,7 @@ BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/*?\[\]-]{0,199}\Z")
 GLOB_CHARS = "*?["
 
 GIT_CONFIG = ("core.autocrlf=false", "core.safecrlf=false", "core.quotepath=off", "core.fsmonitor=false",
-              "merge.renormalize=false", "commit.gpgsign=false", "user.name=kr merge",
+              "merge.renormalize=false", "commit.gpgsign=false", "user.name=ns merge",
               "user.email=kr-merge@users.noreply.github.com")
 _CHANGELOG = re.compile(r"^(changelog|changes|history|news|release[-_. ]?notes)(\.[A-Za-z0-9]+)?\Z", re.IGNORECASE)
 _MARKER_LINE = re.compile(r"^\+(<{7}|>{7})( |\Z)")
@@ -773,7 +773,7 @@ def parse_args(argv):
     parser.add_argument("--test", default="", help="command that must pass before the push")
     parser.add_argument("--push-partial", action="store_true",
                         help="push the integration branch even when branches are left in conflict")
-    parser.add_argument("--flow", action="store_true", help="also print the KR_INTEGRATE_* lines of kr flow")
+    parser.add_argument("--flow", action="store_true", help="also print the KR_INTEGRATE_* lines of ns flow")
     parser.add_argument("--nonce", default="")
     parser.add_argument("branches", nargs="+")
     return parser.parse_args(argv)

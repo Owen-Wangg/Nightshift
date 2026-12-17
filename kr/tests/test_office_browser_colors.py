@@ -1,5 +1,5 @@
 # ruff: noqa: F811  (the fixtures imported from test_office_browser are used as arguments)
-"""kr office colours in Chromium (opt in with KR_BROWSER_TESTS=1): the default look must not be washed out.
+"""ns office colours in Chromium (opt in with KR_BROWSER_TESTS=1): the default look must not be washed out.
 
 The office canvas is measured with getImageData: mean saturation and luma spread of the office half (logical
 x 0..800), and the contrast of the room signs.

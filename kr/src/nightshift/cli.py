@@ -394,7 +394,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--team-steering", metavar="DIR",
                    help="Folder of team steering *.md files to put in the image (saved in config.json; "
                         "KR_TEAM_STEERING overrides)")
-    parser.commands = sub.choices  # name -> subparser, for kr completion
+    parser.commands = sub.choices  # name -> subparser, for ns completion
     return parser
 
 
@@ -587,7 +587,7 @@ def _dispatch_rest(args: argparse.Namespace) -> int:
         if not 1 <= len(args.args) <= 2:
             raise KrError('Usage: ns resume [JOB] "PROMPT" (quote the prompt).')
         if len(args.args) == 1 and args.engine and _is_job_ref(ctx, args.args[0]):
-            job, prompt = args.args[0], ""  # `kr resume JOB --engine OTHER`: a handoff needs no prompt
+            job, prompt = args.args[0], ""  # `ns resume JOB --engine OTHER`: a handoff needs no prompt
         else:
             job, prompt = (args.args if len(args.args) == 2 else [None, args.args[0]])
         return c.cmd_resume(ctx, job, prompt, args.model, args.bg, args.protect_tests, **_role(args),
@@ -678,8 +678,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     args, extra = parser.parse_known_args(argv)
     if extra:
-        # `kr resume JOB --bg "prompt"`: argparse stops collecting positionals at the first option.
-        # A prompt that starts with "-" must follow `--`: `kr resume JOB --bg -- "- fix it"`.
+        # `ns resume JOB --bg "prompt"`: argparse stops collecting positionals at the first option.
+        # A prompt that starts with "-" must follow `--`: `ns resume JOB --bg -- "- fix it"`.
         if args.command == "resume" and extra[0] == "--":
             args.args += extra[1:]
         elif args.command == "resume" and not any(item.startswith("-") for item in extra):

@@ -1,4 +1,4 @@
-"""Sessions kr started: `kr sessions` and `kr stop --all`.
+"""Sessions kr started: `ns sessions` and `ns stop --all`.
 
 kr only knows what it recorded in state.json. A session started by another machine, or one that
 kr lost track of, is not listed; AWS is not asked, so "probably alive" is an estimate from the idle time.
@@ -77,7 +77,7 @@ def session_ended(state: State, session_id: str, idle_timeout: int, now: float) 
 
 def describe(records: list[SessionRecord], current: str | None, idle_timeout: int, now: float,
              pooled: frozenset[str] = frozenset(), busy: frozenset[str] = frozenset()) -> list[str]:
-    """Table lines, newest use first. Warm pool sessions (kr pool) show "pool" as their mode."""
+    """Table lines, newest use first. Warm pool sessions (ns pool) show "pool" as their mode."""
     lines = [f"{'':1} {'SESSION':<40} {'MODE':<5} {'AGE':>6} {'IDLE':>6}  STATE"]
     for record in sorted(records, key=lambda r: r.last_used, reverse=True):
         known = record.started > 0 and record.last_used > 0

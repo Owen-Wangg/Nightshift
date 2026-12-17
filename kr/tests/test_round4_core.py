@@ -38,7 +38,7 @@ def test_a_runtime_lookup_with_a_missing_login_says_to_sign_in(env, capsys):
     env["clients"]["bedrock-agentcore-control"] = Stub(get_agent_runtime=NoCredentialsError())
     doctor.run_doctor(True)
     out = capsys.readouterr().out
-    assert "aws sso login --profile dev" in out and "Run `kr onboard` again" not in out
+    assert "aws sso login --profile dev" in out and "Run `ns onboard` again" not in out
 
 
 def test_a_leftover_bucket_with_an_access_error_is_reported_not_ignored():

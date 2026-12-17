@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""Batches, the idle hint and an expired login of kr office in Chromium. (opt in with KR_BROWSER_TESTS=1)."""
+"""Batches, the idle hint and an expired login of ns office in Chromium. (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

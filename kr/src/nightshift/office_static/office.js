@@ -857,7 +857,7 @@ function updateTitle() {
 // The sessions kr recorded on this machine (the server reads state.json; AWS is not asked). They feed the session events and
 // api.session(); the billed-session warning is the help desk chip (m-helpdesk.js).
 let sessionInfo = null;
-let trustedRepos = [];   // owner/repo of the remotes of the repository kr office was started in; [] = unknown
+let trustedRepos = [];   // owner/repo of the remotes of the repository ns office was started in; [] = unknown
 function pollSession() {
   let p;
   try { p = api('/api/session'); } catch (e) { return; }

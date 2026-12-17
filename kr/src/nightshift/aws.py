@@ -39,7 +39,7 @@ def load_sdk(runtime: bool = False) -> None:
 # botocore's defaults (60 s connect, 60 s read, several retries) can leave kr silent for
 # many minutes on a bad connection. Fail within about a minute instead and say why.
 # https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html
-# boto3 is imported on first use: `kr --help` and the other commands that never touch AWS do not pay for it.
+# boto3 is imported on first use: `ns --help` and the other commands that never touch AWS do not pay for it.
 _client_config: BotoConfig | None = None
 
 
@@ -85,8 +85,8 @@ HEARTBEAT_LIVE_NAME = "heartbeat-live"  # put to S3 by kr-remote every 60 s; the
 EXIT_CODE_LIVE_NAME = "exit_code-live"  # put to S3 by kr-remote when a job ends; the mount's "exit_code" arrives late
 
 
-POLL_FIRST_SECONDS = 3.0  # first wait between polls of kr fan; a job that ends soon is noticed within a few seconds
-QUICK_POLL_FIRST_SECONDS = 1.0  # the same for kr wait and kr flow, which are usually started for a short job
+POLL_FIRST_SECONDS = 3.0  # first wait between polls of ns fan; a job that ends soon is noticed within a few seconds
+QUICK_POLL_FIRST_SECONDS = 1.0  # the same for ns wait and ns flow, which are usually started for a short job
 POLL_WORKERS = 8  # parallel S3 reads per poll
 
 

@@ -1,4 +1,4 @@
-"""The kr exec snapshot filter and the kr-remote safety-branch filter share one name list and token patterns."""
+"""The ns exec snapshot filter and the kr-remote safety-branch filter share one name list and token patterns."""
 
 from __future__ import annotations
 

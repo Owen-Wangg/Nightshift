@@ -1,7 +1,7 @@
-"""kr flow: plan, work, test, review, fix and integrate from one manifest.
+"""ns flow: plan, work, test, review, fix and integrate from one manifest.
 
-The orchestrator runs on your machine. It starts jobs on AgentCore with the same helpers as `kr fan`
-and `kr exec`, reads exit codes and logs from the S3 copy of the job folders (no session needed), and
+The orchestrator runs on your machine. It starts jobs on AgentCore with the same helpers as `ns fan`
+and `ns exec`, reads exit codes and logs from the S3 copy of the job folders (no session needed), and
 never runs `git push` or `git merge` itself.
 
 The workflow is a state machine made of pure functions (`new_state`, `advance`) that know nothing about
@@ -91,7 +91,7 @@ class Manifest:
     base: str | None = None
     max_fix_rounds: int = DEFAULT_FIX_ROUNDS
     planner_prompt: str | None = None
-    engine: str | None = None            # all agent jobs; None = KR_ENGINE, else the saved kr engine, else claude
+    engine: str | None = None            # all agent jobs; None = KR_ENGINE, else the saved ns engine, else claude
     planner_engine: str | None = None
     reviewer_engine: str | None = None
 
@@ -626,14 +626,14 @@ def format_plan(manifest: Manifest, max_jobs: int, repo: str | None) -> str:
     for task in manifest.tasks:
         lines.append(f"       {task.id}: branch {task.branch}, files {', '.join(task.files)}, "
                      f"{_engine_note(task.engine or manifest.engine, default)}")
-    lines += [f"  {step + 1}. test      {len(manifest.tasks)} kr exec jobs, one per branch",
+    lines += [f"  {step + 1}. test      {len(manifest.tasks)} ns exec jobs, one per branch",
               (f"  {step + 2}. review    1 job, read-only, "
               f"{_engine_note(manifest.reviewer_engine or manifest.engine, default)} (only when every test passes)"),
               (f"  {step + 3}. fix       failed tasks again, at most {min(manifest.max_fix_rounds, HARD_MAX_FIX_ROUNDS)} "
               "round(s), then stop and report; each uses the engine of its task"),
-              (f"  {step + 4}. integrate 1 kr exec job (the script of kr merge, no AI) merges the branches into "
+              (f"  {step + 4}. integrate 1 ns exec job (the script of ns merge, no AI) merges the branches into "
               f"{manifest.integration_branch}"),
-              f"  {step + 5}. test      1 kr exec job on {manifest.integration_branch}", "",
+              f"  {step + 5}. test      1 ns exec job on {manifest.integration_branch}", "",
               f"Jobs: {minimum} without fix rounds, at most {worst}; limit {max_jobs}."]
     if worst > max_jobs:
         lines.append(f"The flow stops with a report if fix rounds would pass the limit of {max_jobs}.")
@@ -649,10 +649,10 @@ class JobRequest:
     kind: str                    # plan, work, fix, test, review, integrate, final-test
     task: str | None = None
     role: str | None = None
-    prompt: str | None = None    # agent jobs (kr run)
-    command: str | None = None   # command jobs (kr exec)
+    prompt: str | None = None    # agent jobs (ns run)
+    command: str | None = None   # command jobs (ns exec)
     base: str | None = None      # agent jobs: branch to start from; None = the repository default
-    engine: str | None = None    # agent jobs: set by the manifest; None = the default engine of kr run
+    engine: str | None = None    # agent jobs: set by the manifest; None = the default engine of ns run
 
 
 @dataclass(frozen=True)
@@ -841,7 +841,7 @@ def _shell_quote(text: str) -> str:
 
 def exec_test_command(branch: str, command: str, fetch_from: str = "origin", check_base: str | None = None,
                       check_files: bool = False, nonce: str = "") -> str:
-    """kr exec command that checks out a pushed branch and runs the manifest's test command on it.
+    """ns exec command that checks out a pushed branch and runs the manifest's test command on it.
 
     fetch_from is a git remote name or the https URL of the fork the agents push to. With check_files, it
     first prints one `KR_CHANGED <path>` line per file the branch changed against check_base (the manifest
@@ -975,7 +975,7 @@ def integrate_prompt(manifest: Manifest, nonce: str = "") -> str:
 
 def integrate_request(manifest: Manifest, fetch_from: str = "origin", nonce: str = "",
                       resolve: bool = False) -> JobRequest:
-    """The integrate job. By default the deterministic merge script of `kr merge` as a kr exec job (no LLM; it
+    """The integrate job. By default the deterministic merge script of `ns merge` as a ns exec job (no LLM; it
     prints the same KR_INTEGRATE_DONE / KR_INTEGRATE_CONFLICT lines the agent used to). With resolve, the old
     agent job, because only an agent can settle a conflict."""
     if resolve:
@@ -1159,7 +1159,7 @@ def advance(state: FlowState, results: Mapping[str, JobResult]) -> FlowState:
         if lost:
             return _finish(state, "unresolved", [
                 f"[{t.id}] {_issues(t)[0]} (kr starts no fix round on {_branch_of(state, t.id)} until the job "
-                "is known to have ended; check it with kr status, then run the flow again)" for t in lost])
+                "is known to have ended; check it with ns status, then run the flow again)" for t in lost])
         # A worker whose job failed still gets a fix round (from the base); only the ones that pushed get tested.
         testable = [r.task for r in requests if _task(state, r.task).worker_exit == 0]
         if not testable:
@@ -1250,7 +1250,7 @@ class Started:
     error: str | None = None
 
 
-DEAD_SECONDS = 900.0  # no heartbeat for this long and no exit code: the job crashed (kr fan uses the same)
+DEAD_SECONDS = 900.0  # no heartbeat for this long and no exit code: the job crashed (ns fan uses the same)
 MAX_READ_ERRORS = 5  # consecutive failed S3 reads before the flow gives up
 
 
@@ -1653,18 +1653,18 @@ def _locked_state(state):
 
 
 class RuntimeStarter:
-    """Starts jobs through the same helpers as kr fan (agent jobs) and kr exec (command jobs)."""
+    """Starts jobs through the same helpers as ns fan (agent jobs) and ns exec (command jobs)."""
 
     def __init__(self, ctx, remote, repo, root, exec_repo, batch: str | None = None, flow: str | None = None,
                  model: str | None = None, protect_tests: bool = False):
         self.model, self.protect_tests = model, protect_tests
         self.ctx, self.remote, self.repo, self.root, self.exec_repo = ctx, remote, repo, root, exec_repo
-        self.batch = batch  # label put in every job spec so kr office can group the jobs of one flow
-        self.flow = flow  # the flow name; with step, task, round and depends_on it lets kr office draw the blueprint
+        self.batch = batch  # label put in every job spec so ns office can group the jobs of one flow
+        self.flow = flow  # the flow name; with step, task, round and depends_on it lets ns office draw the blueprint
         self._latest: dict[tuple[str, str | None], str] = {}  # (step, task) -> the job ID started last for it
 
     def _structure(self, request: JobRequest) -> dict:
-        """Optional spec fields for kr office (old readers and kr-remote ignore keys they do not know)."""
+        """Optional spec fields for ns office (old readers and kr-remote ignore keys they do not know)."""
         if not self.flow:
             return {}
         deps = step_dependencies(request.kind, request.task, self._latest)
@@ -1681,7 +1681,7 @@ class RuntimeStarter:
         out: dict[str, Started] = {}
         agents = [r for r in requests if r.prompt is not None]
         jobs = []
-        # A request without an engine uses the default of kr run: KR_ENGINE, else the saved kr engine, else claude.
+        # A request without an engine uses the default of ns run: KR_ENGINE, else the saved ns engine, else claude.
         default = c.engine_and_model(None, None)[0] if any(r.engine is None for r in agents) else None
         for request in agents:
             engine = request.engine or default
@@ -1806,9 +1806,9 @@ def rerun_advice(manifest: Manifest, live: Sequence[str]) -> str:
               "There is no resume.")]
     if live:
         lines.append("Job(s) " + ", ".join(live) + " may still be running and pushing to those branches. Wait for them "
-                     "(kr status), or run kr stop first, before you delete the branches or run again.")
+                     "(ns status), or run ns stop first, before you delete the branches or run again.")
     else:
-        lines.append("No job of this flow is known to be running; kr stop is only needed if kr status shows one.")
+        lines.append("No job of this flow is known to be running; ns stop is only needed if ns status shows one.")
     return "\n".join(lines)
 
 
@@ -1838,7 +1838,7 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
     exec_repo = c._exec_repo(ctx, root)
     if repo.slug.lower() not in clone_slugs(exec_repo):
         raise KrError(f"The test jobs run on the repository you are in ({exec_repo['slug']}), not {repo.slug}. "
-                      "Run kr flow from a clone of the repository it works on (any GitHub remote of the clone, such as "
+                      "Run ns flow from a clone of the repository it works on (any GitHub remote of the clone, such as "
                       "your fork, is accepted).")
     fetch_from = repo.fork or repo.upstream
     leftovers = existing_branches(manifest, fetch_from)
@@ -1885,9 +1885,9 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
         live += [j[-4:] for j in in_flight if j[-4:] not in live]  # Ctrl-C while a batch was running
         if live:
             c.say("Job(s) " + ", ".join(live) + " have no exit code and may still be running, "
-                  "so the session is left running. Check them with kr status; stop it with: kr stop")
+                  "so the session is left running. Check them with ns status; stop it with: ns stop")
         elif reused:
-            c.say("The session was already running before the flow, so it is left running. Stop it with: kr stop")
+            c.say("The session was already running before the flow, so it is left running. Stop it with: ns stop")
         else:
             try:
                 stopped = remote.stop()
@@ -1896,13 +1896,13 @@ def cmd_flow(profile: str | None, region: str | None, manifest_path: str, repo_a
                 ctx.state.forget_session(remote.session_id)
                 ctx.state.save()
             except Exception as error:  # noqa: BLE001 - report it; the flow's own result matters more
-                c.say(f"Couldn't stop the session: {error}. Run: kr stop --session {remote.session_id}")
+                c.say(f"Couldn't stop the session: {error}. Run: ns stop --session {remote.session_id}")
         if not seen or seen[-1].outcome != "integrated":
             c.say(rerun_advice(manifest, live))
         if seen and seen[-1].outcome is None:
             print(format_summary(dataclasses.replace(seen[-1], outcome="interrupted")))
     print(format_summary(final))
-    if final.outcome != "integrated":  # one hint per job whose engine stopped it; kr flow never prompts or switches
+    if final.outcome != "integrated":  # one hint per job whose engine stopped it; ns flow never prompts or switches
         for job_id in dict.fromkeys(started_ids):
             if job_id not in in_flight and (record := c.engine_unavailable(ctx, job_id)):
                 c.print_handoff_hint(job_id, record)

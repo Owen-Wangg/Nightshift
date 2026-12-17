@@ -1,4 +1,4 @@
-"""Tests for kr merge: the pure helpers, the command builder and the merge script on real git repositories."""
+"""Tests for ns merge: the pure helpers, the command builder and the merge script on real git repositories."""
 
 from __future__ import annotations
 
@@ -136,7 +136,7 @@ def test_build_command_ships_the_script_and_quotes_every_argument():
     command = m.build_command("https://github.com/me/r.git", "main", "agent/integration-x", ["agent/a-*"],
                               test="npm test && echo 'ok'", push_partial=True)
     first, second = command.split("\n")[:2]
-    assert first.startswith("# kr merge agent/integration-x") and second.startswith("python3 -c ")
+    assert first.startswith("# ns merge agent/integration-x") and second.startswith("python3 -c ")
     # the compressed payload is the script, byte for byte (LF endings)
     token = next(t for t in second.split(" ") if len(t) > 500)
     assert zlib.decompress(base64.b64decode(token)) == Path(mr.__file__).read_bytes().replace(b"\r\n", b"\n")
@@ -469,7 +469,7 @@ def test_the_shipped_command_runs_end_to_end(fork):
     assert json.dumps(result)  # the line parses as plain JSON
 
 
-# ------------------------------------------------------------------ kr flow uses the same script
+# ------------------------------------------------------------------ ns flow uses the same script
 
 
 def _flow_manifest():

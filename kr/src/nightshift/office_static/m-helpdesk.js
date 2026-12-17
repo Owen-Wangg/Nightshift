@@ -1,6 +1,6 @@
 // kr-order: 220
 'use strict';
-// kr office module "helpdesk": one status chip in the page header with ns doctor style health. It shows ALL OK, or the
+// ns office module "helpdesk": one status chip in the page header with ns doctor style health. It shows ALL OK, or the
 // worst problem, named in words ("session billed, no jobs running"), not as a command. One click opens the dialog with every
 // check, its detail and the command that fixes it (this replaces the idle-session bar and the session-health bar of the page).
 //   - The checks come from /api/health (cheap, cached 60 s by the server, no new AWS call): the AWS login, a session

@@ -1,4 +1,4 @@
-"""Start-up cost: kr --help and importing the CLI must not load boto3 or the AgentCore SDK."""
+"""Start-up cost: ns --help and importing the CLI must not load boto3 or the AgentCore SDK."""
 
 from __future__ import annotations
 

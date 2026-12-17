@@ -1,6 +1,6 @@
 // kr-order: 140
 'use strict';
-// kr office module "hover": a small card for a character. Hovering a character with the mouse, or moving keyboard focus to its
+// ns office module "hover": a small card for a character. Hovering a character with the mouse, or moving keyboard focus to its
 // hidden button, shows the job id, role, the first line of the task, the state, the run time and the last tool call. The card
 // uses only what the page already polled (no request per hover; "last_tool" is a small field of /api/jobs). It stays inside the
 // window, hides when the pointer leaves, focus leaves or Escape is pressed, and never takes the pointer (pointer-events: none),

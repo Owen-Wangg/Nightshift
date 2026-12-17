@@ -57,11 +57,11 @@ def test_user_guide_commands_exist_and_are_all_documented() -> None:
     admin = _commands(_help("admin"))
     code = _code_text(USER_GUIDE)
     used = set(re.findall(rf"\b{CMD} ([a-z][a-z-]*)", code))
-    assert not used - set(top), f"user-guide.md lists commands missing from kr --help: {sorted(used - set(top))}"
+    assert not used - set(top), f"user-guide.md lists commands missing from ns --help: {sorted(used - set(top))}"
     used_admin = set(re.findall(rf"\b{CMD} admin ([a-z][a-z-]*)", code))
     assert not used_admin - set(admin), f"unknown admin commands in user-guide.md: {sorted(used_admin - set(admin))}"
     undocumented = [c for c in top if not re.search(rf"\b{CMD} {c}\b", code)]
-    assert not undocumented, f"commands in kr --help not mentioned in user-guide.md: {undocumented}"
+    assert not undocumented, f"commands in ns --help not mentioned in user-guide.md: {undocumented}"
 
 
 def test_readme_directory_tree_paths_exist() -> None:
@@ -387,7 +387,7 @@ def test_documented_kr_flags_exist_in_cli() -> None:
     assert not wrong, f"docs use flags missing from cli.py: {wrong}"
 
 
-# Docs owned by another change that still say `kr stop <id>`; remove the entry when it is fixed.
+# Docs owned by another change that still say `ns stop <id>`; remove the entry when it is fixed.
 STOP_BARE_ID_PENDING: set[str] = set()
 
 
@@ -398,7 +398,7 @@ def test_no_doc_runs_kr_stop_with_a_bare_session_id() -> None:
             continue
         for m in re.finditer(rf"\b{CMD} stop +(?:<[^>]+>|SESSION_ID|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)", doc.read_text(encoding="utf-8")):
             bad.append(f"{doc.name}: {m.group(0)}")
-    assert not bad, f"kr stop takes --session SESSION_ID, not a bare ID: {bad}"
+    assert not bad, f"ns stop takes --session SESSION_ID, not a bare ID: {bad}"
 
 
 # ------------------------------------------------------------------ audit fixes: exit codes, scanners, steering

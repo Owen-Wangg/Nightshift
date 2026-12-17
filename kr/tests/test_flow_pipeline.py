@@ -1,4 +1,4 @@
-"""kr flow pipelining: a job starts as soon as the result it depends on is known, not when the batch is done."""
+"""ns flow pipelining: a job starts as soon as the result it depends on is known, not when the batch is done."""
 
 from __future__ import annotations
 

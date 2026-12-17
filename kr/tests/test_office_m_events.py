@@ -1,4 +1,4 @@
-"""kr office module "events": the stub is served and registers. The module's own tests go in this file."""
+"""ns office module "events": the stub is served and registers. The module's own tests go in this file."""
 
 from __future__ import annotations
 

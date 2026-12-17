@@ -1,4 +1,4 @@
-"""Tests for session tracking, `kr sessions`, `kr stop --all` and `kr fan --stop-when-done`."""
+"""Tests for session tracking, `ns sessions`, `ns stop --all` and `ns fan --stop-when-done`."""
 
 from __future__ import annotations
 
@@ -178,7 +178,7 @@ def test_unknown_modes_are_stored_as_other(ctx):
     assert ctx.state.sessions[0].mode == "other"
 
 
-# ------------------------------------------------------------------ kr sessions
+# ------------------------------------------------------------------ ns sessions
 
 
 def test_duration_formats():
@@ -226,7 +226,7 @@ def test_cli_sessions_command(ctx, monkeypatch, capsys):
     assert "sess-cli-000001" in capsys.readouterr().out
 
 
-# ------------------------------------------------------------------ kr stop --all
+# ------------------------------------------------------------------ ns stop --all
 
 
 def tracked(ctx, *ids):
@@ -329,7 +329,7 @@ def test_plain_stop_still_stops_only_the_current_session(ctx, monkeypatch):
     assert [r.id for r in State.load().sessions] == ["sess-aaaaaa111111"]
 
 
-# ------------------------------------------------------------------ kr fan --stop-when-done
+# ------------------------------------------------------------------ ns fan --stop-when-done
 
 
 class Clock:
@@ -363,7 +363,7 @@ def fan_jobs(ctx):
 
 
 def start_fan(ctx, monkeypatch, tmp_path, remote=None, **kwargs):
-    """Run kr fan with S3 that reports jobs finished once finish() is called. Returns (result, remote, s3)."""
+    """Run ns fan with S3 that reports jobs finished once finish() is called. Returns (result, remote, s3)."""
     ctx.state.touch_session("sess-fan-aaaaaa")  # work_session reuses the current session
     remote = use_remote(ctx, monkeypatch, remote or FakeRemote("sess-fan-aaaaaa"))
     s3 = use_s3(ctx, monkeypatch, FakeS3())
@@ -466,7 +466,7 @@ def test_stop_when_done_gives_up_on_a_job_whose_heartbeat_is_long_stale(ctx, mon
     assert clock.sleeps == [1.0]  # gave up at the second poll (one to confirm), not after 450 minutes
     assert not remote.stopped
     err = capsys.readouterr().err
-    assert "looks dead" in err and "kr stop --session sess-fan-aaaaaa" in err
+    assert "looks dead" in err and "ns stop --session sess-fan-aaaaaa" in err
 
 
 def test_ctrl_c_while_starting_records_the_jobs_that_did_start(ctx, monkeypatch, tmp_path, capsys):
@@ -481,7 +481,7 @@ def test_ctrl_c_while_starting_records_the_jobs_that_did_start(ctx, monkeypatch,
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\nb\n"), "o/r", None, None, False) == 130
     assert len(State.load().jobs) == 1 and not remote.stopped
     err = capsys.readouterr().err
-    assert "Started 1 of 2 jobs" in err and "kr stop --session sess-fan-aaaaaa" in err
+    assert "Started 1 of 2 jobs" in err and "ns stop --session sess-fan-aaaaaa" in err
 
 
 def test_ctrl_c_while_waking_the_session_prints_how_to_stop(ctx, monkeypatch, tmp_path, capsys):
@@ -489,7 +489,7 @@ def test_ctrl_c_while_waking_the_session_prints_how_to_stop(ctx, monkeypatch, tm
     remote.wake = lambda: (_ for _ in ()).throw(KeyboardInterrupt)
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 130
     assert State.load().jobs == []
-    assert "kr stop --session sess-fan-aaaaaa" in capsys.readouterr().err
+    assert "ns stop --session sess-fan-aaaaaa" in capsys.readouterr().err
 
 
 def test_stop_when_done_reads_only_exit_code_files_and_starts_no_extra_session(ctx, monkeypatch, tmp_path):
@@ -508,7 +508,7 @@ def test_stop_when_done_does_not_stop_while_a_job_runs_and_times_out(ctx, monkey
     assert code == 1 and not remote.stopped
     assert sum(clock.sleeps) == 120  # the last sleep is shortened to the deadline
     err = capsys.readouterr().err
-    assert "Timed out after 2 min" in err and "kr stop --session sess-fan-aaaaaa" in err
+    assert "Timed out after 2 min" in err and "ns stop --session sess-fan-aaaaaa" in err
     assert State.load().session == "sess-fan-aaaaaa"
 
 
@@ -532,7 +532,7 @@ def test_ctrl_c_while_waiting_leaves_the_session_running_and_asks_nothing(ctx, m
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 130
     assert not remote.stopped
     err = capsys.readouterr().err
-    assert "Stopped waiting." in err and "kr stop --session sess-fan-aaaaaa" in err
+    assert "Stopped waiting." in err and "ns stop --session sess-fan-aaaaaa" in err
 
 
 def test_stop_when_done_leaves_the_session_when_s3_keeps_failing(ctx, monkeypatch, tmp_path, capsys):
@@ -567,7 +567,7 @@ def test_stop_when_done_keeps_the_session_when_the_stop_fails(ctx, monkeypatch, 
     Clock(monkeypatch, lambda n, clock: [finish(s3, j) for j in fan_jobs(ctx)])
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False, stop_when_done=True) == 1
     err = capsys.readouterr().err
-    assert "Couldn't stop the session: denied" in err and "kr stop --session sess-fan-aaaaaa" in err
+    assert "Couldn't stop the session: denied" in err and "ns stop --session sess-fan-aaaaaa" in err
     assert State.load().session == "sess-fan-aaaaaa"
 
 
@@ -581,7 +581,7 @@ def test_stop_when_done_does_not_stop_a_session_with_another_running_job(ctx, mo
     assert not remote.stopped
     err = capsys.readouterr().err
     assert "Another job on this session may still be running (j20250101-000000-old1)" in err
-    assert "kr stop --session sess-fan-aaaaaa" in err
+    assert "ns stop --session sess-fan-aaaaaa" in err
 
 
 def test_stop_when_done_stops_when_the_other_job_on_the_session_has_finished(ctx, monkeypatch, tmp_path):
@@ -644,7 +644,7 @@ def test_fan_without_the_flag_does_not_wait_or_stop(ctx, monkeypatch, tmp_path, 
                                                  "monotonic": staticmethod(time.monotonic), "time": staticmethod(time.time),
                                                  "strftime": staticmethod(time.strftime), "gmtime": staticmethod(time.gmtime)}))
     assert c.cmd_fan(ctx, fan_file(tmp_path, "a\n"), "o/r", None, None, False) == 0
-    assert not remote.stopped and "When they finish: kr stop" in capsys.readouterr().err
+    assert not remote.stopped and "When they finish: ns stop" in capsys.readouterr().err
 
 
 def test_timeout_needs_the_flag_and_must_be_positive(ctx, tmp_path):

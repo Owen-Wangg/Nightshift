@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""Sharp zoom of kr office in Chromium: the zoomed view is redrawn at device resolution (opt in with KR_BROWSER_TESTS=1)."""
+"""Sharp zoom of ns office in Chromium: the zoomed view is redrawn at device resolution (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

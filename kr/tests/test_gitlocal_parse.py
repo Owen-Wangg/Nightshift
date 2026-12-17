@@ -1,4 +1,4 @@
-"""GitHub remote parsing, fork naming and the kr exec snapshot filter."""
+"""GitHub remote parsing, fork naming and the ns exec snapshot filter."""
 
 from __future__ import annotations
 

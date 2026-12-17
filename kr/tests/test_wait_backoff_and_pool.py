@@ -1,4 +1,4 @@
-"""kr wait (r5): old-image report, pool size, session asks off the poll loop with back-off, heartbeat read
+"""ns wait (r5): old-image report, pool size, session asks off the poll loop with back-off, heartbeat read
 skipped for a job that just started, monotonic failure counter."""
 
 from __future__ import annotations

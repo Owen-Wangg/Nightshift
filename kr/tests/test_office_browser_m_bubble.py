@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""The live log bubbles of kr office in Chromium (opt in with KR_BROWSER_TESTS=1)."""
+"""The live log bubbles of ns office in Chromium (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

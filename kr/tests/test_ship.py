@@ -1,4 +1,4 @@
-"""Tests for kr ship: gh and git mocked for the flow, real temporary repositories for the git checks."""
+"""Tests for ns ship: gh and git mocked for the flow, real temporary repositories for the git checks."""
 
 from __future__ import annotations
 

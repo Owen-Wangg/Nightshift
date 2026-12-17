@@ -189,4 +189,4 @@ def test_run_sh_notes_follow_a_link_inside_the_repo_but_not_outside(tmp_path):
 def test_agent_md_names_nightshift_and_ns():
     text = (SCRIPT.parent / "steering" / "agent.md").read_text(encoding="utf-8")
     assert "`ns run`" in text and "Nightshift" in text
-    assert "`kr run`" not in text and "kr sets aside" not in text
+    assert "`ns run`" not in text and "kr sets aside" not in text

@@ -31,7 +31,7 @@ def test_fetch_refuses_an_empty_path(ctx, monkeypatch):
 
 def test_exec_background_fetch_hint_quotes_paths_with_spaces(ctx, exec_setup, capsys):
     assert c.cmd_exec(ctx, "make", True, False, ["my out/a.txt"], False) == 0
-    assert "kr fetch 'my out/a.txt' --job" in capsys.readouterr().err
+    assert "ns fetch 'my out/a.txt' --job" in capsys.readouterr().err
 
 
 def test_stop_refuses_an_empty_session_id(ctx, monkeypatch):

@@ -1,4 +1,4 @@
-"""kr office module "helpdesk": /api/health on the server, and the module's summary logic in node."""
+"""ns office module "helpdesk": /api/health on the server, and the module's summary logic in node."""
 
 from __future__ import annotations
 
@@ -191,7 +191,7 @@ def test_summary_picks_the_worst_check_and_names_the_problem():
 
 def test_only_known_copy_commands_survive_and_bad_input_is_dropped():
     data = {"checks": [{"id": "a", "status": "warn", "fix": "rm -rf /"}, {"id": "b", "status": "weird", "fix": "ns stop"}, 5, None]}
-    res = run(data, ["ns stop", "ns upgrade", "aws sso login --profile dev", "kr stop; rm x", "aws sso login --profile a b", "kr run"])
+    res = run(data, ["ns stop", "ns upgrade", "aws sso login --profile dev", "ns stop; rm x", "aws sso login --profile a b", "ns run"])
     assert [c["fix"] for c in res["clean"]] == [None, "ns stop"] and res["clean"][1]["status"] == "warn"
     assert res["cmds"] == [True, True, True, False, False, False]
     assert run({"nope": 1})["none"]["status"] == "unknown"

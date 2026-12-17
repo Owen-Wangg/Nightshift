@@ -12,7 +12,7 @@ from nightshift import cli
 def _fake(*args, **kwargs):
     from nightshift.output import say
 
-    say("Current session ...abcdef is probably still running. End it with: kr stop")
+    say("Current session ...abcdef is probably still running. End it with: ns stop")
     print(json.dumps([{"id": "j1"}]))
     return 0
 

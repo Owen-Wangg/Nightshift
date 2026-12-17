@@ -270,7 +270,7 @@ def test_run_releases_the_hold_when_the_start_fails(monkeypatch):
     assert not pool._HELD
 
 
-# ---- (4) kr exec wakes a not-fresh session while the snapshot is built
+# ---- (4) ns exec wakes a not-fresh session while the snapshot is built
 
 
 class WakeRemote:
@@ -465,7 +465,7 @@ def test_status_falls_back_to_the_object_when_the_id_does_not_parse():
     assert bad["started_at"] == "2025-01-01T00:00:00Z"
 
 
-# ---- (6) kr fan --new-session with too few idle sessions says how jobs share a microVM
+# ---- (6) ns fan --new-session with too few idle sessions says how jobs share a microVM
 
 
 def fan_env(monkeypatch, tmp_path, groups, lines):
@@ -485,9 +485,9 @@ def test_fan_new_session_with_no_idle_pool_session_starts_new_microvms_for_the_m
     with pytest.raises(KrError):
         c.cmd_fan(ctx, path, None, None, None, True)
     err = capsys.readouterr().err
-    # Behaviour change (kr fan new microVMs): the jobs no longer share one microVM; each group gets its own.
+    # Behaviour change (ns fan new microVMs): the jobs no longer share one microVM; each group gets its own.
     assert "share one microVM" not in err
-    assert "3 of 3 microVMs start cold" in err and "kr pool start 3" in err
+    assert "3 of 3 microVMs start cold" in err and "ns pool start 3" in err
 
 
 def test_fan_says_nothing_when_enough_pool_sessions_are_idle(monkeypatch, tmp_path, capsys):

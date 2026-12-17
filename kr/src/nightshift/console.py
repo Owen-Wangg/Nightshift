@@ -1,4 +1,4 @@
-"""Attach the local terminal to a remote tmux session (kr attach), on Windows, macOS and Linux."""
+"""Attach the local terminal to a remote tmux session (ns attach), on Windows, macOS and Linux."""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""The kr office header, the More menu, the attention strip and the legend in Chromium. (opt in with KR_BROWSER_TESTS=1)."""
+"""The ns office header, the More menu, the attention strip and the legend in Chromium. (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

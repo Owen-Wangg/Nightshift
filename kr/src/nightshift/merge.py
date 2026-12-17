@@ -1,8 +1,8 @@
-"""kr merge: merge many agent/* branches into one integration branch with a deterministic script.
+"""ns merge: merge many agent/* branches into one integration branch with a deterministic script.
 
-One `kr exec` style job runs merge_remote.py on the VM (no LLM): precheck, order, merge, test, push.
+One `ns exec` style job runs merge_remote.py on the VM (no LLM): precheck, order, merge, test, push.
 This module builds that job, follows it, reads KR_MERGE_RESULT from its log and prints the report.
-With --resolve and conflicts left, it starts one `kr run` agent on the integration branch.
+With --resolve and conflicts left, it starts one `ns run` agent on the integration branch.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from .output import say
 
 DEFAULT_BASE = "main"
 
-# What `kr merge` exits with. 0 and 1 are kr's usual ones (1 also when the merge could not run: existing --into, no match, rejected push); 7, 8 and 9 come from the merge script.
+# What `ns merge` exits with. 0 and 1 are kr's usual ones (1 also when the merge could not run: existing --into, no match, rejected push); 7, 8 and 9 come from the merge script.
 EXIT_CONFLICTS = mr.EXIT_CONFLICTS  # 7: branches were left in conflict
 EXIT_REFUSED = mr.EXIT_REFUSED      # 8: a merge would have committed conflict markers
 EXIT_TESTS = mr.EXIT_TESTS          # 9: the tests failed on the integration branch, nothing was pushed
@@ -41,7 +41,7 @@ def default_into() -> str:
 
 def check_patterns(patterns: list[str]) -> list[str]:
     if not patterns:
-        raise KrError("Name at least one branch or glob, for example: kr merge 'agent/office-*'.")
+        raise KrError("Name at least one branch or glob, for example: ns merge 'agent/office-*'.")
     for pattern in patterns:
         if not mr.BRANCH_PATTERN.match(pattern) or ".." in pattern:
             raise KrError(f"{pattern!r} is not a usable branch name or glob.")
@@ -63,14 +63,14 @@ def build_command(remote: str, base: str, into: str, patterns: list[str], test: 
     if flow_nonce is not None:
         args += ["--flow", "--nonce", flow_nonce]
     args += ["--", *patterns]
-    first = "# kr merge " + into + ": " + " ".join(patterns)
+    first = "# ns merge " + into + ": " + " ".join(patterns)
     loader = ("import base64,sys,zlib;sys.argv[0]='kr-merge';"
               "exec(compile(zlib.decompress(base64.b64decode(sys.argv.pop(1))),'kr-merge','exec'))")
     return f"{first[:100]}\npython3 -c {shlex.quote(loader)} {payload} {' '.join(shlex.quote(a) for a in args)}\n"
 
 
 def integrate_command(branches: list[str], base: str | None, into: str, fetch_from: str, nonce: str = "") -> str:
-    """The `kr flow` integrate step: the same merge with no test (the final-test job runs it)."""
+    """The `ns flow` integrate step: the same merge with no test (the final-test job runs it)."""
     return build_command(fetch_from, base or "", into, branches, flow_nonce=nonce)
 
 
@@ -126,7 +126,7 @@ def resolve_prompt(result: dict, test: str | None, intents: dict[str, str]) -> s
     into = result["into"]
     todo = [c["branch"] for c in result.get("conflicted", [])] + [r["branch"] for r in result.get("refused", [])]
     merged = ", ".join(result.get("merged", [])) or "(none)"
-    lines = [f"The branch {into} is on origin. kr merge put these branches into it already: {merged}.",
+    lines = [f"The branch {into} is on origin. ns merge put these branches into it already: {merged}.",
              "These branches could not be merged without a decision:", ""]
     conflicted = {c["branch"]: c for c in result.get("conflicted", [])}
     for name in todo:
@@ -234,11 +234,11 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
             c._start_recorded(ctx, remote, job_id, "exec", exec_repo["slug"], summary, spec)
     finally:
         getattr(remote, "close_preopen", lambda: None)()
-    if shell.interrupted and shell.reader.exit is None:  # Ctrl+C during the streamed import: stop, as `kr exec` does
+    if shell.interrupted and shell.reader.exit is None:  # Ctrl+C during the streamed import: stop, as `ns exec` does
         if shell.recorded:
             ctx.state.touch_session(remote.session_id)
             ctx.state.save()
-        say(f"\nStopped watching. The merge is still running: kr logs {job_id[-4:]}")
+        say(f"\nStopped watching. The merge is still running: ns logs {job_id[-4:]}")
         return 130
     if not shell.announced:
         say(f"Job {job_id}: {summary}")
@@ -248,7 +248,7 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
     except KeyboardInterrupt:
         ctx.state.touch_session(remote.session_id)
         ctx.state.save()
-        say(f"\nStopped watching. The merge is still running: kr logs {job_id[-4:]}")
+        say(f"\nStopped watching. The merge is still running: ns logs {job_id[-4:]}")
         return 130
     ctx.state.touch_session(remote.session_id)
     ctx.state.save()
@@ -257,7 +257,7 @@ def cmd_merge(ctx, patterns: list[str], base: str, into: str | None, test: str |
         code = 1  # 2 is argparse's usage error; "the merge could not run" is a plain failure
     result = parse_result("".join(tee.text))
     if result is None:
-        say(f"\nNo {mr.RESULT_MARKER} line in the log (exit {code}). Check it with: kr logs {job_id[-4:]}")
+        say(f"\nNo {mr.RESULT_MARKER} line in the log (exit {code}). Check it with: ns logs {job_id[-4:]}")
         return code or 1
     if result_out is not None:
         result_out.update(result)

@@ -1,4 +1,4 @@
-"""The flow blueprint of kr office in Chromium (?demo=1). Opt in with KR_BROWSER_TESTS=1, like test_office_browser.py."""
+"""The flow blueprint of ns office in Chromium (?demo=1). Opt in with KR_BROWSER_TESTS=1, like test_office_browser.py."""
 
 # ruff: noqa: F811
 from __future__ import annotations

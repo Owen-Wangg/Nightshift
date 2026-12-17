@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""The module system (window.krOffice) of kr office in Chromium: registration, events and CSS. (opt in with KR_BROWSER_TESTS=1)."""
+"""The module system (window.krOffice) of ns office in Chromium: registration, events and CSS. (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

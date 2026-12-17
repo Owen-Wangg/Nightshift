@@ -1,4 +1,4 @@
-"""kr office module "boards" in a real browser: the pull request corkboard on the wall (the task whiteboard is gone).
+"""ns office module "boards" in a real browser: the pull request corkboard on the wall (the task whiteboard is gone).
 
 Run it like test_office_browser.py (KR_BROWSER_TESTS=1, playwright-cli and Chromium); KR_BROWSER_SHOTS=<folder> keeps pictures.
 """

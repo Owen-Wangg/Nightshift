@@ -132,7 +132,7 @@ def test_another_job_the_session_reports_running_keeps_the_session(ctx, monkeypa
     assert not remote.stopped
 
 
-# ---- kr flow
+# ---- ns flow
 
 PREFIX = "agents/users/jane/jobs/j1/"
 NOW = 100000.0

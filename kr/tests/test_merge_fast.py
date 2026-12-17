@@ -1,4 +1,4 @@
-"""kr merge's commit-id fast path and the warm venv of the merge test gate."""
+"""ns merge's commit-id fast path and the warm venv of the merge test gate."""
 
 from __future__ import annotations
 

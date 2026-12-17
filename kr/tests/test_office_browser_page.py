@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""The kr office page in Chromium: scripts, filters, the panel and the log buttons. (opt in with KR_BROWSER_TESTS=1)."""
+"""The ns office page in Chromium: scripts, filters, the panel and the log buttons. (opt in with KR_BROWSER_TESTS=1)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""The local git repository: which GitHub repo it is, and packaging local changes for kr exec."""
+"""The local git repository: which GitHub repo it is, and packaging local changes for ns exec."""
 
 from __future__ import annotations
 
@@ -301,7 +301,7 @@ STALE_REF_SECONDS = 24 * 3600
 
 
 def _skip_untracked(root: Path, max_bytes: int, env: dict | None = None) -> list[str]:
-    """Files new since HEAD (untracked, or staged with git add) that kr exec should not bundle.
+    """Files new since HEAD (untracked, or staged with git add) that ns exec should not bundle.
 
     Run after `git add --all` on the temporary index, so a secret you staged is seen too.
     Files already in HEAD are not listed: they are sent as before.
@@ -451,7 +451,7 @@ class TreeState:
         return not self.changed and not self.untracked
 
 
-_STATE: dict[str, TreeState] = {}  # read at the start of kr exec, used by snapshot_bundle when the tree is dirty
+_STATE: dict[str, TreeState] = {}  # read at the start of ns exec, used by snapshot_bundle when the tree is dirty
 
 
 def read_state(root: Path | str) -> TreeState:
@@ -541,7 +541,7 @@ def _capped_git(root, args, limit: int, env) -> object:
 
 @dataclass
 class Probe:
-    """What the first round of git calls at the start of kr exec found."""
+    """What the first round of git calls at the start of ns exec found."""
     state: TreeState
     pushed: bool            # a remote-tracking branch contains HEAD
     diff: bytes | None      # `git diff --binary HEAD`, kept only for a dirty tree on a pushed HEAD; else None
@@ -606,7 +606,7 @@ def prime_probe(root: Path | str, found: Probe) -> None:
 
 
 def patch_base(root: Path | str) -> str | None:
-    """HEAD's commit id when the primed probe says kr exec can send HEAD plus a patch: the tree is dirty,
+    """HEAD's commit id when the primed probe says ns exec can send HEAD plus a patch: the tree is dirty,
     HEAD is on a remote-tracking branch, nothing needs the bundle path (submodule changes)."""
     found = _PROBE.get(str(root))
     if found is None or not found.pushed or found.diff is None or found.state.clean:
@@ -854,7 +854,7 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
       files    a single commit with no parents: just the files. Always works.
     Repositories without remote-tracking branches get "history" (or "files" if shallow).
 
-    Git calls: one `git status` (or the one kr exec already made) says what changed, then add, write-tree,
+    Git calls: one `git status` (or the one ns exec already made) says what changed, then add, write-tree,
     commit-tree, update-ref and bundle create, and one update-ref --stdin to clean up.
     """
     if kind not in ("changes", "history", "files"):
@@ -912,7 +912,7 @@ def snapshot_bundle(root: Path, kind: str = "changes", max_untracked_bytes: int 
                  cwd=root, env=env)
         tree = _git("write-tree", cwd=root, env=env)
         parents = ["-p", state.head] if state.head and kind != "files" else []
-        commit = _git("commit-tree", "--no-gpg-sign", tree, *parents, "-m", "kr exec snapshot", cwd=root, env=env)
+        commit = _git("commit-tree", "--no-gpg-sign", tree, *parents, "-m", "ns exec snapshot", cwd=root, env=env)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 

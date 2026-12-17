@@ -70,7 +70,7 @@ def test_a_rate_limit_403_is_retried(fetcher, tmp_path):
 def test_a_403_on_the_upstream_hints_at_the_fork(fetcher, tmp_path):
     rem, _, errors, _ = fetcher
     errors.append("fatal: The requested URL returned error: 404")
-    with pytest.raises(rem.JobError, match=r"kr run --repo OWNER/NAME"):
+    with pytest.raises(rem.JobError, match=r"ns run --repo OWNER/NAME"):
         rem.fetch(tmp_path, "upstream", lambda m: None, fork="me/repo")
 
 

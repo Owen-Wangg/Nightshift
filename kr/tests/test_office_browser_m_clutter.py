@@ -1,4 +1,4 @@
-"""kr office module "clutter" in a real browser: cups and paper build up on busy desks (KR_BROWSER_TESTS=1, see test_office_browser)."""
+"""ns office module "clutter" in a real browser: cups and paper build up on busy desks (KR_BROWSER_TESTS=1, see test_office_browser)."""
 # ruff: noqa: F401, F811
 
 from __future__ import annotations

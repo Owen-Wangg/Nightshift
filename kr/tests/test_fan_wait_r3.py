@@ -119,4 +119,4 @@ def test_big_fan_without_new_session_prints_a_shard_hint(monkeypatch, tmp_path, 
     monkeypatch.setattr(Ctx, "work_session", boom, raising=False)
     with pytest.raises(Stop):
         c.cmd_fan(Ctx(), str(path), None, None, None, False)
-    assert "kr shard" in capsys.readouterr().err
+    assert "ns shard" in capsys.readouterr().err
