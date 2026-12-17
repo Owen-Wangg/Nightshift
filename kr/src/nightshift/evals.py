@@ -394,20 +394,25 @@ def _run_limited(command: list[str], cwd: Path, env: Mapping[str, str], timeout:
         return None, out or ""
 
 
+def _lf(path: Path) -> bytes:
+    """The file bytes with Windows line endings folded, so git's autocrlf cannot make a tree look edited."""
+    return path.read_bytes().replace(b"\r\n", b"\n")
+
+
 def _same_tree(a: Path, b: Path) -> bool:
     if a.is_file() or b.is_file():
-        return a.is_file() and b.is_file() and not a.is_symlink() and a.read_bytes() == b.read_bytes()
+        return a.is_file() and b.is_file() and not a.is_symlink() and _lf(a) == _lf(b)
     left = {p.relative_to(a).as_posix(): p for p in _tree_files(a)}
     right = {p.relative_to(b).as_posix(): p for p in _tree_files(b)}
     if left.keys() != right.keys():
         return False
-    return all(not left[k].is_symlink() and not right[k].is_symlink() and left[k].read_bytes() == right[k].read_bytes()
+    return all(not left[k].is_symlink() and not right[k].is_symlink() and _lf(left[k]) == _lf(right[k])
                for k in left)
 
 
 def _clean(text: str, limit: int = 60) -> str:
     text = _CONTROL.sub(" ", str(text)).strip()
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+    return text if len(text) <= limit else text[:limit - 1] + "..."
 
 
 def grade_branch(task: Task, clone_url: str, branch: str, timeout: float = GRADE_TIMEOUT_S) -> tuple[bool, str | None]:

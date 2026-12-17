@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "kiro" / "kr-remote"
 GUARD = ROOT / "kiro" / "guard" / "hooks" / "guard.py"
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="kr-remote imports fcntl")
+pytestmark = linux_only   # the fixtures load kiro/kr-remote, which imports fcntl
 
 
 def _load(path: Path, name: str):

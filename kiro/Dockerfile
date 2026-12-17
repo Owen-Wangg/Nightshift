@@ -128,7 +128,7 @@ COPY --chown=agent:agent pip-constraints.txt kr-lock/pyproject.tom[l] kr-lock/uv
 RUN set -eu; \
     cd /tmp/kr-lock; \
     if [ -s pyproject.toml ] && [ -s uv.lock ]; then \
-      mkdir -p src/nightshift; touch src/nightshift/__init__.py; \
+      mkdir -p src/nightshift; touch src/nightshift/__init__.py README.md LICENSE; \
       pids=""; \
       for py in 3.12 3.10; do UV_PROJECT_ENVIRONMENT="/tmp/kr-venv-$py" uv sync --locked --python "$py" & pids="$pids $!"; done; \
       for pid in $pids; do wait "$pid"; done; \
