@@ -439,8 +439,8 @@ def test_log_retention_problems_are_reported_not_raised(capsys):
 
 
 def test_developer_name_comes_from_the_aws_identity():
-    assert p.identity_name(session_with(sts=sts_as("Jane.Doe@ubc.ca"))) == "Jane.Doe@ubc.ca"
-    assert p.default_developer_name(session_with(sts=sts_as("Jane.Doe@ubc.ca"))) == "jane-doe"
+    assert p.identity_name(session_with(sts=sts_as("Jane.Doe@example.com"))) == "Jane.Doe@example.com"
+    assert p.default_developer_name(session_with(sts=sts_as("Jane.Doe@example.com"))) == "jane-doe"
     assert p.sanitize_name("9lives") == "dev-9lives"
 
 
@@ -723,11 +723,11 @@ def test_onboard_deploys_the_runtime_and_saves_the_settings(onboarding):
 
 
 def test_onboard_uses_the_local_git_identity_and_an_explicit_name(onboarding, monkeypatch):
-    monkeypatch.setattr(p, "_git_config", lambda key: {"user.name": "Jane D", "user.email": "j@ubc.ca"}[key])
+    monkeypatch.setattr(p, "_git_config", lambda key: {"user.name": "Jane D", "user.email": "j@example.com"}[key])
     p.cmd_onboard(None, None, "ns", "Team Bot", 1024, 600, False)
     params = onboarding["deploys"][0][1]
     assert params["DeveloperName"] == "team-bot" and params["GitUserName"] == "Jane D"
-    assert params["GitUserEmail"] == "j@ubc.ca"
+    assert params["GitUserEmail"] == "j@example.com"
 
 
 def test_onboard_runs_the_health_check_and_sets_retention_again(onboarding, monkeypatch):
@@ -1818,10 +1818,10 @@ def _terminal(monkeypatch, answers):
 
 
 def test_onboard_asks_for_a_budget_with_a_suggestion(onboarding, monkeypatch):
-    _terminal(monkeypatch, ["", "me@ubc.ca"])
+    _terminal(monkeypatch, ["", "me@example.com"])
     p.cmd_onboard(None, None, "ns", None, 1024, 600, False, yes=True)
     params = onboarding["deploys"][0][1]
-    assert params["MonthlyBudgetUsd"] == "100" and params["BudgetAlertEmail"] == "me@ubc.ca"
+    assert params["MonthlyBudgetUsd"] == "100" and params["BudgetAlertEmail"] == "me@example.com"
 
 
 def test_onboard_never_asks_when_a_budget_exists(onboarding, monkeypatch):

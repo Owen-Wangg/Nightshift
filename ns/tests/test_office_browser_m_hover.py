@@ -15,11 +15,11 @@ from test_office_browser import (  # noqa: F401 - the fixtures are used by name
     s3,
 )
 
-CARD = "(() => { const c = document.getElementById('krh-card'); return c && !c.hidden ? c : null; })()"
+CARD = "(() => { const c = document.getElementById('nsh-card'); return c && !c.hidden ? c : null; })()"
 # the client position of the first character (a running dev job) and a card state reader
 SETUP = """(() => { const a = nsOffice.api('hover'), c = a.characters().find(c => a.job(c.id).role === 'dev' && a.job(c.id).state === 'running');
   const b = document.getElementById('cv').getBoundingClientRect(); window.__c = { id: c.id, x: b.left + c.x / a.world.w * b.width, y: b.top + (c.y - 6) / a.world.h * b.height }; return window.__c; })()"""
-STATE = """(() => { const c = document.getElementById('krh-card'), r = c.getBoundingClientRect();
+STATE = """(() => { const c = document.getElementById('nsh-card'), r = c.getBoundingClientRect();
   return { hidden: c.hidden, text: c.textContent, pe: getComputedStyle(c).pointerEvents, l: r.left, t: r.top, r: r.right, b: r.bottom, vw: innerWidth, vh: innerHeight }; })()"""
 
 
@@ -51,8 +51,8 @@ def test_card_shows_on_mouse_hover_hides_on_leave_and_does_not_block_a_click(bro
     time.sleep(0.3)
     keep_shot(browser, "hover-mouse.png")
     # the card is over the page but the pointer goes through it: the canvas is still the element under the pointer
-    at = browser.js("(() => { const r = document.getElementById('krh-card').getBoundingClientRect(); return document.elementFromPoint(r.left + 5, r.top + 5).id; })()")
-    assert at != "krh-card"
+    at = browser.js("(() => { const r = document.getElementById('nsh-card').getBoundingClientRect(); return document.elementFromPoint(r.left + 5, r.top + 5).id; })()")
+    assert at != "nsh-card"
     browser.js(MOVE % (2, 2))
     browser.wait(f"({STATE}).hidden === true")
     browser.js(MOVE % (pos["x"], pos["y"]))
@@ -76,4 +76,4 @@ def test_card_on_the_far_right_character_stays_in_the_viewport(browser, base):
 def test_module_can_be_switched_off(browser, base):
     open_demo(browser, base, "#still=1&off=hover")
     assert browser.js("nsOffice.modules().find(m => m.name === 'hover').state") == "off"
-    assert browser.js("document.getElementById('krh-card')") is None
+    assert browser.js("document.getElementById('nsh-card')") is None

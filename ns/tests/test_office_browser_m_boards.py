@@ -21,7 +21,7 @@ PRS = "document.querySelector('#regions button[aria-label^=\"Pull request board\
 
 
 def press_escape(browser) -> None:  # noqa: F811
-    browser.js("(() => { const t = document.querySelector('.kro-dialog') || document.body;"
+    browser.js("(() => { const t = document.querySelector('.nso-dialog') || document.body;"
                " t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 1; })()")
 
 
@@ -42,14 +42,14 @@ def test_a_click_zooms_into_the_board_and_the_job_id_opens_the_job_then_zooms_ou
     open_demo(browser, base)
     browser.wait(f"!!{PRS}")
     browser.js(f"(() => {{ {PRS}.click(); return 1; }})()")
-    browser.wait("!!document.querySelector('.kro-dialog')")
+    browser.wait("!!document.querySelector('.nso-dialog')")
     assert browser.wait("document.querySelectorAll('.kb-card').length === 8")
     assert browser.wait("document.getElementById('stage').classList.contains('zoomed')")
-    assert browser.js("document.querySelector('.kro-dialog').getAttribute('aria-modal')") == "true"
+    assert browser.js("document.querySelector('.nso-dialog').getAttribute('aria-modal')") == "true"
     keep_shot(browser, "boards-prs-expanded.png")
     browser.js("(() => { document.querySelector('.kb-card .meta button').click(); return 1; })()")
     assert browser.wait("document.getElementById('panel').classList.contains('open')")
-    assert browser.js("document.querySelector('.kro-dialog')") is None
+    assert browser.js("document.querySelector('.nso-dialog')") is None
     assert browser.wait("!document.getElementById('stage').classList.contains('zoomed')")
     assert console_errors(browser) == 0
 
@@ -60,7 +60,7 @@ def test_escape_closes_the_expanded_board_and_zooms_back_out(browser, base):  # 
     browser.js(f"(() => {{ {PRS}.click(); return 1; }})()")
     assert browser.wait("document.querySelectorAll('.kb-card').length > 0")
     press_escape(browser)
-    assert browser.wait("!document.querySelector('.kro-dialog') && !document.getElementById('stage').classList.contains('zoomed')")
+    assert browser.wait("!document.querySelector('.nso-dialog') && !document.getElementById('stage').classList.contains('zoomed')")
 
 
 def test_the_expanded_board_keeps_the_filters_and_shows_honest_pr_cards(browser, base):  # noqa: F811
@@ -69,7 +69,7 @@ def test_the_expanded_board_keeps_the_filters_and_shows_honest_pr_cards(browser,
     browser.js("(() => { const s = document.getElementById('fRole'); s.value = 'qa'; s.dispatchEvent(new Event('change')); return 1; })()")
     browser.wait("window.__shown().length === 2")
     browser.js(f"(() => {{ {PRS}.click(); return 1; }})()")
-    browser.wait("!!document.querySelector('.kro-dialog')")
+    browser.wait("!!document.querySelector('.nso-dialog')")
     assert "role = qa" in browser.js("document.querySelector('.kb-bar').textContent")
     browser.js("(() => { document.querySelector('.kb-bar button').click(); return 1; })()")  # clear filters
     assert browser.wait("document.querySelectorAll('.kb-card').length === 8")
@@ -86,12 +86,12 @@ def test_the_keyboard_can_reach_and_open_the_board(browser, base):  # noqa: F811
     browser.js(f"(() => {{ {PRS}.focus(); return 1; }})()")
     assert browser.js("document.activeElement.getAttribute('aria-label').startsWith('Pull request board')") is True
     browser.run("press", "Enter")
-    assert browser.wait("!!document.querySelector('.kro-dialog') && document.querySelectorAll('.kb-card').length > 0")
-    assert browser.wait("document.activeElement && document.activeElement.closest('.kro-dialog') !== null")
+    assert browser.wait("!!document.querySelector('.nso-dialog') && document.querySelectorAll('.kb-card').length > 0")
+    assert browser.wait("document.activeElement && document.activeElement.closest('.nso-dialog') !== null")
     assert browser.wait("document.getElementById('stage').classList.contains('zoomed')")
     keep_shot(browser, "boards-prs-zoom.png")
     press_escape(browser)
-    assert browser.wait("!document.querySelector('.kro-dialog')")
+    assert browser.wait("!document.querySelector('.nso-dialog')")
 
 
 def test_the_wall_is_drawn_in_the_canvas_pixels(browser, base):  # noqa: F811

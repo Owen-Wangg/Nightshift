@@ -12,8 +12,8 @@
   const PR_ROWS = 3;
   const STATE_TONE = { 's-done': 'good', 's-fail': 'bad', 's-block': 'blocked', 's-prog': 'info' };
   const FONT = 'ui-monospace, Menlo, Consolas, monospace';
-  const CSS = '.kro-overlay.kb-overlay { background: transparent; align-items: flex-end; pointer-events: none; }'
-    + '.kro-overlay.kb-overlay .kro-dialog { pointer-events: auto; width: min(1180px, 96vw); max-height: 46vh; margin-bottom: 8px; }'
+  const CSS = '.nso-overlay.kb-overlay { background: transparent; align-items: flex-end; pointer-events: none; }'
+    + '.nso-overlay.kb-overlay .nso-dialog { pointer-events: auto; width: min(1180px, 96vw); max-height: 46vh; margin-bottom: 8px; }'
     + '.kb-bar { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-bottom: 8px; font-size: 13px; color: #b9acc7; }'
     + '.kb-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; align-items: start; }'
     + '.kb-card { background: #f4f6f8; color: #20242b; padding: 7px 9px; border-left: 5px solid #8a8a92; display: flex; flex-direction: column; gap: 4px; box-shadow: 2px 2px 0 #0005; }'

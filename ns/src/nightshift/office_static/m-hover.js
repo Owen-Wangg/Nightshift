@@ -66,8 +66,8 @@
     if (!r) { hide(); return; }
     if (shownFor !== id || card.dataset.key !== JSON.stringify(r)) {   // rebuild only when the text changed
       while (card.firstChild) card.removeChild(card.firstChild);
-      card.appendChild(api.el('div', { className: 'krh-title', text: r.title }));
-      r.list.forEach(([k, v]) => card.appendChild(api.el('div', { className: 'krh-row' }, [api.el('span', { className: 'krh-k', text: k }), api.el('span', { className: 'krh-v', text: v })])));
+      card.appendChild(api.el('div', { className: 'nsh-title', text: r.title }));
+      r.list.forEach(([k, v]) => card.appendChild(api.el('div', { className: 'nsh-row' }, [api.el('span', { className: 'nsh-k', text: k }), api.el('span', { className: 'nsh-v', text: v })])));
       card.dataset.key = JSON.stringify(r);
     }
     shownFor = id;
@@ -122,11 +122,11 @@
     rows, pick, place, duration,
     init(a) {
       api = a;
-      api.css('.krh-card{position:fixed;z-index:60;max-width:min(300px,calc(100vw - 8px));box-sizing:border-box;padding:6px 8px;pointer-events:none;'
+      api.css('.nsh-card{position:fixed;z-index:60;max-width:min(300px,calc(100vw - 8px));box-sizing:border-box;padding:6px 8px;pointer-events:none;'
         + 'background:' + api.theme.signPlate + ';color:' + api.theme.signInk + ';border:2px solid ' + api.theme.accent + ';border-radius:3px;font:12px/1.35 monospace;'
-        + 'box-shadow:2px 2px 0 rgba(0,0,0,.35)}.krh-card[hidden]{display:none}.krh-title{font-weight:bold;margin-bottom:3px}'
-        + '.krh-row{display:flex;gap:6px}.krh-k{flex:0 0 66px;opacity:.7}.krh-v{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}');
-      card = api.el('div', { className: 'krh-card', role: 'tooltip', id: 'krh-card', hidden: 'hidden', 'aria-hidden': 'true' });
+        + 'box-shadow:2px 2px 0 rgba(0,0,0,.35)}.nsh-card[hidden]{display:none}.nsh-title{font-weight:bold;margin-bottom:3px}'
+        + '.nsh-row{display:flex;gap:6px}.nsh-k{flex:0 0 66px;opacity:.7}.nsh-v{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}');
+      card = api.el('div', { className: 'nsh-card', role: 'tooltip', id: 'nsh-card', hidden: 'hidden', 'aria-hidden': 'true' });
       document.body.appendChild(card);
       bar = api.el('div', { className: 'sr', role: 'group', 'aria-label': 'Characters: focus one to see its card' });
       const stage = document.getElementById('stage') || document.body;

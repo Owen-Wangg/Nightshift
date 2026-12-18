@@ -31,13 +31,13 @@ def test_click_opens_the_panel_with_copy_only_commands_and_escape_closes(browser
     open_demo(browser, base, "#still=1&health=session")
     browser.wait(f"{CHIP} && {CHIP}.textContent.startsWith('session')")
     browser.js(f"(() => {{ {CHIP}.click(); return 1; }})()")
-    text = browser.wait("(() => { const d = document.querySelector('.kro-dialog'); return d && d.textContent; })()")
+    text = browser.wait("(() => { const d = document.querySelector('.nso-dialog'); return d && d.textContent; })()")
     for part in ("AWS login", "Session", "Job data", "Nightshift version", "ns stop", "ns upgrade", "WARNING", "read-only"):
         assert part in text, part
-    assert browser.js("document.querySelectorAll('.kro-dialog button[aria-label^=\"Copy the command\"]').length") == 2
+    assert browser.js("document.querySelectorAll('.nso-dialog button[aria-label^=\"Copy the command\"]').length") == 2
     keep_shot(browser, "helpdesk-panel.png")
     browser.run("press", "Escape")
-    browser.wait("!document.querySelector('.kro-dialog')")
+    browser.wait("!document.querySelector('.nso-dialog')")
     assert console_errors(browser) == 0
 
 
@@ -47,7 +47,7 @@ def test_an_expired_login_shows_the_login_command_and_all_fine_shows_all_ok(brow
     assert browser.js(f"{CHIP}.textContent") == "AWS login expired"
     assert browser.js(f"{CHIP}.getAttribute('data-status')") == "bad"
     browser.js(f"(() => {{ {CHIP}.click(); return 1; }})()")
-    text = browser.wait("(() => { const d = document.querySelector('.kro-dialog'); return d && d.textContent; })()")
+    text = browser.wait("(() => { const d = document.querySelector('.nso-dialog'); return d && d.textContent; })()")
     assert "aws sso login --profile demo" in text and "PROBLEM" in text
     browser.run("press", "Escape")
     open_demo(browser, base, "#still=1&health=ok")

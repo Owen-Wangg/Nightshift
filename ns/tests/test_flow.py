@@ -1129,8 +1129,8 @@ def test_command_leaves_the_session_running_when_a_job_has_no_exit_code(ctx, man
 
 
 def test_clone_slugs_accept_the_clone_and_every_github_remote_such_as_a_fork():
-    slugs = f.clone_slugs({"slug": "UBC-CIC/Repo", "remotes": ["https://github.com/Jane/Repo.git", "not a url"]})
-    assert slugs == {"ubc-cic/repo", "jane/repo"}
+    slugs = f.clone_slugs({"slug": "Acme/Repo", "remotes": ["https://github.com/Jane/Repo.git", "not a url"]})
+    assert slugs == {"acme/repo", "jane/repo"}
     assert f.clone_slugs({"slug": "o/r"}) == {"o/r"}
 
 

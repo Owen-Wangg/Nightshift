@@ -4,7 +4,7 @@ from nightshift.wait import log_branch
 
 
 def test_workspace_path_is_not_a_branch():
-    lines = ["[ns] workspace /home/agent/work/exec-UBC-CIC__Kiro-AgentCore at your local changes (abc)", "ok1"]
+    lines = ["[ns] workspace /home/agent/work/exec-Acme__Repo at your local changes (abc)", "ok1"]
     assert log_branch(lines) == "-"
 
 

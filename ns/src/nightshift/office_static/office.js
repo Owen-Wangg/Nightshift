@@ -1977,12 +1977,12 @@ function panelFor(mod) {
     open(opts) {
       if (!opts || typeof opts.build !== 'function') throw new TypeError('panel.open: build(el) is needed');
       if (openModal) openModal.close();
-      const opener = document.activeElement, tid = 'kro-title-' + (++modalSeq);
-      const body = el('div', { className: 'kro-body' });
+      const opener = document.activeElement, tid = 'nso-title-' + (++modalSeq);
+      const body = el('div', { className: 'nso-body' });
       const closeBtn = el('button', { type: 'button', text: 'close', 'aria-label': 'Close' });
-      const box = el('div', { className: 'kro-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': tid, tabindex: '-1' },
-        [el('div', { className: 'kro-head' }, [el('strong', { id: tid, text: String(opts.title || mod.name).slice(0, 120) }), closeBtn]), body]);
-      const overlay = el('div', { className: 'kro-overlay' }, [box]);
+      const box = el('div', { className: 'nso-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': tid, tabindex: '-1' },
+        [el('div', { className: 'nso-head' }, [el('strong', { id: tid, text: String(opts.title || mod.name).slice(0, 120) }), closeBtn]), body]);
+      const overlay = el('div', { className: 'nso-overlay' }, [box]);
       const inerted = [];
       Array.from(document.body.children).forEach(c => { if (c.tagName !== 'SCRIPT' && !c.inert) { c.inert = true; inerted.push(c); } });
       document.body.appendChild(overlay);
