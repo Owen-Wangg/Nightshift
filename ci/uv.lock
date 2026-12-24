@@ -332,7 +332,7 @@ wheels = [
 
 [[package]]
 name = "cfn-lint"
-version = "1.61.0"
+version = "1.64.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsonpatch" },
@@ -342,9 +342,9 @@ dependencies = [
     { name = "sympy" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9a/cd/82bc68b69eb8a1a6a09a88ad6a0b54e1990ea127665e4c9faa8b1ea0f4c9/cfn_lint-1.61.0.tar.gz", hash = "sha256:a408e1ae0a059b1e8cdcd581c01545ebc99a40961e2edd2a1c0a77e463dcc922", size = 5243970, upload-time = "2026-11-19T22:48:21.77Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/02/4b/1ed7155794c2583061437f0119bb433ee8ca0107c61b11c1fa8386a99158/cfn_lint-1.64.0.tar.gz", hash = "sha256:1c49f688e1a890eaf85059abbe0ed06250a7271179e5d1a0a4c7aff654bf795f", size = 5510588, upload-time = "2026-12-17T22:55:57.997Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/12/ee/19b224f0c957d748ed8ed22ecb615f099d5fdc4a9d8c488fae546d423f82/cfn_lint-1.61.0-py3-none-any.whl", hash = "sha256:0fe32c20bce54dde16b777f453c071b633a76de75e6ee32e5bb7fc12e052856e", size = 5862112, upload-time = "2026-11-19T22:48:19.509Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/9a/f3d856f934022b66ac63bb11be3f0ec66187ea9250b67e8e1689766b08f7/cfn_lint-1.64.0-py3-none-any.whl", hash = "sha256:d6fcce9b2bc368c4fb35b1d055eb787b538c9187bd4e8cc418dd942bbf79fe13", size = 6117718, upload-time = "2026-12-17T22:55:55.564Z" },
 ]
 
 [[package]]
@@ -905,27 +905,6 @@ wheels = [
 ]
 
 [[package]]
-name = "ns-ci-tools"
-version = "0.0.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "bandit" },
-    { name = "cfn-lint" },
-    { name = "checkov" },
-    { name = "pip-audit" },
-    { name = "semgrep" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "bandit", specifier = "==1.9.4" },
-    { name = "cfn-lint", specifier = "==1.61.0" },
-    { name = "checkov", specifier = "==3.4.14" },
-    { name = "pip-audit", specifier = "==2.10.1" },
-    { name = "semgrep", specifier = "==1.188.0" },
-]
-
-[[package]]
 name = "lark"
 version = "1.3.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1088,6 +1067,27 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/97/ae/7497bc5e1c84af95e585e3f98585c9f06c627fac6340984c4243053e8f44/networkx-2.6.3.tar.gz", hash = "sha256:c0946ed31d71f1b732b5aaa6da5a0388a345019af232ce2f49c766e2d6795c51", size = 1844862, upload-time = "2021-09-09T22:09:42.029Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e9/93/aa6613aa70d6eb4868e667068b5a11feca9645498fd31b954b6c4bb82fa5/networkx-2.6.3-py3-none-any.whl", hash = "sha256:80b6b89c77d1dfb64a4c7854981b60aeea6360ac02c6d4e4913319e0a313abef", size = 1927288, upload-time = "2021-09-09T22:09:39.016Z" },
+]
+
+[[package]]
+name = "ns-ci-tools"
+version = "0.0.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "bandit" },
+    { name = "cfn-lint" },
+    { name = "checkov" },
+    { name = "pip-audit" },
+    { name = "semgrep" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "bandit", specifier = "==1.9.4" },
+    { name = "cfn-lint", specifier = "==1.64.0" },
+    { name = "checkov", specifier = "==3.4.14" },
+    { name = "pip-audit", specifier = "==2.10.1" },
+    { name = "semgrep", specifier = "==1.188.0" },
 ]
 
 [[package]]
